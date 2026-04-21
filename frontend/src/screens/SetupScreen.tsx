@@ -1,0 +1,179 @@
+import React, { useState, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TextInput,
+  TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
+import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { RouteProp } from '@react-navigation/native';
+import { RootStackParamList } from '../navigation/RootNavigator';
+import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+
+type Props = {
+  navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
+  route: RouteProp<RootStackParamList, 'Setup'>;
+};
+
+export default function SetupScreen({ navigation, route }: Props): JSX.Element {
+  const { mode } = route.params;
+  const [displayName, setDisplayName] = useState('');
+
+  const isValid = displayName.trim().length >= 1 && displayName.trim().length <= 30;
+
+  const handleContinue = useCallback(() => {
+    if (!isValid) return;
+    const name = displayName.trim();
+
+    if (mode === 'start') {
+      navigation.navigate('Destination', {
+        displayName: name,
+        sessionId: '',   // will be set after session creation in DestinationScreen
+        mode: 'start',
+      });
+    } else {
+      navigation.navigate('Join', { displayName: name });
+    }
+  }, [displayName, isValid, mode, navigation]);
+
+  return (
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <ScrollView
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+        >
+          {/* Back */}
+          <TouchableOpacity
+            onPress={() => navigation.goBack()}
+            style={styles.backButton}
+            hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
+          >
+            <Text style={styles.backText}>← Back</Text>
+          </TouchableOpacity>
+
+          <View style={styles.main}>
+            <Text style={styles.heading}>
+              {mode === 'start' ? 'Start a Drive' : 'Join a Drive'}
+            </Text>
+            <Text style={styles.subtitle}>
+              What should your partner call you?
+            </Text>
+
+            <View style={styles.inputWrapper}>
+              <TextInput
+                style={styles.input}
+                placeholder="Your name or nickname"
+                placeholderTextColor={Colors.outline}
+                value={displayName}
+                onChangeText={setDisplayName}
+                maxLength={30}
+                autoFocus
+                autoCapitalize="words"
+                returnKeyType="done"
+                onSubmitEditing={handleContinue}
+                accessibilityLabel="Enter your display name"
+              />
+              {displayName.length > 0 && (
+                <Text style={styles.charCount}>{displayName.length}/30</Text>
+              )}
+            </View>
+          </View>
+
+          <TouchableOpacity
+            onPress={handleContinue}
+            disabled={!isValid}
+            activeOpacity={0.85}
+            style={[styles.ctaWrapper, !isValid && styles.ctaDisabled]}
+            accessibilityRole="button"
+            accessibilityLabel="Continue"
+          >
+            {isValid ? (
+              <LinearGradient
+                colors={GradientCTA.colors}
+                start={GradientCTA.start}
+                end={GradientCTA.end}
+                style={styles.ctaButton}
+              >
+                <Text style={styles.ctaText}>Continue</Text>
+              </LinearGradient>
+            ) : (
+              <View style={[styles.ctaButton, styles.ctaDisabledBg]}>
+                <Text style={[styles.ctaText, { color: Colors.outline }]}>
+                  Continue
+                </Text>
+              </View>
+            )}
+          </TouchableOpacity>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  container: { flex: 1, backgroundColor: Colors.background },
+  content: {
+    flexGrow: 1,
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.lg,
+    paddingBottom: Spacing.xl,
+  },
+  backButton: { marginBottom: Spacing.xl },
+  backText: {
+    ...Typography.bodyMd,
+    color: Colors.primary,
+  },
+  main: { flex: 1, justifyContent: 'center', paddingBottom: Spacing.xxl },
+  heading: {
+    ...Typography.headlineLg,
+    color: Colors.onBackground,
+    marginBottom: Spacing.sm,
+  },
+  subtitle: {
+    ...Typography.bodyLg,
+    color: Colors.onSurfaceVariant,
+    marginBottom: Spacing.xxl,
+  },
+  inputWrapper: { position: 'relative' },
+  input: {
+    ...Typography.bodyLg,
+    color: Colors.onSurface,
+    backgroundColor: Colors.surfaceContainerLow,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md + 2,
+    paddingRight: 60,
+  },
+  charCount: {
+    ...Typography.labelMd,
+    color: Colors.outline,
+    position: 'absolute',
+    right: Spacing.md,
+    top: '50%',
+    transform: [{ translateY: -8 }],
+  },
+  ctaWrapper: { borderRadius: BorderRadius.xl, overflow: 'hidden' },
+  ctaDisabled: { opacity: 0.5 },
+  ctaButton: {
+    paddingVertical: Spacing.lg,
+    alignItems: 'center',
+    borderRadius: BorderRadius.xl,
+  },
+  ctaDisabledBg: { backgroundColor: Colors.surfaceContainerHigh },
+  ctaText: {
+    ...Typography.titleMd,
+    color: Colors.onPrimary,
+    fontSize: 17,
+  },
+});

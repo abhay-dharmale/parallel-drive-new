@@ -1,0 +1,244 @@
+import React, { useState, useRef, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TextInput,
+  FlatList,
+  TouchableOpacity,
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { RootStackParamList } from '../navigation/RootNavigator';
+import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { useAppState, useAppDispatch, useChannel, broadcastMusicPlay, Song } from '../context/AppContext';
+import { authFetch } from '../services/supabaseClient';
+import * as audioService from '../services/audioPlayerService';
+import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
+
+type Props = {
+  navigation: NativeStackNavigationProp<RootStackParamList, 'MusicSearch'>;
+};
+
+export default function MusicSearchScreen({ navigation }: Props): JSX.Element {
+  const appState = useAppState();
+  const dispatch = useAppDispatch();
+  const channel = useChannel();
+
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<Song[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Cache audio URLs fetched during this session to avoid re-fetching
+  const audioUrlCache = useRef<Record<string, string>>({});
+
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const performSearch = useCallback(async (text: string) => {
+    if (text.trim().length < 2) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await authFetch(`/api/music/search?q=${encodeURIComponent(text.trim())}`);
+      if (!response.ok) throw new Error('Search failed');
+      const data: Song[] = await response.json();
+      setResults(data);
+    } catch {
+      setError('Search failed — tap to retry');
+      setResults([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const handleQueryChange = useCallback(
+    (text: string) => {
+      setQuery(text);
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+
+      if (text.trim().length < 2) {
+        setResults([]);
+        setError(null);
+        return;
+      }
+      debounceRef.current = setTimeout(() => performSearch(text), 500);
+    },
+    [performSearch]
+  );
+
+  const handleSelectSong = useCallback(
+    async (song: Song) => {
+      try {
+        let audioUrl = audioUrlCache.current[song.id];
+
+        if (!audioUrl) {
+          const response = await authFetch(`/api/music/play/${song.id}`);
+          if (!response.ok) {
+            const err = (await response.json()) as { error?: string };
+            if (response.status === 504) {
+              setError('Audio extraction timed out. Try another song.');
+            } else {
+              setError(err.error ?? "Couldn't load song — try another");
+            }
+            return;
+          }
+          const data = (await response.json()) as { audioUrl: string };
+          if (!data.audioUrl) {
+            setError("Couldn't load song — try another");
+            return;
+          }
+          audioUrl = data.audioUrl;
+          audioUrlCache.current[song.id] = audioUrl;
+        }
+
+        // Play locally
+        await audioService.playAudio(audioUrl, (status) => {
+          if (!status.isLoaded) return;
+          dispatch({
+            type: 'UPDATE_POSITION',
+            payload: {
+              positionMs: status.positionMillis,
+              durationMs: status.durationMillis ?? 0,
+            },
+          });
+          if (status.didJustFinish) {
+            dispatch({ type: 'SET_PLAYING', payload: false });
+          }
+        });
+
+        const songWithUrl: Song = { ...song, audioUrl };
+        dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+
+        // Broadcast to partner
+        if (channel && appState.user) {
+          broadcastMusicPlay(channel, song, 0, appState.user.displayName);
+        }
+
+        navigation.goBack();
+      } catch {
+        setError("Couldn't load song — try another");
+      }
+    },
+    [channel, appState.user, dispatch, navigation]
+  );
+
+  const renderSong = useCallback(
+    ({ item }: { item: Song }) => (
+      <SongRow
+        song={item}
+        isPlaying={appState.music.currentSong?.id === item.id}
+        onPress={handleSelectSong}
+      />
+    ),
+    [appState.music.currentSong?.id, handleSelectSong]
+  );
+
+  return (
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        {/* ── Header ─────────────────────────────────────── */}
+        <View style={styles.header}>
+          <TextInput
+            style={styles.searchInput}
+            placeholder="Search YouTube Music..."
+            placeholderTextColor={Colors.outline}
+            value={query}
+            onChangeText={handleQueryChange}
+            autoFocus
+            returnKeyType="search"
+            onSubmitEditing={() => performSearch(query)}
+            accessibilityLabel="Search for music"
+          />
+          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeButton}>
+            <Text style={styles.closeText}>✕</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* ── States ──────────────────────────────────────── */}
+        {loading && (
+          <View style={styles.centered}>
+            <ActivityIndicator color={Colors.primary} size="large" />
+          </View>
+        )}
+
+        {!loading && error && (
+          <TouchableOpacity
+            style={styles.centered}
+            onPress={() => performSearch(query)}
+          >
+            <Text style={styles.errorText}>{error}</Text>
+            <Text style={styles.retryText}>Tap to retry</Text>
+          </TouchableOpacity>
+        )}
+
+        {!loading && !error && results.length === 0 && query.trim().length >= 2 && (
+          <View style={styles.centered}>
+            <Text style={styles.emptyText}>No songs found</Text>
+          </View>
+        )}
+
+        {!loading && results.length > 0 && (
+          <FlatList
+            data={results}
+            keyExtractor={(item) => item.id}
+            renderItem={renderSong}
+            contentContainerStyle={styles.listContent}
+            keyboardShouldPersistTaps="handled"
+            removeClippedSubviews
+            maxToRenderPerBatch={10}
+            windowSize={5}
+            getItemLayout={(_data, index) => ({
+              length: SONG_ROW_HEIGHT,
+              offset: SONG_ROW_HEIGHT * index,
+              index,
+            })}
+          />
+        )}
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  container: { flex: 1, backgroundColor: Colors.background },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md,
+    gap: Spacing.sm,
+    backgroundColor: Colors.surfaceContainerLow,
+  },
+  searchInput: {
+    flex: 1,
+    ...Typography.bodyLg,
+    color: Colors.onSurface,
+    paddingVertical: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+    backgroundColor: Colors.surfaceContainerLowest,
+    borderRadius: BorderRadius.md,
+  },
+  closeButton: {
+    padding: Spacing.sm,
+    borderRadius: BorderRadius.full,
+    backgroundColor: Colors.surfaceContainer,
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeText: { ...Typography.titleMd, color: Colors.onSurfaceVariant, fontSize: 14 },
+  centered: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: Spacing.sm },
+  errorText: { ...Typography.bodyMd, color: Colors.error, textAlign: 'center' },
+  retryText: { ...Typography.labelMd, color: Colors.primary },
+  emptyText: { ...Typography.bodyMd, color: Colors.onSurfaceVariant },
+  listContent: { paddingBottom: Spacing.xxl },
+});

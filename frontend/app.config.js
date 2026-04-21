@@ -1,0 +1,59 @@
+// app.config.js — Expo configuration
+// Uses CommonJS (module.exports) because Expo reads this before any transpilation.
+// dotenv is loaded by Expo CLI automatically for EXPO_PUBLIC_ prefixed vars.
+
+/** @type {import('expo/config').ExpoConfig} */
+module.exports = {
+  name: 'Parallel Drive',
+  slug: 'parallel-drive',
+  version: '1.0.0',
+  orientation: 'portrait',
+  scheme: 'paralleldrive',
+  userInterfaceStyle: 'light',
+  splash: {
+    backgroundColor: '#FAF8FF',
+  },
+  ios: {
+    supportsTablet: false,
+    bundleIdentifier: 'com.paralleldrive.app',
+    infoPlist: {
+      NSLocationWhenInUseUsageDescription:
+        'Parallel Drive uses your location to show your partner how far apart you are, without revealing exact coordinates.',
+      NSLocationAlwaysAndWhenInUseUsageDescription:
+        'Parallel Drive uses your location in the background to keep proximity data updated while you drive.',
+      UIBackgroundModes: ['audio', 'location'],
+    },
+  },
+  android: {
+    adaptiveIcon: {
+      backgroundColor: '#1E40AF',
+    },
+    package: 'com.paralleldrive.app',
+    permissions: [
+      'ACCESS_FINE_LOCATION',
+      'ACCESS_COARSE_LOCATION',
+      'ACCESS_BACKGROUND_LOCATION',
+      'FOREGROUND_SERVICE',
+    ],
+  },
+  plugins: [
+    [
+      'expo-location',
+      {
+        locationAlwaysAndWhenInUsePermission:
+          'Allow Parallel Drive to access your location to calculate distance from your driving partner.',
+      },
+    ],
+    [
+      'expo-av',
+      {
+        microphonePermission: false,
+      },
+    ],
+  ],
+  extra: {
+    eas: {
+      projectId: 'your-eas-project-id',
+    },
+  },
+};
