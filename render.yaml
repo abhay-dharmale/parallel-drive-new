@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: parallel-drive-backend
+    runtime: node
+    rootDir: backend
+    buildCommand: npm install && npm run build
+    startCommand: node dist/index.js
+    plan: free
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: SUPABASE_URL
+        fromGroup: parallel-drive-secrets
+      - key: SUPABASE_SERVICE_KEY
+        fromGroup: parallel-drive-secrets
+      - key: UPSTASH_REDIS_URL
+        fromGroup: parallel-drive-secrets
+      - key: UPSTASH_REDIS_TOKEN
+        fromGroup: parallel-drive-secrets
