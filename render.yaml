@@ -12,10 +12,10 @@ services:
       - key: PORT
         value: 10000
       - key: SUPABASE_URL
-        fromGroup: parallel-drive-secrets
+        sync: false
       - key: SUPABASE_SERVICE_KEY
-        fromGroup: parallel-drive-secrets
+        sync: false
       - key: UPSTASH_REDIS_URL
-        fromGroup: parallel-drive-secrets
+        sync: false
       - key: UPSTASH_REDIS_TOKEN
-        fromGroup: parallel-drive-secrets
+        sync: false
