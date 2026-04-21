@@ -1,0 +1,13 @@
+node_modules/
+/node_modules
+dist/
+.env
+*.log
+
+# yt-dlp binaries — both committed to repo so Render.com can use the Linux one
+# LOCAL DEV (Windows): place yt-dlp.exe here — it IS gitignored (too large / platform-specific for CI)
+yt-dlp.exe
+
+# RENDER (Linux): yt-dlp (no extension) IS committed — Render needs it
+# Uncomment the line below ONLY if you add yt-dlp to .gitignore elsewhere:
+# !yt-dlp
