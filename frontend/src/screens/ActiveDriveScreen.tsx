@@ -31,7 +31,7 @@ type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
 };
 
-export default function ActiveDriveScreen({ navigation }: Props): JSX.Element {
+export default function ActiveDriveScreen({ navigation }: Props): React.ReactElement {
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -113,6 +113,15 @@ export default function ActiveDriveScreen({ navigation }: Props): JSX.Element {
       trackingStartedRef.current = false;
     };
   }, []);
+
+  // ── Guard: navigate home if session is cleared by partner ending the drive ──
+  useEffect(() => {
+    if (!appState.session) {
+      // Session was cleared (by partner or by CLEAR_SESSION action)
+      // AppContext already handles cleanup; just navigate home.
+      navigation.replace('Home');
+    }
+  }, [appState.session, navigation]);
 
   // ── End drive ────────────────────────────────────────────────────────────
   const handleEndDrive = useCallback(() => {

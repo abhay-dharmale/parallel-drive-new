@@ -16,7 +16,7 @@ interface IncomingBannerProps {
 
 const AUTO_DISMISS_MS = 3500;
 
-export default function IncomingBanner({ event, onDismiss }: IncomingBannerProps): JSX.Element {
+export default function IncomingBanner({ event, onDismiss }: IncomingBannerProps): React.ReactElement {
   const translateY = useRef(new Animated.Value(-100)).current;
   const opacity = useRef(new Animated.Value(0)).current;
 

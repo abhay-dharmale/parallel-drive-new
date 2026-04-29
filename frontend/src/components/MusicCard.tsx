@@ -28,7 +28,7 @@ interface Props {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
 }
 
-export default function MusicCard({ navigation }: Props): JSX.Element {
+export default function MusicCard({ navigation }: Props): React.ReactElement {
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -96,7 +96,7 @@ export default function MusicCard({ navigation }: Props): JSX.Element {
       dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
 
       await audioService.playAudio(data.audioUrl, (status) => {
-        if (!('isLoaded' in status) || !status.isLoaded) return;
+        if (!status.isLoaded) return;
         dispatch({
           type: 'UPDATE_POSITION',
           payload: {
@@ -229,10 +229,11 @@ export default function MusicCard({ navigation }: Props): JSX.Element {
                   style={styles.slider}
                   minimumValue={0}
                   maximumValue={durationMs > 0 ? durationMs : 1}
-                  value={progressMs}
+                  value={Math.min(progressMs, durationMs > 0 ? durationMs : 0)}
                   minimumTrackTintColor={Colors.primary}
                   maximumTrackTintColor={Colors.surfaceContainerHigh}
                   thumbTintColor={Colors.primary}
+                  disabled={durationMs === 0}
                   onSlidingStart={(v) => {
                     setSeekDragging(true);
                     setSeekValue(v);

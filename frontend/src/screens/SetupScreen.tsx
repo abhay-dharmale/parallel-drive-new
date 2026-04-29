@@ -21,7 +21,7 @@ type Props = {
   route: RouteProp<RootStackParamList, 'Setup'>;
 };
 
-export default function SetupScreen({ navigation, route }: Props): JSX.Element {
+export default function SetupScreen({ navigation, route }: Props): React.ReactElement {
   const { mode } = route.params;
   const [displayName, setDisplayName] = useState('');
 

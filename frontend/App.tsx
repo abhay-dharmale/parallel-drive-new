@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useCallback } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
@@ -14,15 +14,20 @@ import {
   PlusJakartaSans_600SemiBold,
   PlusJakartaSans_700Bold,
 } from '@expo-google-fonts/plus-jakarta-sans';
-import { View, ActivityIndicator, StyleSheet } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as SplashScreen from 'expo-splash-screen';
 
 import { AppProvider } from './src/context/AppContext';
 import RootNavigator from './src/navigation/RootNavigator';
 import { Colors } from './src/utils/tokens';
 
-export default function App(): JSX.Element {
-  const [fontsLoaded] = useFonts({
+// Keep splash screen visible while fonts load — prevents flash of unstyled content.
+SplashScreen.preventAutoHideAsync().catch(() => {
+  // preventAutoHideAsync can throw in Expo Go on first run — safe to ignore.
+});
+
+export default function App(): React.ReactElement | null {
+  const [fontsLoaded, fontsError] = useFonts({
     Manrope_400Regular,
     Manrope_500Medium,
     Manrope_600SemiBold,
@@ -33,16 +38,27 @@ export default function App(): JSX.Element {
     PlusJakartaSans_700Bold,
   });
 
-  if (!fontsLoaded) {
-    return (
-      <View style={styles.loading}>
-        <ActivityIndicator color={Colors.primary} size="large" />
-      </View>
-    );
+  const onLayoutRootView = useCallback(async () => {
+    if (fontsLoaded || fontsError) {
+      // Hide splash only when fonts are resolved (loaded OR failed).
+      // On failure we still show the UI — system fonts will be used as fallback.
+      await SplashScreen.hideAsync();
+    }
+  }, [fontsLoaded, fontsError]);
+
+  useEffect(() => {
+    if (fontsLoaded || fontsError) {
+      SplashScreen.hideAsync().catch(() => {});
+    }
+  }, [fontsLoaded, fontsError]);
+
+  // Return null only while fonts are still loading — splash keeps showing.
+  if (!fontsLoaded && !fontsError) {
+    return null;
   }
 
   return (
-    <GestureHandlerRootView style={styles.root}>
+    <GestureHandlerRootView style={{ flex: 1 }} onLayout={onLayoutRootView}>
       <SafeAreaProvider>
         <AppProvider>
           <StatusBar style="dark" backgroundColor={Colors.background} />
@@ -52,13 +68,3 @@ export default function App(): JSX.Element {
     </GestureHandlerRootView>
   );
 }
-
-const styles = StyleSheet.create({
-  root: { flex: 1 },
-  loading: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: Colors.background,
-  },
-});

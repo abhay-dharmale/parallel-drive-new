@@ -17,7 +17,7 @@ type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
 };
 
-export default function HomeScreen({ navigation }: Props): JSX.Element {
+export default function HomeScreen({ navigation }: Props): React.ReactElement {
   return (
     <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       {/* Background accent */}

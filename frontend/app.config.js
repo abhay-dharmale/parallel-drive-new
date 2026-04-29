@@ -45,7 +45,7 @@ module.exports = {
       },
     ],
     [
-      'expo-av',
+      'expo-audio',
       {
         microphonePermission: false,
       },

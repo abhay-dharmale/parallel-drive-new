@@ -2,7 +2,7 @@ import * as Location from 'expo-location';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from './supabaseClient';
 
-let locationInterval: ReturnType<typeof setInterval> | null = null;
+let locationSubscription: Location.LocationSubscription | null = null;
 
 /**
  * Request foreground location permissions.
@@ -14,67 +14,67 @@ export async function requestLocationPermission(): Promise<boolean> {
 }
 
 /**
- * Start sending location updates every 5 seconds.
- * - Upserts own row in session_locations (RLS-protected)
- * - Broadcasts raw coords on the Realtime channel (partner receives & calculates proximity locally)
+ * Start streaming location updates using watchPositionAsync (event-driven).
+ * This is more accurate and battery-efficient than setInterval + getCurrentPositionAsync.
  *
- * PRIVACY: raw coords are only ever stored in your own RLS-protected row
- * and broadcast over an encrypted Supabase channel. Partner never sees coords
- * on screen — only distance/direction/ETA derived locally.
+ * - Upserts own row in session_locations (RLS-protected)
+ * - Broadcasts raw coords on Realtime channel (partner calculates proximity locally)
+ *
+ * PRIVACY: raw coords are only ever stored in our own RLS row and broadcast over
+ * an encrypted Supabase Realtime channel. Partner sees only distance/direction/ETA.
  */
 export function startLocationTracking(
   sessionId: string,
   userId: string,
   channel: RealtimeChannel
 ): void {
-  if (locationInterval) stopLocationTracking(); // safety: clear any stale interval
+  if (locationSubscription) stopLocationTracking(); // clear any stale subscription
 
-  locationInterval = setInterval(async () => {
-    try {
-      const location = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced, // not Highest — saves battery
-      });
-
+  // Start watching — Balanced accuracy = ±30m, uses cell/wifi for battery savings
+  Location.watchPositionAsync(
+    {
+      accuracy: Location.Accuracy.Balanced,
+      timeInterval: 5000,      // min 5 s between updates
+      distanceInterval: 20,    // OR 20 m movement, whichever comes first
+    },
+    async (location) => {
       const { latitude, longitude } = location.coords;
+      const now = new Date().toISOString();
 
-      // Upsert own location row (RLS ensures only we can write this)
-      await supabase.from('session_locations').upsert(
-        {
-          session_id: sessionId,
-          user_id: userId,
-          latitude,
-          longitude,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'session_id,user_id' }
-      );
-
-      // Broadcast to partner (encrypted channel, partner calculates proximity)
-      await channel.send({
-        type: 'broadcast',
-        event: 'location_update',
-        payload: { userId, latitude, longitude, timestamp: Date.now() },
-      });
-    } catch (err) {
-      // Non-fatal — missed update degrades gracefully
-      console.warn('[location] update failed:', (err as Error).message);
+      // Run DB upsert + broadcast in parallel — non-fatal if either fails
+      await Promise.allSettled([
+        supabase.from('session_locations').upsert(
+          { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
+          { onConflict: 'session_id,user_id' }
+        ),
+        channel.send({
+          type: 'broadcast',
+          event: 'location_update',
+          payload: { userId, latitude, longitude, timestamp: Date.now() },
+        }),
+      ]);
     }
-  }, 5000); // 5 seconds — battery & data efficient
+  ).then((sub) => {
+    locationSubscription = sub;
+  }).catch((err) => {
+    console.warn('[location] watchPositionAsync failed:', (err as Error).message);
+  });
 }
 
 /**
- * Stop the location tracking interval.
- * Call on session end or app background.
+ * Stop the location watcher.
+ * Call on session end or component unmount.
  */
 export function stopLocationTracking(): void {
-  if (locationInterval) {
-    clearInterval(locationInterval);
-    locationInterval = null;
+  if (locationSubscription) {
+    locationSubscription.remove();
+    locationSubscription = null;
   }
 }
 
 /**
- * Get current location once (for initial load).
+ * Get current location once (for initial dispatch to state).
+ * Returns null if permissions are missing or location is unavailable.
  */
 export async function getCurrentLocation(): Promise<{
   latitude: number;

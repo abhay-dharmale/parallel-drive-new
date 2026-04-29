@@ -20,7 +20,7 @@ export default function SessionCodeInput({
   value,
   onChange,
   onComplete,
-}: SessionCodeInputProps): JSX.Element {
+}: SessionCodeInputProps): React.ReactElement {
   const inputsRef = useRef<Array<TextInput | null>>([]);
 
   const chars = value.toUpperCase().split('');
