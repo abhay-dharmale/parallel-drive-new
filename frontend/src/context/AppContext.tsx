@@ -286,7 +286,7 @@ export function useSetupChannel(): (sessionId: string, userId: string) => void {
 
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
-export function AppProvider({ children }: { children: ReactNode }): JSX.Element {
+export function AppProvider({ children }: { children: ReactNode }): React.ReactElement {
   const [state, dispatch] = useReducer(reducer, initialState);
   const channelRef = useRef<RealtimeChannel | null>(null);
 
@@ -580,9 +580,23 @@ export function AppProvider({ children }: { children: ReactNode }): JSX.Element 
       }
     );
 
+    let retryCount = 0;
+    const MAX_RETRIES = 3;
+
     channel.subscribe((status) => {
       if (status === 'CHANNEL_ERROR') {
-        console.warn('[channel] subscription error — may retry automatically');
+        if (retryCount < MAX_RETRIES) {
+          retryCount++;
+          const delay = 1000 * 2 ** retryCount; // 2s, 4s, 8s
+          console.warn(`[channel] subscription error — retrying in ${delay}ms (attempt ${retryCount})`);
+          setTimeout(() => {
+            channel.subscribe();
+          }, delay);
+        } else {
+          console.warn('[channel] max retries reached — real-time features may be degraded');
+        }
+      } else if (status === 'SUBSCRIBED') {
+        retryCount = 0; // reset on successful reconnection
       }
     });
 
@@ -628,12 +642,12 @@ async function handleAutoSyncPlay(
     dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
 
     await audioService.playAudio(data.audioUrl, (status) => {
-      if (!('isLoaded' in status) || !status.isLoaded) return;
+      if (!status.isLoaded) return;
       dispatch({
         type: 'UPDATE_POSITION',
         payload: {
           positionMs: status.positionMillis,
-          durationMs: status.durationMillis ?? 0,
+          durationMs: status.durationMillis,
         },
       });
       if (status.didJustFinish) {

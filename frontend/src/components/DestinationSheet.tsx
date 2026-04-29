@@ -29,7 +29,7 @@ export default function DestinationSheet({
   onClose,
   onSelect,
   onClear,
-}: DestinationSheetProps): JSX.Element {
+}: DestinationSheetProps): React.ReactElement {
   const sheetRef = useRef<BottomSheet>(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);

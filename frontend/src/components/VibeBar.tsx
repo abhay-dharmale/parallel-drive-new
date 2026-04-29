@@ -19,7 +19,7 @@ import {
 const QUICK_VIBES = ['👋', '❤️', '😂', '🚨', '☕'];
 const ALL_VIBES = ['👋', '❤️', '😂', '🚨', '☕', '🎶', '👍'];
 
-export default function VibeBar(): JSX.Element {
+export default function VibeBar(): React.ReactElement {
   const appState = useAppState();
   const channel = useChannel();
 

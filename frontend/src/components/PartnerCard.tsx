@@ -15,7 +15,7 @@ interface PartnerCardProps {
   sessionStatus?: 'waiting' | 'active' | 'ended';
 }
 
-function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps): JSX.Element {
+function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps): React.ReactElement {
   const isWaiting = !partner || !partner.isConnected || sessionStatus === 'waiting';
 
   if (isWaiting) {

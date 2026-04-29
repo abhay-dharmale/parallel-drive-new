@@ -22,7 +22,7 @@ export type RootStackParamList = {
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-export default function RootNavigator(): JSX.Element {
+export default function RootNavigator(): React.ReactElement {
 
   return (
     <NavigationContainer>

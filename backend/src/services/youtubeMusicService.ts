@@ -48,35 +48,43 @@ export interface SongResult {
 }
 
 export async function searchSongs(query: string): Promise<SongResult[]> {
-  const cacheKey = `search:${query.toLowerCase().trim()}`;
+  // Truncate and sanitize: strip all shell-special characters to prevent injection
+  const safe = query.trim().slice(0, 200).replace(/["\\$`!;&|<>(){}]/g, '');
+  if (!safe) return [];
+
+  const cacheKey = `search:${safe.toLowerCase()}`;
   const cached = await redisService.get(cacheKey);
   if (cached) return JSON.parse(cached) as SongResult[];
 
-  // Sanitize: escape double-quotes in query
-  const sanitized = query.replace(/"/g, '\\"').replace(/\$/g, '');
-  const cmd = `"${YT_DLP}" "ytsearch10:${sanitized}" --dump-json --skip-download --no-playlist --quiet`;
+  const cmd = `"${YT_DLP}" "ytsearch10:${safe}" --dump-json --skip-download --no-playlist --quiet`;
   const { stdout } = await execAsync(cmd, EXEC_OPTIONS);
+
+  if (!stdout.trim()) return [];
 
   const results: SongResult[] = stdout
     .trim()
     .split('\n')
     .filter(Boolean)
-    .map((line) => {
-      const v = JSON.parse(line) as {
-        id: string;
-        title?: string;
-        uploader?: string;
-        channel?: string;
-        thumbnail?: string;
-        duration?: number;
-      };
-      return {
-        id: v.id,
-        title: v.title ?? 'Unknown Title',
-        artist: v.uploader ?? v.channel ?? 'Unknown Artist',
-        thumbnail: v.thumbnail ?? '',
-        duration: v.duration ?? 0,
-      };
+    .flatMap((line) => {
+      try {
+        const v = JSON.parse(line) as {
+          id: string;
+          title?: string;
+          uploader?: string;
+          channel?: string;
+          thumbnail?: string;
+          duration?: number;
+        };
+        return [{
+          id: v.id,
+          title: v.title ?? 'Unknown Title',
+          artist: v.uploader ?? v.channel ?? 'Unknown Artist',
+          thumbnail: v.thumbnail ?? '',
+          duration: v.duration ?? 0,
+        }];
+      } catch {
+        return []; // skip malformed lines
+      }
     });
 
   await redisService.set(cacheKey, JSON.stringify(results), 3600); // 1 hour

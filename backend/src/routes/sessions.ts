@@ -13,6 +13,19 @@ const supabase = createClient(
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/**
+ * Strip HTML tags and control characters from display names.
+ * Prevents XSS in partner notification banners.
+ */
+function sanitizeDisplayName(name: string): string {
+  return name
+    .replace(/<[^>]*>/g, '')       // strip HTML tags
+    .replace(/[<>"'`]/g, '')       // strip remaining angle brackets + quotes
+    .replace(/[\x00-\x1F\x7F]/g, '') // strip control characters
+    .trim()
+    .slice(0, 30);
+}
+
 function generateCode(): string {
   // Exclude ambiguous characters: 0, O, I, 1
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -51,14 +64,15 @@ router.post(
   sessionLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
-    const { displayName } = req.body as { displayName?: string };
+    const rawName = (req.body as { displayName?: string }).displayName ?? '';
+    const displayName = sanitizeDisplayName(rawName);
     const userId = req.userId!;
 
-    if (!displayName || displayName.trim().length < 1) {
+    if (!displayName || displayName.length < 1) {
       res.status(400).json({ error: 'Display name is required' });
       return;
     }
-    if (displayName.trim().length > 30) {
+    if (displayName.length > 30) {
       res.status(400).json({ error: 'Display name must be 30 characters or less' });
       return;
     }
@@ -98,13 +112,13 @@ router.post(
   sessionLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
-    const { displayName, code } = req.body as {
-      displayName?: string;
-      code?: string;
-    };
+    const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
+    const rawCode = (req.body as { displayName?: string; code?: string }).code ?? '';
+    const displayName = sanitizeDisplayName(rawName);
+    const code = rawCode;
     const userId = req.userId!;
 
-    if (!displayName || displayName.trim().length < 1) {
+    if (!displayName || displayName.length < 1) {
       res.status(400).json({ error: 'Display name is required' });
       return;
     }

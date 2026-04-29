@@ -24,7 +24,7 @@ type Props = {
   route: RouteProp<RootStackParamList, 'Join'>;
 };
 
-export default function JoinScreen({ navigation, route }: Props): JSX.Element {
+export default function JoinScreen({ navigation, route }: Props): React.ReactElement {
   const { displayName } = route.params;
   const dispatch = useAppDispatch();
   const appState = useAppState();
@@ -53,7 +53,17 @@ export default function JoinScreen({ navigation, route }: Props): JSX.Element {
       };
 
       if (!response.ok) {
-        setError(data.error ?? 'Failed to join session');
+        const serverError = data.error ?? '';
+        // Map backend error messages to user-friendly text
+        if (serverError.toLowerCase().includes('not found') || serverError.toLowerCase().includes('already started')) {
+          setError('This session code has expired or already started. Ask your partner to share a new code.');
+        } else if (serverError.toLowerCase().includes('full')) {
+          setError('This session already has two drivers. Only two people can share a drive.');
+        } else if (serverError.toLowerCase().includes('own session')) {
+          setError('You cannot join your own session. Share this code with your partner.');
+        } else {
+          setError(serverError || 'Failed to join session. Please try again.');
+        }
         setLoading(false);
         return;
       }

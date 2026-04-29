@@ -29,7 +29,7 @@ type Props = {
   route: RouteProp<RootStackParamList, 'Destination'>;
 };
 
-export default function DestinationScreen({ navigation, route }: Props): JSX.Element {
+export default function DestinationScreen({ navigation, route }: Props): React.ReactElement {
   const { displayName, sessionId: routeSessionId, mode } = route.params;
   const dispatch = useAppDispatch();
   const appState = useAppState();
@@ -42,6 +42,8 @@ export default function DestinationScreen({ navigation, route }: Props): JSX.Ele
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Prevent double-submit if user taps CTA twice quickly
+  const isSubmittingRef = useRef(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleQueryChange = useCallback((text: string) => {
@@ -64,11 +66,14 @@ export default function DestinationScreen({ navigation, route }: Props): JSX.Ele
   }, []);
 
   const handleStart = useCallback(async (skipDestination = false) => {
+    if (isSubmittingRef.current) return; // prevent double-tap
+    isSubmittingRef.current = true;
     setLoading(true);
     setError(null);
 
     try {
       let finalSessionId = routeSessionId;
+      // Fallback: user ID from app state or from API response
       let finalUserId = appState.user?.id ?? '';
 
       // ── Start mode: create session + set up Realtime channel ──────────────
@@ -86,7 +91,6 @@ export default function DestinationScreen({ navigation, route }: Props): JSX.Ele
 
         if (!response.ok) {
           setError(data.error ?? 'Failed to create session');
-          setLoading(false);
           return;
         }
 
@@ -110,8 +114,6 @@ export default function DestinationScreen({ navigation, route }: Props): JSX.Ele
       // Channel was already set up in JoinScreen→AppContext postgres_changes handler.
       // Do NOT call setupChannel here again — it would tear down the first channel
       // and kill any in-flight location tracking.
-      // The joiner's channel is set up the moment PARTNER_CONNECTED fires (in
-      // AppContext setupChannel → postgres_changes UPDATE handler).
 
       // ── Ensure user profile is current ───────────────────────────────────
       const { data: { user: authUser } } = await supabase.auth.getUser();
@@ -139,6 +141,7 @@ export default function DestinationScreen({ navigation, route }: Props): JSX.Ele
       setError('Something went wrong. Please try again.');
     } finally {
       setLoading(false);
+      isSubmittingRef.current = false;
     }
   }, [routeSessionId, mode, displayName, selected, dispatch, navigation, appState.user, setupChannel]);
 

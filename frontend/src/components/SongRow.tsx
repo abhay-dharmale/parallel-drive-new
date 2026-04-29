@@ -14,7 +14,7 @@ interface SongRowProps {
 /** Fixed row height — must match getItemLayout in MusicSearchScreen */
 export const SONG_ROW_HEIGHT = 68;
 
-function SongRow({ song, isPlaying, onPress }: SongRowProps): JSX.Element {
+function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement {
   return (
     <TouchableOpacity
       style={[styles.row, isPlaying && styles.rowActive]}

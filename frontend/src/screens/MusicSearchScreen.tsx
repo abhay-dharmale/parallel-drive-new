@@ -23,7 +23,7 @@ type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'MusicSearch'>;
 };
 
-export default function MusicSearchScreen({ navigation }: Props): JSX.Element {
+export default function MusicSearchScreen({ navigation }: Props): React.ReactElement {
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
