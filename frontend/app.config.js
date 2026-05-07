@@ -37,6 +37,7 @@ module.exports = {
     ],
   },
   plugins: [
+    'expo-image',
     [
       'expo-location',
       {
