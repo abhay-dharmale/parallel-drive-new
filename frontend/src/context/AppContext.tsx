@@ -306,18 +306,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // ── Anonymous auth ────────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
-    // Guard against concurrent anonymous sign-in attempts triggered by
-    // rapid onAuthStateChange events (e.g. during token refresh)
     let signingIn = false;
 
-    async function signInAnon(): Promise<void> {
+    async function signInAnon(attempt = 1): Promise<void> {
       if (signingIn || !mounted) return;
       signingIn = true;
       try {
         const { data, error } = await supabase.auth.signInAnonymously();
         if (!mounted) return;
         if (error) {
-          console.error('[auth] anonymous sign-in failed:', error.message);
+          console.warn(`[auth] anonymous sign-in failed (attempt ${attempt}):`, error.message);
+          // Retry up to 3 times with exponential backoff (2s, 4s, 8s)
+          if (attempt < 3) {
+            signingIn = false;
+            await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+            return signInAnon(attempt + 1);
+          }
+          // All retries exhausted — dispatch AUTH_READY with null so UI
+          // still renders (user can try creating session manually)
+          console.error('[auth] max retries reached — check Supabase anon auth is enabled');
           dispatch({ type: 'AUTH_READY', payload: null });
           return;
         }
@@ -325,12 +332,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           type: 'AUTH_READY',
           payload: data.user ? { id: data.user.id, displayName: '' } : null,
         });
+      } catch (err) {
+        console.warn('[auth] network error during sign-in:', (err as Error).message);
+        signingIn = false;
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+          return signInAnon(attempt + 1);
+        }
+        dispatch({ type: 'AUTH_READY', payload: null });
       } finally {
         signingIn = false;
       }
     }
 
     async function initAuth() {
+      // 1. Check for an existing persisted session first (works offline)
       const {
         data: { session },
       } = await supabase.auth.getSession();
@@ -352,6 +368,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         return;
       }
 
+      // 2. No existing session — sign in anonymously (with retries)
       await signInAnon();
     }
 
@@ -362,7 +379,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (!mounted) return;
       if (!session) {
-        // Re-sign in on session expiry — the guard prevents parallel calls
         signInAnon().catch(console.warn);
       }
     });
