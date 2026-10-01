@@ -51,9 +51,10 @@ type AudiusTrack = {
   user?: { name?: string; handle?: string };
   artwork?: { '150x150'?: string; '480x480'?: string; '1000x1000'?: string } | null;
   duration?: number;
-  isStreamable?: string;
-  isStreamGated?: boolean;
-  streamConditions?: Record<string, unknown> | null;
+  is_streamable?: boolean;
+  is_stream_gated?: boolean;
+  stream_conditions?: Record<string, unknown> | null;
+  access?: { stream?: boolean } | null;
 };
 
 type AudiusEnvelope<T> = { data: T };
@@ -63,9 +64,10 @@ function isFreeToStream(track: AudiusTrack): boolean {
   // behind a purchase/token/access gate. This prevents the UI from offering
   // tracks that will fail later because they require payment or gated access.
   return (
-    track.isStreamable === 'true' &&
-    track.isStreamGated !== true &&
-    !track.streamConditions
+    track.is_streamable === true &&
+    track.access?.stream === true &&
+    track.is_stream_gated !== true &&
+    !track.stream_conditions
   );
 }
 
