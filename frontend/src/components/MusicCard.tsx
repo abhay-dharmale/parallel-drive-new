@@ -88,7 +88,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
       const { song, positionMs: partnerPos } = partnerSyncRequest;
       const targetPos = partnerPos + 500; // 500ms 4G compensation
 
-      const response = await authFetch(`/api/music/play/${song.id}`);
+      const response = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
       if (!response.ok) throw new Error('fetch failed');
       const data = (await response.json()) as { audioUrl: string };
 
