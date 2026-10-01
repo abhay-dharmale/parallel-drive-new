@@ -109,8 +109,8 @@ export async function getAudioUrl(trackId: string): Promise<string> {
 
   try {
     const response = await fetch(url, {
-      method: 'HEAD',
-      headers: headers(),
+      method: 'GET',
+      headers: { ...headers(), Range: 'bytes=0-1' },
       redirect: 'follow',
       signal: controller.signal,
     });
