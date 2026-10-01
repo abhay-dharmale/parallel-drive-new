@@ -107,7 +107,6 @@ const styles = StyleSheet.create({
     color: Colors.primary,
     letterSpacing: 2,
     marginBottom: Spacing.sm,
-    letterSpacing: -0.5,
   },
   tagline: {
     ...Typography.headlineMd,
