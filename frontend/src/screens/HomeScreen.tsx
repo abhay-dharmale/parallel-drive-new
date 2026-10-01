@@ -12,6 +12,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import BrandLogo from '../components/BrandLogo';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -26,7 +27,8 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
       <View style={styles.content}>
         {/* Hero */}
         <View style={styles.hero}>
-          <Text style={styles.appName}>Parallel Drive</Text>
+          <BrandLogo size={92} showWordmark={false} animated />
+          <Text style={styles.eyebrow}>PARALLEL DRIVE</Text>
           <Text style={styles.tagline}>Drive together, stay private.</Text>
           <Text style={styles.description}>
             Share your proximity with a driving partner — no exact locations,
@@ -92,16 +94,18 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: Spacing.xl,
     justifyContent: 'space-between',
-    paddingTop: Spacing.xxxl + Spacing.xxl,
+    paddingTop: Spacing.xxl,
     paddingBottom: Spacing.xl,
   },
   hero: {
     flex: 1,
     justifyContent: 'center',
+    alignItems: 'flex-start',
   },
-  appName: {
-    ...Typography.displayLg,
+  eyebrow: {
+    ...Typography.labelMd,
     color: Colors.primary,
+    letterSpacing: 2,
     marginBottom: Spacing.sm,
     letterSpacing: -0.5,
   },
