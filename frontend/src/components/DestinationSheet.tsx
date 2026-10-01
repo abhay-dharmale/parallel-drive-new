@@ -56,7 +56,7 @@ export default function DestinationSheet({
       const places = await searchPlaces(text);
       setResults(places);
       setSearching(false);
-    }, 800);
+    }, 350);
   }, []);
 
   const handleSelect = useCallback(
