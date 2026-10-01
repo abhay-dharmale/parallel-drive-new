@@ -7,6 +7,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { AppProvider } from './src/context/AppContext';
 import RootNavigator from './src/navigation/RootNavigator';
 import { Colors } from './src/utils/tokens';
+import ErrorBoundary from './src/components/ErrorBoundary';
 
 export default function App(): React.ReactElement {
   useEffect(() => {
@@ -17,10 +18,12 @@ export default function App(): React.ReactElement {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
-        <AppProvider>
+        <ErrorBoundary>
+          <AppProvider>
           <StatusBar style="dark" backgroundColor={Colors.background} />
           <RootNavigator />
-        </AppProvider>
+          </AppProvider>
+        </ErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
