@@ -20,8 +20,8 @@ export default function App(): React.ReactElement {
       <SafeAreaProvider>
         <ErrorBoundary>
           <AppProvider>
-          <StatusBar style="dark" backgroundColor={Colors.background} />
-          <RootNavigator />
+            <StatusBar style="dark" backgroundColor={Colors.background} />
+            <RootNavigator />
           </AppProvider>
         </ErrorBoundary>
       </SafeAreaProvider>
