@@ -87,7 +87,12 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
       // The joiner does not receive the creator's postgres_changes event, so it
       // must create its own realtime channel immediately after joining.
-      setupChannel(data.sessionId ?? '', myUserId);
+      const channel = setupChannel(data.sessionId ?? '', myUserId);
+      channel?.send({
+        type: 'broadcast',
+        event: 'music_sync_request',
+        payload: { userId: myUserId },
+      }).catch(() => {});
 
       navigation.navigate('Destination',
         displayName,
