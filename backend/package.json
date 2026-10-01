@@ -7,7 +7,7 @@
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "start:prod": "chmod +x yt-dlp && node dist/index.js"
+    "start:prod": "node dist/index.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.2",
