@@ -8,6 +8,7 @@ export interface GeocodingResult {
 // 1 req/sec rate limiting (Nominatim policy)
 let lastRequestTime = 0;
 const MIN_INTERVAL_MS = 1100;
+const REQUEST_TIMEOUT_MS = 7000;
 
 async function throttledFetch(url: string): Promise<Response> {
   const now = Date.now();
@@ -17,13 +18,21 @@ async function throttledFetch(url: string): Promise<Response> {
   }
   lastRequestTime = Date.now();
 
-  return fetch(url, {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
     headers: {
       // Required by Nominatim usage policy
       'User-Agent': 'ParallelDrive/1.0 (https://github.com/paralleldrive)',
       Accept: 'application/json',
     },
-  });
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /**
