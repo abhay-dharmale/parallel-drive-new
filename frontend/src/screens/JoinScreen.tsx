@@ -16,7 +16,7 @@ import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { authFetch } from '../services/supabaseClient';
-import { useAppDispatch, useAppState } from '../context/AppContext';
+import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
 
 type Props = {
@@ -28,6 +28,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
   const { displayName } = route.params;
   const dispatch = useAppDispatch();
   const appState = useAppState();
+  const setupChannel = useSetupChannel();
 
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
@@ -84,7 +85,11 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         payload: { id: data.creatorId ?? '', displayName: data.partnerName ?? 'Driver' },
       });
 
-      navigation.navigate('Destination', {
+      // The joiner does not receive the creator's postgres_changes event, so it
+      // must create its own realtime channel immediately after joining.
+      setupChannel(data.sessionId ?? '', myUserId);
+
+      navigation.navigate('Destination',
         displayName,
         sessionId: data.sessionId ?? '',
         mode: 'join',
