@@ -3,6 +3,7 @@ import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from './supabaseClient';
 
 let locationSubscription: Location.LocationSubscription | null = null;
+let lastPersistedAt = 0;
 
 /**
  * Request foreground location permissions.
@@ -41,18 +42,27 @@ export function startLocationTracking(
       const { latitude, longitude } = location.coords;
       const now = new Date().toISOString();
 
-      // Run DB upsert + broadcast in parallel — non-fatal if either fails
-      await Promise.allSettled([
-        supabase.from('session_locations').upsert(
-          { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
-          { onConflict: 'session_id,user_id' }
-        ),
+      // Realtime is the hot path. Persist only every 15s; proximity updates still
+      // travel every 5s (or after 20m) without paying a database write each time.
+      const writes: Promise<unknown>[] = [
         channel.send({
           type: 'broadcast',
           event: 'location_update',
           payload: { userId, latitude, longitude, timestamp: Date.now() },
         }),
-      ]);
+      ];
+
+      if (Date.now() - lastPersistedAt >= 15_000) {
+        lastPersistedAt = Date.now();
+        writes.push(
+          supabase.from('session_locations').upsert(
+            { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
+            { onConflict: 'session_id,user_id' }
+          )
+        );
+      }
+
+      await Promise.allSettled(writes);
     }
   ).then((sub) => {
     locationSubscription = sub;
@@ -66,6 +76,7 @@ export function startLocationTracking(
  * Call on session end or component unmount.
  */
 export function stopLocationTracking(): void {
+  lastPersistedAt = 0;
   if (locationSubscription) {
     locationSubscription.remove();
     locationSubscription = null;
