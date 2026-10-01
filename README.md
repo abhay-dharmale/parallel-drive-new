@@ -155,12 +155,12 @@ Device A (Driver 1)                    Device B (Driver 2)
 
 | Decision | Reason |
 |---|---|
-| yt-dlp binary (not npm packages) | All npm YouTube extraction packages are broken as of 2025 |
+| Audius direct streaming | Avoids per-play media extraction and lets phones stream directly from the music provider |
 | Supabase Realtime Broadcast | No extra Socket.IO server needed; Supabase WebSocket is included |
 | 5-second location interval | Battery + data efficiency; continuous GPS streaming is unnecessary |
 | 500ms debounce on music search | Prevents yt-dlp process pile-up |
-| Redis cache audio URLs 5hr | YouTube signed URLs expire ~6hr; reduces latency for replays |
-| +500ms position compensation | Accounts for 4G latency when syncing music position |
+| Redis cache stream URLs 5min | Reduces repeat stream-resolution latency without keeping provider URLs stale for too long |
+| Playback clock correction | 3-second sync ticks compensate for network jitter without constant seeking |
 | Anonymous Supabase auth | No friction login; real JWT enables RLS security |
 
 
