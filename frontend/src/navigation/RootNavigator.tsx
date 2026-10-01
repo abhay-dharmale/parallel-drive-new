@@ -10,6 +10,8 @@ import ActiveDriveScreen from '../screens/ActiveDriveScreen';
 import MusicSearchScreen from '../screens/MusicSearchScreen';
 
 import { Colors } from '../utils/tokens';
+import LoadingScreen from '../components/LoadingScreen';
+import { useAppState } from '../context/AppContext';
 
 export type RootStackParamList = {
   Home: undefined;
@@ -23,6 +25,10 @@ export type RootStackParamList = {
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 export default function RootNavigator(): React.ReactElement {
+  const { authReady, user } = useAppState();
+
+  if (!authReady) return <LoadingScreen message="Connecting securely…" />;
+  if (!user) return <LoadingScreen message="Connection unavailable — retrying…" />;
 
   return (
     <NavigationContainer>
