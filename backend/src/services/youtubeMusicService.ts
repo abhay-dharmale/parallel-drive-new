@@ -51,9 +51,23 @@ type AudiusTrack = {
   user?: { name?: string; handle?: string };
   artwork?: { '150x150'?: string; '480x480'?: string; '1000x1000'?: string } | null;
   duration?: number;
+  isStreamable?: string;
+  isStreamGated?: boolean;
+  streamConditions?: Record<string, unknown> | null;
 };
 
 type AudiusEnvelope<T> = { data: T };
+
+function isFreeToStream(track: AudiusTrack): boolean {
+  // Only expose tracks that Audius marks as streamable and that are not
+  // behind a purchase/token/access gate. This prevents the UI from offering
+  // tracks that will fail later because they require payment or gated access.
+  return (
+    track.isStreamable === 'true' &&
+    track.isStreamGated !== true &&
+    !track.streamConditions
+  );
+}
 
 function mapTrack(track: AudiusTrack): SongResult {
   return {
@@ -74,7 +88,7 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   const safe = query.trim().slice(0, 120);
   if (!safe) return [];
 
-  const cacheKey = `audius:search:${safe.toLowerCase()}`;
+  const cacheKey = `audius:search:v2:${safe.toLowerCase()}`;
   const cached = await redisService.get(cacheKey);
   if (cached) return JSON.parse(cached) as SongResult[];
 
@@ -85,7 +99,13 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   });
 
   const results = (response.data ?? [])
-    .filter((track) => track.id && track.duration && track.duration > 0)
+    .filter(
+      (track) =>
+        track.id &&
+        track.duration &&
+        track.duration > 0 &&
+        isFreeToStream(track)
+    )
     .map(mapTrack);
 
   await redisService.set(cacheKey, JSON.stringify(results), 900);
@@ -134,11 +154,15 @@ export async function getAudioUrl(trackId: string): Promise<string> {
 }
 
 export async function getTrackInfo(trackId: string): Promise<SongResult> {
-  const cacheKey = `audius:track:${trackId}`;
+  const cacheKey = `audius:track:v2:${trackId}`;
   const cached = await redisService.get(cacheKey);
   if (cached) return JSON.parse(cached) as SongResult;
 
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack>>(`/tracks/${trackId}`);
+  if (!isFreeToStream(response.data)) {
+    throw new Error('Track is not available for free streaming');
+  }
+
   const info = mapTrack(response.data);
   await redisService.set(cacheKey, JSON.stringify(info), 3600);
   return info;
