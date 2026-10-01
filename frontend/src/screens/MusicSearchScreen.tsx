@@ -76,7 +76,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         let audioUrl = audioUrlCache.current[song.id];
 
         if (!audioUrl) {
-          const response = await authFetch(`/api/music/play/${song.id}`);
+          const response = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
           if (!response.ok) {
             const err = (await response.json()) as { error?: string };
             if (response.status === 504) {
@@ -147,7 +147,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         <View style={styles.header}>
           <TextInput
             style={styles.searchInput}
-            placeholder="Search YouTube Music..."
+            placeholder="Search music…"
             placeholderTextColor={Colors.outline}
             value={query}
             onChangeText={handleQueryChange}
