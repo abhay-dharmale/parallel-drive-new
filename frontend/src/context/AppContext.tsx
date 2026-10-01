@@ -43,6 +43,7 @@ export interface IncomingEvent {
     | 'music_play'
     | 'music_pause'
     | 'music_seek'
+    | 'music_tick'
     | 'vibe_sent'
     | 'quick_message'
     | 'destination_changed';
@@ -303,6 +304,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const syncModeRef = useRef<'auto' | 'ask'>('ask');
   syncModeRef.current = state.music.syncMode;
 
+  const musicRef = useRef(state.music);
+  musicRef.current = state.music;
+
   // ── Anonymous auth ────────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
@@ -472,6 +476,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     });
 
+    // ── music_tick: lightweight clock correction while both drivers play ────
+    channel.on('broadcast', { event: 'music_tick' }, ({ payload }) => {
+      const p = payload as { songId: string; positionMs: number };
+      if (syncModeRef.current !== 'auto') return;
+      if (musicRef.current.currentSong?.id !== p.songId || !musicRef.current.isPlaying) return;
+
+      const networkCompensation = 250;
+      const target = p.positionMs + networkCompensation;
+      const local = musicRef.current.positionMs;
+      const drift = Math.abs(target - local);
+
+      // Do not continuously seek for tiny jitter; correct only meaningful drift.
+      if (drift > 900) {
+        audioService.seekAudio(target).catch(console.warn);
+        dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
+      }
+    });
+
     // ── music_pause ─────────────────────────────────────────────
     channel.on('broadcast', { event: 'music_pause' }, ({ payload }) => {
       const { positionMs, userName } = payload as {
@@ -618,6 +640,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
     channelRef.current = channel;
   }, []); // stable — all dynamic values accessed via refs
+
+  // Keep synchronized playback tight without sending a high-frequency stream.
+  useEffect(() => {
+    if (!state.music.isPlaying || !state.music.currentSong) return;
+
+    const timer = setInterval(async () => {
+      const ch = channelRef.current;
+      const song = musicRef.current.currentSong;
+      if (!ch || !song) return;
+
+      const positionMs = await audioService.getPosition();
+      ch.send({
+        type: 'broadcast',
+        event: 'music_tick',
+        payload: { songId: song.id, positionMs },
+      }).catch(() => {});
+    }, 3000);
+
+    return () => clearInterval(timer);
+  }, [state.music.isPlaying, state.music.currentSong?.id]);
 
   return (
     <AppStateContext.Provider value={state}>
