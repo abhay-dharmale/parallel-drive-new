@@ -56,7 +56,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       const places = await searchPlaces(text);
       setResults(places);
       setSearching(false);
-    }, 800);
+    }, 350);
   }, []);
 
   const handleSelectPlace = useCallback((place: GeocodingResult) => {
