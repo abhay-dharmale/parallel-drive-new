@@ -27,12 +27,31 @@ type StatusCallback = (status: {
   didJustFinish?: boolean;
 }) => void;
 let statusInterval: ReturnType<typeof setInterval> | null = null;
+let readyWaiters: Array<() => void> = [];
 
 function clearStatusInterval() {
   if (statusInterval) {
     clearInterval(statusInterval);
     statusInterval = null;
   }
+}
+
+function resolveReadyWaiters() {
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  waiters.forEach((resolve) => resolve());
+}
+
+function waitForReady(timeoutMs = 7000): Promise<void> {
+  if (player && (player.duration ?? 0) > 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    readyWaiters.push(resolve);
+    setTimeout(() => {
+      const index = readyWaiters.indexOf(resolve);
+      if (index >= 0) readyWaiters.splice(index, 1);
+      resolve();
+    }, timeoutMs);
+  });
 }
 
 function startStatusInterval(cb: StatusCallback) {
@@ -44,6 +63,7 @@ function startStatusInterval(cb: StatusCallback) {
     const durationSecs  = player.duration  ?? 0;
     const isPlaying     = player.playing   ?? false;
     const isLoaded      = durationSecs > 0;
+    if (isLoaded) resolveReadyWaiters();
 
     cb({
       isLoaded,
@@ -95,6 +115,7 @@ export async function playAudio(
   }
 
   player.play();
+  await waitForReady();
 
   if (onStatusUpdate) {
     startStatusInterval(onStatusUpdate);
