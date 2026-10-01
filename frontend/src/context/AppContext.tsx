@@ -670,19 +670,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     const MAX_RETRIES = 3;
 
     channel.subscribe((status) => {
-      if (status === 'CHANNEL_ERROR') {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         if (retryCount < MAX_RETRIES) {
           retryCount++;
           const delay = 1000 * 2 ** retryCount; // 2s, 4s, 8s
-          console.warn(`[channel] subscription error — retrying in ${delay}ms (attempt ${retryCount})`);
+          console.warn(`[channel] subscription issue — retrying in ${delay}ms (attempt ${retryCount})`);
           setTimeout(() => {
-            channel.subscribe();
+            if (channelRef.current === channel) channel.subscribe();
           }, delay);
         } else {
           console.warn('[channel] max retries reached — real-time features may be degraded');
         }
       } else if (status === 'SUBSCRIBED') {
-        retryCount = 0; // reset on successful reconnection
+        retryCount = 0;
+        // A reconnecting/late-joining driver should recover the current song
+        // instead of waiting for the next music_play event.
+        channel.send({
+          type: 'broadcast',
+          event: 'music_sync_request',
+          payload: { userId },
+        }).catch(() => {});
       }
     });
 
