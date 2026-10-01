@@ -307,6 +307,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const musicRef = useRef(state.music);
   musicRef.current = state.music;
 
+  const userRef = useRef(state.user);
+  userRef.current = state.user;
+
   // ── Anonymous auth ────────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
@@ -449,7 +452,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           songThumbnail: music.currentSong.thumbnail,
           duration: music.currentSong.duration,
           positionMs,
-          userName: state.user?.displayName ?? 'Driver',
+          userName: userRef.current?.displayName ?? 'Driver',
         },
       }).catch(() => {});
     });
