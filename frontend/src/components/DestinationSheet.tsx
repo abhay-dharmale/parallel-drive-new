@@ -187,8 +187,6 @@ const styles = StyleSheet.create({
   },
   resultItem: {
     paddingVertical: Spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.surfaceContainerLow,
   },
   resultName: {
     ...Typography.bodyMd,
