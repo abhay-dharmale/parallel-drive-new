@@ -34,7 +34,7 @@ parallel drive/
 ### 3. Audius Music API
 Parallel Drive uses Audius for music search and direct audio streaming instead of running a `yt-dlp` extraction process for every track. Audius currently documents a free API plan with 10 requests/second and 500,000 requests/month. Set `AUDIUS_API_KEY` in the backend environment; the mobile app never receives a bearer token.
 
-The provider is kept behind `/api/music/*`, so it can be replaced later without rewriting the player or sync protocol.
+Only Audius tracks marked streamable, with stream access and without an access gate, are exposed to the app. This keeps the music picker aligned with the free-to-stream requirement. The provider is kept behind `/api/music/*`, so it can be replaced later without rewriting the player or sync protocol.
 ### 4. Deploy Backend to Render.com
 1. Push code to GitHub
 2. [render.com](https://render.com) → New Web Service → connect your repo → select `backend/` as root
@@ -158,7 +158,7 @@ Device A (Driver 1)                    Device B (Driver 2)
 | Audius direct streaming | Avoids per-play media extraction and lets phones stream directly from the music provider |
 | Supabase Realtime Broadcast | No extra Socket.IO server needed; Supabase WebSocket is included |
 | 5-second location interval | Battery + data efficiency; continuous GPS streaming is unnecessary |
-| 500ms debounce on music search | Prevents yt-dlp process pile-up |
+| 500ms debounce on music search | Limits redundant provider searches on slow/mobile networks |
 | Redis cache stream URLs 5min | Reduces repeat stream-resolution latency without keeping provider URLs stale for too long |
 | Playback clock correction | 3-second sync ticks compensate for network jitter without constant seeking |
 | Anonymous Supabase auth | No friction login; real JWT enables RLS security |
