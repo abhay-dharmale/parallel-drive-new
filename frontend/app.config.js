@@ -12,6 +12,7 @@ module.exports = {
   userInterfaceStyle: 'light',
   splash: {
     backgroundColor: '#FAF8FF',
+    resizeMode: 'contain',
   },
   ios: {
     supportsTablet: false,
