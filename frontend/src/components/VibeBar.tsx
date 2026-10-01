@@ -174,8 +174,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md,
     backgroundColor: Colors.surfaceContainerLow,
-    borderTopWidth: 1,
-    borderTopColor: Colors.surfaceContainer,
   },
   vibeBtn: {
     padding: Spacing.sm,
