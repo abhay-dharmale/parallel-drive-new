@@ -1,11 +1,10 @@
 import { Router, Request, Response } from 'express';
-import { searchSongs, getAudioUrl, getVideoInfo } from '../services/youtubeMusicService';
+import { searchSongs, getAudioUrl, getTrackInfo } from '../services/youtubeMusicService';
 import { searchLimiter, playLimiter } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 
-// ─── GET /api/music/search?q=query ───────────────────────────────────────────
 router.get(
   '/search',
   searchLimiter,
@@ -19,46 +18,40 @@ router.get(
     }
 
     try {
-      const results = await searchSongs(query.trim());
-      res.json(results);
+      res.json(await searchSongs(query.trim()));
     } catch (err) {
-      console.error('[music/search] error:', (err as Error).message);
-      res.status(500).json({ error: 'Search failed. Please try again.' });
+      console.error('[music/search]', (err as Error).message);
+      const message = (err as Error).message;
+      const status = message.includes('timed out') ? 504 : 502;
+      res.status(status).json({ error: 'Music search is temporarily unavailable. Please try again.' });
     }
   }
 );
 
-// ─── GET /api/music/play/:videoId ─────────────────────────────────────────────
 router.get(
-  '/play/:videoId',
+  '/play/:trackId',
   playLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
-    const { videoId } = req.params;
+    const { trackId } = req.params;
 
-    if (!videoId || typeof videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-      res.status(400).json({ error: 'Invalid video ID' });
+    if (!trackId || !/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
+      res.status(400).json({ error: 'Invalid track ID' });
       return;
     }
 
     try {
-      // Fetch info and audio URL in parallel for speed
-      const id = videoId as string;
       const [info, audioUrl] = await Promise.all([
-        getVideoInfo(id),
-        getAudioUrl(id),
+        getTrackInfo(trackId),
+        getAudioUrl(trackId),
       ]);
-
       res.json({ ...info, audioUrl });
     } catch (err) {
       const message = (err as Error).message;
-      console.error('[music/play] error:', message);
-
-      if (message.includes('timeout') || message.includes('ETIMEDOUT')) {
-        res.status(504).json({ error: 'Audio extraction timed out. Please retry.' });
-      } else {
-        res.status(500).json({ error: 'Could not load audio. Try another song.' });
-      }
+      console.error('[music/play]', message);
+      res.status(message.includes('timed out') ? 504 : 502).json({
+        error: 'This track could not be loaded. Try another song.',
+      });
     }
   }
 );
