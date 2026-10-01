@@ -1,4 +1,4 @@
-import React, { memo } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { directionEmoji } from '../utils/proximity';
@@ -16,6 +16,13 @@ interface PartnerCardProps {
 }
 
 function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps): React.ReactElement {
+  const [, refresh] = useState(0);
+
+  useEffect(() => {
+    const timer = setInterval(() => refresh((value) => value + 1), 5000);
+    return () => clearInterval(timer);
+  }, []);
+
   const isWaiting = !partner || !partner.isConnected || sessionStatus === 'waiting';
 
   if (isWaiting) {
