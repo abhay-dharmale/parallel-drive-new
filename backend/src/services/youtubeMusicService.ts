@@ -120,6 +120,7 @@ export async function getAudioUrl(trackId: string): Promise<string> {
     }
 
     const finalUrl = response.url;
+    await response.body?.cancel();
     await redisService.set(cacheKey, finalUrl, 300);
     return finalUrl;
   } catch (error) {
