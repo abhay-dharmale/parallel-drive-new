@@ -265,8 +265,8 @@ const AppDispatchContext = createContext<React.Dispatch<AppAction>>(() => {});
 const AppChannelContext = createContext<React.MutableRefObject<RealtimeChannel | null>>({
   current: null,
 });
-const SetupChannelContext = createContext<(sessionId: string, userId: string) => void>(
-  () => {}
+const SetupChannelContext = createContext<(sessionId: string, userId: string) => RealtimeChannel | null>(
+  () => null
 );
 
 export function useAppState(): AppState {
@@ -281,7 +281,7 @@ export function useChannel(): RealtimeChannel | null {
   return useContext(AppChannelContext).current;
 }
 
-export function useSetupChannel(): (sessionId: string, userId: string) => void {
+export function useSetupChannel(): (sessionId: string, userId: string) => RealtimeChannel | null {
   return useContext(SetupChannelContext);
 }
 
@@ -431,6 +431,51 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         partLng
       );
       dispatch({ type: 'UPDATE_PARTNER_PROXIMITY', payload: proximity });
+    });
+
+    // ── music_sync_request: a newly connected partner asks for the current track
+    channel.on('broadcast', { event: 'music_sync_request' }, async () => {
+      const music = musicRef.current;
+      if (!music.currentSong || !music.isPlaying) return;
+
+      const positionMs = await audioService.getPosition();
+      channel.send({
+        type: 'broadcast',
+        event: 'music_sync_state',
+        payload: {
+          songId: music.currentSong.id,
+          songTitle: music.currentSong.title,
+          songArtist: music.currentSong.artist,
+          songThumbnail: music.currentSong.thumbnail,
+          duration: music.currentSong.duration,
+          positionMs,
+          userName: state.user?.displayName ?? 'Driver',
+        },
+      }).catch(() => {});
+    });
+
+    // ── music_sync_state: recover current playback after a late join/reconnect
+    channel.on('broadcast', { event: 'music_sync_state' }, ({ payload }) => {
+      const p = payload as {
+        songId: string; songTitle: string; songArtist: string; songThumbnail: string;
+        positionMs: number; userName: string; duration: number;
+      };
+      const song: Song = {
+        id: p.songId,
+        title: p.songTitle,
+        artist: p.songArtist,
+        thumbnail: p.songThumbnail,
+        duration: p.duration,
+      };
+
+      if (syncModeRef.current === 'auto') {
+        handleAutoSyncPlay(song, p.positionMs, dispatch);
+      } else {
+        dispatch({
+          type: 'SET_PARTNER_SYNC_REQUEST',
+          payload: { song, fromName: p.userName, positionMs: p.positionMs },
+        });
+      }
     });
 
     // ── music_play ──────────────────────────────────────────────
@@ -639,6 +684,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     });
 
     channelRef.current = channel;
+    return channel;
   }, []); // stable — all dynamic values accessed via refs
 
   // Keep synchronized playback tight without sending a high-frequency stream.
