@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import sessionsRouter from './routes/sessions';
-import youtubeMusicRouter from './routes/youtubeMusic';
+import musicRouter from './routes/youtubeMusic';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -43,7 +43,7 @@ app.get('/health', (_req, res) => {
 
 // ─── ROUTES ──────────────────────────────────────────────────────────────────
 app.use('/api/sessions', sessionsRouter);
-app.use('/api/music', youtubeMusicRouter);
+app.use('/api/music', musicRouter);
 
 // ─── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => {
