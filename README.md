@@ -39,7 +39,7 @@ The provider is kept behind `/api/music/*`, so it can be replaced later without 
 1. Push code to GitHub
 2. [render.com](https://render.com) → New Web Service → connect your repo → select `backend/` as root
 3. **Build command:** `npm install && npm run build`
-4. **Start command:** `chmod +x yt-dlp && npm run start:prod`
+4. **Start command:** `npm run start:prod`
 5. **Environment variables** (add all from `backend/.env.example`):
    ```
    SUPABASE_URL=https://your-project.supabase.co
