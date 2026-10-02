@@ -6,10 +6,13 @@ import { sessionLimiter } from '../middleware/rateLimit';
 const router = Router();
 
 // Service-key client — bypasses RLS for server-side session management
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_KEY!
-);
+const supabaseUrl = process.env.SUPABASE_URL || 'https://placeholder.supabase.co';
+const supabaseKey =
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_SERVICE_KEY ||
+  'placeholder-service-key';
+
+const supabase = createClient(supabaseUrl, supabaseKey);
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
