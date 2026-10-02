@@ -53,9 +53,4 @@ module.exports = {
       },
     ],
   ],
-  extra: {
-    eas: {
-      projectId: 'your-eas-project-id',
-    },
-  },
 };
