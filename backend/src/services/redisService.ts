@@ -6,8 +6,8 @@
  * correct REST adapter for Upstash Redis.
  *
  * Environment variables:
- *   UPSTASH_REDIS_URL   — e.g. https://apparent-quail-88777.upstash.io
- *   UPSTASH_REDIS_TOKEN — Upstash REST token
+ *   UPSTASH_REDIS_REST_URL   — e.g. https://apparent-quail-88777.upstash.io
+ *   UPSTASH_REDIS_REST_TOKEN — Upstash REST token
  */
 import { Redis } from '@upstash/redis';
 
