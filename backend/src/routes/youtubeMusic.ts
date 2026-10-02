@@ -33,7 +33,7 @@ router.get(
   playLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
-    const { trackId } = req.params;
+    const trackId = typeof req.params.trackId === 'string' ? req.params.trackId : undefined;
 
     if (!trackId || !/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
       res.status(400).json({ error: 'Invalid track ID' });

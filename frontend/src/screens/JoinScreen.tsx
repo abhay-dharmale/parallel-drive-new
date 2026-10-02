@@ -94,7 +94,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         payload: { userId: myUserId },
       }).catch(() => {});
 
-      navigation.navigate('Destination',
+      navigation.navigate('Destination', {
         displayName,
         sessionId: data.sessionId ?? '',
         mode: 'join',

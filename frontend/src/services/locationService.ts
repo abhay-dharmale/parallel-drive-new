@@ -55,9 +55,11 @@ export function startLocationTracking(
       if (Date.now() - lastPersistedAt >= 15_000) {
         lastPersistedAt = Date.now();
         writes.push(
-          supabase.from('session_locations').upsert(
-            { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
-            { onConflict: 'session_id,user_id' }
+          Promise.resolve(
+            supabase.from('session_locations').upsert(
+              { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
+              { onConflict: 'session_id,user_id' }
+            )
           )
         );
       }
