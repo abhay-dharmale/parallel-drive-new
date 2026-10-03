@@ -31,6 +31,7 @@ module.exports = {
       backgroundColor: '#1E40AF',
     },
     package: 'com.paralleldrive.app',
+    googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? './google-services.json',
     permissions: [
       'ACCESS_FINE_LOCATION',
       'ACCESS_COARSE_LOCATION',
