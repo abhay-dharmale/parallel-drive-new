@@ -24,3 +24,6 @@ backend/.env.local
 Thumbs.db
 .vscode/
 *.swp
+
+.vercel
+.env*
