@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "677028570109",
+    "project_id": "parallel-drive",
+    "storage_bucket": "parallel-drive.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:677028570109:android:de5fbc75938dfcda512f94",
+        "android_client_info": {
+          "package_name": "com.paralleldrive.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBfDuAb-T-VV49bJ6rkrVV5MFWuD9ru0-w"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
