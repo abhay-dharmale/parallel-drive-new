@@ -11,6 +11,7 @@ module.exports = {
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
   splash: {
+    image: './assets/splash-icon.png',
     backgroundColor: '#FAF8FF',
     resizeMode: 'contain',
   },
