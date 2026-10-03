@@ -17,7 +17,7 @@ module.exports = {
   },
   ios: {
     supportsTablet: false,
-    bundleIdentifier: 'com.paralleldrive.app',
+    bundleIdentifier: 'com.abhaydharmale.paralleldrive',
     infoPlist: {
       NSLocationWhenInUseUsageDescription:
         'Parallel Drive uses your location to show your partner how far apart you are, without revealing exact coordinates.',
@@ -30,7 +30,7 @@ module.exports = {
     adaptiveIcon: {
       backgroundColor: '#1E40AF',
     },
-    package: 'com.paralleldrive.app',
+    package: 'com.abhaydharmale.paralleldrive',
     googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? './google-services.json',
     permissions: [
       'ACCESS_FINE_LOCATION',
