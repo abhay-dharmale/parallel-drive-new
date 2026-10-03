@@ -7,6 +7,25 @@
   "client": [
     {
       "client_info": {
+        "mobilesdk_app_id": "1:677028570109:android:f66b722a1c8428cb512f94",
+        "android_client_info": {
+          "package_name": "com.abhaydharmale.paralleldrive"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBfDuAb-T-VV49bJ6rkrVV5MFWuD9ru0-w"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:677028570109:android:de5fbc75938dfcda512f94",
         "android_client_info": {
           "package_name": "com.paralleldrive.app"
