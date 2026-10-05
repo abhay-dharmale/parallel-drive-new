@@ -38,8 +38,8 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
   const [seekDragging, setSeekDragging] = useState(false);
   const [seekValue, setSeekValue] = useState(0);
 
-  const { music, user } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncMode, partnerSyncRequest } = music;
+  const { music, user, alwaysAllowMusic } = appState;
+  const { currentSong, isPlaying, positionMs, durationMs, partnerSyncRequest } = music;
 
   // Auto-expand when partner sends sync request
   useEffect(() => {
@@ -118,8 +118,8 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
 
   // ── Toggle sync mode ───────────────────────────────────────
   const handleToggleSync = useCallback(() => {
-    dispatch({ type: 'TOGGLE_SYNC_MODE' });
-  }, [dispatch]);
+    dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: !alwaysAllowMusic });
+  }, [dispatch, alwaysAllowMusic]);
 
   const progressMs = seekDragging ? seekValue : positionMs;
 
@@ -269,11 +269,11 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
           <View style={styles.controlsRow}>
             {/* Auto-sync toggle */}
             <TouchableOpacity onPress={handleToggleSync} style={styles.syncToggle}>
-              <View style={[styles.syncDot, syncMode === 'auto' && styles.syncDotActive]} />
+              <View style={[styles.syncDot, alwaysAllowMusic && styles.syncDotActive]} />
               <Text style={styles.syncLabel}>
-                {'Auto-sync: '}
-                <Text style={syncMode === 'auto' ? styles.syncOn : styles.syncOff}>
-                  {syncMode === 'auto' ? 'ON' : 'OFF'}
+                {'Always-allow: '}
+                <Text style={alwaysAllowMusic ? styles.syncOn : styles.syncOff}>
+                  {alwaysAllowMusic ? 'ON' : 'OFF'}
                 </Text>
               </Text>
             </TouchableOpacity>

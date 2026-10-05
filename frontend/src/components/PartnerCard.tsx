@@ -1,6 +1,7 @@
 import React, { memo } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
-import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
+import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { directionEmoji } from '../utils/proximity';
 
 interface PartnerCardProps {
@@ -16,18 +17,54 @@ interface PartnerCardProps {
 }
 
 function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const isWaiting = !partner || !partner.isConnected || sessionStatus === 'waiting';
 
   if (isWaiting) {
     return (
-      <View style={styles.card}>
+      <View
+        style={[
+          styles.card,
+          {
+            backgroundColor: isDark
+              ? colors.surfaceContainerLow
+              : colors.surfaceContainerLowest,
+            borderColor: colors.divider,
+          },
+        ]}
+      >
         <View style={styles.waitingContent}>
-          <View style={styles.pulseRing} />
-          <Text style={styles.waitingTitle}>Waiting for partner...</Text>
-          <Text style={styles.waitingSubtitle}>Share this code to invite your partner</Text>
+          <View
+            style={[
+              styles.pulseRing,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainer
+                  : colors.surfaceContainerHigh,
+                borderColor: colors.outlineVariant,
+              },
+            ]}
+          />
+          <Text style={[styles.waitingTitle, { color: colors.onSurface }]}>
+            Waiting for partner...
+          </Text>
+          <Text style={[styles.waitingSubtitle, { color: colors.onSurfaceVariant }]}>
+            Share this code to invite your partner
+          </Text>
           {sessionCode && (
-            <View style={styles.codeChip}>
-              <Text style={styles.codeText}>{sessionCode}</Text>
+            <View
+              style={[
+                styles.codeChip,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
+            >
+              <Text style={[styles.codeText, { color: colors.primary }]}>
+                {sessionCode}
+              </Text>
             </View>
           )}
         </View>
@@ -36,19 +73,35 @@ function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps):
   }
 
   const { displayName, isConnected, proximity, lastSeen } = partner;
-
-  const isStale = lastSeen !== null && Date.now() - lastSeen > 15000; // 15s without update
+  const isStale = lastSeen !== null && Date.now() - lastSeen > 15000;
 
   return (
-    <View style={styles.card}>
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: isDark
+            ? colors.surfaceContainerLow
+            : colors.surfaceContainerLowest,
+          borderColor: colors.divider,
+        },
+      ]}
+    >
       {/* Partner header */}
       <View style={styles.partnerHeader}>
         <View style={styles.nameRow}>
-          <View style={[styles.onlineDot, !isConnected && styles.offlineDot]} />
-          <Text style={styles.partnerName}>{displayName}</Text>
+          <View
+            style={[
+              styles.onlineDot,
+              { backgroundColor: isConnected ? colors.tertiary : colors.outline },
+            ]}
+          />
+          <Text style={[styles.partnerName, { color: colors.onSurface }]}>
+            {displayName}
+          </Text>
         </View>
         {isStale && (
-          <Text style={styles.staleText}>Signal lost</Text>
+          <Text style={[styles.staleText, { color: colors.error }]}>Signal weak</Text>
         )}
       </View>
 
@@ -56,36 +109,44 @@ function PartnerCard({ partner, sessionCode, sessionStatus }: PartnerCardProps):
       {proximity ? (
         <View style={styles.proximityGrid}>
           <View style={styles.proximityItem}>
-            <Text style={styles.proximityValue}>
+            <Text style={[styles.proximityValue, { color: colors.onSurface }]}>
               {proximity.distance < 1
                 ? `${Math.round(proximity.distance * 1000)}m`
                 : `${proximity.distance} km`}
             </Text>
-            <Text style={styles.proximityLabel}>away</Text>
+            <Text style={[styles.proximityLabel, { color: colors.onSurfaceVariant }]}>
+              away
+            </Text>
           </View>
 
-          <View style={styles.divider} />
+          <View style={[styles.divider, { backgroundColor: colors.divider }]} />
 
           <View style={styles.proximityItem}>
-            <Text style={styles.proximityValue}>
+            <Text style={[styles.proximityValue, { color: colors.onSurface }]}>
               {directionEmoji(proximity.direction)} {proximity.direction}
             </Text>
-            <Text style={styles.proximityLabel}>direction</Text>
+            <Text style={[styles.proximityLabel, { color: colors.onSurfaceVariant }]}>
+              direction
+            </Text>
           </View>
 
-          <View style={styles.divider} />
+          <View style={[styles.divider, { backgroundColor: colors.divider }]} />
 
           <View style={styles.proximityItem}>
-            <Text style={styles.proximityValue}>
+            <Text style={[styles.proximityValue, { color: colors.primary }]}>
               {proximity.etaMinutes === 0
                 ? 'Near!'
                 : `~${proximity.etaMinutes} min`}
             </Text>
-            <Text style={styles.proximityLabel}>est. arrival</Text>
+            <Text style={[styles.proximityLabel, { color: colors.onSurfaceVariant }]}>
+              est. arrival
+            </Text>
           </View>
         </View>
       ) : (
-        <Text style={styles.loadingProximity}>Calculating distance...</Text>
+        <Text style={[styles.loadingProximity, { color: colors.onSurfaceVariant }]}>
+          Calculating distance...
+        </Text>
       )}
     </View>
   );
@@ -95,58 +156,95 @@ export default memo(PartnerCard);
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: Colors.surfaceContainerLowest,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.lg,
+    borderRadius: BorderRadius.xl,
+    padding: Spacing.xl,
+    borderWidth: 1,
     ...Shadows.card,
   },
-  waitingContent: { alignItems: 'center', paddingVertical: Spacing.lg, gap: Spacing.md },
-  pulseRing: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: Colors.surfaceContainer,
-    borderWidth: 2,
-    borderColor: Colors.outlineVariant,
+  waitingContent: {
+    alignItems: 'center',
+    paddingVertical: Spacing.md,
+    gap: Spacing.sm,
   },
-  waitingTitle: { ...Typography.titleMd, color: Colors.onSurface },
-  waitingSubtitle: { ...Typography.bodyMd, color: Colors.onSurfaceVariant, textAlign: 'center' },
+  pulseRing: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 2,
+    marginBottom: Spacing.xs,
+  },
+  waitingTitle: {
+    ...Typography.titleMd,
+    fontWeight: '700',
+  },
+  waitingSubtitle: {
+    ...Typography.bodySm,
+    textAlign: 'center',
+  },
   codeChip: {
-    backgroundColor: Colors.primaryFixed,
     paddingHorizontal: Spacing.xl,
     paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.full,
-    marginTop: Spacing.sm,
+    marginTop: Spacing.xs,
   },
   codeText: {
     ...Typography.headlineMd,
-    color: Colors.primary,
+    fontSize: 22,
     letterSpacing: 4,
+    fontWeight: '800',
   },
   partnerHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: Spacing.lg,
+    marginBottom: Spacing.md,
   },
-  nameRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+  },
   onlineDot: {
     width: 8,
     height: 8,
     borderRadius: 4,
-    backgroundColor: '#22C55E', // green online
   },
-  offlineDot: { backgroundColor: Colors.outline },
-  staleText: { ...Typography.bodySm, color: Colors.outline },
+  staleText: {
+    ...Typography.bodySm,
+    fontWeight: '600',
+  },
   proximityGrid: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  proximityItem: { flex: 1, alignItems: 'center', gap: 2 },
-  divider: { width: 1, height: 32, backgroundColor: Colors.outlineVariant, opacity: 0.3 },
-  proximityValue: { ...Typography.titleMd, color: Colors.onSurface },
-  proximityLabel: { ...Typography.labelMd, color: Colors.onSurfaceVariant },
-  loadingProximity: { ...Typography.bodyMd, color: Colors.onSurfaceVariant },
-  partnerName: { ...Typography.titleMd, color: Colors.onSurface },
+  proximityItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
+  },
+  divider: {
+    width: 1,
+    height: 32,
+    opacity: 0.5,
+  },
+  proximityValue: {
+    ...Typography.titleLg,
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  proximityLabel: {
+    ...Typography.labelMd,
+    fontSize: 11,
+    letterSpacing: 0.3,
+  },
+  loadingProximity: {
+    ...Typography.bodyMd,
+    textAlign: 'center',
+    paddingVertical: Spacing.sm,
+  },
+  partnerName: {
+    ...Typography.titleMd,
+    fontWeight: '700',
+  },
 });

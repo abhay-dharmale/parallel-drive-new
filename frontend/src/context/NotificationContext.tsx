@@ -1,0 +1,192 @@
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useRef,
+  useCallback,
+  useMemo,
+  useEffect,
+} from 'react';
+
+export type NotificationPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export interface NotificationAction {
+  label: string;
+  onPress: () => void;
+  style?: 'default' | 'cancel' | 'primary' | 'destructive';
+}
+
+export interface AppNotification {
+  id: string; // unique eventId
+  message: string;
+  title?: string;
+  type?: 'session' | 'location' | 'network' | 'destination' | 'music' | 'app' | 'info';
+  icon?: string;
+  priority?: NotificationPriority;
+  duration?: number; // ms before auto-dismiss (0 = indefinite)
+  actions?: NotificationAction[];
+  timestamp?: number;
+  sourceUserId?: string;
+}
+
+interface NotificationContextType {
+  activeNotification: AppNotification | null;
+  notify: (notification: AppNotification) => void;
+  dismiss: (id?: string) => void;
+  clearAll: () => void;
+}
+
+const NotificationContext = createContext<NotificationContextType>({
+  activeNotification: null,
+  notify: () => {},
+  dismiss: () => {},
+  clearAll: () => {},
+});
+
+const PRIORITY_MAP: Record<NotificationPriority, number> = {
+  critical: 4,
+  high: 3,
+  normal: 2,
+  low: 1,
+};
+
+export function NotificationProvider({ children }: { children: React.ReactNode }): React.ReactElement {
+  const [activeNotification, setActiveNotification] = useState<AppNotification | null>(null);
+
+  // Queue of pending notifications sorted by priority
+  const queueRef = useRef<AppNotification[]>([]);
+  // Deduplication set: recent event IDs (max 150)
+  const seenIdsRef = useRef<Set<string>>(new Set());
+  // Active timer for auto-dismiss
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const showNext = useCallback(() => {
+    clearTimer();
+    if (queueRef.current.length === 0) {
+      setActiveNotification(null);
+      return;
+    }
+
+    // Sort queue by priority descending, then timestamp ascending
+    queueRef.current.sort((a, b) => {
+      const pDiff = (PRIORITY_MAP[b.priority ?? 'normal'] || 2) - (PRIORITY_MAP[a.priority ?? 'normal'] || 2);
+      if (pDiff !== 0) return pDiff;
+      return (a.timestamp ?? 0) - (b.timestamp ?? 0);
+    });
+
+    const next = queueRef.current.shift()!;
+    setActiveNotification(next);
+
+    const duration = next.duration ?? (next.actions && next.actions.length > 0 ? 6000 : 3500);
+    if (duration > 0) {
+      timerRef.current = setTimeout(() => {
+        showNext();
+      }, duration);
+    }
+  }, [clearTimer]);
+
+  const dismiss = useCallback(
+    (id?: string) => {
+      if (id && activeNotification?.id !== id) {
+        // Remove from pending queue if present
+        queueRef.current = queueRef.current.filter((n) => n.id !== id);
+        return;
+      }
+      showNext();
+    },
+    [activeNotification?.id, showNext]
+  );
+
+  const notify = useCallback(
+    (notification: AppNotification) => {
+      const eventId = notification.id;
+
+      // ── Deduplication: never process the same eventId twice ──────
+      if (seenIdsRef.current.has(eventId)) {
+        return;
+      }
+      seenIdsRef.current.add(eventId);
+      if (seenIdsRef.current.size > 200) {
+        // Prune older half of seen set
+        const arr = Array.from(seenIdsRef.current);
+        seenIdsRef.current = new Set(arr.slice(arr.length - 100));
+      }
+
+      const item: AppNotification = {
+        ...notification,
+        timestamp: notification.timestamp ?? Date.now(),
+        priority: notification.priority ?? 'normal',
+      };
+
+      // If nothing is showing right now, show immediately
+      if (!activeNotification) {
+        clearTimer();
+        setActiveNotification(item);
+        const duration = item.duration ?? (item.actions && item.actions.length > 0 ? 6000 : 3500);
+        if (duration > 0) {
+          timerRef.current = setTimeout(() => {
+            showNext();
+          }, duration);
+        }
+        return;
+      }
+
+      // If currently showing a low-priority notification and incoming is critical, supersede
+      const currentPriorityVal = PRIORITY_MAP[activeNotification.priority ?? 'normal'] || 2;
+      const incomingPriorityVal = PRIORITY_MAP[item.priority ?? 'normal'] || 2;
+
+      if (incomingPriorityVal >= 4 && currentPriorityVal < 3) {
+        // Put the superseded back into queue
+        queueRef.current.unshift(activeNotification);
+        clearTimer();
+        setActiveNotification(item);
+        const duration = item.duration ?? 6000;
+        if (duration > 0) {
+          timerRef.current = setTimeout(() => {
+            showNext();
+          }, duration);
+        }
+        return;
+      }
+
+      // Otherwise queue it
+      queueRef.current.push(item);
+    },
+    [activeNotification, clearTimer, showNext]
+  );
+
+  const clearAll = useCallback(() => {
+    clearTimer();
+    queueRef.current = [];
+    setActiveNotification(null);
+  }, [clearTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearTimer();
+    };
+  }, [clearTimer]);
+
+  const value = useMemo(
+    () => ({
+      activeNotification,
+      notify,
+      dismiss,
+      clearAll,
+    }),
+    [activeNotification, notify, dismiss, clearAll]
+  );
+
+  return <NotificationContext.Provider value={value}>{children}</NotificationContext.Provider>;
+}
+
+export function useNotification(): NotificationContextType {
+  return useContext(NotificationContext);
+}

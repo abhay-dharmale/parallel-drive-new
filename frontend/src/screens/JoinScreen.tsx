@@ -14,7 +14,8 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import { authFetch } from '../services/supabaseClient';
 import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
@@ -25,6 +26,7 @@ type Props = {
 };
 
 export default function JoinScreen({ navigation, route }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const { displayName } = route.params;
   const dispatch = useAppDispatch();
   const appState = useAppState();
@@ -55,9 +57,13 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
       if (!response.ok) {
         const serverError = data.error ?? '';
-        // Map backend error messages to user-friendly text
-        if (serverError.toLowerCase().includes('not found') || serverError.toLowerCase().includes('already started')) {
-          setError('This session code has expired or already started. Ask your partner to share a new code.');
+        if (
+          serverError.toLowerCase().includes('not found') ||
+          serverError.toLowerCase().includes('already started')
+        ) {
+          setError(
+            'This session code has expired or already started. Ask your partner to share a new code.'
+          );
         } else if (serverError.toLowerCase().includes('full')) {
           setError('This session already has two drivers. Only two people can share a drive.');
         } else if (serverError.toLowerCase().includes('own session')) {
@@ -79,20 +85,19 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         type: 'SET_SESSION',
         payload: { id: data.sessionId ?? '', code: code.toUpperCase(), status: 'active' },
       });
-      // Use creatorId returned by backend so partner.id is correct (not empty)
       dispatch({
         type: 'PARTNER_CONNECTED',
         payload: { id: data.creatorId ?? '', displayName: data.partnerName ?? 'Driver' },
       });
 
-      // The joiner does not receive the creator's postgres_changes event, so it
-      // must create its own realtime channel immediately after joining.
       const channel = setupChannel(data.sessionId ?? '', myUserId);
-      channel?.send({
-        type: 'broadcast',
-        event: 'music_sync_request',
-        payload: { userId: myUserId },
-      }).catch(() => {});
+      channel
+        ?.send({
+          type: 'broadcast',
+          event: 'music_sync_request',
+          payload: { userId: myUserId },
+        })
+        .catch(() => {});
 
       navigation.navigate('Destination', {
         displayName,
@@ -105,10 +110,13 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
     } finally {
       setLoading(false);
     }
-  }, [code, displayName, dispatch, navigation, appState.user]);
+  }, [code, displayName, dispatch, navigation, appState.user, setupChannel]);
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={['top', 'bottom']}
+    >
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -122,12 +130,14 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
             style={styles.backButton}
             hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
           >
-            <Text style={styles.backText}>← Back</Text>
+            <Text style={[styles.backText, { color: colors.primary }]}>← Back</Text>
           </TouchableOpacity>
 
           <View style={styles.main}>
-            <Text style={styles.heading}>Enter Session Code</Text>
-            <Text style={styles.subtitle}>
+            <Text style={[styles.heading, { color: colors.onBackground }]}>
+              Enter Session Code
+            </Text>
+            <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
               Ask your partner to share the 6-digit code from their drive.
             </Text>
 
@@ -138,8 +148,15 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
             />
 
             {error && (
-              <View style={styles.errorBox}>
-                <Text style={styles.errorText}>{error}</Text>
+              <View
+                style={[
+                  styles.errorBox,
+                  { backgroundColor: colors.errorContainer },
+                ]}
+              >
+                <Text style={[styles.errorText, { color: colors.error }]}>
+                  {error}
+                </Text>
               </View>
             )}
           </View>
@@ -164,11 +181,20 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
                 <Text style={styles.ctaText}>Join Drive</Text>
               </LinearGradient>
             ) : (
-              <View style={[styles.ctaButton, styles.ctaDisabledBg]}>
+              <View
+                style={[
+                  styles.ctaButton,
+                  {
+                    backgroundColor: isDark
+                      ? colors.surfaceContainerHigh
+                      : colors.surfaceContainer,
+                  },
+                ]}
+              >
                 {loading ? (
-                  <ActivityIndicator color={Colors.primary} size="small" />
+                  <ActivityIndicator color={colors.primary} size="small" />
                 ) : (
-                  <Text style={[styles.ctaText, { color: Colors.outline }]}>
+                  <Text style={[styles.ctaText, { color: colors.outline }]}>
                     Join Drive
                   </Text>
                 )}
@@ -183,7 +209,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1 },
   content: {
     flexGrow: 1,
     paddingHorizontal: Spacing.xl,
@@ -191,25 +217,24 @@ const styles = StyleSheet.create({
     paddingBottom: Spacing.xl,
   },
   backButton: { marginBottom: Spacing.xl },
-  backText: { ...Typography.bodyMd, color: Colors.primary },
+  backText: { ...Typography.bodyMd, fontWeight: '600' },
   main: { flex: 1, justifyContent: 'center', paddingBottom: Spacing.xxl },
   heading: {
     ...Typography.headlineLg,
-    color: Colors.onBackground,
+    fontSize: 28,
+    fontWeight: '800',
     marginBottom: Spacing.sm,
   },
   subtitle: {
     ...Typography.bodyLg,
-    color: Colors.onSurfaceVariant,
     marginBottom: Spacing.xxl,
   },
   errorBox: {
     marginTop: Spacing.lg,
     padding: Spacing.md,
-    backgroundColor: Colors.errorContainer,
     borderRadius: BorderRadius.md,
   },
-  errorText: { ...Typography.bodyMd, color: Colors.error },
+  errorText: { ...Typography.bodySm, fontWeight: '600' },
   ctaWrapper: { borderRadius: BorderRadius.xl, overflow: 'hidden' },
   ctaDisabled: { opacity: 0.5 },
   ctaButton: {
@@ -217,6 +242,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: BorderRadius.xl,
   },
-  ctaDisabledBg: { backgroundColor: Colors.surfaceContainerHigh },
-  ctaText: { ...Typography.titleMd, color: Colors.onPrimary, fontSize: 17 },
+  ctaText: {
+    ...Typography.titleMd,
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '700',
+  },
 });

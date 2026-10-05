@@ -99,6 +99,37 @@ export async function getAdaptiveQuality(): Promise<'high' | 'low'> {
 // ─── Playback controls ────────────────────────────────────────────────────────
 
 /**
+ * Prepare an audio URL in the background without starting playback immediately.
+ * Used by the sync handshake to preload audio before startAt.
+ */
+export async function prepareAudio(
+  audioUrl: string,
+  onStatusUpdate?: StatusCallback
+): Promise<void> {
+  if (!player) {
+    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 1000 });
+  } else {
+    player.replace({ uri: audioUrl });
+  }
+  player.pause();
+  await waitForReady();
+  if (onStatusUpdate) {
+    startStatusInterval(onStatusUpdate);
+  }
+}
+
+/**
+ * Start playback of prepared audio at an optional target position.
+ */
+export async function playPreparedAudio(positionMs?: number): Promise<void> {
+  if (!player) return;
+  if (positionMs !== undefined && positionMs > 0) {
+    player.seekTo(positionMs / 1000);
+  }
+  player.play();
+}
+
+/**
  * Load and play an audio URL from scratch.
  * Replaces the current track if one is already loaded.
  */

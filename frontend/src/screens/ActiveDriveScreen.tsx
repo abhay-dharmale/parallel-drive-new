@@ -8,45 +8,48 @@ import {
   Alert,
   ActivityIndicator,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import {
   useAppState,
   useAppDispatch,
   useChannel,
-  broadcastDestinationChange,
+  broadcastDestinationSet,
+  broadcastDestinationClear,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import PartnerCard from '../components/PartnerCard';
-import MusicCard from '../components/MusicCard';
+import DestinationModule from '../components/DestinationModule';
+import DestinationModal from '../components/DestinationModal';
+import DriveMap from '../components/DriveMap';
 import VibeBar from '../components/VibeBar';
-import IncomingBanner from '../components/IncomingBanner';
-import DestinationSheet from '../components/DestinationSheet';
+import VibeOverlay from '../components/VibeOverlay';
+import MusicTab from '../components/MusicTab';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
 };
 
+type ActiveTab = 'drive' | 'music';
+
 export default function ActiveDriveScreen({ navigation }: Props): React.ReactElement {
+  const { colors, isDark, toggleTheme } = useTheme();
+  const insets = useSafeAreaInsets();
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
 
-  const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
-  const [destSheetOpen, setDestSheetOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('drive');
+  const [destModalOpen, setDestModalOpen] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
 
-  // Use a ref to prevent starting location tracking more than once per mount.
-  // Without this, the two useEffects (initial mount + partner connected) can both
-  // trigger startLocationTracking in the same render cycle, causing redundant calls.
   const trackingStartedRef = useRef(false);
-
-  // Keep always-current refs for the values used in async/interval callbacks.
-  // This avoids stale closure bugs without adding to useEffect deps.
   const channelRef = useRef(channel);
   channelRef.current = channel;
   const sessionRef = useRef(appState.session);
@@ -56,7 +59,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const partnerConnectedRef = useRef(appState.partner?.isConnected ?? false);
   partnerConnectedRef.current = appState.partner?.isConnected ?? false;
 
-  // ── Helper: start tracking safely ────────────────────────────────────────
+  // ── Helper: Start Tracking Safely ─────────────────────────────
   const startTracking = useCallback(() => {
     const ch = channelRef.current;
     const sess = sessionRef.current;
@@ -66,7 +69,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     locationService.startLocationTracking(sess.id, usr.id, ch);
   }, []);
 
-  // ── Location permission + initial location ───────────────────────────────
+  // ── Location Permission & Initial Location ────────────────────
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -79,9 +82,6 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         if (loc && mounted) {
           dispatch({ type: 'SET_MY_LOCATION', payload: loc });
         }
-
-        // Start tracking immediately if partner is already connected
-        // (this is the joiner's path where PARTNER_CONNECTED fired before this screen mounted)
         if (partnerConnectedRef.current) {
           startTracking();
         }
@@ -90,12 +90,9 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     return () => {
       mounted = false;
     };
-    // startTracking is stable (useCallback with no deps), safe to include
   }, [dispatch, startTracking]);
 
-  // ── Start tracking when partner connects (creator's path) ────────────────
-  // Partner connects AFTER this screen is mounted, so the initial effect won't
-  // catch it. We watch partner.isConnected to trigger tracking.
+  // ── Start tracking when partner connects ──────────────────────
   useEffect(() => {
     if (
       appState.partner?.isConnected &&
@@ -106,7 +103,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     }
   }, [appState.partner?.isConnected, locationPermission, startTracking]);
 
-  // ── Clean up on unmount ──────────────────────────────────────────────────
+  // ── Cleanup on unmount ────────────────────────────────────────
   useEffect(() => {
     return () => {
       locationService.stopLocationTracking();
@@ -114,16 +111,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     };
   }, []);
 
-  // ── Guard: navigate home if session is cleared by partner ending the drive ──
+  // ── Guard: return to Home if session cleared ──────────────────
   useEffect(() => {
     if (!appState.session) {
-      // Session was cleared (by partner or by CLEAR_SESSION action)
-      // AppContext already handles cleanup; just navigate home.
       navigation.replace('Home');
     }
   }, [appState.session, navigation]);
 
-  // ── End drive ────────────────────────────────────────────────────────────
+  // ── End Drive Handler ─────────────────────────────────────────
   const handleEndDrive = useCallback(() => {
     Alert.alert(
       'End Drive',
@@ -158,178 +153,391 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     );
   }, [dispatch, navigation]);
 
-  const { session, partner, myDestination, user, incomingEvents } = appState;
-
-  // Show only the most recent banner to avoid stacking
-  const bannerEvents = incomingEvents.slice(-1);
+  const { session, partner, myLocation, myDestination, user, music, lastVibe } =
+    appState;
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
-      {/* ── Top banner overlay ─────────────────────────────── */}
-      <View style={styles.bannerArea} pointerEvents="box-none">
-        {bannerEvents.map((event) => (
-          <IncomingBanner
-            key={event.id}
-            event={event}
-            onDismiss={() => dispatch({ type: 'DISMISS_EVENT', payload: event.id })}
-          />
-        ))}
-      </View>
-
-      {/* ── Header ───────────────────────────────────────── */}
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.headerLabel}>Drive Code</Text>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={['top']}
+    >
+      {/* ── Top Header ───────────────────────────────────────── */}
+      <View
+        style={[
+          styles.header,
+          {
+            backgroundColor: colors.background,
+            borderBottomColor: colors.divider,
+          },
+        ]}
+      >
+        <View style={styles.headerLeft}>
+          <Text style={[styles.headerLabel, { color: colors.onSurfaceVariant }]}>
+            Drive Code
+          </Text>
           <Text
-            style={styles.headerCode}
+            style={[styles.headerCode, { color: colors.primary }]}
             accessibilityLabel={`Session code: ${session?.code}`}
           >
             {session?.code ?? '------'}
           </Text>
         </View>
+
+        <View style={styles.headerRight}>
+          {/* Theme switcher */}
+          <TouchableOpacity
+            onPress={toggleTheme}
+            style={[
+              styles.iconBtn,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Toggle light or dark theme"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={styles.themeIcon}>{isDark ? '☀️' : '🌙'}</Text>
+          </TouchableOpacity>
+
+          {/* End drive */}
+          <TouchableOpacity
+            onPress={handleEndDrive}
+            disabled={ending}
+            style={[styles.endButton, { backgroundColor: colors.errorContainer }]}
+            accessibilityRole="button"
+            accessibilityLabel="End drive"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            {ending ? (
+              <ActivityIndicator color={colors.error} size="small" />
+            ) : (
+              <Text style={[styles.endButtonText, { color: colors.error }]}>
+                End
+              </Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* ── Tab Content ──────────────────────────────────────── */}
+      <View style={styles.tabContent}>
+        {activeTab === 'drive' ? (
+          <View style={styles.driveContainer}>
+            <ScrollView
+              style={styles.scroll}
+              contentContainerStyle={styles.scrollContent}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+            >
+              {/* Interactive Map with Fallback */}
+              <DriveMap
+                myLocation={myLocation}
+                partnerLocation={partner?.location ?? null}
+                partnerProximity={partner?.proximity ?? null}
+                destination={myDestination}
+                onChangeDestination={() => setDestModalOpen(true)}
+              />
+
+              {/* Partner Card */}
+              <PartnerCard
+                partner={partner}
+                sessionCode={session?.code}
+                sessionStatus={session?.status}
+              />
+
+              {/* Location permission warning if denied */}
+              {locationPermission === false && (
+                <View
+                  style={[
+                    styles.warningCard,
+                    { backgroundColor: colors.errorContainer },
+                  ]}
+                >
+                  <Text style={[styles.warningText, { color: colors.error }]}>
+                    📍 Location access denied. Proximity data unavailable. Grant
+                    location permission in Settings to enable proximity tracking.
+                  </Text>
+                </View>
+              )}
+
+              {/* Modern Destination Module */}
+              <DestinationModule
+                destination={myDestination}
+                onChangePress={() => setDestModalOpen(true)}
+                onClearPress={() => {
+                  dispatch({
+                    type: 'SET_MY_DESTINATION',
+                    payload: { destination: null },
+                  });
+                  if (channel && user) {
+                    broadcastDestinationClear(
+                      channel,
+                      user.displayName || 'Driver',
+                      user.id
+                    );
+                  }
+                }}
+              />
+            </ScrollView>
+
+            {/* Quick Vibe Strip at bottom of Drive Tab */}
+            <VibeBar />
+          </View>
+        ) : (
+          <MusicTab />
+        )}
+      </View>
+
+      {/* ── Bottom Two-Tab Navigation Bar ─────────────────────── */}
+      <View
+        style={[
+          styles.bottomNav,
+          {
+            backgroundColor: isDark
+              ? colors.surfaceContainerLow
+              : colors.surfaceContainerLowest,
+            borderTopColor: colors.divider,
+            paddingBottom: Math.max(insets.bottom, Spacing.xs),
+          },
+        ]}
+      >
         <TouchableOpacity
-          onPress={handleEndDrive}
-          disabled={ending}
-          style={styles.endButton}
-          accessibilityRole="button"
-          accessibilityLabel="End driving session"
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          style={[
+            styles.navTab,
+            activeTab === 'drive' && [
+              styles.navTabActive,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ],
+          ]}
+          onPress={() => setActiveTab('drive')}
+          activeOpacity={0.8}
+          accessibilityRole="tab"
+          accessibilityState={{ selected: activeTab === 'drive' }}
+          accessibilityLabel="Drive view"
         >
-          {ending ? (
-            <ActivityIndicator color={Colors.error} size="small" />
-          ) : (
-            <Text style={styles.endButtonText}>End Drive</Text>
-          )}
+          <Text style={styles.navIcon}>🧭</Text>
+          <Text
+            style={[
+              styles.navLabel,
+              {
+                color: activeTab === 'drive' ? colors.primary : colors.outline,
+                fontWeight: activeTab === 'drive' ? '700' : '500',
+              },
+            ]}
+          >
+            Drive
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.navTab,
+            activeTab === 'music' && [
+              styles.navTabActive,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ],
+          ]}
+          onPress={() => setActiveTab('music')}
+          activeOpacity={0.8}
+          accessibilityRole="tab"
+          accessibilityState={{ selected: activeTab === 'music' }}
+          accessibilityLabel="Music view"
+        >
+          <View style={styles.musicTabIconWrapper}>
+            <Text style={styles.navIcon}>🎵</Text>
+            {music.isPlaying && (
+              <View
+                style={[
+                  styles.playingBadge,
+                  { backgroundColor: colors.primary },
+                ]}
+              />
+            )}
+          </View>
+          <Text
+            style={[
+              styles.navLabel,
+              {
+                color: activeTab === 'music' ? colors.primary : colors.outline,
+                fontWeight: activeTab === 'music' ? '700' : '500',
+              },
+            ]}
+          >
+            Music
+          </Text>
         </TouchableOpacity>
       </View>
 
-      {/* ── Scrollable cards ──────────────────────────────── */}
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Partner proximity card */}
-        <PartnerCard
-          partner={partner}
-          sessionCode={session?.code}
-          sessionStatus={session?.status}
-        />
-
-        {/* Location permission warning */}
-        {locationPermission === false && (
-          <View style={styles.warningCard}>
-            <Text style={styles.warningText}>
-              📍 Location access denied. Proximity data unavailable.
-              {'\n'}Grant location permission in Settings to enable this feature.
-            </Text>
-          </View>
-        )}
-
-        {/* Destination card */}
-        <TouchableOpacity
-          style={styles.card}
-          onPress={() => setDestSheetOpen(true)}
-          activeOpacity={0.8}
-          accessibilityRole="button"
-          accessibilityLabel="Edit destination"
-        >
-          <View style={styles.cardRow}>
-            <View style={styles.cardLeft}>
-              <Text style={styles.cardLabel}>Your Destination</Text>
-              <Text style={styles.cardValue} numberOfLines={2}>
-                {myDestination?.name ?? 'No destination set'}
-              </Text>
-            </View>
-            <Text style={styles.editIcon}>✏️</Text>
-          </View>
-        </TouchableOpacity>
-
-        {/* Music card — key feature */}
-        <MusicCard navigation={navigation} />
-      </ScrollView>
-
-      {/* ── Vibe bar (bottom) ─────────────────────────────── */}
-      <VibeBar />
-
-      {/* ── Destination bottom sheet ──────────────────────── */}
-      <DestinationSheet
-        isOpen={destSheetOpen}
-        onClose={() => setDestSheetOpen(false)}
+      {/* ── Destination Modal (Conditionally mounted when open) ── */}
+      <DestinationModal
+        isOpen={destModalOpen}
+        onClose={() => setDestModalOpen(false)}
+        currentDestination={myDestination}
         onSelect={(dest) => {
-          dispatch({ type: 'SET_MY_DESTINATION', payload: dest });
-          setDestSheetOpen(false);
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: { destination: dest },
+          });
           if (channel && user) {
-            broadcastDestinationChange(channel, dest.name, user.displayName);
+            broadcastDestinationSet(
+              channel,
+              dest,
+              user.displayName || 'Driver',
+              user.id
+            );
           }
         }}
         onClear={() => {
-          dispatch({ type: 'SET_MY_DESTINATION', payload: null });
-          setDestSheetOpen(false);
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: { destination: null },
+          });
+          if (channel && user) {
+            broadcastDestinationClear(
+              channel,
+              user.displayName || 'Driver',
+              user.id
+            );
+          }
         }}
+      />
+
+      {/* ── Vibe Overlay (Non-blocking, pointerEvents="none") ── */}
+      <VibeOverlay
+        vibe={lastVibe}
+        onFinished={() => dispatch({ type: 'SET_LAST_VIBE', payload: null })}
       />
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
-  bannerArea: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 100,
+  container: {
+    flex: 1,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: Spacing.xl,
-    paddingVertical: Spacing.md,
-    backgroundColor: Colors.background,
+    paddingVertical: Spacing.sm + 2,
+    borderBottomWidth: 1,
   },
-  headerLabel: { ...Typography.labelMd, color: Colors.onSurfaceVariant, marginBottom: 2 },
+  headerLeft: {
+    justifyContent: 'center',
+  },
+  headerLabel: {
+    ...Typography.labelMd,
+    fontSize: 11,
+    letterSpacing: 0.5,
+    textTransform: 'uppercase',
+  },
   headerCode: {
     ...Typography.headlineMd,
-    color: Colors.primary,
+    fontSize: 22,
+    fontWeight: '800',
     letterSpacing: 4,
   },
-  endButton: {
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm,
-    borderRadius: BorderRadius.full,
-    backgroundColor: Colors.errorContainer,
-    minWidth: 80,
+  headerRight: {
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: Spacing.sm,
   },
-  endButtonText: { ...Typography.labelLg, color: Colors.error },
-  scroll: { flex: 1 },
+  iconBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  themeIcon: {
+    fontSize: 16,
+  },
+  endButton: {
+    paddingHorizontal: Spacing.md + 2,
+    paddingVertical: Spacing.xs + 4,
+    borderRadius: BorderRadius.full,
+    minWidth: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  endButtonText: {
+    ...Typography.labelLg,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  tabContent: {
+    flex: 1,
+  },
+  driveContainer: {
+    flex: 1,
+  },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
     paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.sm,
+    paddingTop: Spacing.md,
     paddingBottom: Spacing.xl,
     gap: Spacing.md,
   },
-  card: {
-    backgroundColor: Colors.surfaceContainerLowest,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.lg,
-    ...Shadows.card,
-  },
-  cardRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-  },
-  cardLeft: { flex: 1, marginRight: Spacing.md },
-  cardLabel: { ...Typography.labelMd, color: Colors.onSurfaceVariant, marginBottom: 4 },
-  cardValue: { ...Typography.titleMd, color: Colors.onSurface },
-  editIcon: { fontSize: 18, marginTop: 2 },
   warningCard: {
-    backgroundColor: Colors.errorContainer,
-    borderRadius: BorderRadius.md,
+    borderRadius: BorderRadius.lg,
     padding: Spacing.md,
   },
-  warningText: { ...Typography.bodyMd, color: Colors.error, lineHeight: 22 },
+  warningText: {
+    ...Typography.bodySm,
+    lineHeight: 18,
+  },
+  bottomNav: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingTop: Spacing.xs + 2,
+    borderTopWidth: 1,
+    minHeight: 56,
+  },
+  navTab: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.xs + 2,
+    paddingVertical: Spacing.sm,
+    marginHorizontal: Spacing.md,
+    borderRadius: BorderRadius.full,
+    minHeight: 44,
+  },
+  navTabActive: {
+    ...Shadows.ambient,
+  },
+  navIcon: {
+    fontSize: 18,
+  },
+  navLabel: {
+    ...Typography.labelLg,
+    fontSize: 14,
+  },
+  musicTabIconWrapper: {
+    position: 'relative',
+  },
+  playingBadge: {
+    position: 'absolute',
+    top: -2,
+    right: -4,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
 });
