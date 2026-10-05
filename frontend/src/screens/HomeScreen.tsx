@@ -4,14 +4,13 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Platform,
-  StatusBar,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import BrandLogo from '../components/BrandLogo';
 
 type Props = {
@@ -19,20 +18,38 @@ type Props = {
 };
 
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
+
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={['top', 'bottom']}
+    >
       {/* Background accent */}
-      <View style={styles.backgroundBlob} />
+      <View
+        style={[
+          styles.backgroundBlob,
+          {
+            backgroundColor: isDark
+              ? colors.surfaceContainer
+              : colors.surfaceContainerHigh,
+          },
+        ]}
+      />
 
       <View style={styles.content}>
         {/* Hero */}
         <View style={styles.hero}>
           <BrandLogo size={92} showWordmark={false} animated />
-          <Text style={styles.eyebrow}>PARALLEL DRIVE</Text>
-          <Text style={styles.tagline}>Drive together, stay private.</Text>
-          <Text style={styles.description}>
+          <Text style={[styles.eyebrow, { color: colors.primary }]}>
+            PARALLEL DRIVE
+          </Text>
+          <Text style={[styles.tagline, { color: colors.onBackground }]}>
+            Drive together, stay private.
+          </Text>
+          <Text style={[styles.description, { color: colors.onSurfaceVariant }]}>
             Share your proximity with a driving partner — no exact locations,
-            no tracking. Just distance, direction, and vibes.
+            no tracking. Just distance, direction, and synchronized vibes.
           </Text>
         </View>
 
@@ -58,16 +75,25 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
           <TouchableOpacity
             onPress={() => navigation.navigate('Setup', { mode: 'join' })}
             activeOpacity={0.85}
-            style={styles.secondaryButton}
+            style={[
+              styles.secondaryButton,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ]}
             accessibilityRole="button"
             accessibilityLabel="Join an existing driving session"
           >
-            <Text style={styles.secondaryText}>Join Drive</Text>
+            <Text style={[styles.secondaryText, { color: colors.primary }]}>
+              Join Drive
+            </Text>
           </TouchableOpacity>
         </View>
 
         {/* Privacy note */}
-        <Text style={styles.privacyNote}>
+        <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
           🔒 Your exact GPS coordinates are never shared.
         </Text>
       </View>
@@ -78,7 +104,6 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: Colors.background,
   },
   backgroundBlob: {
     position: 'absolute',
@@ -87,8 +112,7 @@ const styles = StyleSheet.create({
     width: 280,
     height: 280,
     borderRadius: 140,
-    backgroundColor: Colors.surfaceContainer,
-    opacity: 0.7,
+    opacity: 0.5,
   },
   content: {
     flex: 1,
@@ -104,18 +128,18 @@ const styles = StyleSheet.create({
   },
   eyebrow: {
     ...Typography.labelMd,
-    color: Colors.primary,
     letterSpacing: 2,
     marginBottom: Spacing.sm,
+    fontWeight: '700',
   },
   tagline: {
     ...Typography.headlineMd,
-    color: Colors.onBackground,
+    fontSize: 28,
+    fontWeight: '800',
     marginBottom: Spacing.lg,
   },
   description: {
     ...Typography.bodyLg,
-    color: Colors.onSurfaceVariant,
     lineHeight: 26,
     maxWidth: 320,
   },
@@ -135,24 +159,23 @@ const styles = StyleSheet.create({
   },
   primaryText: {
     ...Typography.titleMd,
-    color: Colors.onPrimary,
+    color: '#FFFFFF',
     fontSize: 17,
+    fontWeight: '700',
   },
   secondaryButton: {
     paddingVertical: Spacing.lg,
     paddingHorizontal: Spacing.xxl,
     alignItems: 'center',
     borderRadius: BorderRadius.xl,
-    backgroundColor: Colors.surfaceContainerHigh,
   },
   secondaryText: {
     ...Typography.titleMd,
-    color: Colors.primary,
     fontSize: 17,
+    fontWeight: '700',
   },
   privacyNote: {
     ...Typography.bodySm,
-    color: Colors.onSurfaceVariant,
     textAlign: 'center',
   },
 });

@@ -4,10 +4,24 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 
+import { ThemeProvider, useTheme } from './src/utils/theme';
 import { AppProvider } from './src/context/AppContext';
 import RootNavigator from './src/navigation/RootNavigator';
-import { Colors } from './src/utils/tokens';
 import ErrorBoundary from './src/components/ErrorBoundary';
+
+import { NotificationProvider } from './src/context/NotificationContext';
+import NotificationHost from './src/components/NotificationHost';
+
+function ThemedApp(): React.ReactElement {
+  const { colors, isDark } = useTheme();
+  return (
+    <>
+      <StatusBar style={isDark ? 'light' : 'dark'} backgroundColor={colors.background} />
+      <RootNavigator />
+      <NotificationHost />
+    </>
+  );
+}
 
 export default function App(): React.ReactElement {
   useEffect(() => {
@@ -19,10 +33,13 @@ export default function App(): React.ReactElement {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
         <ErrorBoundary>
-          <AppProvider>
-            <StatusBar style="dark" backgroundColor={Colors.background} />
-            <RootNavigator />
-          </AppProvider>
+          <ThemeProvider>
+            <NotificationProvider>
+              <AppProvider>
+                <ThemedApp />
+              </AppProvider>
+            </NotificationProvider>
+          </ThemeProvider>
         </ErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
