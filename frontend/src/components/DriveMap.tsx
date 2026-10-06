@@ -366,8 +366,8 @@ export default function DriveMap({
   const ShapeSource = _exports.ShapeSource;
   const LineLayer = _exports.LineLayer;
 
-  // If any core component is missing, fall back gracefully
-  if (!MapView || !Camera) {
+  // If any core component is missing, fall back gracefully to the radar companion panel
+  if (!MapView || !Camera || !PointAnnotation || !ShapeSource || !LineLayer) {
     return (
       <View style={[styles.container, style]}>
         {renderFallbackPanel()}
