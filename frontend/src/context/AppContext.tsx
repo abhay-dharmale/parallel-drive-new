@@ -310,6 +310,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const userRef = useRef(state.user);
   userRef.current = state.user;
 
+  // Stable session-code reference used by Realtime reconciliation callbacks.
+  const appStateSessionCodeRef = useRef(state.session?.code ?? '');
+  appStateSessionCodeRef.current = state.session?.code ?? '';
+
   // ── Anonymous auth ────────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
@@ -628,14 +632,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           partner_id: string | null;
           status: 'waiting' | 'active' | 'ended';
         };
-        const oldRec = payload.old as { partner_id: string | null };
 
-        if (newRec.partner_id && !oldRec.partner_id) {
+        // Reconcile the session state from the database instead of relying on
+        // the old/new row transition. This makes the creator resilient to the
+        // race where the join happens before its Realtime subscription is ready.
+        dispatch({
+          type: 'SET_SESSION',
+          payload: {
+            id: sessionId,
+            code: appStateSessionCodeRef.current || sessionId.slice(0, 6),
+            status: newRec.status,
+          },
+        });
+
+        if (newRec.partner_id && newRec.partner_id !== userId) {
           supabase
             .from('users')
             .select('display_name')
             .eq('id', newRec.partner_id)
-            .single()
+            .maybeSingle()
             .then(({ data }) => {
               dispatch({
                 type: 'PARTNER_CONNECTED',
@@ -651,12 +666,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   channelRef.current
                 );
               }
-            });
+            })
+            .catch(() => {});
         }
 
         if (newRec.status === 'ended') {
           locationService.stopLocationTracking();
-          audioService.unloadAudio();
+          audioService.unloadAudio().catch(() => {});
           if (channelRef.current) {
             supabase.removeChannel(channelRef.current);
             channelRef.current = null;
@@ -668,6 +684,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
     let retryCount = 0;
     const MAX_RETRIES = 3;
+
+    channelRef.current = channel;
 
     channel.subscribe((status) => {
       if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
@@ -683,8 +701,61 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       } else if (status === 'SUBSCRIBED') {
         retryCount = 0;
-        // A reconnecting/late-joining driver should recover the current song
-        // instead of waiting for the next music_play event.
+
+        // Reconcile the authoritative session state after every successful
+        // subscription. This closes the startup race where the partner joins
+        // before the creator receives the postgres_changes event.
+        authFetch(`/api/sessions/${sessionId}`)
+          .then(async (response) => {
+            if (!response.ok) return;
+            const data = (await response.json()) as {
+              id: string;
+              code: string;
+              status: 'waiting' | 'active' | 'ended';
+              creatorId: string;
+              partnerId: string | null;
+              creatorName: string;
+              partnerName: string | null;
+            };
+
+            dispatch({
+              type: 'SET_SESSION',
+              payload: {
+                id: data.id,
+                code: data.code,
+                status: data.status,
+              },
+            });
+
+            const partnerId =
+              data.creatorId === userId ? data.partnerId : data.creatorId;
+            const partnerName =
+              data.creatorId === userId
+                ? data.partnerName
+                : data.creatorName;
+
+            if (partnerId && partnerId !== userId) {
+              dispatch({
+                type: 'PARTNER_CONNECTED',
+                payload: {
+                  id: partnerId,
+                  displayName: partnerName ?? 'Driver',
+                },
+              });
+            }
+
+            if (data.status === 'ended') {
+              locationService.stopLocationTracking();
+              await audioService.unloadAudio();
+              if (channelRef.current === channel) {
+                supabase.removeChannel(channel);
+                channelRef.current = null;
+              }
+              dispatch({ type: 'CLEAR_SESSION' });
+            }
+          })
+          .catch(() => {});
+
         channel.send({
           type: 'broadcast',
           event: 'music_sync_request',
@@ -693,7 +764,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     });
 
-    channelRef.current = channel;
     return channel;
   }, []); // stable — all dynamic values accessed via refs
 
