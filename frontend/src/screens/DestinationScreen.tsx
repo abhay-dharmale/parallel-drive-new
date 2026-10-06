@@ -17,7 +17,7 @@ import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
-import { authFetch, supabase } from '../services/supabaseClient';
+import { authFetch } from '../services/supabaseClient';
 import {
   useAppDispatch,
   useAppState,
@@ -107,7 +107,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         });
 
         // Set up Realtime channel for the creator only here (single point)
-        setupChannel(finalSessionId, finalUserId);
+        const channel = setupChannel(finalSessionId, finalUserId);
+        if (!channel) {
+          throw new Error('Could not establish the drive realtime channel');
+        }
       }
 
       // ── Join mode ─────────────────────────────────────────────────────────
@@ -115,16 +118,13 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       // Do NOT call setupChannel here again — it would tear down the first channel
       // and kill any in-flight location tracking.
 
-      // ── Ensure user profile is current ───────────────────────────────────
-      const { data: { user: authUser } } = await supabase.auth.getUser();
-      if (authUser) {
-        await supabase
-          .from('users')
-          .upsert({ id: authUser.id, display_name: displayName }, { onConflict: 'id' });
-        dispatch({
-          type: 'SET_USER',
-          payload: { id: authUser.id, displayName },
-        });
+      // The backend already upserts the authenticated user during session
+      // creation/join. Avoid a second Supabase network round-trip here:
+      // a transient auth/profile request must never turn a successfully created
+      // session into a visible "Something went wrong" state.
+
+      if (!finalSessionId || !finalUserId) {
+        throw new Error('Session creation returned incomplete data');
       }
 
       // ── Store optional destination ────────────────────────────────────────
