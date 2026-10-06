@@ -163,7 +163,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         return;
       }
 
-      // Otherwise queue it
+      // Otherwise bound queue and add it
+      if (queueRef.current.length >= 25) {
+        queueRef.current.shift();
+      }
       queueRef.current.push(item);
     },
     [clearTimer, showNext]  // No dependency on activeNotification — uses ref

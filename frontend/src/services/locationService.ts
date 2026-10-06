@@ -30,6 +30,11 @@ export function startLocationTracking(
   userId: string,
   channel: RealtimeChannel
 ): void {
+  if (!sessionId || !userId || !channel) {
+    console.warn('[location] startLocationTracking skipped: missing sessionId, userId, or channel');
+    return;
+  }
+
   stopLocationTracking(); // clear any stale subscription
   isTrackingActive = true;
 
@@ -47,13 +52,19 @@ export function startLocationTracking(
 
       // Realtime is the hot path. Persist only every 15s; proximity updates still
       // travel every 5s (or after 20m) without paying a database write each time.
-      const writes: Promise<unknown>[] = [
-        channel.send({
-          type: 'broadcast',
-          event: 'location_update',
-          payload: { userId, latitude, longitude, timestamp: Date.now() },
-        }),
-      ];
+      const writes: Promise<unknown>[] = [];
+
+      try {
+        writes.push(
+          channel.send({
+            type: 'broadcast',
+            event: 'location_update',
+            payload: { userId, latitude, longitude, timestamp: Date.now() },
+          })
+        );
+      } catch (sendErr) {
+        console.warn('[location] broadcast send skipped:', sendErr);
+      }
 
       if (Date.now() - lastPersistedAt >= 15_000) {
         lastPersistedAt = Date.now();
