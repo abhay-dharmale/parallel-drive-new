@@ -42,13 +42,19 @@ function generateCode(): string {
 async function getUniqueCode(): Promise<string> {
   for (let attempt = 0; attempt < 10; attempt++) {
     const code = generateCode();
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('sessions')
       .select('id')
       .eq('code', code)
       .eq('status', 'waiting')
+      .limit(1)
       .maybeSingle();
-    if (!data) return code; // code is free
+
+    // A lookup error must not be treated as "code is free".
+    if (error) {
+      throw new Error(`Could not check session code: ${error.message}`);
+    }
+    if (!data) return code;
   }
   throw new Error('Could not generate unique session code');
 }
@@ -83,13 +89,30 @@ router.post(
     try {
       await upsertUser(userId, displayName.trim());
 
-      const code = await getUniqueCode();
+      // Code generation is checked first, but the final insert must also
+      // tolerate a rare race where another request claims the same code.
+      let session: { id: string; code: string } | null = null;
+      let sessionError: { message: string; code?: string } | null = null;
 
-      const { data: session, error: sessionError } = await supabase
-        .from('sessions')
-        .insert({ code, creator_id: userId, status: 'waiting' })
-        .select('id, code')
-        .single();
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const code = await getUniqueCode();
+        const result = await supabase
+          .from('sessions')
+          .insert({ code, creator_id: userId, status: 'waiting' })
+          .select('id, code')
+          .single();
+
+        if (result.error) {
+          sessionError = result.error as { message: string; code?: string };
+          // PostgreSQL unique-constraint violation: regenerate and retry.
+          if (sessionError.code === '23505') continue;
+          break;
+        }
+
+        session = result.data;
+        sessionError = null;
+        break;
+      }
 
       if (sessionError || !session) {
         console.error('[sessions/create]', sessionError);
@@ -162,15 +185,26 @@ router.post(
 
       await upsertUser(userId, displayName.trim());
 
-      // Set partner and activate session atomically
-      const { error: updateError } = await supabase
+      // Claim the waiting slot atomically. A second joiner can race
+      // with this request, so only the first update that still has a null
+      // partner_id is allowed to activate the session.
+      const { data: claimedSession, error: updateError } = await supabase
         .from('sessions')
         .update({ partner_id: userId, status: 'active' })
-        .eq('id', session.id);
+        .eq('id', session.id)
+        .eq('status', 'waiting')
+        .is('partner_id', null)
+        .select('id, partner_id, status')
+        .maybeSingle();
 
       if (updateError) {
         console.error('[sessions/join] update error:', updateError);
         res.status(500).json({ error: 'Failed to join session' });
+        return;
+      }
+
+      if (!claimedSession) {
+        res.status(409).json({ error: 'Session is already full or has already started' });
         return;
       }
 
