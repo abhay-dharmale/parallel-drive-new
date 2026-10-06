@@ -81,15 +81,6 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         let finalSessionId = routeSessionId;
         let finalUserId = appState.user?.id ?? '';
 
-        // ── Resolve the authoritative userId first ──────────────
-        // We need the real auth user ID before creating the session
-        // so the channel is subscribed with the correct user identity.
-        const { data: authData } = await supabase.auth.getUser();
-        const authUser = authData?.user ?? null;
-        if (authUser) {
-          finalUserId = authUser.id;
-        }
-
         // ── Session creation (creator path only) ────────────────
         if (mode === 'start' && !finalSessionId) {
           const response = await authFetch('/api/sessions/create', {
@@ -111,11 +102,12 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           finalSessionId = data.sessionId ?? '';
-          // Backend userId takes precedence if present
-          if (data.userId) finalUserId = data.userId;
+          finalUserId = data.userId || finalUserId;
 
-          if (!finalSessionId) {
-            setError('Session creation returned an invalid response. Please try again.');
+          // State Machine Invariant Validation:
+          if (!finalSessionId || !data.code || !finalUserId) {
+            console.error('[destination] invalid session creation response:', data);
+            setError('Server returned incomplete session data. Please try again.');
             return;
           }
 
@@ -127,32 +119,36 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             type: 'SET_SESSION',
             payload: {
               id: finalSessionId,
-              code: data.code ?? '',
+              code: data.code,
               status: 'waiting',
             },
           });
 
-          // Setup channel AFTER we have the correct userId
-          setupChannel(finalSessionId, finalUserId);
+          // Setup channel with verified session & user
+          const channel = setupChannel(finalSessionId, finalUserId);
+          if (!channel) {
+            console.error('[destination] setupChannel returned null');
+            setError('Failed to establish live session connection. Please try again.');
+            return;
+          }
         }
 
-        // ── Upsert display name to users table ──────────────────
-        if (authUser) {
-          // Non-blocking upsert — don't block navigation on this
-          supabase
-            .from('users')
-            .upsert(
-              { id: authUser.id, display_name: displayName },
-              { onConflict: 'id' }
-            )
-            .then(({ error: upsertErr }) => {
-              if (upsertErr) console.warn('[destination] user upsert failed:', upsertErr.message);
+        // ── Fire-and-forget background profile sync (non-critical) ────
+        if (finalUserId) {
+          void Promise.resolve(
+            supabase
+              .from('users')
+              .upsert(
+                { id: finalUserId, display_name: displayName },
+                { onConflict: 'id' }
+              )
+          )
+            .then((res) => {
+              if (res?.error) console.warn('[destination] background profile sync skipped:', res.error.message);
+            })
+            .catch((err: unknown) => {
+              console.warn('[destination] profile sync error:', err);
             });
-
-          dispatch({
-            type: 'SET_USER',
-            payload: { id: authUser.id, displayName },
-          });
         }
 
         // ── Set destination if provided ──────────────────────────
@@ -168,8 +164,6 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         }
 
         // ── Navigate to ActiveDrive ──────────────────────────────
-        // For 'join' mode, finalSessionId comes from routeSessionId (already set by JoinScreen)
-        // For 'start' mode, we verified it above
         navigation.replace('ActiveDrive');
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

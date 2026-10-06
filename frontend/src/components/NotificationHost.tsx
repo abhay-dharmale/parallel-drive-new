@@ -158,8 +158,12 @@ export default function NotificationHost(): React.ReactElement | null {
                     },
                   ]}
                   onPress={() => {
-                    act.onPress();
                     dismiss(notification.id);
+                    try {
+                      act.onPress();
+                    } catch (err) {
+                      console.warn('[NotificationHost] action callback error:', err);
+                    }
                   }}
                   activeOpacity={0.8}
                   accessibilityRole="button"

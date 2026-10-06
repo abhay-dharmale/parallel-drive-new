@@ -21,10 +21,14 @@ try {
   // Verify the native module is actually present by checking a key export
   if (_ml && typeof _ml === 'object') {
     // setAccessToken must be called before the map renders (required by MapLibre)
-    if (typeof _ml.setAccessToken === 'function') {
-      _ml.setAccessToken(null); // null = no access token (OpenFreeMap tiles)
-    } else if (_ml.default && typeof _ml.default.setAccessToken === 'function') {
-      _ml.default.setAccessToken(null);
+    try {
+      if (typeof _ml.setAccessToken === 'function') {
+        _ml.setAccessToken(null); // null = no access token (OpenFreeMap tiles)
+      } else if (_ml.default && typeof _ml.default.setAccessToken === 'function') {
+        _ml.default.setAccessToken(null);
+      }
+    } catch {
+      // Safe fallback if setAccessToken throws on custom binary
     }
     // Verify MapView exists — if not, the native binary isn't linked
     const hasMapView = !!(

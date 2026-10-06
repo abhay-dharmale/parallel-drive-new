@@ -111,27 +111,32 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     };
   }, []);
 
-  // ── Guard: return to Home if session cleared ──────────────────
-  // NOTE: We use a ref to skip the guard on the very first render pass.
-  // There is a race window between dispatch(SET_SESSION) in DestinationScreen
-  // and the first render of ActiveDrive — if appState.session hasn't propagated
-  // yet at the exact moment of first render, we'd navigate back to Home immediately.
-  const sessionGuardActiveRef = useRef(false);
-  useEffect(() => {
-    // After 1 tick, arm the guard. This prevents firing on initial mount.
-    const timer = setTimeout(() => {
-      sessionGuardActiveRef.current = true;
-    }, 0);
-    return () => clearTimeout(timer);
-  }, []);
+  // ── Deterministic Session Lifecycle State Model ──────────────
+  // Distinguishes: (1) startup unresolved, (2) valid active session,
+  // (3) startup failure after bounded timeout, and (4) session ended after startup.
+  const hasHadValidSessionRef = useRef(Boolean(appState.session?.id));
+  const [startupFailed, setStartupFailed] = useState(false);
 
   useEffect(() => {
-    if (!sessionGuardActiveRef.current) return;
-    if (!appState.session) {
+    if (appState.session?.id) {
+      hasHadValidSessionRef.current = true;
+    } else if (hasHadValidSessionRef.current) {
+      // Session was previously verified and has now been legitimately cleared/ended.
       navigation.replace('Home');
     }
-  }, [appState.session, navigation]);
+  }, [appState.session?.id, navigation]);
 
+  // If upon mounting there is no valid session, allow a bounded settling window (3.5s)
+  // before declaring startup failure, preventing immediate ejection.
+  useEffect(() => {
+    if (appState.session?.id) return;
+    const timeout = setTimeout(() => {
+      if (!hasHadValidSessionRef.current && !appState.session?.id) {
+        setStartupFailed(true);
+      }
+    }, 3500);
+    return () => clearTimeout(timeout);
+  }, [appState.session?.id]);
 
   // ── End Drive Handler ─────────────────────────────────────────
   const handleEndDrive = useCallback(() => {
@@ -167,6 +172,47 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       ]
     );
   }, [dispatch, navigation]);
+
+  // ── Render: Transient Unresolved Startup State ────────────────
+  if (!appState.session?.id) {
+    if (startupFailed) {
+      return (
+        <SafeAreaView
+          style={[styles.container, styles.centerContent, { backgroundColor: colors.background }]}
+          edges={['top', 'bottom']}
+        >
+          <Text style={[styles.errorTitle, { color: colors.onBackground }]}>
+            Drive Session Unresolved
+          </Text>
+          <Text style={[styles.errorSubtitle, { color: colors.onSurfaceVariant }]}>
+            Unable to connect to your live drive session. Your drive data remains private.
+          </Text>
+          <TouchableOpacity
+            style={[styles.endButton, { backgroundColor: colors.primary, minWidth: 140, paddingVertical: Spacing.md }]}
+            onPress={() => navigation.replace('Home')}
+            accessibilityRole="button"
+            accessibilityLabel="Return to Home screen"
+          >
+            <Text style={[styles.endButtonText, { color: colors.onPrimary }]}>
+              Return Home
+            </Text>
+          </TouchableOpacity>
+        </SafeAreaView>
+      );
+    }
+
+    return (
+      <SafeAreaView
+        style={[styles.container, styles.centerContent, { backgroundColor: colors.background }]}
+        edges={['top', 'bottom']}
+      >
+        <ActivityIndicator size="large" color={colors.primary} />
+        <Text style={[styles.loadingText, { color: colors.onSurfaceVariant }]}>
+          Connecting to live drive session...
+        </Text>
+      </SafeAreaView>
+    );
+  }
 
   const { session, partner, myLocation, myDestination, user, music, lastVibe } =
     appState;
@@ -554,5 +600,26 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 3.5,
+  },
+  centerContent: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.xl,
+  },
+  errorTitle: {
+    ...Typography.headlineMd,
+    textAlign: 'center',
+    marginBottom: Spacing.sm,
+  },
+  errorSubtitle: {
+    ...Typography.bodyMd,
+    textAlign: 'center',
+    marginBottom: Spacing.xl,
+    maxWidth: 300,
+  },
+  loadingText: {
+    ...Typography.bodyMd,
+    marginTop: Spacing.md,
+    textAlign: 'center',
   },
 });

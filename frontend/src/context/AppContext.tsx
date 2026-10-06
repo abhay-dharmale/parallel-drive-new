@@ -849,6 +849,66 @@ export function AppProvider({
         });
       });
 
+      // ── Authoritative Session Reconciliation ──────────────────
+      const reconcileSession = async () => {
+        if (channelRef.current !== channel) return;
+        try {
+          const res = await authFetch(`/api/sessions/${sessionId}`);
+          if (channelRef.current !== channel || !res.ok) return;
+          const serverSession = (await res.json()) as {
+            id: string;
+            code: string;
+            status: 'waiting' | 'active' | 'ended';
+            creatorId: string;
+            partnerId: string | null;
+            creatorName: string;
+            partnerName: string | null;
+          };
+
+          if (channelRef.current !== channel) return;
+
+          if (serverSession.status === 'ended') {
+            notify({
+              id: `drive-ended-${Date.now()}`,
+              type: 'session',
+              priority: 'critical',
+              title: 'Drive Ended',
+              message: 'Your partner ended the driving session.',
+              duration: 5000,
+            });
+            locationService.stopLocationTracking();
+            audioService.unloadAudio();
+            if (channelRef.current) {
+              supabase.removeChannel(channelRef.current);
+              channelRef.current = null;
+            }
+            dispatch({ type: 'CLEAR_SESSION' });
+            return;
+          }
+
+          const isCreator = serverSession.creatorId === userId;
+          const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;
+          const partnerName = isCreator
+            ? (serverSession.partnerName ?? 'Driver')
+            : serverSession.creatorName;
+
+          if (partnerId && serverSession.status === 'active') {
+            dispatch({
+              type: 'PARTNER_CONNECTED',
+              payload: {
+                id: partnerId,
+                displayName: partnerName,
+              },
+            });
+            if (channelRef.current) {
+              locationService.startLocationTracking(sessionId, userId, channelRef.current);
+            }
+          }
+        } catch (err) {
+          console.warn('[session-reconciliation] error:', err);
+        }
+      };
+
       // ── Sessions DB changes (partner joined / session ended) ──
       channel.on(
         'postgres_changes',
@@ -858,45 +918,13 @@ export function AppProvider({
           table: 'sessions',
           filter: `id=eq.${sessionId}`,
         },
-        (payload) => {
+        async (payload) => {
+          if (channelRef.current !== channel) return;
           const newRec = payload.new as {
             partner_id: string | null;
             status: 'waiting' | 'active' | 'ended';
           };
           const oldRec = payload.old as { partner_id: string | null };
-
-          if (newRec.partner_id && !oldRec.partner_id) {
-            supabase
-              .from('users')
-              .select('display_name')
-              .eq('id', newRec.partner_id)
-              .single()
-              .then(({ data }) => {
-                const partnerName = data?.display_name ?? 'Driver';
-                dispatch({
-                  type: 'PARTNER_CONNECTED',
-                  payload: {
-                    id: newRec.partner_id!,
-                    displayName: partnerName,
-                  },
-                });
-                notify({
-                  id: `partner-joined-${Date.now()}`,
-                  type: 'session',
-                  priority: 'high',
-                  title: 'Partner Connected',
-                  message: `${partnerName} joined your drive!`,
-                  duration: 4000,
-                });
-                if (channelRef.current) {
-                  locationService.startLocationTracking(
-                    sessionId,
-                    userId,
-                    channelRef.current
-                  );
-                }
-              });
-          }
 
           if (newRec.status === 'ended') {
             notify({
@@ -914,12 +942,33 @@ export function AppProvider({
               channelRef.current = null;
             }
             dispatch({ type: 'CLEAR_SESSION' });
+            return;
+          }
+
+          // Authoritatively reconcile on partner connect or status update
+          if (newRec.partner_id && (!oldRec?.partner_id || newRec.partner_id !== oldRec?.partner_id)) {
+            await reconcileSession();
+            notify({
+              id: `partner-joined-${Date.now()}`,
+              type: 'session',
+              priority: 'high',
+              title: 'Partner Connected',
+              message: 'Your partner joined your drive!',
+              duration: 4000,
+            });
           }
         }
       );
 
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
+        if (channelRef.current !== channel) return;
+
+        if (status === 'SUBSCRIBED') {
+          // Immediately perform authoritative reconciliation to avoid missing any race
+          reconcileSession().catch(console.warn);
+        }
+
         if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           notify({
             id: 'channel-reconnecting',
@@ -957,6 +1006,20 @@ export function AppProvider({
 
     return () => clearInterval(timer);
   }, [state.music.isPlaying, state.music.currentSong?.id]);
+
+  // ── Cleanup Channel and Timers on Provider Unmount ────────────
+  useEffect(() => {
+    return () => {
+      if (channelRef.current) {
+        supabase.removeChannel(channelRef.current);
+        channelRef.current = null;
+      }
+      if (partnerDisconnectTimerRef.current) {
+        clearTimeout(partnerDisconnectTimerRef.current);
+        partnerDisconnectTimerRef.current = null;
+      }
+    };
+  }, []);
 
   return (
     <AppStateContext.Provider value={state}>

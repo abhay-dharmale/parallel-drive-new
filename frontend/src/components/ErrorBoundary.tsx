@@ -10,13 +10,21 @@ interface State {
   resetKey: number;
 }
 
+function sanitizeErrorMessage(msg?: string): string {
+  if (!msg) return '';
+  return msg
+    .replace(/Bearer\s+[A-Za-z0-9\-_.]+/gi, 'Bearer [REDACTED]')
+    .replace(/sb_[a-zA-Z0-9_\-]+/gi, '[REDACTED_KEY]')
+    .replace(/eyJ[A-Za-z0-9\-_.]+/g, '[REDACTED_JWT]');
+}
+
 export default class ErrorBoundary extends React.Component<React.PropsWithChildren, State> {
   state: State = { hasError: false, resetKey: 0 };
 
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      errorMessage: error?.message ?? 'Unknown error',
+      errorMessage: sanitizeErrorMessage(error?.message),
       errorStack: error?.stack ?? '',
       resetKey: 0,
     };
