@@ -17,17 +17,13 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     storage: AsyncStorage,
     autoRefreshToken: true,
     persistSession: true,
-    detectSessionInUrl: false, // Required for React Native — no URL scheme
+    detectSessionInUrl: false,
   },
 });
 
 export const API_URL: string =
   process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3000';
 
-/**
- * Get the current Supabase access token for backend API auth.
- * Returns null if not authenticated.
- */
 export async function getAccessToken(): Promise<string | null> {
   const {
     data: { session },
@@ -36,8 +32,8 @@ export async function getAccessToken(): Promise<string | null> {
 }
 
 /**
- * Authenticated fetch wrapper — automatically attaches the Supabase JWT.
- * Use for all calls to the Parallel Drive backend.
+ * Authenticated fetch wrapper with a hard timeout that still works when a
+ * caller supplies its own AbortSignal.
  */
 export async function authFetch(
   path: string,
@@ -53,13 +49,18 @@ export async function authFetch(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
 
+  const callerSignal = options.signal;
+  const abortFromCaller = () => controller.abort();
+  callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
+
   try {
     return await fetch(`${API_URL}${path}`, {
       ...options,
       headers,
-      signal: options.signal ?? controller.signal,
+      signal: controller.signal,
     });
   } finally {
     clearTimeout(timeout);
+    callerSignal?.removeEventListener('abort', abortFromCaller);
   }
 }
