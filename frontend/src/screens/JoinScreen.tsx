@@ -70,6 +70,15 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       }
 
       const myUserId = appState.user?.id ?? data.userId ?? '';
+      const sessionId = data.sessionId ?? '';
+      const creatorId = data.creatorId ?? '';
+
+      // Never navigate into Active Drive with an incomplete session payload.
+      // A successful HTTP response without these identifiers is a backend/
+      // serialization failure, not a valid join.
+      if (!sessionId || !myUserId || !creatorId) {
+        throw new Error('Join response was incomplete');
+      }
 
       dispatch({
         type: 'SET_USER',
@@ -77,18 +86,21 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       });
       dispatch({
         type: 'SET_SESSION',
-        payload: { id: data.sessionId ?? '', code: code.toUpperCase(), status: 'active' },
+        payload: { id: sessionId, code: code.toUpperCase(), status: 'active' },
       });
-      // Use creatorId returned by backend so partner.id is correct (not empty)
       dispatch({
         type: 'PARTNER_CONNECTED',
-        payload: { id: data.creatorId ?? '', displayName: data.partnerName ?? 'Driver' },
+        payload: { id: creatorId, displayName: data.partnerName ?? 'Driver' },
       });
 
       // The joiner does not receive the creator's postgres_changes event, so it
       // must create its own realtime channel immediately after joining.
-      const channel = setupChannel(data.sessionId ?? '', myUserId);
-      channel?.send({
+      const channel = setupChannel(sessionId, myUserId);
+      if (!channel) {
+        throw new Error('Could not establish the drive realtime channel');
+      }
+
+      channel.send({
         type: 'broadcast',
         event: 'music_sync_request',
         payload: { userId: myUserId },
@@ -96,7 +108,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
       navigation.navigate('Destination', {
         displayName,
-        sessionId: data.sessionId ?? '',
+        sessionId,
         mode: 'join',
         partnerName: data.partnerName,
       });
