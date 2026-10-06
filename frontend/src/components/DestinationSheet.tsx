@@ -6,13 +6,11 @@ import {
   StyleSheet,
   TouchableOpacity,
   ActivityIndicator,
+  Modal,
+  Pressable,
+  FlatList,
 } from 'react-native';
-import BottomSheet, {
-  BottomSheetView,
-  BottomSheetBackdrop,
-  BottomSheetFlatList,
-} from '@gorhom/bottom-sheet';
-import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
@@ -29,143 +27,177 @@ export default function DestinationSheet({
   onClose,
   onSelect,
   onClear,
-}: DestinationSheetProps): React.ReactElement {
-  const sheetRef = useRef<BottomSheet>(null);
+}: DestinationSheetProps): React.ReactElement | null {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
   const [searching, setSearching] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRequestRef = useRef(0);
 
   useEffect(() => {
-    if (isOpen) {
-      sheetRef.current?.expand();
-    } else {
-      sheetRef.current?.close();
+    if (!isOpen) {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      searchRequestRef.current += 1;
+      setQuery('');
+      setResults([]);
+      setSearching(false);
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      searchRequestRef.current += 1;
+    };
+  }, []);
+
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    if (text.trim().length < 2) {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+
+    const trimmed = text.trim();
+    if (trimmed.length < 2) {
       setResults([]);
+      setSearching(false);
       return;
     }
+
+    const requestId = ++searchRequestRef.current;
     debounceRef.current = setTimeout(async () => {
       setSearching(true);
-      const places = await searchPlaces(text);
-      setResults(places);
-      setSearching(false);
-    }, 350);
+      try {
+        const places = await searchPlaces(trimmed);
+        if (requestId !== searchRequestRef.current) return;
+        setResults(places);
+      } finally {
+        if (requestId === searchRequestRef.current) {
+          setSearching(false);
+        }
+      }
+    }, 300);
   }, []);
 
   const handleSelect = useCallback(
     (place: GeocodingResult) => {
       setQuery('');
       setResults([]);
+      setSearching(false);
       onSelect({ name: place.name, lat: place.lat, lng: place.lng });
     },
     [onSelect]
   );
 
-  const renderBackdrop = useCallback(
-    (props: BottomSheetBackdropProps) => (
-      <BottomSheetBackdrop
-        {...props}
-        disappearsOnIndex={-1}
-        appearsOnIndex={0}
-        opacity={0.4}
-      />
-    ),
-    []
-  );
+  const handleClear = useCallback(() => {
+    setQuery('');
+    setResults([]);
+    setSearching(false);
+    onClear();
+  }, [onClear]);
 
-  const renderResultItem = useCallback(
-    ({ item }: { item: GeocodingResult }) => (
-      <TouchableOpacity
-        style={styles.resultItem}
-        onPress={() => handleSelect(item)}
-        activeOpacity={0.75}
-      >
-        <Text style={styles.resultName}>{item.name}</Text>
-        <Text style={styles.resultFull} numberOfLines={1}>
-          {item.displayName}
-        </Text>
-      </TouchableOpacity>
-    ),
-    [handleSelect]
-  );
+  if (!isOpen) return null;
 
   return (
-    <BottomSheet
-      ref={sheetRef}
-      index={-1}
-      snapPoints={['55%', '85%']}
-      enablePanDownToClose
-      backdropComponent={renderBackdrop}
-      backgroundStyle={styles.sheetBg}
-      handleIndicatorStyle={styles.handle}
-      onClose={onClose}
+    <Modal
+      transparent
+      visible
+      animationType="slide"
+      onRequestClose={onClose}
     >
-      <BottomSheetView style={styles.header}>
-        <Text style={styles.title}>Change Destination</Text>
+      <SafeAreaView style={styles.modalRoot}>
+        <Pressable style={styles.backdrop} onPress={onClose} />
+        <View style={styles.sheet}>
+          <View style={styles.handle} />
+          <Text style={styles.title}>Change Destination</Text>
 
-        {/* Search input */}
-        <View style={styles.searchBox}>
-          <TextInput
-            style={styles.input}
-            placeholder="Search a new destination..."
-            placeholderTextColor={Colors.outline}
-            value={query}
-            onChangeText={handleQueryChange}
-            autoCapitalize="words"
-            autoFocus
-            returnKeyType="search"
-            accessibilityLabel="Search for destination"
-          />
-          {searching && (
-            <ActivityIndicator
-              style={styles.spinner}
-              color={Colors.primary}
-              size="small"
+          <View style={styles.searchBox}>
+            <TextInput
+              style={styles.input}
+              placeholder="Search a new destination..."
+              placeholderTextColor={Colors.outline}
+              value={query}
+              onChangeText={handleQueryChange}
+              autoCapitalize="words"
+              autoFocus
+              returnKeyType="search"
+              accessibilityLabel="Search for destination"
             />
+            {searching && (
+              <ActivityIndicator
+                style={styles.spinner}
+                color={Colors.primary}
+                size="small"
+              />
+            )}
+          </View>
+
+          {results.length > 0 ? (
+            <FlatList
+              data={results}
+              keyExtractor={(item) => `${item.lat}-${item.lng}`}
+              keyboardShouldPersistTaps="handled"
+              removeClippedSubviews
+              maxToRenderPerBatch={5}
+              renderItem={({ item }) => (
+                <TouchableOpacity
+                  style={styles.resultItem}
+                  onPress={() => handleSelect(item)}
+                  activeOpacity={0.75}
+                >
+                  <Text style={styles.resultName}>{item.name}</Text>
+                  <Text style={styles.resultFull} numberOfLines={1}>
+                    {item.displayName}
+                  </Text>
+                </TouchableOpacity>
+              )}
+              contentContainerStyle={styles.listContent}
+            />
+          ) : (
+            <View style={styles.footer}>
+              <TouchableOpacity onPress={handleClear} style={styles.clearBtn}>
+                <Text style={styles.clearText}>🗑 Remove destination</Text>
+              </TouchableOpacity>
+            </View>
           )}
         </View>
-      </BottomSheetView>
-
-      {/* Results — use BottomSheetFlatList for proper scrolling inside sheet */}
-      {results.length > 0 ? (
-        <BottomSheetFlatList
-          data={results}
-          keyExtractor={(item) => `${item.lat}-${item.lng}`}
-          keyboardShouldPersistTaps="handled"
-          removeClippedSubviews
-          maxToRenderPerBatch={5}
-          renderItem={renderResultItem}
-          contentContainerStyle={styles.listContent}
-        />
-      ) : (
-        <BottomSheetView style={styles.footer}>
-          <TouchableOpacity onPress={onClear} style={styles.clearBtn}>
-            <Text style={styles.clearText}>🗑 Remove destination</Text>
-          </TouchableOpacity>
-        </BottomSheetView>
-      )}
-    </BottomSheet>
+      </SafeAreaView>
+    </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  sheetBg: { backgroundColor: Colors.background },
-  handle: { backgroundColor: Colors.outlineVariant },
-  header: {
-    paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.lg,
-    paddingBottom: Spacing.md,
-    gap: Spacing.md,
+  modalRoot: {
+    flex: 1,
+    justifyContent: 'flex-end',
   },
-  title: { ...Typography.titleLg, color: Colors.onSurface },
-  searchBox: { position: 'relative' },
+  backdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  sheet: {
+    maxHeight: '88%',
+    backgroundColor: Colors.background,
+    borderTopLeftRadius: BorderRadius.xl,
+    borderTopRightRadius: BorderRadius.xl,
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.sm,
+    paddingBottom: Spacing.xl,
+  },
+  handle: {
+    alignSelf: 'center',
+    width: 44,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: Colors.outlineVariant,
+    marginBottom: Spacing.lg,
+  },
+  title: { ...Typography.titleLg, color: Colors.onSurface, marginBottom: Spacing.md },
+  searchBox: { position: 'relative', marginBottom: Spacing.md },
   input: {
     ...Typography.bodyLg,
     color: Colors.onSurface,
@@ -182,7 +214,6 @@ const styles = StyleSheet.create({
     transform: [{ translateY: -10 }],
   },
   listContent: {
-    paddingHorizontal: Spacing.xl,
     paddingBottom: Spacing.xxl,
   },
   resultItem: {
@@ -195,7 +226,6 @@ const styles = StyleSheet.create({
   },
   resultFull: { ...Typography.bodySm, color: Colors.onSurfaceVariant, marginTop: 2 },
   footer: {
-    paddingHorizontal: Spacing.xl,
     paddingTop: Spacing.md,
   },
   clearBtn: {
