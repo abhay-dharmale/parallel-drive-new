@@ -12,16 +12,61 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
 
-// Safely attempt to load MapLibre
+// Safely attempt to load MapLibre — the entire block must be guarded.
+// On some new-architecture builds, even accessing properties of the required
+// module can throw a TurboModule error. We catch ALL of it.
 let MapLibreGL: any = null;
 try {
-  MapLibreGL = require('@maplibre/maplibre-react-native');
-  // Check if native module is actually linked
-  if (MapLibreGL && MapLibreGL.setAccessToken) {
-    MapLibreGL.setAccessToken(null);
+  const _ml = require('@maplibre/maplibre-react-native');
+  // Verify the native module is actually present by checking a key export
+  if (_ml && typeof _ml === 'object') {
+    // setAccessToken must be called before the map renders (required by MapLibre)
+    if (typeof _ml.setAccessToken === 'function') {
+      _ml.setAccessToken(null); // null = no access token (OpenFreeMap tiles)
+    } else if (_ml.default && typeof _ml.default.setAccessToken === 'function') {
+      _ml.default.setAccessToken(null);
+    }
+    // Verify MapView exists — if not, the native binary isn't linked
+    const hasMapView = !!(
+      _ml.MapView ||
+      _ml.default?.MapView ||
+      (_ml.default && _ml.default.MapView)
+    );
+    if (hasMapView) {
+      MapLibreGL = _ml;
+    }
   }
 } catch {
+  // Native module not available — will use fallback panel
   MapLibreGL = null;
+}
+
+interface MapErrorBoundaryProps {
+  fallback: React.ReactNode;
+  children: React.ReactNode;
+}
+
+interface MapErrorBoundaryState {
+  hasError: boolean;
+}
+
+class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBoundaryState> {
+  state: MapErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): MapErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.warn('[DriveMap] Native map failed to render, using fallback panel:', error?.message);
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
 }
 
 interface DriveMapProps {
@@ -310,104 +355,120 @@ export default function DriveMap({
     );
   }
 
-  const { MapView, Camera, PointAnnotation, ShapeSource, LineLayer } = MapLibreGL;
+  const _exports = MapLibreGL.default ?? MapLibreGL;
+  const MapView = _exports.MapView;
+  const Camera = _exports.Camera;
+  const PointAnnotation = _exports.PointAnnotation;
+  const ShapeSource = _exports.ShapeSource;
+  const LineLayer = _exports.LineLayer;
+
+  // If any core component is missing, fall back gracefully
+  if (!MapView || !Camera) {
+    return (
+      <View style={[styles.container, style]}>
+        {renderFallbackPanel()}
+      </View>
+    );
+  }
 
   return (
     <View style={[styles.container, style]}>
-      <MapView
-        style={styles.map}
-        styleURL={styleUrl}
-        logoEnabled={false}
-        attributionEnabled={false}
-        onDidFinishLoadingMap={() => setMapLoaded(true)}
-        onDidFailLoadingMap={() => setMapError(true)}
-      >
-        <Camera
-          ref={cameraRef}
-          defaultSettings={{
-            centerCoordinate: myLocation
-              ? [myLocation.longitude, myLocation.latitude]
-              : [0, 0],
-            zoomLevel: 13,
-          }}
-        />
+      <MapErrorBoundary fallback={renderFallbackPanel()}>
+        <MapView
+          style={styles.map}
+          styleURL={styleUrl}
+          logoEnabled={false}
+          attributionEnabled={false}
+          onDidFinishLoadingMap={() => setMapLoaded(true)}
+          onDidFailLoadingMap={() => setMapError(true)}
+        >
+          <Camera
+            ref={cameraRef}
+            defaultSettings={{
+              centerCoordinate: myLocation
+                ? [myLocation.longitude, myLocation.latitude]
+                : [0, 0],
+              zoomLevel: 13,
+            }}
+          />
 
-        {/* User Marker */}
-        {myLocation && (
-          <PointAnnotation
-            id="my-location"
-            coordinate={[myLocation.longitude, myLocation.latitude]}
-          >
-            <View style={[styles.myMarker, { borderColor: colors.primary }]}>
-              <View style={[styles.myMarkerDot, { backgroundColor: colors.primary }]} />
-            </View>
-          </PointAnnotation>
-        )}
+          {/* User Marker */}
+          {myLocation && (
+            <PointAnnotation
+              id="my-location"
+              coordinate={[myLocation.longitude, myLocation.latitude]}
+            >
+              <View style={[styles.myMarker, { borderColor: colors.primary }]}>
+                <View style={[styles.myMarkerDot, { backgroundColor: colors.primary }]} />
+              </View>
+            </PointAnnotation>
+          )}
 
-        {/* Partner Marker */}
-        {partnerLocation && (
-          <PointAnnotation
-            id="partner-location"
-            coordinate={[partnerLocation.longitude, partnerLocation.latitude]}
-          >
-            <View style={[styles.partnerMarker, { borderColor: colors.tertiary }]}>
-              <Text style={styles.markerEmoji}>🚗</Text>
-            </View>
-          </PointAnnotation>
-        )}
+          {/* Partner Marker */}
+          {partnerLocation && (
+            <PointAnnotation
+              id="partner-location"
+              coordinate={[partnerLocation.longitude, partnerLocation.latitude]}
+            >
+              <View style={[styles.partnerMarker, { borderColor: colors.tertiary }]}>
+                <Text style={styles.markerEmoji}>🚗</Text>
+              </View>
+            </PointAnnotation>
+          )}
 
-        {/* Destination Marker */}
-        {destination && (
-          <PointAnnotation
-            id="destination-location"
-            coordinate={[destination.lng, destination.lat]}
-          >
-            <View style={styles.destMarker}>
-              <Text style={styles.markerEmoji}>🎯</Text>
-            </View>
-          </PointAnnotation>
-        )}
+          {/* Destination Marker */}
+          {destination && (
+            <PointAnnotation
+              id="destination-location"
+              coordinate={[destination.lng, destination.lat]}
+            >
+              <View style={styles.destMarker}>
+                <Text style={styles.markerEmoji}>🎯</Text>
+              </View>
+            </PointAnnotation>
+          )}
 
-        {/* Route Line Overview */}
-        {routeGeoJSON && (
-          <ShapeSource id="route-overview" shape={routeGeoJSON}>
-            <LineLayer
-              id="route-overview-line"
-              style={{
-                lineColor: colors.primary,
-                lineWidth: 3,
-                lineOpacity: 0.8,
-                lineDasharray: [2, 2],
-              }}
-            />
-          </ShapeSource>
-        )}
-      </MapView>
+          {/* Route Line Overview */}
+          {routeGeoJSON && (
+            <ShapeSource id="route-overview" shape={routeGeoJSON}>
+              <LineLayer
+                id="route-overview-line"
+                style={{
+                  lineColor: colors.primary,
+                  lineWidth: 3,
+                  lineOpacity: 0.8,
+                  lineDasharray: [2, 2],
+                }}
+              />
+            </ShapeSource>
+          )}
+        </MapView>
 
-      {/* Recenter button */}
-      <TouchableOpacity
-        style={[
-          styles.recenterBtn,
-          {
-            backgroundColor: isDark
-              ? colors.surfaceContainerHighest
-              : colors.surfaceContainerLowest,
-          },
-        ]}
-        onPress={handleRecenter}
-        accessibilityRole="button"
-        accessibilityLabel="Recenter map"
-        activeOpacity={0.8}
-      >
-        <Text style={[styles.recenterIcon, { color: colors.primary }]}>🎯</Text>
-      </TouchableOpacity>
+        {/* Recenter button */}
+        <TouchableOpacity
+          style={[
+            styles.recenterBtn,
+            {
+              backgroundColor: isDark
+                ? colors.surfaceContainerHighest
+                : colors.surfaceContainerLowest,
+            },
+          ]}
+          onPress={handleRecenter}
+          accessibilityRole="button"
+          accessibilityLabel="Recenter map"
+          activeOpacity={0.8}
+        >
+          <Text style={[styles.recenterIcon, { color: colors.primary }]}>🎯</Text>
+        </TouchableOpacity>
 
-      {/* Map Attribution */}
-      <View style={styles.attributionContainer} pointerEvents="none">
-        <Text style={[styles.attributionText, { color: colors.outline }]}>
-          © OpenFreeMap • © OpenStreetMap
-        </Text>
-      </View>
+        {/* Map Attribution */}
+        <View style={styles.attributionContainer} pointerEvents="none">
+          <Text style={[styles.attributionText, { color: colors.outline }]}>
+            © OpenFreeMap • © OpenStreetMap
+          </Text>
+        </View>
+      </MapErrorBoundary>
     </View>
   );
 }

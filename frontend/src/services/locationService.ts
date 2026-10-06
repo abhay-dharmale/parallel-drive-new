@@ -4,6 +4,7 @@ import { supabase } from './supabaseClient';
 
 let locationSubscription: Location.LocationSubscription | null = null;
 let lastPersistedAt = 0;
+let isTrackingActive = false;
 
 /**
  * Request foreground location permissions.
@@ -29,7 +30,8 @@ export function startLocationTracking(
   userId: string,
   channel: RealtimeChannel
 ): void {
-  if (locationSubscription) stopLocationTracking(); // clear any stale subscription
+  stopLocationTracking(); // clear any stale subscription
+  isTrackingActive = true;
 
   // Start watching — Balanced accuracy = ±30m, uses cell/wifi for battery savings
   Location.watchPositionAsync(
@@ -39,6 +41,7 @@ export function startLocationTracking(
       distanceInterval: 20,    // OR 20 m movement, whichever comes first
     },
     async (location) => {
+      if (!isTrackingActive) return;
       const { latitude, longitude } = location.coords;
       const now = new Date().toISOString();
 
@@ -67,6 +70,11 @@ export function startLocationTracking(
       await Promise.allSettled(writes);
     }
   ).then((sub) => {
+    if (!isTrackingActive) {
+      // Stopped while promise was pending — clean up immediately
+      sub.remove();
+      return;
+    }
     locationSubscription = sub;
   }).catch((err) => {
     console.warn('[location] watchPositionAsync failed:', (err as Error).message);
@@ -78,6 +86,7 @@ export function startLocationTracking(
  * Call on session end or component unmount.
  */
 export function stopLocationTracking(): void {
+  isTrackingActive = false;
   lastPersistedAt = 0;
   if (locationSubscription) {
     locationSubscription.remove();

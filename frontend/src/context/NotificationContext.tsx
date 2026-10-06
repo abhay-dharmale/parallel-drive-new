@@ -59,6 +59,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const seenIdsRef = useRef<Set<string>>(new Set());
   // Active timer for auto-dismiss
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Stable ref to activeNotification so notify() doesn't need it as a dep
+  const activeNotificationRef = useRef<AppNotification | null>(null);
+  activeNotificationRef.current = activeNotification;
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) {
@@ -94,16 +97,18 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
   const dismiss = useCallback(
     (id?: string) => {
-      if (id && activeNotification?.id !== id) {
+      if (id && activeNotificationRef.current?.id !== id) {
         // Remove from pending queue if present
         queueRef.current = queueRef.current.filter((n) => n.id !== id);
         return;
       }
       showNext();
     },
-    [activeNotification?.id, showNext]
+    [showNext]
   );
 
+  // notify has NO dependency on activeNotification — uses ref instead.
+  // This makes notify() stable across renders, preventing re-subscription chains.
   const notify = useCallback(
     (notification: AppNotification) => {
       const eventId = notification.id;
@@ -125,8 +130,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         priority: notification.priority ?? 'normal',
       };
 
+      const current = activeNotificationRef.current;
+
       // If nothing is showing right now, show immediately
-      if (!activeNotification) {
+      if (!current) {
         clearTimer();
         setActiveNotification(item);
         const duration = item.duration ?? (item.actions && item.actions.length > 0 ? 6000 : 3500);
@@ -139,12 +146,12 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       }
 
       // If currently showing a low-priority notification and incoming is critical, supersede
-      const currentPriorityVal = PRIORITY_MAP[activeNotification.priority ?? 'normal'] || 2;
+      const currentPriorityVal = PRIORITY_MAP[current.priority ?? 'normal'] || 2;
       const incomingPriorityVal = PRIORITY_MAP[item.priority ?? 'normal'] || 2;
 
       if (incomingPriorityVal >= 4 && currentPriorityVal < 3) {
         // Put the superseded back into queue
-        queueRef.current.unshift(activeNotification);
+        queueRef.current.unshift(current);
         clearTimer();
         setActiveNotification(item);
         const duration = item.duration ?? 6000;
@@ -159,7 +166,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       // Otherwise queue it
       queueRef.current.push(item);
     },
-    [activeNotification, clearTimer, showNext]
+    [clearTimer, showNext]  // No dependency on activeNotification — uses ref
   );
 
   const clearAll = useCallback(() => {

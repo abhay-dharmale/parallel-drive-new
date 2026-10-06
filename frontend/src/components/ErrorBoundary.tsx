@@ -5,21 +5,61 @@ import BrandLogo from './BrandLogo';
 
 interface State {
   hasError: boolean;
+  errorMessage?: string;
+  errorStack?: string;
+  resetKey: number;
 }
 
 export default class ErrorBoundary extends React.Component<React.PropsWithChildren, State> {
-  state: State = { hasError: false };
+  state: State = { hasError: false, resetKey: 0 };
 
-  static getDerivedStateFromError(): State {
-    return { hasError: true };
+  static getDerivedStateFromError(error: Error): State {
+    return {
+      hasError: true,
+      errorMessage: error?.message ?? 'Unknown error',
+      errorStack: error?.stack ?? '',
+      resetKey: 0,
+    };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    // Always log to native console — visible in Metro and adb logcat
+    console.error(
+      '[ErrorBoundary] Caught exception:\n' +
+      'MESSAGE: ' + (error?.message ?? 'unknown') + '\n' +
+      'STACK: ' + (error?.stack ?? 'none') + '\n' +
+      'COMPONENT STACK: ' + (info?.componentStack ?? 'none')
+    );
   }
 
   handleReset = (): void => {
-    this.setState({ hasError: false });
+    // Attempt safe cleanup of background resources
+    try {
+      const locationService = require('../services/locationService');
+      locationService.stopLocationTracking?.();
+    } catch {}
+    try {
+      const audioService = require('../services/audioPlayerService');
+      audioService.unloadAudio?.();
+    } catch {}
+
+    // Increment resetKey to force unmount & fresh remount of the entire subtree
+    this.setState((prev) => ({
+      hasError: false,
+      errorMessage: undefined,
+      errorStack: undefined,
+      resetKey: prev.resetKey + 1,
+    }));
   };
 
   render(): React.ReactNode {
-    if (!this.state.hasError) return this.props.children;
+    if (!this.state.hasError) {
+      return (
+        <React.Fragment key={this.state.resetKey}>
+          {this.props.children}
+        </React.Fragment>
+      );
+    }
 
     return (
       <View style={styles.container}>
@@ -28,6 +68,14 @@ export default class ErrorBoundary extends React.Component<React.PropsWithChildr
         <Text style={styles.body}>
           Parallel Drive hit an unexpected problem. Your drive data is still private.
         </Text>
+        {__DEV__ && this.state.errorMessage ? (
+          <View style={styles.debugBox}>
+            <Text style={styles.debugTitle}>Debug Details (Dev Only):</Text>
+            <Text style={styles.debugText} numberOfLines={4}>
+              {this.state.errorMessage}
+            </Text>
+          </View>
+        ) : null}
         <TouchableOpacity
           onPress={this.handleReset}
           activeOpacity={0.85}
@@ -74,5 +122,26 @@ const styles = StyleSheet.create({
   buttonText: {
     ...Typography.labelLg,
     color: Colors.onPrimary,
+  },
+  debugBox: {
+    marginTop: Spacing.lg,
+    padding: Spacing.md,
+    borderRadius: BorderRadius.md,
+    backgroundColor: 'rgba(186, 26, 26, 0.08)',
+    maxWidth: 340,
+    borderWidth: 1,
+    borderColor: 'rgba(186, 26, 26, 0.2)',
+  },
+  debugTitle: {
+    ...Typography.labelMd,
+    color: Colors.error,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  debugText: {
+    ...Typography.bodySm,
+    color: Colors.onSurface,
+    fontSize: 11,
+    lineHeight: 16,
   },
 });
