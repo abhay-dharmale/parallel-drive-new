@@ -1,13 +1,13 @@
-import React, { useRef, useCallback, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
   TextInput,
+  Modal,
+  Pressable,
 } from 'react-native';
-import BottomSheet, { BottomSheetView, BottomSheetBackdrop } from '@gorhom/bottom-sheet';
-import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
 import {
   useAppState,
@@ -17,51 +17,48 @@ import {
 } from '../context/AppContext';
 
 const QUICK_VIBES = ['👋', '❤️', '😂', '🚨', '☕'];
-const ALL_VIBES = ['👋', '❤️', '😂', '🚨', '☕', '🎶', '👍'];
+const ALL_VIBES = ['👋', '❤️', '😂', '🚨', '☕', '🎶', '👍', '🔥', '👀', '🎉', '⚡'];
 
 export default function VibeBar(): React.ReactElement {
   const appState = useAppState();
   const channel = useChannel();
 
-  const vibeSheetRef = useRef<BottomSheet>(null);
-  const msgSheetRef = useRef<BottomSheet>(null);
-
+  const [showMore, setShowMore] = useState(false);
+  const [showMessage, setShowMessage] = useState(false);
   const [message, setMessage] = useState('');
 
   const userName = appState.user?.displayName ?? 'Driver';
   const partnerConnected = appState.partner?.isConnected ?? false;
 
+  const closeOverlays = useCallback(() => {
+    setShowMore(false);
+    setShowMessage(false);
+  }, []);
+
   const sendVibe = useCallback(
     (emoji: string) => {
-      if (!channel) return;
+      if (!channel || !partnerConnected) return;
       broadcastVibe(channel, emoji, userName);
-      vibeSheetRef.current?.close();
+      closeOverlays();
     },
-    [channel, userName]
+    [channel, partnerConnected, userName, closeOverlays]
   );
+
+  const openMessage = useCallback(() => {
+    setShowMore(false);
+    setShowMessage(true);
+  }, []);
 
   const sendMessage = useCallback(() => {
-    if (!channel || !message.trim()) return;
-    broadcastMessage(channel, message.trim(), userName);
+    const trimmed = message.trim();
+    if (!channel || !partnerConnected || !trimmed) return;
+    broadcastMessage(channel, trimmed, userName);
     setMessage('');
-    msgSheetRef.current?.close();
-  }, [channel, message, userName]);
-
-  const renderBackdrop = useCallback(
-    (props: BottomSheetBackdropProps) => (
-      <BottomSheetBackdrop
-        {...props}
-        disappearsOnIndex={-1}
-        appearsOnIndex={0}
-        opacity={0.4}
-      />
-    ),
-    []
-  );
+    setShowMessage(false);
+  }, [channel, partnerConnected, message, userName]);
 
   return (
     <>
-      {/* ── Fixed bottom vibe bar ─────────────────────────── */}
       <View style={styles.bar}>
         {QUICK_VIBES.map((emoji) => (
           <TouchableOpacity
@@ -76,8 +73,9 @@ export default function VibeBar(): React.ReactElement {
             <Text style={styles.vibeEmoji}>{emoji}</Text>
           </TouchableOpacity>
         ))}
+
         <TouchableOpacity
-          onPress={() => vibeSheetRef.current?.expand()}
+          onPress={() => setShowMore(true)}
           style={styles.moreBtn}
           disabled={!partnerConnected}
           accessibilityRole="button"
@@ -87,81 +85,91 @@ export default function VibeBar(): React.ReactElement {
         </TouchableOpacity>
       </View>
 
-      {/* ── Full vibe sheet ───────────────────────────────── */}
-      <BottomSheet
-        ref={vibeSheetRef}
-        index={-1}
-        snapPoints={['40%']}
-        enablePanDownToClose
-        backdropComponent={renderBackdrop}
-        backgroundStyle={styles.sheetBg}
-        handleIndicatorStyle={styles.handleIndicator}
-      >
-        <BottomSheetView style={styles.sheetContent}>
-          <Text style={styles.sheetTitle}>Send a Vibe</Text>
-          <View style={styles.allVibesGrid}>
-            {ALL_VIBES.map((emoji) => (
-              <TouchableOpacity
-                key={emoji}
-                onPress={() => sendVibe(emoji)}
-                style={styles.vibeBigBtn}
-                accessibilityRole="button"
-                accessibilityLabel={`Send ${emoji}`}
-              >
-                <Text style={styles.vibeBigEmoji}>{emoji}</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-          <TouchableOpacity
-            onPress={() => {
-              vibeSheetRef.current?.close();
-              setTimeout(() => msgSheetRef.current?.expand(), 300);
-            }}
-            style={styles.msgButton}
-          >
-            <Text style={styles.msgButtonText}>💬 Send a Message</Text>
-          </TouchableOpacity>
-        </BottomSheetView>
-      </BottomSheet>
+      {showMore && (
+        <Modal
+          transparent
+          visible
+          animationType="slide"
+          onRequestClose={() => setShowMore(false)}
+        >
+          <View style={styles.modalRoot}>
+            <Pressable style={styles.backdrop} onPress={() => setShowMore(false)} />
+            <View style={styles.sheet}>
+              <View style={styles.handle} />
+              <Text style={styles.sheetTitle}>Send a Vibe</Text>
 
-      {/* ── Quick message sheet ───────────────────────────── */}
-      <BottomSheet
-        ref={msgSheetRef}
-        index={-1}
-        snapPoints={['35%']}
-        enablePanDownToClose
-        backdropComponent={renderBackdrop}
-        backgroundStyle={styles.sheetBg}
-        handleIndicatorStyle={styles.handleIndicator}
-      >
-        <BottomSheetView style={styles.sheetContent}>
-          <Text style={styles.sheetTitle}>Quick Message</Text>
-          <TextInput
-            style={styles.msgInput}
-            placeholder="Type something..."
-            placeholderTextColor={Colors.outline}
-            value={message}
-            onChangeText={setMessage}
-            maxLength={100}
-            returnKeyType="send"
-            onSubmitEditing={sendMessage}
-            autoFocus
-            accessibilityLabel="Type a quick message"
-          />
-          <View style={styles.msgRow}>
-            <Text style={styles.msgCharCount}>{message.length}/100</Text>
-            <TouchableOpacity
-              onPress={sendMessage}
-              disabled={!message.trim()}
-              style={[styles.sendBtn, !message.trim() && styles.sendBtnDisabled]}
-              accessibilityRole="button"
-              accessibilityLabel="Send message"
-            >
-              <Text style={styles.sendBtnText}>Send</Text>
-            </TouchableOpacity>
+              <View style={styles.allVibesGrid}>
+                {ALL_VIBES.map((emoji) => (
+                  <TouchableOpacity
+                    key={emoji}
+                    onPress={() => sendVibe(emoji)}
+                    style={styles.vibeBigBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Send ${emoji}`}
+                  >
+                    <Text style={styles.vibeBigEmoji}>{emoji}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <TouchableOpacity
+                onPress={openMessage}
+                style={styles.msgButton}
+                accessibilityRole="button"
+                accessibilityLabel="Send a quick message"
+              >
+                <Text style={styles.msgButtonText}>💬 Send a Message</Text>
+              </TouchableOpacity>
+            </View>
           </View>
-        </BottomSheetView>
-      </BottomSheet>
+        </Modal>
+      )}
+
+      {showMessage && (
+        <Modal
+          transparent
+          visible
+          animationType="slide"
+          onRequestClose={() => setShowMessage(false)}
+        >
+          <View style={styles.modalRoot}>
+            <Pressable style={styles.backdrop} onPress={() => setShowMessage(false)} />
+            <View style={styles.sheet}>
+              <View style={styles.handle} />
+              <Text style={styles.sheetTitle}>Quick Message</Text>
+
+              <TextInput
+                style={styles.msgInput}
+                placeholder="Type something..."
+                placeholderTextColor={Colors.outline}
+                value={message}
+                onChangeText={setMessage}
+                maxLength={100}
+                returnKeyType="send"
+                onSubmitEditing={sendMessage}
+                autoFocus
+                accessibilityLabel="Type a quick message"
+              />
+
+              <View style={styles.msgRow}>
+                <Text style={styles.msgCharCount}>{message.length}/100</Text>
+                <TouchableOpacity
+                  onPress={sendMessage}
+                  disabled={!message.trim()}
+                  style={[
+                    styles.sendBtn,
+                    !message.trim() && styles.sendBtnDisabled,
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send message"
+                >
+                  <Text style={styles.sendBtnText}>Send</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </>
   );
 }
@@ -187,12 +195,29 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.full,
   },
   moreText: { ...Typography.labelMd, color: Colors.primary },
-  sheetBg: { backgroundColor: Colors.background },
-  handleIndicator: { backgroundColor: Colors.outlineVariant },
-  sheetContent: {
+  modalRoot: {
     flex: 1,
+    justifyContent: 'flex-end',
+  },
+  backdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  sheet: {
+    backgroundColor: Colors.background,
+    borderTopLeftRadius: BorderRadius.xl,
+    borderTopRightRadius: BorderRadius.xl,
     paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.lg,
+    paddingTop: Spacing.sm,
+    paddingBottom: Spacing.xxl,
+  },
+  handle: {
+    alignSelf: 'center',
+    width: 44,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: Colors.outlineVariant,
+    marginBottom: Spacing.lg,
   },
   sheetTitle: {
     ...Typography.titleLg,
