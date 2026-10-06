@@ -112,11 +112,26 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   }, []);
 
   // ── Guard: return to Home if session cleared ──────────────────
+  // NOTE: We use a ref to skip the guard on the very first render pass.
+  // There is a race window between dispatch(SET_SESSION) in DestinationScreen
+  // and the first render of ActiveDrive — if appState.session hasn't propagated
+  // yet at the exact moment of first render, we'd navigate back to Home immediately.
+  const sessionGuardActiveRef = useRef(false);
   useEffect(() => {
+    // After 1 tick, arm the guard. This prevents firing on initial mount.
+    const timer = setTimeout(() => {
+      sessionGuardActiveRef.current = true;
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!sessionGuardActiveRef.current) return;
     if (!appState.session) {
       navigation.replace('Home');
     }
   }, [appState.session, navigation]);
+
 
   // ── End Drive Handler ─────────────────────────────────────────
   const handleEndDrive = useCallback(() => {

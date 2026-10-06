@@ -81,6 +81,16 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         let finalSessionId = routeSessionId;
         let finalUserId = appState.user?.id ?? '';
 
+        // ── Resolve the authoritative userId first ──────────────
+        // We need the real auth user ID before creating the session
+        // so the channel is subscribed with the correct user identity.
+        const { data: authData } = await supabase.auth.getUser();
+        const authUser = authData?.user ?? null;
+        if (authUser) {
+          finalUserId = authUser.id;
+        }
+
+        // ── Session creation (creator path only) ────────────────
         if (mode === 'start' && !finalSessionId) {
           const response = await authFetch('/api/sessions/create', {
             method: 'POST',
@@ -94,12 +104,20 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           };
 
           if (!response.ok) {
-            setError(data.error ?? 'Failed to create session');
+            const errMsg = data.error ?? `Server error (${response.status})`;
+            console.error('[destination] session create failed:', response.status, errMsg);
+            setError(errMsg);
             return;
           }
 
           finalSessionId = data.sessionId ?? '';
-          finalUserId = data.userId ?? finalUserId;
+          // Backend userId takes precedence if present
+          if (data.userId) finalUserId = data.userId;
+
+          if (!finalSessionId) {
+            setError('Session creation returned an invalid response. Please try again.');
+            return;
+          }
 
           dispatch({
             type: 'SET_USER',
@@ -114,25 +132,30 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             },
           });
 
+          // Setup channel AFTER we have the correct userId
           setupChannel(finalSessionId, finalUserId);
         }
 
-        const {
-          data: { user: authUser },
-        } = await supabase.auth.getUser();
+        // ── Upsert display name to users table ──────────────────
         if (authUser) {
-          await supabase
+          // Non-blocking upsert — don't block navigation on this
+          supabase
             .from('users')
             .upsert(
               { id: authUser.id, display_name: displayName },
               { onConflict: 'id' }
-            );
+            )
+            .then(({ error: upsertErr }) => {
+              if (upsertErr) console.warn('[destination] user upsert failed:', upsertErr.message);
+            });
+
           dispatch({
             type: 'SET_USER',
             payload: { id: authUser.id, displayName },
           });
         }
 
+        // ── Set destination if provided ──────────────────────────
         if (!skipDestination && selected) {
           dispatch({
             type: 'SET_MY_DESTINATION',
@@ -144,10 +167,20 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           });
         }
 
+        // ── Navigate to ActiveDrive ──────────────────────────────
+        // For 'join' mode, finalSessionId comes from routeSessionId (already set by JoinScreen)
+        // For 'start' mode, we verified it above
         navigation.replace('ActiveDrive');
       } catch (err) {
-        console.error('[destination] error:', err);
-        setError('Something went wrong. Please try again.');
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[destination] handleStart error:', msg);
+        if (msg.includes('AbortError') || msg.includes('timeout') || msg.includes('aborted')) {
+          setError('Request timed out. Check your connection and try again.');
+        } else if (msg.includes('Network request failed') || msg.includes('fetch')) {
+          setError('Network error. Check your internet connection and try again.');
+        } else {
+          setError('Something went wrong. Please try again.');
+        }
       } finally {
         setLoading(false);
         isSubmittingRef.current = false;
@@ -164,6 +197,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       setupChannel,
     ]
   );
+
 
   return (
     <SafeAreaView
