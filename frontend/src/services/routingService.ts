@@ -5,9 +5,12 @@
  * Computes road distance, driving duration, and GeoJSON route line geometry.
  *
  * Features:
+ * - Isolated request lifecycles per purpose (e.g. 'destination' vs 'partner')
+ * - Destination requests never abort partner requests, and vice versa
  * - Configurable base URL (defaults to router.project-osrm.org, easily switched to self-hosted)
  * - In-memory LRU route cache
- * - Request cancellation via AbortController for superseded requests
+ * - Request cancellation via AbortController per purpose
+ * - Optional caller-provided AbortSignal support
  * - Bounded network timeout (7s)
  * - Movement threshold checker (prevents recalculating when origin movement < 50m)
  * - Safe error recovery: never throws unhandled exceptions to UI
@@ -30,17 +33,30 @@ export interface Coordinate {
   longitude: number;
 }
 
+export type RoutePurpose = 'destination' | 'partner' | string;
+
+export interface FetchRouteOptions {
+  purpose?: RoutePurpose;
+  signal?: AbortSignal;
+}
+
 const ROUTING_BASE_URL =
   process.env.EXPO_PUBLIC_ROUTING_URL || 'https://router.project-osrm.org';
 
 const REQUEST_TIMEOUT_MS = 7000;
-const MAX_CACHE_ENTRIES = 30;
+const MAX_CACHE_ENTRIES = 40;
 
 // LRU in-memory cache keyed by 4-decimal rounded coordinates (~11m precision)
 const routeCache = new Map<string, RouteResult>();
 
-let activeAbortController: AbortController | null = null;
-let currentRequestId = 0;
+// Isolated in-flight requests and generations per route purpose
+interface ActiveRequest {
+  controller: AbortController;
+  requestId: number;
+}
+
+const activeRequestsByPurpose = new Map<string, ActiveRequest>();
+const requestCounterByPurpose = new Map<string, number>();
 
 /**
  * Generates a stable cache key rounded to ~11m precision to maximize cache hits
@@ -86,23 +102,39 @@ export function hasMovedMaterially(
 }
 
 /**
- * Cancel any ongoing route request.
+ * Cancel ongoing route request(s).
+ * If `purpose` is specified ('destination' | 'partner'), only cancels that specific purpose.
+ * If omitted, cancels all active route requests.
  */
-export function cancelPendingRouteRequest(): void {
-  if (activeAbortController) {
-    activeAbortController.abort();
-    activeAbortController = null;
+export function cancelPendingRouteRequest(purpose?: RoutePurpose): void {
+  if (purpose) {
+    const entry = activeRequestsByPurpose.get(purpose);
+    if (entry) {
+      entry.controller.abort();
+      activeRequestsByPurpose.delete(purpose);
+    }
+  } else {
+    for (const [, entry] of activeRequestsByPurpose.entries()) {
+      entry.controller.abort();
+    }
+    activeRequestsByPurpose.clear();
   }
 }
 
 /**
  * Fetch a driving route between origin and destination coordinates.
+ * Supports purpose-based concurrency ('destination' vs 'partner') so unrelated
+ * requests do not abort one another.
  * Returns null if route could not be calculated or if request was aborted.
  */
 export async function fetchDrivingRoute(
   origin: Coordinate,
-  destination: Coordinate
+  destination: Coordinate,
+  options?: FetchRouteOptions | RoutePurpose
 ): Promise<RouteResult | null> {
+  const purpose = typeof options === 'string' ? options : options?.purpose || 'default';
+  const callerSignal = typeof options === 'object' ? options?.signal : undefined;
+
   // Validate coordinates
   if (
     !isFinite(origin.latitude) ||
@@ -136,12 +168,26 @@ export async function fetchDrivingRoute(
     return cached;
   }
 
-  // Abort any prior in-flight request
-  cancelPendingRouteRequest();
+  // Abort any prior in-flight request for THIS PURPOSE only (never cancels other purposes!)
+  cancelPendingRouteRequest(purpose);
 
-  const reqId = ++currentRequestId;
+  const nextId = (requestCounterByPurpose.get(purpose) || 0) + 1;
+  requestCounterByPurpose.set(purpose, nextId);
+  const reqId = nextId;
+
   const controller = new AbortController();
-  activeAbortController = controller;
+  activeRequestsByPurpose.set(purpose, { controller, requestId: reqId });
+
+  // Listen to caller's abort signal if supplied
+  let callerAbortListener: (() => void) | null = null;
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerAbortListener = () => controller.abort();
+      callerSignal.addEventListener('abort', callerAbortListener, { once: true });
+    }
+  }
 
   const timeoutId = setTimeout(() => {
     controller.abort();
@@ -164,8 +210,9 @@ export async function fetchDrivingRoute(
 
     const data = await response.json();
 
-    // Verify request is still the newest
-    if (reqId !== currentRequestId) {
+    // Verify request is still the newest for THIS PURPOSE
+    const currentEntry = activeRequestsByPurpose.get(purpose);
+    if (!currentEntry || currentEntry.requestId !== reqId) {
       return null;
     }
 
@@ -199,12 +246,18 @@ export async function fetchDrivingRoute(
     if ((err as Error)?.name === 'AbortError') {
       return null;
     }
-    console.warn('[routingService] route fetch failed:', (err as Error)?.message);
+    console.warn(`[routingService:${purpose}] route fetch failed:`, (err as Error)?.message);
     return null;
   } finally {
     clearTimeout(timeoutId);
-    if (activeAbortController === controller) {
-      activeAbortController = null;
+    if (callerSignal && callerAbortListener) {
+      try {
+        callerSignal.removeEventListener('abort', callerAbortListener);
+      } catch {}
+    }
+    const currentEntry = activeRequestsByPurpose.get(purpose);
+    if (currentEntry?.controller === controller) {
+      activeRequestsByPurpose.delete(purpose);
     }
   }
 }

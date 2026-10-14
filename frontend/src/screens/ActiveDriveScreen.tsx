@@ -66,8 +66,9 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const [isCalculatingRoute, setIsCalculatingRoute] = useState(false);
   const [routeFailed, setRouteFailed] = useState(false);
 
-  const lastRoutedLocationRef = useRef<{ latitude: number; longitude: number } | null>(null);
+  const lastDestOriginRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const lastRoutedDestRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastPartnerOriginRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const lastRoutedPartnerLocRef = useRef<{ latitude: number; longitude: number } | null>(null);
 
   const trackingStartedRef = useRef(false);
@@ -197,10 +198,12 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     let cancelled = false;
 
     if (!myLocation || !myDestination) {
+      cancelPendingRouteRequest('destination');
       setDestRoute(null);
       setIsCalculatingRoute(false);
       setRouteFailed(false);
       lastRoutedDestRef.current = null;
+      lastDestOriginRef.current = null;
       return;
     }
 
@@ -210,7 +213,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       lastRoutedDestRef.current.lng !== myDestination.lng;
 
     const moved = hasMovedMaterially(
-      lastRoutedLocationRef.current,
+      lastDestOriginRef.current,
       myLocation,
       50
     );
@@ -224,17 +227,21 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
     const timer = setTimeout(async () => {
       try {
-        const result = await fetchDrivingRoute(myLocation, {
-          latitude: myDestination.lat,
-          longitude: myDestination.lng,
-        });
+        const result = await fetchDrivingRoute(
+          myLocation,
+          {
+            latitude: myDestination.lat,
+            longitude: myDestination.lng,
+          },
+          { purpose: 'destination' }
+        );
 
         if (cancelled) return;
 
         if (result) {
           setDestRoute(result);
           setRouteFailed(false);
-          lastRoutedLocationRef.current = myLocation;
+          lastDestOriginRef.current = myLocation;
           lastRoutedDestRef.current = { lat: myDestination.lat, lng: myDestination.lng };
         } else {
           setRouteFailed(true);
@@ -249,6 +256,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      cancelPendingRouteRequest('destination');
     };
   }, [
     myLocation?.latitude,
@@ -263,12 +271,15 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     let cancelled = false;
 
     if (!myLocation || !partner?.location) {
+      cancelPendingRouteRequest('partner');
       setPartnerRoute(null);
+      lastRoutedPartnerLocRef.current = null;
+      lastPartnerOriginRef.current = null;
       return;
     }
 
     const moved =
-      hasMovedMaterially(lastRoutedLocationRef.current, myLocation, 60) ||
+      hasMovedMaterially(lastPartnerOriginRef.current, myLocation, 60) ||
       hasMovedMaterially(lastRoutedPartnerLocRef.current, partner.location, 60);
 
     if (!moved && partnerRoute) {
@@ -277,14 +288,19 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
     const timer = setTimeout(async () => {
       try {
-        const result = await fetchDrivingRoute(myLocation, {
-          latitude: partner.location!.latitude,
-          longitude: partner.location!.longitude,
-        });
+        const result = await fetchDrivingRoute(
+          myLocation,
+          {
+            latitude: partner.location!.latitude,
+            longitude: partner.location!.longitude,
+          },
+          { purpose: 'partner' }
+        );
 
         if (cancelled) return;
         if (result) {
           setPartnerRoute(result);
+          lastPartnerOriginRef.current = myLocation;
           lastRoutedPartnerLocRef.current = partner.location ?? null;
         }
       } catch {
@@ -295,6 +311,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      cancelPendingRouteRequest('partner');
     };
   }, [
     myLocation?.latitude,

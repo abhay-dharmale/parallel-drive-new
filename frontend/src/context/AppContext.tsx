@@ -937,18 +937,103 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ── music_pause ───────────────────────────────────────────
       channel.on('broadcast', { event: 'music_pause' }, ({ payload }) => {
         if (!payload) return;
-        const { positionMs } = payload as { positionMs: number };
+        const p = payload as {
+          positionMs?: number;
+          userName?: string;
+          songId?: string;
+          authorityUserId?: string;
+        };
+
+        // 1. Ignore if event originated from this device
+        if (p.authorityUserId && p.authorityUserId === userRef.current?.id) {
+          return;
+        }
+
+        // 2. Validate songId matches the active UI song
+        if (
+          p.songId &&
+          musicRef.current.currentSong?.id &&
+          p.songId !== musicRef.current.currentSong.id
+        ) {
+          console.warn('[music_pause] Ignored pause event for mismatched/inactive song:', p.songId);
+          return;
+        }
+
+        // 3. Validate authority matches the active leader
+        if (
+          p.authorityUserId &&
+          musicRef.current.tickAuthorityUserId &&
+          p.authorityUserId !== musicRef.current.tickAuthorityUserId
+        ) {
+          console.warn('[music_pause] Ignored pause from non-authoritative source:', p.authorityUserId);
+          return;
+        }
+
+        const validPos =
+          typeof p.positionMs === 'number' && isFinite(p.positionMs) && p.positionMs >= 0
+            ? p.positionMs
+            : undefined;
+
         audioService.pauseAudio().catch(console.warn);
         dispatch({ type: 'SET_PLAYING', payload: false });
-        dispatch({ type: 'UPDATE_POSITION', payload: { positionMs } });
+        if (validPos !== undefined) {
+          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: validPos } });
+        }
       });
 
       // ── music_seek ────────────────────────────────────────────
-      channel.on('broadcast', { event: 'music_seek' }, ({ payload }) => {
+      channel.on('broadcast', { event: 'music_seek' }, async ({ payload }) => {
         if (!payload) return;
-        const { positionMs } = payload as { positionMs: number };
-        audioService.seekAudio(positionMs).catch(console.warn);
-        dispatch({ type: 'UPDATE_POSITION', payload: { positionMs } });
+        const p = payload as {
+          positionMs: number;
+          songId?: string;
+          authorityUserId?: string;
+        };
+
+        // 1. Ignore if event originated from this device
+        if (p.authorityUserId && p.authorityUserId === userRef.current?.id) {
+          return;
+        }
+
+        // 2. Validate position is finite, non-negative
+        if (typeof p.positionMs !== 'number' || !isFinite(p.positionMs) || p.positionMs < 0) {
+          console.warn('[music_seek] Invalid positionMs in seek event:', p.positionMs);
+          return;
+        }
+
+        // 3. Validate songId matches active UI song
+        if (
+          p.songId &&
+          musicRef.current.currentSong?.id &&
+          p.songId !== musicRef.current.currentSong.id
+        ) {
+          console.warn('[music_seek] Ignored seek event for mismatched/inactive song:', p.songId);
+          return;
+        }
+
+        // 4. Validate songId matches native player's active track
+        const nativeTrack = audioService.getActiveTrack();
+        if (p.songId && nativeTrack && nativeTrack.songId !== p.songId) {
+          console.warn('[music_seek] Ignored seek: native player track mismatch:', nativeTrack.songId, p.songId);
+          return;
+        }
+
+        // 5. Validate authority matches authorized source
+        if (
+          p.authorityUserId &&
+          musicRef.current.tickAuthorityUserId &&
+          p.authorityUserId !== musicRef.current.tickAuthorityUserId
+        ) {
+          console.warn('[music_seek] Ignored seek from non-authoritative source:', p.authorityUserId);
+          return;
+        }
+
+        try {
+          await audioService.seekAudio(p.positionMs);
+          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
+        } catch (err) {
+          console.warn('[music_seek] seekAudio error:', err);
+        }
       });
 
       // ── Vibe sent ─────────────────────────────────────────────
