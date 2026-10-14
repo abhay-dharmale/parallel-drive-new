@@ -226,6 +226,22 @@ export default function MusicTab(): React.ReactElement {
           broadcastMusicPause(channel, pos, user.displayName || 'Driver', currentSong.id, user.id);
         }
       } else {
+        // Verify native player track matches the UI currentSong before resuming
+        const activeTrack = audioService.getActiveTrack();
+        if (
+          !activeTrack ||
+          activeTrack.songId !== currentSong.id ||
+          activeTrack.status === 'error'
+        ) {
+          console.warn(
+            '[music] Native player track does not match expected song. Reloading:',
+            currentSong.id,
+            activeTrack?.songId
+          );
+          await handleSelectSong(currentSong);
+          return;
+        }
+
         await audioService.resumeAudio();
         dispatch({ type: 'SET_PLAYING', payload: true });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
@@ -245,17 +261,25 @@ export default function MusicTab(): React.ReactElement {
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, dispatch]);
+  }, [currentSong, isPlaying, channel, user, dispatch, handleSelectSong]);
 
   // ── Seek ───────────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
     async (value: number) => {
       setSeekDragging(false);
       const ms = Math.round(value);
+      if (!isFinite(ms) || ms < 0 || !currentSong) return;
+
+      const activeTrack = audioService.getActiveTrack();
+      if (!activeTrack || activeTrack.songId !== currentSong.id) {
+        console.warn('[music] Cannot seek: native track does not match current song');
+        return;
+      }
+
       await audioService.seekAudio(ms);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
-      if (channel && currentSong) {
-        broadcastMusicSeek(channel, ms, currentSong.id, user?.id);
+      if (channel && user) {
+        broadcastMusicSeek(channel, ms, currentSong.id, user.id);
       }
     },
     [channel, currentSong, user, dispatch]
