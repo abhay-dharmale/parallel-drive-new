@@ -1,210 +1,393 @@
 /**
  * audioPlayerService.ts
  *
- * Imperative audio service using expo-audio (new architecture, SDK 55+).
- * Provides a singleton player managed at module scope — one song plays at a time.
- * All playback status callbacks are delivered via the `onStatusUpdate` hook
- * registered at play time.
+ * Authoritative imperative audio service using expo-audio (SDK 55+ new architecture).
+ * Provides a single shared player instance with strict track identity, generation
+ * tracking, deterministic readiness confirmation, and awaited seek operations.
+ *
+ * Guarantees:
+ * - Loaded track identity is explicitly tracked with songId, audioUrl, and generation.
+ * - Readiness resolves ONLY when the native player reports loaded status with valid duration.
+ * - Timeouts reject readiness (never false-positive success).
+ * - Asynchronous seeks are fully awaited before playback starts.
+ * - Stale async completions are discarded using generation tokens.
+ * - Native event listeners and intervals are strictly cleaned up.
  */
 import {
   createAudioPlayer,
   setAudioModeAsync,
   AudioPlayer,
+  AudioStatus,
 } from 'expo-audio';
 import NetInfo from '@react-native-community/netinfo';
 
-// ─── Singleton player ─────────────────────────────────────────────────────────
-// We use a single player instance and .replace() it when a new song is selected.
-// This avoids the overhead of creating/destroying native objects on every track change.
-let player: AudioPlayer | null = null;
-
-// Callback stored so callers can react to position/playing changes.
-type StatusCallback = (status: {
+export type StatusCallback = (status: {
   isLoaded: boolean;
-  playing?: boolean;
+  playing: boolean;
   positionMillis: number;
   durationMillis: number;
-  didJustFinish?: boolean;
+  didJustFinish: boolean;
 }) => void;
-let statusInterval: ReturnType<typeof setInterval> | null = null;
-let readyWaiters: Array<() => void> = [];
 
-function clearStatusInterval() {
-  if (statusInterval) {
-    clearInterval(statusInterval);
-    statusInterval = null;
+export interface ActiveTrackInfo {
+  songId: string;
+  audioUrl: string;
+  generation: number;
+  status: 'loading' | 'ready' | 'playing' | 'paused' | 'error';
+}
+
+// ─── Module State ─────────────────────────────────────────────────────────────
+let player: AudioPlayer | null = null;
+let activeTrack: ActiveTrackInfo | null = null;
+let currentGeneration = 0;
+
+let currentStatusSubscription: { remove: () => void } | null = null;
+let currentStatusCallback: StatusCallback | null = null;
+
+// ─── Internal Helpers ─────────────────────────────────────────────────────────
+
+function cleanupStatusSubscription() {
+  if (currentStatusSubscription) {
+    try {
+      currentStatusSubscription.remove();
+    } catch {
+      // Ignore cleanup error if already removed
+    }
+    currentStatusSubscription = null;
   }
 }
 
-function resolveReadyWaiters() {
-  const waiters = readyWaiters;
-  readyWaiters = [];
-  waiters.forEach((resolve) => resolve());
+/**
+ * Attaches real-time playbackStatusUpdate listener to current player
+ */
+function attachStatusListener(playerInstance: AudioPlayer, generation: number) {
+  cleanupStatusSubscription();
+
+  currentStatusSubscription = playerInstance.addListener(
+    'playbackStatusUpdate',
+    (status: AudioStatus) => {
+      if (currentGeneration !== generation || !activeTrack) return;
+
+      if (currentStatusCallback && status.isLoaded) {
+        currentStatusCallback({
+          isLoaded: true,
+          playing: status.playing ?? false,
+          positionMillis: Math.round((status.currentTime ?? 0) * 1000),
+          durationMillis: Math.round((status.duration ?? 0) * 1000),
+          didJustFinish: status.didJustFinish ?? false,
+        });
+      }
+    }
+  );
 }
 
-function waitForReady(timeoutMs = 7000): Promise<void> {
-  if (player && (player.duration ?? 0) > 0) return Promise.resolve();
+/**
+ * Observes actual native player status events to determine when the track is playable.
+ * Rejects on timeout or generation cancellation.
+ */
+function waitForPlayerReady(
+  playerInstance: AudioPlayer,
+  expectedGeneration: number,
+  timeoutMs = 8000
+): Promise<{ success: boolean; durationSecs: number }> {
+  // Check if player is already loaded and ready
+  if (playerInstance.isLoaded && (playerInstance.duration ?? 0) > 0) {
+    return Promise.resolve({
+      success: true,
+      durationSecs: playerInstance.duration ?? 0,
+    });
+  }
+
   return new Promise((resolve) => {
-    readyWaiters.push(resolve);
-    setTimeout(() => {
-      const index = readyWaiters.indexOf(resolve);
-      if (index >= 0) readyWaiters.splice(index, 1);
-      resolve();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let subscription: { remove: () => void } | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (subscription) {
+        try {
+          subscription.remove();
+        } catch {}
+        subscription = null;
+      }
+    };
+
+    subscription = playerInstance.addListener(
+      'playbackStatusUpdate',
+      (status: AudioStatus) => {
+        if (currentGeneration !== expectedGeneration) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve({ success: false, durationSecs: 0 });
+          }
+          return;
+        }
+
+        if (status.isLoaded && (status.duration ?? 0) > 0) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve({ success: true, durationSecs: status.duration ?? 0 });
+          }
+        }
+      }
+    );
+
+    timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        console.warn(
+          `[audioPlayerService] track readiness timed out after ${timeoutMs}ms for gen ${expectedGeneration}`
+        );
+        resolve({ success: false, durationSecs: 0 });
+      }
     }, timeoutMs);
   });
 }
 
-function startStatusInterval(cb: StatusCallback) {
-  clearStatusInterval();
-  statusInterval = setInterval(() => {
-    if (!player) { clearStatusInterval(); return; }
+// ─── Audio Session ────────────────────────────────────────────────────────────
 
-    const positionSecs  = player.currentTime ?? 0;
-    const durationSecs  = player.duration  ?? 0;
-    const isPlaying     = player.playing   ?? false;
-    const isLoaded      = durationSecs > 0;
-    if (isLoaded) resolveReadyWaiters();
-
-    cb({
-      isLoaded,
-      playing:        isPlaying,
-      positionMillis: Math.round(positionSecs  * 1000),
-      durationMillis: Math.round(durationSecs  * 1000),
-      didJustFinish:  isLoaded && !isPlaying && positionSecs >= durationSecs - 0.1 && positionSecs > 0,
-    });
-  }, 1000);
-}
-
-// ─── Audio session ────────────────────────────────────────────────────────────
-
-/**
- * Configure audio session once on app start:
- * background playback + silence-mode override.
- */
 export async function configureAudioSession(): Promise<void> {
   await setAudioModeAsync({
-    playsInSilentMode:    true,   // plays even if ringer switch is off (iOS)
-    shouldPlayInBackground: true, // keeps playing when screen turns off
+    playsInSilentMode: true,
+    shouldPlayInBackground: true,
     shouldRouteThroughEarpiece: false,
   });
 }
-
-// ─── Network quality ──────────────────────────────────────────────────────────
 
 export async function getAdaptiveQuality(): Promise<'high' | 'low'> {
   const net = await NetInfo.fetch();
   return net.type === 'cellular' ? 'low' : 'high';
 }
 
-// ─── Playback controls ────────────────────────────────────────────────────────
+// ─── Service API ──────────────────────────────────────────────────────────────
 
 /**
- * Prepare an audio URL in the background without starting playback immediately.
- * Used by the sync handshake to preload audio before startAt.
+ * Preloads and prepares an audio source in the background without starting playback.
+ * Resolves ONLY when native player confirms it is loaded and ready.
  */
 export async function prepareAudio(
-  audioUrl: string,
+  songIdOrUrl: string,
+  audioUrlOrCb?: string | StatusCallback,
   onStatusUpdate?: StatusCallback
-): Promise<void> {
-  if (!player) {
-    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 1000 });
-  } else {
-    player.replace({ uri: audioUrl });
+): Promise<boolean> {
+  const songId = typeof audioUrlOrCb === 'string' ? songIdOrUrl : songIdOrUrl;
+  const audioUrl = typeof audioUrlOrCb === 'string' ? audioUrlOrCb : songIdOrUrl;
+  const cb = typeof audioUrlOrCb === 'function' ? audioUrlOrCb : onStatusUpdate;
+
+  if (!songId || !audioUrl) return false;
+
+  const gen = ++currentGeneration;
+  activeTrack = {
+    songId,
+    audioUrl,
+    generation: gen,
+    status: 'loading',
+  };
+
+  if (cb) {
+    currentStatusCallback = cb;
   }
-  player.pause();
-  await waitForReady();
-  if (onStatusUpdate) {
-    startStatusInterval(onStatusUpdate);
+
+  try {
+    if (!player) {
+      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
+    } else {
+      player.replace({ uri: audioUrl });
+    }
+
+    player.pause();
+
+    const readiness = await waitForPlayerReady(player, gen, 8000);
+
+    // Stale check
+    if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId) {
+      return false;
+    }
+
+    if (!readiness.success) {
+      activeTrack.status = 'error';
+      return false;
+    }
+
+    activeTrack.status = 'ready';
+    attachStatusListener(player, gen);
+    return true;
+  } catch (err) {
+    console.warn('[audioPlayerService] prepareAudio failed:', (err as Error)?.message);
+    if (activeTrack && activeTrack.generation === gen) {
+      activeTrack.status = 'error';
+    }
+    return false;
   }
 }
 
 /**
- * Start playback of prepared audio at an optional target position.
+ * Starts playback of an already prepared track at an optional target position.
+ * Strictly verifies songId identity and awaits seek before playing.
  */
-export async function playPreparedAudio(positionMs?: number): Promise<void> {
-  if (!player) return;
-  if (positionMs !== undefined && positionMs > 0) {
-    player.seekTo(positionMs / 1000);
+export async function playPreparedAudio(
+  songId: string,
+  positionMs?: number
+): Promise<boolean> {
+  if (!player || !activeTrack || activeTrack.songId !== songId) {
+    console.warn(
+      `[audioPlayerService] playPreparedAudio rejected: track identity mismatch (expected: ${songId}, active: ${activeTrack?.songId})`
+    );
+    return false;
   }
-  player.play();
+
+  const gen = currentGeneration;
+
+  if (positionMs !== undefined && positionMs > 0) {
+    const targetSecs = Math.max(0, positionMs / 1000);
+    try {
+      await player.seekTo(targetSecs);
+    } catch (err) {
+      console.warn('[audioPlayerService] seek before play error:', err);
+    }
+  }
+
+  // Re-verify that the track was not replaced while seeking
+  if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId || !player) {
+    return false;
+  }
+
+  try {
+    player.play();
+    activeTrack.status = 'playing';
+    return true;
+  } catch (err) {
+    console.warn('[audioPlayerService] player.play failed:', (err as Error)?.message);
+    return false;
+  }
 }
 
 /**
- * Load and play an audio URL from scratch.
- * Replaces the current track if one is already loaded.
+ * Loads and plays an audio track from scratch with full readiness confirmation.
  */
 export async function playAudio(
-  audioUrl: string,
+  songIdOrUrl: string,
+  audioUrlOrCb?: string | StatusCallback,
   onStatusUpdate?: StatusCallback
-): Promise<void> {
-  // Create singleton player on first call
-  if (!player) {
-    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 1000 });
-  } else {
-    // Replace source without destroying the native player object
-    player.replace({ uri: audioUrl });
+): Promise<boolean> {
+  const songId = typeof audioUrlOrCb === 'string' ? songIdOrUrl : songIdOrUrl;
+  const audioUrl = typeof audioUrlOrCb === 'string' ? audioUrlOrCb : songIdOrUrl;
+  const cb = typeof audioUrlOrCb === 'function' ? audioUrlOrCb : onStatusUpdate;
+
+  if (!songId || !audioUrl) return false;
+
+  const gen = ++currentGeneration;
+  activeTrack = {
+    songId,
+    audioUrl,
+    generation: gen,
+    status: 'loading',
+  };
+
+  if (cb) {
+    currentStatusCallback = cb;
   }
 
-  player.play();
-  await waitForReady();
+  try {
+    if (!player) {
+      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
+    } else {
+      player.replace({ uri: audioUrl });
+    }
 
-  if (onStatusUpdate) {
-    startStatusInterval(onStatusUpdate);
+    const readiness = await waitForPlayerReady(player, gen, 8000);
+
+    if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId) {
+      return false;
+    }
+
+    if (!readiness.success) {
+      activeTrack.status = 'error';
+      return false;
+    }
+
+    attachStatusListener(player, gen);
+    player.play();
+    activeTrack.status = 'playing';
+    return true;
+  } catch (err) {
+    console.warn('[audioPlayerService] playAudio failed:', (err as Error)?.message);
+    if (activeTrack && activeTrack.generation === gen) {
+      activeTrack.status = 'error';
+    }
+    return false;
   }
 }
 
 export async function pauseAudio(): Promise<void> {
-  if (player) player.pause();
+  if (player) {
+    try {
+      player.pause();
+      if (activeTrack) activeTrack.status = 'paused';
+    } catch {}
+  }
 }
 
 export async function resumeAudio(): Promise<void> {
-  if (player) player.play();
+  if (player && activeTrack) {
+    try {
+      player.play();
+      activeTrack.status = 'playing';
+    } catch {}
+  }
 }
 
-/**
- * Seek to a position in milliseconds.
- */
 export async function seekAudio(positionMs: number): Promise<void> {
-  if (player) player.seekTo(positionMs / 1000);
+  if (!player) return;
+  const targetSecs = Math.max(0, positionMs / 1000);
+  try {
+    await player.seekTo(targetSecs);
+  } catch (err) {
+    console.warn('[audioPlayerService] seekAudio failed:', err);
+  }
 }
 
-/**
- * Get current playback position in milliseconds.
- */
 export async function getPosition(): Promise<number> {
   if (!player) return 0;
   return Math.round((player.currentTime ?? 0) * 1000);
 }
 
-/**
- * Get total duration in milliseconds, or null if not loaded.
- */
 export async function getDuration(): Promise<number | null> {
   if (!player) return null;
   const dur = player.duration ?? 0;
   return dur > 0 ? Math.round(dur * 1000) : null;
 }
 
-/**
- * Stop playback and release resources.
- * Must be called when session ends to free native audio session.
- */
 export async function unloadAudio(): Promise<void> {
-  clearStatusInterval();
+  currentGeneration++;
+  cleanupStatusSubscription();
+  currentStatusCallback = null;
+
   if (player) {
     try {
       player.pause();
       player.remove();
-    } catch {
-      // Ignore — player may already be in error state
-    }
+    } catch {}
     player = null;
   }
+  activeTrack = null;
 }
 
-/**
- * Returns true if a player is currently active (not necessarily playing).
- */
 export function isPlayerActive(): boolean {
   return player !== null;
+}
+
+export function getActiveTrack(): ActiveTrackInfo | null {
+  return activeTrack ? { ...activeTrack } : null;
+}
+
+export function setStatusCallback(cb: StatusCallback | null): void {
+  currentStatusCallback = cb;
 }

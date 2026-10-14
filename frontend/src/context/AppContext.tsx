@@ -12,7 +12,10 @@ import { RealtimeChannel } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, authFetch } from '../services/supabaseClient';
-import { calculateProximity } from '../utils/proximity';
+import {
+  calculateProximity,
+  ProximityResult,
+} from '../utils/proximity';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import { useNotification } from './NotificationContext';
@@ -28,11 +31,7 @@ export interface Song {
   audioUrl?: string;
 }
 
-export interface ProximityData {
-  distance: number;
-  direction: string;
-  etaMinutes: number;
-}
+export type ProximityData = ProximityResult;
 
 export interface DestinationData {
   name: string;
@@ -81,6 +80,9 @@ export interface AppState {
     positionMs: number;
     durationMs: number;
     syncStatus: 'idle' | 'syncing' | 'synced';
+    playbackState: 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'error';
+    tickAuthorityUserId: string | null;
+    activeEventId: string | null;
     partnerSyncRequest: { song: Song; fromName: string; positionMs: number } | null;
   };
   lastVibe: VibeItem | null;
@@ -99,9 +101,18 @@ export type AppAction =
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
   | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number } }
   | { type: 'SET_MY_LOCATION'; payload: { latitude: number; longitude: number } }
-  | { type: 'SET_MY_DESTINATION'; payload: DestinationData | null | { destination: DestinationData | null; version?: number } }
+  | {
+      type: 'SET_MY_DESTINATION';
+      payload:
+        | DestinationData
+        | null
+        | { destination: DestinationData | null; version?: number };
+    }
   | { type: 'SET_ALWAYS_ALLOW_MUSIC'; payload: boolean }
   | { type: 'SET_CURRENT_SONG'; payload: Song | null }
+  | { type: 'SET_PLAYBACK_STATE'; payload: AppState['music']['playbackState'] }
+  | { type: 'SET_TICK_AUTHORITY'; payload: string | null }
+  | { type: 'SET_ACTIVE_EVENT_ID'; payload: string | null }
   | { type: 'SET_AUDIO_URL'; payload: { songId: string; audioUrl: string } }
   | { type: 'SET_PLAYING'; payload: boolean }
   | { type: 'UPDATE_POSITION'; payload: { positionMs: number; durationMs?: number } }
@@ -117,6 +128,9 @@ const initialMusic: AppState['music'] = {
   positionMs: 0,
   durationMs: 0,
   syncStatus: 'idle',
+  playbackState: 'idle',
+  tickAuthorityUserId: null,
+  activeEventId: null,
   partnerSyncRequest: null,
 };
 
@@ -215,7 +229,11 @@ function reducer(state: AppState, action: AppAction): AppState {
       return { ...state, myLocation: action.payload };
 
     case 'SET_MY_DESTINATION': {
-      if (action.payload && typeof action.payload === 'object' && 'destination' in action.payload) {
+      if (
+        action.payload &&
+        typeof action.payload === 'object' &&
+        'destination' in action.payload
+      ) {
         return {
           ...state,
           myDestination: action.payload.destination,
@@ -238,10 +256,30 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: {
           ...state.music,
           currentSong: action.payload,
-          isPlaying: action.payload !== null,
+          // DO NOT auto-set isPlaying to true here!
+          isPlaying: false,
           positionMs: 0,
           partnerSyncRequest: null,
+          playbackState: action.payload ? 'loading' : 'idle',
         },
+      };
+
+    case 'SET_PLAYBACK_STATE':
+      return {
+        ...state,
+        music: { ...state.music, playbackState: action.payload },
+      };
+
+    case 'SET_TICK_AUTHORITY':
+      return {
+        ...state,
+        music: { ...state.music, tickAuthorityUserId: action.payload },
+      };
+
+    case 'SET_ACTIVE_EVENT_ID':
+      return {
+        ...state,
+        music: { ...state.music, activeEventId: action.payload },
       };
 
     case 'SET_AUDIO_URL':
@@ -257,7 +295,14 @@ function reducer(state: AppState, action: AppAction): AppState {
       };
 
     case 'SET_PLAYING':
-      return { ...state, music: { ...state.music, isPlaying: action.payload } };
+      return {
+        ...state,
+        music: {
+          ...state.music,
+          isPlaying: action.payload,
+          playbackState: action.payload ? 'playing' : 'paused',
+        },
+      };
 
     case 'UPDATE_POSITION':
       return {
@@ -296,86 +341,65 @@ const AppDispatchContext = createContext<React.Dispatch<AppAction>>(() => {});
 const AppChannelContext = createContext<React.MutableRefObject<RealtimeChannel | null>>({
   current: null,
 });
-const SetupChannelContext = createContext<(sessionId: string, userId: string) => RealtimeChannel | null>(
-  () => null
-);
+const SetupChannelContext = createContext<
+  (sessionId: string, userId: string) => RealtimeChannel | null
+>(() => null);
 const OpenDestinationModalContext = createContext<() => void>(() => {});
 
-export function useAppState(): AppState {
-  return useContext(AppStateContext);
-}
+// ─── Provider Component ───────────────────────────────────────────────────────
 
-export function useAppDispatch(): React.Dispatch<AppAction> {
-  return useContext(AppDispatchContext);
-}
-
-export function useChannel(): RealtimeChannel | null {
-  return useContext(AppChannelContext).current;
-}
-
-export function useSetupChannel(): (sessionId: string, userId: string) => RealtimeChannel | null {
-  return useContext(SetupChannelContext);
-}
-
-export function useOpenDestinationModal(): () => void {
-  return useContext(OpenDestinationModalContext);
-}
-
-// ─── Provider ─────────────────────────────────────────────────────────────────
-
-export function AppProvider({
-  children,
-  openDestinationModal = () => {},
-}: {
-  children: ReactNode;
-  openDestinationModal?: () => void;
-}): React.ReactElement {
+export function AppProvider({ children }: { children: ReactNode }): React.ReactElement {
   const [state, dispatch] = useReducer(reducer, initialState);
+  const channelRef = useRef<RealtimeChannel | null>(null);
   const { notify } = useNotification();
 
-  const channelRef = useRef<RealtimeChannel | null>(null);
-  const myLocationRef = useRef<{ latitude: number; longitude: number } | null>(null);
-  myLocationRef.current = state.myLocation;
+  // Handshake and playback refs
+  const pendingInviteRef = useRef<string | null>(null);
+  const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const musicRef = useRef(state.music);
-  musicRef.current = state.music;
-
+  // AppState mirror refs for stale-free asynchronous event handlers
   const userRef = useRef(state.user);
   userRef.current = state.user;
-
+  const musicRef = useRef(state.music);
+  musicRef.current = state.music;
+  const myLocationRef = useRef(state.myLocation);
+  myLocationRef.current = state.myLocation;
+  const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
-
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
 
-  // Processed event ID set to guarantee idempotency across all events
+  // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
 
-  // Grace period timer for partner disconnection
-  const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [destModalOpenFn, setDestModalOpenFn] = useState<(() => void) | null>(null);
+  const openDestinationModal = useCallback(() => {
+    destModalOpenFn?.();
+  }, [destModalOpenFn]);
 
   // ── Load persisted Always Allow preference ────────────────────
   useEffect(() => {
     AsyncStorage.getItem(ALWAYS_ALLOW_MUSIC_KEY)
       .then((val) => {
-        if (val !== null) {
-          dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: val === 'true' });
+        if (val === 'true') {
+          dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: true });
         }
       })
       .catch(() => {});
   }, []);
 
-  // ── Monitor Network Status ────────────────────────────────────
+  // ── Network Quality / Offline Detection ───────────────────────
   useEffect(() => {
     let wasOffline = false;
+
     const unsubscribe = NetInfo.addEventListener((netState) => {
-      if (netState.isConnected === false) {
+      if (!wasOffline && netState.isConnected === false) {
         wasOffline = true;
         notify({
           id: `net-offline-${Date.now()}`,
           type: 'network',
-          priority: 'critical',
+          priority: 'high',
           title: 'Offline',
           message: 'Internet connection lost. Waiting to reconnect...',
         });
@@ -486,6 +510,13 @@ export function AppProvider({
         channelRef.current = null;
       }
 
+      // Cancel any pending start timers on channel reset
+      if (scheduledStartTimerRef.current) {
+        clearTimeout(scheduledStartTimerRef.current);
+        scheduledStartTimerRef.current = null;
+      }
+      pendingInviteRef.current = null;
+
       const channel = supabase.channel(`session:${sessionId}`, {
         config: { broadcast: { self: false } },
       });
@@ -502,14 +533,34 @@ export function AppProvider({
         return false;
       };
 
-      // ── location_update ───────────────────────────────────────
+      // ── location_update (strictly validated) ──────────────────
       channel.on('broadcast', { event: 'location_update' }, ({ payload }) => {
-        const { latitude: partLat, longitude: partLng } = payload as {
-          userId: string;
-          latitude: number;
-          longitude: number;
-          timestamp: number;
+        if (!payload || typeof payload !== 'object') return;
+        const {
+          userId: senderUserId,
+          latitude: partLat,
+          longitude: partLng,
+        } = payload as {
+          userId?: string;
+          latitude?: number;
+          longitude?: number;
+          timestamp?: number;
         };
+
+        // Coordinates must be finite and within legal bounds
+        if (
+          typeof partLat !== 'number' ||
+          typeof partLng !== 'number' ||
+          !isFinite(partLat) ||
+          !isFinite(partLng) ||
+          partLat < -90 ||
+          partLat > 90 ||
+          partLng < -180 ||
+          partLng > 180 ||
+          senderUserId === userRef.current?.id
+        ) {
+          return;
+        }
 
         dispatch({
           type: 'SET_PARTNER_LOCATION',
@@ -527,7 +578,6 @@ export function AppProvider({
         );
         dispatch({ type: 'UPDATE_PARTNER_PROXIMITY', payload: proximity });
 
-        // If partner had pending disconnect timer, cancel it
         if (partnerDisconnectTimerRef.current) {
           clearTimeout(partnerDisconnectTimerRef.current);
           partnerDisconnectTimerRef.current = null;
@@ -539,11 +589,11 @@ export function AppProvider({
         'broadcast',
         { event: 'destination_set' },
         ({ payload }: { payload: any }) => {
-          if (isDuplicate(payload.eventId)) return;
+          if (!payload || isDuplicate(payload.eventId)) return;
           if (payload.version && payload.version <= destVersionRef.current) return;
 
           const { destination, userName, sourceUserId } = payload;
-          if (sourceUserId === userRef.current?.id) return;
+          if (sourceUserId === userRef.current?.id || !destination) return;
 
           notify({
             id: payload.eventId || `dest-${Date.now()}`,
@@ -578,11 +628,11 @@ export function AppProvider({
         'broadcast',
         { event: 'destination_changed' },
         ({ payload }: { payload: any }) => {
-          if (isDuplicate(payload.eventId)) return;
+          if (!payload || isDuplicate(payload.eventId)) return;
           if (payload.version && payload.version <= destVersionRef.current) return;
 
           const { destination, userName, sourceUserId } = payload;
-          if (sourceUserId === userRef.current?.id) return;
+          if (sourceUserId === userRef.current?.id || !destination) return;
 
           notify({
             id: payload.eventId || `dest-chg-${Date.now()}`,
@@ -615,7 +665,7 @@ export function AppProvider({
         'broadcast',
         { event: 'destination_cleared' },
         ({ payload }: { payload: any }) => {
-          if (isDuplicate(payload.eventId)) return;
+          if (!payload || isDuplicate(payload.eventId)) return;
           const { userName, sourceUserId } = payload;
           if (sourceUserId === userRef.current?.id) return;
 
@@ -646,35 +696,63 @@ export function AppProvider({
         }
       );
 
-      // ── MUSIC HANDSHAKE PROTOCOL ──────────────────────────────
+      // ── STRICT MUSIC HANDSHAKE PROTOCOL ───────────────────────
       // Step 1: Receiver receives music_invite from Sender
       channel.on(
         'broadcast',
         { event: 'music_invite' },
         async ({ payload }: { payload: any }) => {
-          if (isDuplicate(payload.eventId)) return;
-          const { eventId, song, userName, sourceUserId, positionMs } = payload;
-          if (sourceUserId === userRef.current?.id) return;
+          if (!payload || isDuplicate(payload.eventId)) return;
+          const { eventId, song, userName, sourceUserId } = payload;
+          if (sourceUserId === userRef.current?.id || !song || !song.id) return;
 
-          // Proactively start resolving audio in background
-          let resolvedAudioUrl = '';
-          const resolvePromise = authFetch(
-            `/api/music/play/${encodeURIComponent(song.id)}`
-          )
-            .then(async (res) => {
-              if (res.ok) {
-                const data = (await res.json()) as { audioUrl: string };
-                resolvedAudioUrl = data.audioUrl;
-                await audioService.prepareAudio(resolvedAudioUrl);
-              }
-            })
-            .catch(() => {});
+          // Invalidate any older scheduled start or preload timers
+          if (scheduledStartTimerRef.current) {
+            clearTimeout(scheduledStartTimerRef.current);
+            scheduledStartTimerRef.current = null;
+          }
+          pendingInviteRef.current = eventId;
 
           const executeAccept = async () => {
+            if (pendingInviteRef.current !== eventId) return;
+
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-            await resolvePromise;
+            dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'loading' });
+
+            let resolvedAudioUrl = '';
+            try {
+              const res = await authFetch(
+                `/api/music/play/${encodeURIComponent(song.id)}`
+              );
+              if (!res.ok) throw new Error('Audio resolution failed');
+              const data = (await res.json()) as { audioUrl: string };
+              resolvedAudioUrl = data.audioUrl;
+            } catch (err) {
+              console.warn('[music] track resolution error:', err);
+              notify({
+                id: `sync-err-${Date.now()}`,
+                type: 'music',
+                priority: 'high',
+                title: 'Playback Error',
+                message: `Could not load audio for ${song.title}`,
+                duration: 4000,
+              });
+              dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+              return;
+            }
+
+            if (pendingInviteRef.current !== eventId) return;
+
+            // Load and await verified readiness
+            const isReady = await audioService.prepareAudio(song.id, resolvedAudioUrl);
+            if (!isReady || pendingInviteRef.current !== eventId) {
+              console.warn('[music] audio failed readiness check for eventId:', eventId);
+              return;
+            }
+
             const songWithUrl: Song = { ...song, audioUrl: resolvedAudioUrl };
             dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+            dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'ready' });
 
             // Reply with music_ready
             channel
@@ -684,13 +762,13 @@ export function AppProvider({
                 payload: {
                   eventId,
                   songId: song.id,
-                  sourceUserId: userRef.current?.id,
+                  receiverUserId: userRef.current?.id,
                 },
               })
               .catch(() => {});
           };
 
-          // If receiver enabled "Always Allow", auto-accept immediately
+          // If Always Allow enabled, auto-accept immediately
           if (alwaysAllowRef.current) {
             await executeAccept();
             return;
@@ -703,7 +781,7 @@ export function AppProvider({
             priority: 'high',
             title: 'Music Sync',
             message: `${userName} is playing ${song.title}`,
-            duration: 8000,
+            duration: 9000,
             actions: [
               {
                 label: 'SYNC',
@@ -724,7 +802,11 @@ export function AppProvider({
               {
                 label: 'DISMISS',
                 style: 'cancel',
-                onPress: () => {},
+                onPress: () => {
+                  if (pendingInviteRef.current === eventId) {
+                    pendingInviteRef.current = null;
+                  }
+                },
               },
             ],
           });
@@ -736,15 +818,27 @@ export function AppProvider({
         'broadcast',
         { event: 'music_ready' },
         async ({ payload }: { payload: any }) => {
+          if (!payload) return;
           const { eventId, songId } = payload;
           const currentSong = musicRef.current.currentSong;
-          if (!currentSong || currentSong.id !== songId) return;
 
-          // Prepare synchronized future start timestamp
-          const startDelay = 350; // ms in the future
+          // Verify event ID and song ID
+          if (
+            !currentSong ||
+            currentSong.id !== songId ||
+            (musicRef.current.activeEventId && musicRef.current.activeEventId !== eventId)
+          ) {
+            return;
+          }
+
+          // Prepare synchronized future timestamp
+          const startDelay = 400; // ms transmission & buffer delay
           const startAt = Date.now() + startDelay;
           const currentPos = await audioService.getPosition();
           const targetPositionMs = currentPos + startDelay;
+
+          // Assign tick authority to sender
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
 
           channel
             .send({
@@ -755,6 +849,7 @@ export function AppProvider({
                 songId,
                 targetPositionMs,
                 startAt,
+                authorityUserId: userRef.current?.id,
               },
             })
             .catch(() => {});
@@ -768,40 +863,80 @@ export function AppProvider({
         'broadcast',
         { event: 'music_start_at' },
         ({ payload }: { payload: any }) => {
-          const { startAt, targetPositionMs } = payload;
+          if (!payload) return;
+          const { eventId, songId, startAt, targetPositionMs, authorityUserId } = payload;
+
+          if (pendingInviteRef.current && pendingInviteRef.current !== eventId) {
+            return;
+          }
+          if (musicRef.current.currentSong?.id !== songId) {
+            return;
+          }
+
+          if (scheduledStartTimerRef.current) {
+            clearTimeout(scheduledStartTimerRef.current);
+            scheduledStartTimerRef.current = null;
+          }
+
           const delay = Math.max(0, startAt - Date.now());
 
-          setTimeout(async () => {
-            await audioService.playPreparedAudio(targetPositionMs);
-            dispatch({ type: 'SET_PLAYING', payload: true });
-            dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+          scheduledStartTimerRef.current = setTimeout(async () => {
+            scheduledStartTimerRef.current = null;
+
+            if (pendingInviteRef.current && pendingInviteRef.current !== eventId) {
+              return;
+            }
+            if (musicRef.current.currentSong?.id !== songId) {
+              return;
+            }
+
+            const started = await audioService.playPreparedAudio(
+              songId,
+              targetPositionMs
+            );
+            if (started) {
+              dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
+              dispatch({ type: 'SET_PLAYING', payload: true });
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+            }
           }, delay);
         }
       );
 
-      // ── music_tick ────────────────────────────────────────────
-      channel.on('broadcast', { event: 'music_tick' }, ({ payload }) => {
-        const p = payload as { songId: string; positionMs: number };
+      // ── music_tick (authoritative only; receiver never echos back) ─
+      channel.on('broadcast', { event: 'music_tick' }, async ({ payload }) => {
+        if (!payload) return;
+        const p = payload as {
+          songId: string;
+          authorityUserId: string;
+          positionMs: number;
+        };
+
+        // Ignore tick if from current device or not from authoritative leader
         if (
+          p.authorityUserId === userRef.current?.id ||
+          p.authorityUserId !== musicRef.current.tickAuthorityUserId ||
           musicRef.current.currentSong?.id !== p.songId ||
           !musicRef.current.isPlaying
-        )
+        ) {
           return;
+        }
 
-        const networkCompensation = 200;
+        const networkCompensation = 150;
         const target = p.positionMs + networkCompensation;
-        const local = musicRef.current.positionMs;
-        const drift = Math.abs(target - local);
+        const currentLocalPos = await audioService.getPosition();
+        const drift = Math.abs(target - currentLocalPos);
 
-        // Correct only meaningful drift (> 900ms) to avoid audio stutter
-        if (drift > 900) {
-          audioService.seekAudio(target).catch(console.warn);
+        // Correct only meaningful drift (> 1000ms) to prevent audible stutter
+        if (drift > 1000) {
+          await audioService.seekAudio(target);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
         }
       });
 
       // ── music_pause ───────────────────────────────────────────
       channel.on('broadcast', { event: 'music_pause' }, ({ payload }) => {
+        if (!payload) return;
         const { positionMs } = payload as { positionMs: number };
         audioService.pauseAudio().catch(console.warn);
         dispatch({ type: 'SET_PLAYING', payload: false });
@@ -810,6 +945,7 @@ export function AppProvider({
 
       // ── music_seek ────────────────────────────────────────────
       channel.on('broadcast', { event: 'music_seek' }, ({ payload }) => {
+        if (!payload) return;
         const { positionMs } = payload as { positionMs: number };
         audioService.seekAudio(positionMs).catch(console.warn);
         dispatch({ type: 'UPDATE_POSITION', payload: { positionMs } });
@@ -887,9 +1023,11 @@ export function AppProvider({
           }
 
           const isCreator = serverSession.creatorId === userId;
-          const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;
+          const partnerId = isCreator
+            ? serverSession.partnerId
+            : serverSession.creatorId;
           const partnerName = isCreator
-            ? (serverSession.partnerName ?? 'Driver')
+            ? serverSession.partnerName ?? 'Driver'
             : serverSession.creatorName;
 
           if (partnerId && serverSession.status === 'active') {
@@ -901,7 +1039,11 @@ export function AppProvider({
               },
             });
             if (channelRef.current) {
-              locationService.startLocationTracking(sessionId, userId, channelRef.current);
+              locationService.startLocationTracking(
+                sessionId,
+                userId,
+                channelRef.current
+              );
             }
           }
         } catch (err) {
@@ -945,8 +1087,10 @@ export function AppProvider({
             return;
           }
 
-          // Authoritatively reconcile on partner connect or status update
-          if (newRec.partner_id && (!oldRec?.partner_id || newRec.partner_id !== oldRec?.partner_id)) {
+          if (
+            newRec.partner_id &&
+            (!oldRec?.partner_id || newRec.partner_id !== oldRec?.partner_id)
+          ) {
             await reconcileSession();
             notify({
               id: `partner-joined-${Date.now()}`,
@@ -965,7 +1109,6 @@ export function AppProvider({
         if (channelRef.current !== channel) return;
 
         if (status === 'SUBSCRIBED') {
-          // Immediately perform authoritative reconciliation to avoid missing any race
           reconcileSession().catch(console.warn);
         }
 
@@ -987,25 +1130,41 @@ export function AppProvider({
     [notify, openDestinationModal]
   );
 
-  // ── Sync Playback Tick (every 3s when playing) ────────────────
+  // ── Authoritative Sync Playback Tick (every 3s ONLY when local user is authority) ─
   useEffect(() => {
-    if (!state.music.isPlaying || !state.music.currentSong) return;
+    if (
+      !state.music.isPlaying ||
+      !state.music.currentSong ||
+      state.music.tickAuthorityUserId !== state.user?.id
+    ) {
+      return;
+    }
 
     const timer = setInterval(async () => {
       const ch = channelRef.current;
       const song = musicRef.current.currentSong;
-      if (!ch || !song) return;
+      const authorityId = musicRef.current.tickAuthorityUserId;
+      if (!ch || !song || authorityId !== userRef.current?.id) return;
 
       const positionMs = await audioService.getPosition();
       ch.send({
         type: 'broadcast',
         event: 'music_tick',
-        payload: { songId: song.id, positionMs },
+        payload: {
+          songId: song.id,
+          authorityUserId: authorityId,
+          positionMs,
+        },
       }).catch(() => {});
     }, 3000);
 
     return () => clearInterval(timer);
-  }, [state.music.isPlaying, state.music.currentSong?.id]);
+  }, [
+    state.music.isPlaying,
+    state.music.currentSong?.id,
+    state.music.tickAuthorityUserId,
+    state.user?.id,
+  ]);
 
   // ── Cleanup Channel and Timers on Provider Unmount ────────────
   useEffect(() => {
@@ -1013,6 +1172,10 @@ export function AppProvider({
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
+      }
+      if (scheduledStartTimerRef.current) {
+        clearTimeout(scheduledStartTimerRef.current);
+        scheduledStartTimerRef.current = null;
       }
       if (partnerDisconnectTimerRef.current) {
         clearTimeout(partnerDisconnectTimerRef.current);
@@ -1122,44 +1285,48 @@ export function broadcastMusicInvite(
   song: Song,
   positionMs: number,
   userName: string,
-  userId: string
-): string {
-  const eventId = `music-inv-${Date.now()}`;
+  userId: string,
+  eventId?: string
+): void {
+  const actualEventId = eventId || `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   channel.send({
     type: 'broadcast',
     event: 'music_invite',
     payload: {
-      eventId,
+      eventId: actualEventId,
+      songId: song.id,
       song,
-      positionMs,
       userName,
       sourceUserId: userId,
-      sentAt: Date.now(),
+      positionMs,
     },
   });
-  return eventId;
 }
 
 export function broadcastMusicPause(
   channel: RealtimeChannel,
   positionMs: number,
-  userName: string
+  userName: string,
+  songId?: string,
+  authorityUserId?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'music_pause',
-    payload: { positionMs, userName },
+    payload: { positionMs, userName, songId, authorityUserId },
   });
 }
 
 export function broadcastMusicSeek(
   channel: RealtimeChannel,
-  positionMs: number
+  positionMs: number,
+  songId?: string,
+  authorityUserId?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'music_seek',
-    payload: { positionMs },
+    payload: { positionMs, songId, authorityUserId },
   });
 }
 
@@ -1167,8 +1334,34 @@ export function broadcastMusicPlay(
   channel: RealtimeChannel,
   song: Song,
   positionMs: number,
-  userName: string,
-  userId?: string
+  userName: string
 ): void {
-  broadcastMusicInvite(channel, song, positionMs, userName, userId || '');
+  const eventId = `music-play-${Date.now()}`;
+  broadcastMusicInvite(channel, song, positionMs, userName, '', eventId);
+}
+
+// ─── Custom Hooks ─────────────────────────────────────────────────────────────
+
+export function useAppState(): AppState {
+  return useContext(AppStateContext);
+}
+
+export function useAppDispatch(): React.Dispatch<AppAction> {
+  return useContext(AppDispatchContext);
+}
+
+export function useChannel(): RealtimeChannel | null {
+  const ref = useContext(AppChannelContext);
+  return ref.current;
+}
+
+export function useSetupChannel(): (
+  sessionId: string,
+  userId: string
+) => RealtimeChannel | null {
+  return useContext(SetupChannelContext);
+}
+
+export function useOpenDestinationModal(): () => void {
+  return useContext(OpenDestinationModalContext);
 }

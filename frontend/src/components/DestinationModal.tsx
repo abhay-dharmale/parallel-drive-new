@@ -8,8 +8,9 @@ import {
   ActivityIndicator,
   FlatList,
   Modal,
-  KeyboardAvoidingView,
+  Keyboard,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
@@ -34,49 +35,101 @@ export default function DestinationModal({
 }: DestinationModalProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
   const [searching, setSearching] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
 
-  // Clear query on close
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  // ── Keyboard Listener (Android & iOS) ─────────────────────────
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSub = Keyboard.addListener(showEvent, (e) => {
+      if (isMountedRef.current) {
+        setKeyboardHeight(e.endCoordinates.height);
+      }
+    });
+
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      if (isMountedRef.current) {
+        setKeyboardHeight(0);
+      }
+    });
+
+    return () => {
+      isMountedRef.current = false;
+      showSub.remove();
+      hideSub.remove();
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
+
+  // ── Reset state on open/close ─────────────────────────────────
   useEffect(() => {
     if (!isOpen) {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      searchRequestIdRef.current++;
       setQuery('');
       setResults([]);
       setSearching(false);
+      setKeyboardHeight(0);
     }
   }, [isOpen]);
 
+  // ── Debounced Search with Race Condition Protection ───────────
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
-    if (debounceRef.current) clearTimeout(debounceRef.current);
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
 
     if (text.trim().length < 2) {
+      searchRequestIdRef.current++;
       setResults([]);
       setSearching(false);
       return;
     }
 
     setSearching(true);
-    // 250ms sensible mobile debounce
+    const reqId = ++searchRequestIdRef.current;
+
     debounceRef.current = setTimeout(async () => {
       try {
         const places = await searchPlaces(text);
+        if (!isMountedRef.current || reqId !== searchRequestIdRef.current) {
+          return;
+        }
         setResults(places);
       } catch {
-        setResults([]);
+        if (isMountedRef.current && reqId === searchRequestIdRef.current) {
+          setResults([]);
+        }
       } finally {
-        setSearching(false);
+        if (isMountedRef.current && reqId === searchRequestIdRef.current) {
+          setSearching(false);
+        }
       }
-    }, 250);
+    }, 280);
   }, []);
 
   const handleSelect = useCallback(
     (place: GeocodingResult) => {
       setQuery('');
       setResults([]);
+      Keyboard.dismiss();
       onSelect({ name: place.name, lat: place.lat, lng: place.lng });
       onClose();
     },
@@ -86,28 +139,37 @@ export default function DestinationModal({
   const handleClear = useCallback(() => {
     setQuery('');
     setResults([]);
+    Keyboard.dismiss();
     onClear();
     onClose();
   }, [onClear, onClose]);
 
-  // If not open, DO NOT render anything into the native view tree
+  const handleClose = useCallback(() => {
+    Keyboard.dismiss();
+    onClose();
+  }, [onClose]);
+
   if (!isOpen) return null;
+
+  // Compute maximum available height above the keyboard so modal never overflows underneath
+  const availableSheetHeight = Math.max(
+    280,
+    windowHeight - keyboardHeight - insets.top - 24
+  );
 
   return (
     <Modal
       visible={isOpen}
       transparent
       animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={handleClose}
+      statusBarTranslucent
     >
-      <KeyboardAvoidingView
-        style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
+      <View style={styles.backdrop}>
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
-          onPress={onClose}
+          onPress={handleClose}
         />
 
         <View
@@ -116,13 +178,17 @@ export default function DestinationModal({
             {
               backgroundColor: colors.surface,
               borderColor: colors.divider,
-              paddingBottom: Math.max(insets.bottom + Spacing.md, Spacing.xl),
+              maxHeight: availableSheetHeight,
+              marginBottom: keyboardHeight,
+              paddingBottom: keyboardHeight > 0
+                ? Spacing.md
+                : Math.max(insets.bottom + Spacing.sm, Spacing.lg),
             },
           ]}
         >
           {/* Header */}
           <View style={styles.header}>
-            <View>
+            <View style={styles.headerTitleContainer}>
               <Text style={[styles.title, { color: colors.onSurface }]}>
                 Set Destination
               </Text>
@@ -131,7 +197,7 @@ export default function DestinationModal({
               </Text>
             </View>
             <TouchableOpacity
-              onPress={onClose}
+              onPress={handleClose}
               style={[
                 styles.closeBtn,
                 {
@@ -148,7 +214,7 @@ export default function DestinationModal({
             </TouchableOpacity>
           </View>
 
-          {/* Search Input */}
+          {/* Search Input (Always anchored and visible) */}
           <View style={styles.searchBox}>
             <TextInput
               style={[
@@ -159,7 +225,7 @@ export default function DestinationModal({
                   borderColor: colors.divider,
                 },
               ]}
-              placeholder="Search city, address, or landmark..."
+              placeholder="Search landmark, place, or city..."
               placeholderTextColor={colors.outline}
               value={query}
               onChangeText={handleQueryChange}
@@ -168,16 +234,25 @@ export default function DestinationModal({
               returnKeyType="search"
               accessibilityLabel="Search destination"
             />
-            {searching && (
+            {searching ? (
               <ActivityIndicator
                 style={styles.spinner}
                 color={colors.primary}
                 size="small"
               />
-            )}
+            ) : query.length > 0 ? (
+              <TouchableOpacity
+                onPress={() => handleQueryChange('')}
+                style={styles.clearInputBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Clear search text"
+              >
+                <Text style={[styles.clearInputIcon, { color: colors.outline }]}>✕</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
 
-          {/* Current destination info if set */}
+          {/* Current destination info if set (condensed when keyboard open) */}
           {currentDestination && !query && (
             <View
               style={[
@@ -195,7 +270,7 @@ export default function DestinationModal({
                 <Text
                   style={[styles.currentLabel, { color: colors.onSurfaceVariant }]}
                 >
-                  Current Destination
+                  Current:
                 </Text>
                 <Text
                   style={[styles.currentName, { color: colors.onSurface }]}
@@ -217,12 +292,13 @@ export default function DestinationModal({
             </View>
           )}
 
-          {/* Results list */}
+          {/* Results List */}
           {results.length > 0 ? (
             <FlatList
               data={results}
               keyExtractor={(item) => `${item.lat}-${item.lng}`}
               keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={true}
               renderItem={({ item }) => (
                 <TouchableOpacity
                   style={[
@@ -239,6 +315,7 @@ export default function DestinationModal({
                     <View style={styles.resultText}>
                       <Text
                         style={[styles.resultName, { color: colors.onSurface }]}
+                        numberOfLines={1}
                       >
                         {item.name}
                       </Text>
@@ -267,7 +344,7 @@ export default function DestinationModal({
             </View>
           ) : null}
         </View>
-      </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 }
@@ -286,23 +363,28 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 28,
     borderTopWidth: 1,
     paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.xl,
-    maxHeight: '85%',
+    paddingTop: Spacing.lg,
     ...Shadows.card,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
-    marginBottom: Spacing.lg,
+    marginBottom: Spacing.md,
+  },
+  headerTitleContainer: {
+    flex: 1,
+    marginRight: Spacing.sm,
   },
   title: {
     ...Typography.titleLg,
-    fontWeight: '700',
+    fontSize: 18,
+    fontWeight: '800',
   },
   subtitle: {
     ...Typography.bodySm,
-    marginTop: 2,
+    fontSize: 12,
+    marginTop: 1,
   },
   closeBtn: {
     width: 32,
@@ -317,86 +399,110 @@ const styles = StyleSheet.create({
   },
   searchBox: {
     position: 'relative',
-    marginBottom: Spacing.md,
+    marginBottom: Spacing.sm,
   },
   input: {
     ...Typography.bodyLg,
     borderRadius: BorderRadius.lg,
     paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
+    paddingVertical: Spacing.sm + 4,
     borderWidth: 1,
-    paddingRight: 48,
+    paddingRight: 44,
   },
   spinner: {
     position: 'absolute',
-    right: Spacing.lg,
+    right: Spacing.md,
     top: '50%',
     transform: [{ translateY: -10 }],
+  },
+  clearInputBtn: {
+    position: 'absolute',
+    right: Spacing.sm,
+    top: '50%',
+    transform: [{ translateY: -12 }],
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  clearInputIcon: {
+    fontSize: 13,
+    fontWeight: '700',
   },
   currentBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.xs + 2,
+    borderRadius: BorderRadius.md,
     borderWidth: 1,
-    marginBottom: Spacing.md,
+    marginBottom: Spacing.xs,
   },
   currentIcon: {
-    fontSize: 20,
-    marginRight: Spacing.md,
+    fontSize: 14,
+    marginRight: Spacing.xs,
   },
   currentTextContainer: {
     flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   currentLabel: {
     ...Typography.labelMd,
-    fontSize: 12,
+    fontSize: 11,
+    fontWeight: '600',
   },
   currentName: {
-    ...Typography.titleMd,
-    fontSize: 15,
-    fontWeight: '600',
-    marginTop: 2,
+    ...Typography.bodySm,
+    fontSize: 12,
+    fontWeight: '700',
+    flex: 1,
   },
   clearMiniBtn: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.xs,
+    paddingHorizontal: Spacing.sm,
+    paddingVertical: 2,
   },
   clearMiniText: {
-    ...Typography.labelLg,
-    fontWeight: '600',
+    ...Typography.labelMd,
+    fontSize: 11,
+    fontWeight: '700',
   },
   list: {
-    maxHeight: 280,
+    flexGrow: 0,
+    flexShrink: 1,
   },
   resultItem: {
-    paddingVertical: Spacing.md,
-    borderBottomWidth: 1,
+    paddingVertical: Spacing.sm + 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   resultRow: {
     flexDirection: 'row',
     alignItems: 'center',
   },
   resultPin: {
-    fontSize: 18,
+    fontSize: 16,
     marginRight: Spacing.md,
   },
   resultText: {
     flex: 1,
   },
   resultName: {
-    ...Typography.bodyLg,
-    fontWeight: '600',
+    ...Typography.bodyMd,
+    fontSize: 14,
+    fontWeight: '700',
   },
   resultFull: {
     ...Typography.bodySm,
-    marginTop: 2,
+    fontSize: 11,
+    marginTop: 1,
   },
   emptyContainer: {
-    paddingVertical: Spacing.xxl,
+    paddingVertical: Spacing.lg,
     alignItems: 'center',
   },
   emptyText: {
-    ...Typography.bodyMd,
+    ...Typography.bodySm,
   },
 });
