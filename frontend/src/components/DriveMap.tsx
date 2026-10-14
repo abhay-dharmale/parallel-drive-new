@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo, memo } from 'react';
 import {
   View,
   Text,
@@ -11,38 +11,36 @@ import {
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
+import { RouteGeometry } from '../services/routingService';
 
-// Safely attempt to load MapLibre — the entire block must be guarded.
-// On some new-architecture builds, even accessing properties of the required
-// module can throw a TurboModule error. We catch ALL of it.
-let MapLibreGL: any = null;
+// Safely load MapLibre v11 components with fallback isolation
+let MapLibreComponents: {
+  Map: any;
+  Camera: any;
+  Marker: any;
+  GeoJSONSource: any;
+  Layer: any;
+} | null = null;
+
 try {
   const _ml = require('@maplibre/maplibre-react-native');
-  // Verify the native module is actually present by checking a key export
-  if (_ml && typeof _ml === 'object') {
-    // setAccessToken must be called before the map renders (required by MapLibre)
-    try {
-      if (typeof _ml.setAccessToken === 'function') {
-        _ml.setAccessToken(null); // null = no access token (OpenFreeMap tiles)
-      } else if (_ml.default && typeof _ml.default.setAccessToken === 'function') {
-        _ml.default.setAccessToken(null);
-      }
-    } catch {
-      // Safe fallback if setAccessToken throws on custom binary
-    }
-    // Verify MapView exists — if not, the native binary isn't linked
-    const hasMapView = !!(
-      _ml.MapView ||
-      _ml.default?.MapView ||
-      (_ml.default && _ml.default.MapView)
-    );
-    if (hasMapView) {
-      MapLibreGL = _ml;
-    }
+  const MapComp = _ml.Map || _ml.default?.Map;
+  const CameraComp = _ml.Camera || _ml.default?.Camera;
+  const MarkerComp = _ml.Marker || _ml.default?.Marker;
+  const GeoJSONSourceComp = _ml.GeoJSONSource || _ml.default?.GeoJSONSource;
+  const LayerComp = _ml.Layer || _ml.default?.Layer;
+
+  if (MapComp && CameraComp && MarkerComp && GeoJSONSourceComp && LayerComp) {
+    MapLibreComponents = {
+      Map: MapComp,
+      Camera: CameraComp,
+      Marker: MarkerComp,
+      GeoJSONSource: GeoJSONSourceComp,
+      Layer: LayerComp,
+    };
   }
 } catch {
-  // Native module not available — will use fallback panel
-  MapLibreGL = null;
+  MapLibreComponents = null;
 }
 
 interface MapErrorBoundaryProps {
@@ -62,7 +60,7 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
   }
 
   componentDidCatch(error: Error): void {
-    console.warn('[DriveMap] Native map failed to render, using fallback panel:', error?.message);
+    console.warn('[DriveMap] Native map failed to render, using fallback:', error?.message);
   }
 
   render(): React.ReactNode {
@@ -73,132 +71,159 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
   }
 }
 
-interface DriveMapProps {
+export type MapFocusTarget = 'destination' | 'partner' | 'user';
+
+export interface DriveMapProps {
   myLocation: { latitude: number; longitude: number } | null;
   partnerLocation?: { latitude: number; longitude: number } | null;
-  partnerProximity: ProximityData | null;
+  partnerProximity?: ProximityData | null;
   destination: DestinationData | null;
-  onChangeDestination: () => void;
+  routeGeometry: RouteGeometry | null;
+  focusedTarget?: MapFocusTarget;
+  onRecenterPress?: () => void;
   style?: object;
 }
 
-export default function DriveMap({
+function DriveMapComponent({
   myLocation,
   partnerLocation,
   partnerProximity,
   destination,
-  onChangeDestination,
+  routeGeometry,
+  focusedTarget = 'destination',
   style,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
 
-  const [mapError, setMapError] = useState<boolean>(!MapLibreGL);
+  const [mapError, setMapError] = useState<boolean>(!MapLibreComponents);
   const [mapLoaded, setMapLoaded] = useState<boolean>(false);
   const cameraRef = useRef<any>(null);
-  const hasFittedInitialCamera = useRef<boolean>(false);
+  const hasFittedInitialRef = useRef<boolean>(false);
+  const lastTargetRef = useRef<MapFocusTarget>(focusedTarget);
 
   const styleUrl = isDark
     ? 'https://tiles.openfreemap.org/styles/dark'
     : 'https://tiles.openfreemap.org/styles/liberty';
 
   // ── Open external navigation ──────────────────────────────────
-  const openExternalMaps = useCallback(
-    (app: 'google' | 'apple') => {
-      const destLat = destination?.lat ?? partnerLocation?.latitude;
-      const destLng = destination?.lng ?? partnerLocation?.longitude;
+  const openExternalMaps = useCallback(() => {
+    const targetLat =
+      focusedTarget === 'partner'
+        ? partnerLocation?.latitude
+        : destination?.lat ?? partnerLocation?.latitude;
+    const targetLng =
+      focusedTarget === 'partner'
+        ? partnerLocation?.longitude
+        : destination?.lng ?? partnerLocation?.longitude;
 
-      if (!destLat || !destLng) return;
+    if (!targetLat || !targetLng) return;
 
-      const url =
-        app === 'apple' && Platform.OS === 'ios'
-          ? `http://maps.apple.com/?daddr=${destLat},${destLng}&dirflg=d`
-          : `https://www.google.com/maps/dir/?api=1&destination=${destLat},${destLng}&travelmode=driving`;
+    const url =
+      Platform.OS === 'ios'
+        ? `http://maps.apple.com/?daddr=${targetLat},${targetLng}&dirflg=d`
+        : `https://www.google.com/maps/dir/?api=1&destination=${targetLat},${targetLng}&travelmode=driving`;
 
-      Linking.openURL(url).catch((err) => {
-        console.warn('[maps] could not open external navigation:', err);
-      });
-    },
-    [destination, partnerLocation]
-  );
+    Linking.openURL(url).catch((err) => {
+      console.warn('[maps] could not open external navigation:', err);
+    });
+  }, [focusedTarget, destination, partnerLocation]);
 
-  // ── Recenter camera ──────────────────────────────────────────
+  // ── Recenter Camera ──────────────────────────────────────────
   const handleRecenter = useCallback(() => {
-    if (!cameraRef.current || !myLocation) return;
+    const cam = cameraRef.current;
+    if (!cam) return;
 
-    const coords: [number, number][] = [[myLocation.longitude, myLocation.latitude]];
+    // Collect active coordinates
+    const points: [number, number][] = [];
 
-    if (partnerLocation) {
-      coords.push([partnerLocation.longitude, partnerLocation.latitude]);
+    if (myLocation) {
+      points.push([myLocation.longitude, myLocation.latitude]);
     }
-    if (destination) {
-      coords.push([destination.lng, destination.lat]);
-    }
 
-    if (coords.length === 1) {
-      cameraRef.current.setCamera({
-        centerCoordinate: coords[0],
-        zoomLevel: 14,
-        animationDuration: 800,
-      });
+    if (focusedTarget === 'partner' && partnerLocation) {
+      points.push([partnerLocation.longitude, partnerLocation.latitude]);
+    } else if (focusedTarget === 'destination' && destination) {
+      points.push([destination.lng, destination.lat]);
     } else {
-      // Calculate bounding box
-      let minLng = coords[0][0];
-      let maxLng = coords[0][0];
-      let minLat = coords[0][1];
-      let maxLat = coords[0][1];
-
-      coords.forEach(([lng, lat]) => {
-        minLng = Math.min(minLng, lng);
-        maxLng = Math.max(maxLng, lng);
-        minLat = Math.min(minLat, lat);
-        maxLat = Math.max(maxLat, lat);
-      });
-
-      cameraRef.current.fitBounds(
-        [maxLng, maxLat],
-        [minLng, minLat],
-        [60, 60, 60, 60],
-        800
-      );
+      if (destination) points.push([destination.lng, destination.lat]);
+      if (partnerLocation) points.push([partnerLocation.longitude, partnerLocation.latitude]);
     }
-  }, [myLocation, partnerLocation, destination]);
 
-  // Fit bounds once on map loaded
+    if (points.length === 0) return;
+
+    if (points.length === 1) {
+      if (typeof cam.flyTo === 'function') {
+        cam.flyTo({ center: points[0], zoom: 15, duration: 800 });
+      } else if (typeof cam.easeTo === 'function') {
+        cam.easeTo({ center: points[0], zoom: 15, duration: 800 });
+      }
+      return;
+    }
+
+    // Compute bounding box: [west, south, east, north] = [minLng, minLat, maxLng, maxLat]
+    let minLng = points[0][0];
+    let maxLng = points[0][0];
+    let minLat = points[0][1];
+    let maxLat = points[0][1];
+
+    points.forEach(([lng, lat]) => {
+      minLng = Math.min(minLng, lng);
+      maxLng = Math.max(maxLng, lng);
+      minLat = Math.min(minLat, lat);
+      maxLat = Math.max(maxLat, lat);
+    });
+
+    // Add padding if points are extremely close
+    if (Math.abs(maxLng - minLng) < 0.001) {
+      minLng -= 0.002;
+      maxLng += 0.002;
+    }
+    if (Math.abs(maxLat - minLat) < 0.001) {
+      minLat -= 0.002;
+      maxLat += 0.002;
+    }
+
+    if (typeof cam.fitBounds === 'function') {
+      cam.fitBounds([minLng, minLat, maxLng, maxLat], {
+        padding: { top: 50, right: 50, bottom: 50, left: 50 },
+        duration: 800,
+      });
+    }
+  }, [myLocation, partnerLocation, destination, focusedTarget]);
+
+  // Initial fit when map first finishes loading
   useEffect(() => {
-    if (mapLoaded && !hasFittedInitialCamera.current && myLocation) {
-      hasFittedInitialCamera.current = true;
+    if (mapLoaded && !hasFittedInitialRef.current && myLocation) {
+      hasFittedInitialRef.current = true;
       handleRecenter();
     }
   }, [mapLoaded, myLocation, handleRecenter]);
 
-  // Recenter when destination changes substantially
+  // Focus when focusedTarget changes
   useEffect(() => {
-    if (mapLoaded && destination) {
+    if (mapLoaded && lastTargetRef.current !== focusedTarget) {
+      lastTargetRef.current = focusedTarget;
       handleRecenter();
     }
-  }, [destination?.lat, destination?.lng, mapLoaded, handleRecenter]);
+  }, [focusedTarget, mapLoaded, handleRecenter]);
 
-  // Route GeoJSON overview line
+  // Prepare GeoJSON for the road-route line
   const routeGeoJSON = useMemo(() => {
-    if (!myLocation || !destination) return null;
+    if (!routeGeometry || !routeGeometry.coordinates || routeGeometry.coordinates.length < 2) {
+      return null;
+    }
     return {
       type: 'Feature' as const,
-      geometry: {
-        type: 'LineString' as const,
-        coordinates: [
-          [myLocation.longitude, myLocation.latitude],
-          [destination.lng, destination.lat],
-        ],
-      },
+      geometry: routeGeometry,
       properties: {},
     };
-  }, [myLocation?.latitude, myLocation?.longitude, destination?.lat, destination?.lng]);
+  }, [routeGeometry]);
 
-  // ── Fallback Panel Component ──────────────────────────────────
-  const renderFallbackPanel = () => (
+  // ── Compact Map Placeholder / Fallback ────────────────────────
+  const renderFallback = () => (
     <View
       style={[
-        styles.fallbackCard,
+        styles.fallbackContainer,
         {
           backgroundColor: isDark
             ? colors.surfaceContainerLow
@@ -207,248 +232,135 @@ export default function DriveMap({
         },
       ]}
     >
-      <View style={styles.fallbackHeader}>
-        <View style={styles.radarIconContainer}>
-          <Text style={styles.radarIcon}>🧭</Text>
+      <View style={styles.fallbackContent}>
+        <View style={styles.fallbackIconBadge}>
+          <Text style={styles.fallbackIcon}>🗺️</Text>
         </View>
-        <View style={styles.fallbackHeaderText}>
-          <Text style={[styles.fallbackTitle, { color: colors.onSurface }]}>
-            Driving Companion
-          </Text>
-          <Text style={[styles.fallbackSubtitle, { color: colors.onSurfaceVariant }]}>
-            {partnerProximity
-              ? `${partnerProximity.distance.toFixed(1)} km apart • Heading ${partnerProximity.direction}`
-              : 'Waiting for partner location...'}
-          </Text>
-        </View>
-      </View>
+        <Text style={[styles.fallbackTitle, { color: colors.onSurface }]}>
+          Live Navigation Map
+        </Text>
+        <Text style={[styles.fallbackSubtitle, { color: colors.onSurfaceVariant }]}>
+          {myLocation
+            ? 'Interactive map initializing...'
+            : 'Acquiring GPS fix for live map...'}
+        </Text>
 
-      {/* Proximity / Status Details */}
-      <View style={styles.statusGrid}>
-        <View
-          style={[
-            styles.statusTile,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainer
-                : colors.surfaceContainerLow,
-            },
-          ]}
-        >
-          <Text style={[styles.tileLabel, { color: colors.onSurfaceVariant }]}>
-            PROXIMITY
-          </Text>
-          <Text style={[styles.tileValue, { color: colors.primary }]}>
-            {partnerProximity ? `${partnerProximity.distance.toFixed(1)} km` : '—'}
-          </Text>
-          <Text style={[styles.tileSub, { color: colors.onSurfaceVariant }]}>
-            {partnerProximity?.direction ? `Direction: ${partnerProximity.direction}` : 'Syncing'}
-          </Text>
-        </View>
-
-        <View
-          style={[
-            styles.statusTile,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainer
-                : colors.surfaceContainerLow,
-            },
-          ]}
-        >
-          <Text style={[styles.tileLabel, { color: colors.onSurfaceVariant }]}>
-            ESTIMATED TIME
-          </Text>
-          <Text style={[styles.tileValue, { color: colors.onSurface }]}>
-            {partnerProximity?.etaMinutes ? `~${partnerProximity.etaMinutes} min` : '—'}
-          </Text>
-          <Text style={[styles.tileSub, { color: colors.onSurfaceVariant }]}>
-            Relative ETA
-          </Text>
-        </View>
-      </View>
-
-      {/* Destination row */}
-      <View
-        style={[
-          styles.destRow,
-          {
-            backgroundColor: isDark
-              ? colors.surfaceContainer
-              : colors.surfaceContainerLow,
-            borderColor: colors.divider,
-          },
-        ]}
-      >
-        <View style={styles.destInfo}>
-          <Text style={[styles.destLabel, { color: colors.onSurfaceVariant }]}>
-            DESTINATION
-          </Text>
-          <Text
-            style={[styles.destName, { color: colors.onSurface }]}
-            numberOfLines={1}
-          >
-            {destination?.name ?? 'No destination set'}
-          </Text>
-        </View>
         <TouchableOpacity
-          onPress={onChangeDestination}
-          style={[styles.changeBtn, { backgroundColor: colors.primary }]}
-          accessibilityRole="button"
-          accessibilityLabel="Change destination"
-        >
-          <Text style={[styles.changeBtnText, { color: colors.onPrimary }]}>
-            {destination ? 'Edit' : 'Set'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* External Navigation Launchers */}
-      <View style={styles.navRow}>
-        <TouchableOpacity
-          onPress={() => openExternalMaps('google')}
-          style={[
-            styles.navBtn,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainerHigh
-                : colors.surfaceContainer,
-            },
-          ]}
+          onPress={openExternalMaps}
+          style={[styles.externalBtn, { backgroundColor: colors.primary }]}
           disabled={!destination && !partnerLocation}
           accessibilityRole="button"
           accessibilityLabel="Open in Google Maps"
+          activeOpacity={0.8}
         >
-          <Text style={styles.navBtnIcon}>🗺️</Text>
-          <Text style={[styles.navBtnText, { color: colors.onSurface }]}>
-            Google Maps
+          <Text style={[styles.externalBtnText, { color: colors.onPrimary }]}>
+            Open in Google Maps
           </Text>
         </TouchableOpacity>
-
-        {Platform.OS === 'ios' && (
-          <TouchableOpacity
-            onPress={() => openExternalMaps('apple')}
-            style={[
-              styles.navBtn,
-              {
-                backgroundColor: isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
-            disabled={!destination && !partnerLocation}
-            accessibilityRole="button"
-            accessibilityLabel="Open in Apple Maps"
-          >
-            <Text style={styles.navBtnIcon}>🧭</Text>
-            <Text style={[styles.navBtnText, { color: colors.onSurface }]}>
-              Apple Maps
-            </Text>
-          </TouchableOpacity>
-        )}
       </View>
     </View>
   );
 
-  // If MapLibre is not available or errored, render Fallback Panel
-  if (mapError || !MapLibreGL) {
-    return (
-      <View style={[styles.container, style]}>
-        {renderFallbackPanel()}
-      </View>
-    );
+  if (mapError || !MapLibreComponents) {
+    return <View style={[styles.container, style]}>{renderFallback()}</View>;
   }
 
-  const _exports = MapLibreGL.default ?? MapLibreGL;
-  const MapView = _exports.MapView;
-  const Camera = _exports.Camera;
-  const PointAnnotation = _exports.PointAnnotation;
-  const ShapeSource = _exports.ShapeSource;
-  const LineLayer = _exports.LineLayer;
+  const { Map, Camera, Marker, GeoJSONSource, Layer } = MapLibreComponents;
 
-  // If any core component is missing, fall back gracefully to the radar companion panel
-  if (!MapView || !Camera || !PointAnnotation || !ShapeSource || !LineLayer) {
-    return (
-      <View style={[styles.container, style]}>
-        {renderFallbackPanel()}
-      </View>
-    );
-  }
+  const initialCenter: [number, number] = myLocation
+    ? [myLocation.longitude, myLocation.latitude]
+    : [73.8567, 18.5204];
 
   return (
     <View style={[styles.container, style]}>
-      <MapErrorBoundary fallback={renderFallbackPanel()}>
-        <MapView
+      <MapErrorBoundary fallback={renderFallback()}>
+        <Map
           style={styles.map}
-          styleURL={styleUrl}
-          logoEnabled={false}
-          attributionEnabled={false}
-          onDidFinishLoadingMap={() => setMapLoaded(true)}
-          onDidFailLoadingMap={() => setMapError(true)}
+          mapStyle={styleUrl}
+          logo={false}
+          attribution={false}
+          onDidFinishLoadingMap={() => {
+            setMapLoaded(true);
+            setMapError(false);
+          }}
+          onDidFailLoadingMap={() => {
+            setMapError(true);
+          }}
         >
           <Camera
             ref={cameraRef}
-            defaultSettings={{
-              centerCoordinate: myLocation
-                ? [myLocation.longitude, myLocation.latitude]
-                : [0, 0],
-              zoomLevel: 13,
+            initialViewState={{
+              center: initialCenter,
+              zoom: 13.5,
             }}
           />
 
-          {/* User Marker */}
+          {/* User Location Marker */}
           {myLocation && (
-            <PointAnnotation
-              id="my-location"
-              coordinate={[myLocation.longitude, myLocation.latitude]}
+            <Marker
+              id="user-location-marker"
+              lngLat={[myLocation.longitude, myLocation.latitude]}
             >
               <View style={[styles.myMarker, { borderColor: colors.primary }]}>
                 <View style={[styles.myMarkerDot, { backgroundColor: colors.primary }]} />
               </View>
-            </PointAnnotation>
+            </Marker>
           )}
 
-          {/* Partner Marker */}
+          {/* Partner Location Marker */}
           {partnerLocation && (
-            <PointAnnotation
-              id="partner-location"
-              coordinate={[partnerLocation.longitude, partnerLocation.latitude]}
+            <Marker
+              id="partner-location-marker"
+              lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
             >
               <View style={[styles.partnerMarker, { borderColor: colors.tertiary }]}>
                 <Text style={styles.markerEmoji}>🚗</Text>
               </View>
-            </PointAnnotation>
+            </Marker>
           )}
 
           {/* Destination Marker */}
           {destination && (
-            <PointAnnotation
-              id="destination-location"
-              coordinate={[destination.lng, destination.lat]}
+            <Marker
+              id="destination-location-marker"
+              lngLat={[destination.lng, destination.lat]}
             >
               <View style={styles.destMarker}>
                 <Text style={styles.markerEmoji}>🎯</Text>
               </View>
-            </PointAnnotation>
+            </Marker>
           )}
 
-          {/* Route Line Overview */}
+          {/* Road-Following Route Line */}
           {routeGeoJSON && (
-            <ShapeSource id="route-overview" shape={routeGeoJSON}>
-              <LineLayer
-                id="route-overview-line"
-                style={{
-                  lineColor: colors.primary,
-                  lineWidth: 3,
-                  lineOpacity: 0.8,
-                  lineDasharray: [2, 2],
+            <GeoJSONSource id="road-route-source" data={routeGeoJSON}>
+              <Layer
+                id="road-route-line-casing"
+                type="line"
+                paint={{
+                  'line-color': isDark ? '#0A1E4A' : '#FFFFFF',
+                  'line-width': 7,
+                  'line-opacity': 0.8,
+                  'line-cap': 'round',
+                  'line-join': 'round',
                 }}
               />
-            </ShapeSource>
+              <Layer
+                id="road-route-line"
+                type="line"
+                paint={{
+                  'line-color': colors.primary,
+                  'line-width': 4.5,
+                  'line-opacity': 0.95,
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+            </GeoJSONSource>
           )}
-        </MapView>
+        </Map>
 
-        {/* Recenter button */}
+        {/* Recenter Button */}
         <TouchableOpacity
           style={[
             styles.recenterBtn,
@@ -460,10 +372,28 @@ export default function DriveMap({
           ]}
           onPress={handleRecenter}
           accessibilityRole="button"
-          accessibilityLabel="Recenter map"
+          accessibilityLabel="Recenter map bounds"
           activeOpacity={0.8}
         >
-          <Text style={[styles.recenterIcon, { color: colors.primary }]}>🎯</Text>
+          <Text style={styles.recenterIcon}>🎯</Text>
+        </TouchableOpacity>
+
+        {/* Open in external navigation button */}
+        <TouchableOpacity
+          style={[
+            styles.externalFloatingBtn,
+            {
+              backgroundColor: isDark
+                ? colors.surfaceContainerHighest
+                : colors.surfaceContainerLowest,
+            },
+          ]}
+          onPress={openExternalMaps}
+          accessibilityRole="button"
+          accessibilityLabel="Open external navigation"
+          activeOpacity={0.8}
+        >
+          <Text style={styles.externalFloatingIcon}>🧭</Text>
         </TouchableOpacity>
 
         {/* Map Attribution */}
@@ -477,12 +407,15 @@ export default function DriveMap({
   );
 }
 
+export default memo(DriveMapComponent);
+
 const styles = StyleSheet.create({
   container: {
     borderRadius: BorderRadius.xl,
     overflow: 'hidden',
-    minHeight: 240,
+    height: 310,
     position: 'relative',
+    ...Shadows.card,
   },
   map: {
     ...StyleSheet.absoluteFillObject,
@@ -490,28 +423,45 @@ const styles = StyleSheet.create({
   recenterBtn: {
     position: 'absolute',
     right: Spacing.md,
-    bottom: Spacing.xl,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    bottom: Spacing.lg + 16,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     alignItems: 'center',
     justifyContent: 'center',
     ...Shadows.card,
     zIndex: 10,
   },
   recenterIcon: {
-    fontSize: 20,
+    fontSize: 18,
+  },
+  externalFloatingBtn: {
+    position: 'absolute',
+    right: Spacing.md,
+    bottom: Spacing.lg + 64,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Shadows.card,
+    zIndex: 10,
+  },
+  externalFloatingIcon: {
+    fontSize: 18,
   },
   attributionContainer: {
     position: 'absolute',
     left: Spacing.sm,
     bottom: Spacing.xs,
-    paddingHorizontal: Spacing.xs,
-    backgroundColor: 'rgba(0,0,0,0.3)',
+    paddingHorizontal: Spacing.xs + 2,
+    paddingVertical: 2,
+    backgroundColor: 'rgba(0,0,0,0.35)',
     borderRadius: 4,
   },
   attributionText: {
     fontSize: 9,
+    color: '#FFFFFF',
   },
   myMarker: {
     width: 26,
@@ -539,39 +489,38 @@ const styles = StyleSheet.create({
     ...Shadows.card,
   },
   destMarker: {
-    width: 34,
-    height: 34,
+    width: 32,
+    height: 32,
     alignItems: 'center',
     justifyContent: 'center',
   },
   markerEmoji: {
-    fontSize: 20,
+    fontSize: 18,
   },
-  fallbackCard: {
+  fallbackContainer: {
+    flex: 1,
     borderRadius: BorderRadius.xl,
-    padding: Spacing.lg,
     borderWidth: 1,
-    ...Shadows.card,
-  },
-  fallbackHeader: {
-    flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: Spacing.md,
+    justifyContent: 'center',
+    padding: Spacing.lg,
   },
-  radarIconContainer: {
+  fallbackContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.xs,
+  },
+  fallbackIconBadge: {
     width: 44,
     height: 44,
     borderRadius: 22,
     backgroundColor: 'rgba(75, 136, 255, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: Spacing.md,
+    marginBottom: Spacing.xs,
   },
-  radarIcon: {
+  fallbackIcon: {
     fontSize: 22,
-  },
-  fallbackHeaderText: {
-    flex: 1,
   },
   fallbackTitle: {
     ...Typography.titleMd,
@@ -579,85 +528,17 @@ const styles = StyleSheet.create({
   },
   fallbackSubtitle: {
     ...Typography.bodySm,
-    marginTop: 2,
+    textAlign: 'center',
   },
-  statusGrid: {
-    flexDirection: 'row',
-    gap: Spacing.sm,
-    marginBottom: Spacing.md,
-  },
-  statusTile: {
-    flex: 1,
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
-  },
-  tileLabel: {
-    ...Typography.labelMd,
-    fontSize: 11,
-    letterSpacing: 0.5,
-  },
-  tileValue: {
-    ...Typography.titleLg,
-    fontSize: 20,
-    fontWeight: '800',
-    marginVertical: 4,
-  },
-  tileSub: {
-    ...Typography.bodySm,
-    fontSize: 12,
-  },
-  destRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
-    marginBottom: Spacing.md,
-  },
-  destInfo: {
-    flex: 1,
-    marginRight: Spacing.md,
-  },
-  destLabel: {
-    ...Typography.labelMd,
-    fontSize: 10,
-    letterSpacing: 0.5,
-  },
-  destName: {
-    ...Typography.titleMd,
-    fontSize: 15,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  changeBtn: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.xs + 2,
+  externalBtn: {
+    marginTop: Spacing.sm,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.full,
   },
-  changeBtnText: {
+  externalBtnText: {
     ...Typography.labelLg,
     fontWeight: '700',
-    fontSize: 13,
-  },
-  navRow: {
-    flexDirection: 'row',
-    gap: Spacing.sm,
-  },
-  navBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: Spacing.sm + 2,
-    borderRadius: BorderRadius.lg,
-    gap: Spacing.xs,
-  },
-  navBtnIcon: {
-    fontSize: 16,
-  },
-  navBtnText: {
-    ...Typography.labelLg,
-    fontWeight: '600',
     fontSize: 13,
   },
 });

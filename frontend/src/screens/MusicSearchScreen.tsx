@@ -137,7 +137,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         }
 
         // Play locally
-        await audioService.playAudio(audioUrl, (status) => {
+        await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
           dispatch({
             type: 'UPDATE_POSITION',
@@ -153,15 +153,19 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
         const songWithUrl: Song = { ...song, audioUrl };
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+        dispatch({ type: 'SET_PLAYING', payload: true });
 
         // Broadcast to partner using the handshake protocol
         if (channel && appState.user) {
+          const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: appState.user.id });
           broadcastMusicInvite(
             channel,
             song,
             0,
             appState.user.displayName || 'Driver',
-            appState.user.id
+            appState.user.id,
+            eventId
           );
         }
 

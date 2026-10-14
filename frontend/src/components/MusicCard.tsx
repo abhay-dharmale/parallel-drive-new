@@ -95,7 +95,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
       const songWithUrl: Song = { ...song, audioUrl: data.audioUrl };
       dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
 
-      await audioService.playAudio(data.audioUrl, (status) => {
+      await audioService.playAudio(song.id, data.audioUrl, (status) => {
         if (!status.isLoaded) return;
         dispatch({
           type: 'UPDATE_POSITION',

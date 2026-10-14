@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useRef, useCallback, useState, useMemo } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   ScrollView,
   Alert,
   ActivityIndicator,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -24,12 +25,18 @@ import { supabase, authFetch } from '../services/supabaseClient';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import PartnerCard from '../components/PartnerCard';
-import DestinationModule from '../components/DestinationModule';
+import DestinationCard from '../components/DestinationCard';
 import DestinationModal from '../components/DestinationModal';
-import DriveMap from '../components/DriveMap';
+import DriveMap, { MapFocusTarget } from '../components/DriveMap';
 import VibeBar from '../components/VibeBar';
 import VibeOverlay from '../components/VibeOverlay';
 import MusicTab from '../components/MusicTab';
+import {
+  fetchDrivingRoute,
+  hasMovedMaterially,
+  cancelPendingRouteRequest,
+  RouteResult,
+} from '../services/routingService';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
@@ -40,6 +47,9 @@ type ActiveTab = 'drive' | 'music';
 export default function ActiveDriveScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
   const insets = useSafeAreaInsets();
+  const { width: screenWidth } = useWindowDimensions();
+  const isNarrow = screenWidth < 360;
+
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -48,6 +58,17 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
+
+  // Routing and target focus state
+  const [focusedTarget, setFocusedTarget] = useState<MapFocusTarget>('destination');
+  const [destRoute, setDestRoute] = useState<RouteResult | null>(null);
+  const [partnerRoute, setPartnerRoute] = useState<RouteResult | null>(null);
+  const [isCalculatingRoute, setIsCalculatingRoute] = useState(false);
+  const [routeFailed, setRouteFailed] = useState(false);
+
+  const lastRoutedLocationRef = useRef<{ latitude: number; longitude: number } | null>(null);
+  const lastRoutedDestRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastRoutedPartnerLocRef = useRef<{ latitude: number; longitude: number } | null>(null);
 
   const trackingStartedRef = useRef(false);
   const channelRef = useRef(channel);
@@ -108,12 +129,11 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     return () => {
       locationService.stopLocationTracking();
       trackingStartedRef.current = false;
+      cancelPendingRouteRequest();
     };
   }, []);
 
   // ── Deterministic Session Lifecycle State Model ──────────────
-  // Distinguishes: (1) startup unresolved, (2) valid active session,
-  // (3) startup failure after bounded timeout, and (4) session ended after startup.
   const hasHadValidSessionRef = useRef(Boolean(appState.session?.id));
   const [startupFailed, setStartupFailed] = useState(false);
 
@@ -121,13 +141,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     if (appState.session?.id) {
       hasHadValidSessionRef.current = true;
     } else if (hasHadValidSessionRef.current) {
-      // Session was previously verified and has now been legitimately cleared/ended.
       navigation.replace('Home');
     }
   }, [appState.session?.id, navigation]);
 
-  // If upon mounting there is no valid session, allow a bounded settling window (3.5s)
-  // before declaring startup failure, preventing immediate ejection.
   useEffect(() => {
     if (appState.session?.id) return;
     const timeout = setTimeout(() => {
@@ -173,6 +190,135 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     );
   }, [dispatch, navigation]);
 
+  // ── Driving Route to Destination ──────────────────────────────
+  const { myLocation, myDestination, partner } = appState;
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!myLocation || !myDestination) {
+      setDestRoute(null);
+      setIsCalculatingRoute(false);
+      setRouteFailed(false);
+      lastRoutedDestRef.current = null;
+      return;
+    }
+
+    const destChanged =
+      !lastRoutedDestRef.current ||
+      lastRoutedDestRef.current.lat !== myDestination.lat ||
+      lastRoutedDestRef.current.lng !== myDestination.lng;
+
+    const moved = hasMovedMaterially(
+      lastRoutedLocationRef.current,
+      myLocation,
+      50
+    );
+
+    if (!destChanged && !moved && destRoute) {
+      return;
+    }
+
+    setIsCalculatingRoute(true);
+    setRouteFailed(false);
+
+    const timer = setTimeout(async () => {
+      try {
+        const result = await fetchDrivingRoute(myLocation, {
+          latitude: myDestination.lat,
+          longitude: myDestination.lng,
+        });
+
+        if (cancelled) return;
+
+        if (result) {
+          setDestRoute(result);
+          setRouteFailed(false);
+          lastRoutedLocationRef.current = myLocation;
+          lastRoutedDestRef.current = { lat: myDestination.lat, lng: myDestination.lng };
+        } else {
+          setRouteFailed(true);
+        }
+      } catch {
+        if (!cancelled) setRouteFailed(true);
+      } finally {
+        if (!cancelled) setIsCalculatingRoute(false);
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    myLocation?.latitude,
+    myLocation?.longitude,
+    myDestination?.lat,
+    myDestination?.lng,
+    destRoute,
+  ]);
+
+  // ── Driving Route to Partner (Optional) ───────────────────────
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!myLocation || !partner?.location) {
+      setPartnerRoute(null);
+      return;
+    }
+
+    const moved =
+      hasMovedMaterially(lastRoutedLocationRef.current, myLocation, 60) ||
+      hasMovedMaterially(lastRoutedPartnerLocRef.current, partner.location, 60);
+
+    if (!moved && partnerRoute) {
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      try {
+        const result = await fetchDrivingRoute(myLocation, {
+          latitude: partner.location!.latitude,
+          longitude: partner.location!.longitude,
+        });
+
+        if (cancelled) return;
+        if (result) {
+          setPartnerRoute(result);
+          lastRoutedPartnerLocRef.current = partner.location ?? null;
+        }
+      } catch {
+        // Safe ignore
+      }
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    myLocation?.latitude,
+    myLocation?.longitude,
+    partner?.location?.latitude,
+    partner?.location?.longitude,
+    partnerRoute,
+  ]);
+
+  // Active road route geometry for map
+  const activeRouteGeometry = useMemo(() => {
+    if (focusedTarget === 'partner' && partnerRoute) {
+      return partnerRoute.geometry;
+    }
+    return destRoute?.geometry ?? null;
+  }, [focusedTarget, partnerRoute, destRoute]);
+
+  // Fallback target if destination cleared
+  useEffect(() => {
+    if (!myDestination && focusedTarget === 'destination') {
+      setFocusedTarget(partner?.location ? 'partner' : 'user');
+    }
+  }, [myDestination, partner?.location, focusedTarget]);
+
   // ── Render: Transient Unresolved Startup State ────────────────
   if (!appState.session?.id) {
     if (startupFailed) {
@@ -188,7 +334,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             Unable to connect to your live drive session. Your drive data remains private.
           </Text>
           <TouchableOpacity
-            style={[styles.endButton, { backgroundColor: colors.primary, minWidth: 140, paddingVertical: Spacing.md }]}
+            style={[
+              styles.endButton,
+              { backgroundColor: colors.primary, minWidth: 140, paddingVertical: Spacing.md },
+            ]}
             onPress={() => navigation.replace('Home')}
             accessibilityRole="button"
             accessibilityLabel="Return to Home screen"
@@ -214,8 +363,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     );
   }
 
-  const { session, partner, myLocation, myDestination, user, music, lastVibe } =
-    appState;
+  const { session, user, music, lastVibe } = appState;
 
   return (
     <SafeAreaView
@@ -293,20 +441,55 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
               showsVerticalScrollIndicator={false}
               keyboardShouldPersistTaps="handled"
             >
-              {/* Interactive Map with Fallback */}
+              {/* ── Compact Information Row (Partner & Destination) ── */}
+              <View style={[styles.infoRow, isNarrow && styles.infoRowStacked]}>
+                {/* Left Card: Partner */}
+                <View style={styles.infoCardWrapper}>
+                  <PartnerCard
+                    partner={partner}
+                    sessionCode={session?.code}
+                    sessionStatus={session?.status}
+                    roadRoute={partnerRoute}
+                    isSelectedTarget={focusedTarget === 'partner'}
+                    onFocusPress={() => setFocusedTarget('partner')}
+                  />
+                </View>
+
+                {/* Right Card: Destination */}
+                <View style={styles.infoCardWrapper}>
+                  <DestinationCard
+                    destination={myDestination}
+                    roadRoute={destRoute}
+                    isCalculatingRoute={isCalculatingRoute}
+                    routeFailed={routeFailed}
+                    isSelectedTarget={focusedTarget === 'destination'}
+                    onFocusPress={() => setFocusedTarget('destination')}
+                    onChangePress={() => setDestModalOpen(true)}
+                    onClearPress={() => {
+                      dispatch({
+                        type: 'SET_MY_DESTINATION',
+                        payload: { destination: null },
+                      });
+                      if (channel && user) {
+                        broadcastDestinationClear(
+                          channel,
+                          user.displayName || 'Driver',
+                          user.id
+                        );
+                      }
+                    }}
+                  />
+                </View>
+              </View>
+
+              {/* ── Interactive Navigation Map ───────────────────── */}
               <DriveMap
                 myLocation={myLocation}
                 partnerLocation={partner?.location ?? null}
                 partnerProximity={partner?.proximity ?? null}
                 destination={myDestination}
-                onChangeDestination={() => setDestModalOpen(true)}
-              />
-
-              {/* Partner Card */}
-              <PartnerCard
-                partner={partner}
-                sessionCode={session?.code}
-                sessionStatus={session?.status}
+                routeGeometry={activeRouteGeometry}
+                focusedTarget={focusedTarget}
               />
 
               {/* Location permission warning if denied */}
@@ -318,30 +501,11 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                   ]}
                 >
                   <Text style={[styles.warningText, { color: colors.error }]}>
-                    📍 Location access denied. Proximity data unavailable. Grant
-                    location permission in Settings to enable proximity tracking.
+                    📍 Location access denied. Proximity tracking unavailable. Grant
+                    location permission in Settings to enable proximity.
                   </Text>
                 </View>
               )}
-
-              {/* Modern Destination Module */}
-              <DestinationModule
-                destination={myDestination}
-                onChangePress={() => setDestModalOpen(true)}
-                onClearPress={() => {
-                  dispatch({
-                    type: 'SET_MY_DESTINATION',
-                    payload: { destination: null },
-                  });
-                  if (channel && user) {
-                    broadcastDestinationClear(
-                      channel,
-                      user.displayName || 'Driver',
-                      user.id
-                    );
-                  }
-                }}
-              />
             </ScrollView>
 
             {/* Quick Vibe Strip at bottom of Drive Tab */}
@@ -440,7 +604,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         </TouchableOpacity>
       </View>
 
-      {/* ── Destination Modal (Conditionally mounted when open) ── */}
+      {/* ── Destination Modal ─────────────────────────────────── */}
       <DestinationModal
         isOpen={destModalOpen}
         onClose={() => setDestModalOpen(false)}
@@ -450,6 +614,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             type: 'SET_MY_DESTINATION',
             payload: { destination: dest },
           });
+          setFocusedTarget('destination');
           if (channel && user) {
             broadcastDestinationSet(
               channel,
@@ -474,7 +639,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         }}
       />
 
-      {/* ── Vibe Overlay (Non-blocking, pointerEvents="none") ── */}
+      {/* ── Vibe Overlay (Non-blocking) ───────────────────────── */}
       <VibeOverlay
         vibe={lastVibe}
         onFinished={() => dispatch({ type: 'SET_LAST_VIBE', payload: null })}
@@ -548,10 +713,21 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: Spacing.lg,
+    paddingHorizontal: Spacing.md,
     paddingTop: Spacing.md,
     paddingBottom: Spacing.xl,
     gap: Spacing.md,
+  },
+  infoRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+    alignItems: 'stretch',
+  },
+  infoRowStacked: {
+    flexDirection: 'column',
+  },
+  infoCardWrapper: {
+    flex: 1,
   },
   warningCard: {
     borderRadius: BorderRadius.lg,

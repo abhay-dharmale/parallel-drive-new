@@ -150,9 +150,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
   }, []);
 
   const toggleTheme = useCallback(() => {
+    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
     setModeState((current) => {
       const next: ThemeMode = current === 'dark' ? 'light' : 'dark';
       AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
+      requestAnimationFrame(() => {
+        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
+        console.log(`[theme] Switched to ${next} in ${elapsed.toFixed(1)}ms`);
+      });
       return next;
     });
   }, []);
