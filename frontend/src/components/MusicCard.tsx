@@ -15,6 +15,7 @@ import {
   useAppState,
   useAppDispatch,
   useChannel,
+  broadcastMusicInvite,
   broadcastMusicPlay,
   broadcastMusicPause,
   broadcastMusicSeek,
@@ -57,27 +58,96 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
         await audioService.pauseAudio();
         dispatch({ type: 'SET_PLAYING', payload: false });
         const pos = await audioService.getPosition();
-        if (channel && user) broadcastMusicPause(channel, pos, user.displayName);
+        if (channel && user) {
+          broadcastMusicPause(
+            channel,
+            pos,
+            user.displayName || 'Driver',
+            currentSong.id,
+            user.id,
+            music.activeEventId || undefined
+          );
+        }
       } else {
-        await audioService.resumeAudio();
+        // Verify native player track matches UI currentSong before resuming
+        const activeTrack = audioService.getActiveTrack();
+        if (
+          !activeTrack ||
+          activeTrack.songId !== currentSong.id ||
+          activeTrack.status === 'error'
+        ) {
+          console.warn(
+            '[music-card] Native player track mismatch on resume. Preparing track:',
+            currentSong.id,
+            activeTrack?.songId
+          );
+          if (currentSong.audioUrl) {
+            const ready = await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
+            if (!ready) {
+              console.warn('[music-card] Failed to re-prepare track on resume');
+              navigation.navigate('MusicSearch');
+              return;
+            }
+          } else {
+            navigation.navigate('MusicSearch');
+            return;
+          }
+        }
+
+        const resumed = await audioService.resumeAudio();
+        if (!resumed) {
+          console.warn('[music-card] resumeAudio failed');
+          return;
+        }
+
         dispatch({ type: 'SET_PLAYING', payload: true });
-        if (channel && user) broadcastMusicPlay(channel, currentSong, positionMs, user.displayName);
+        dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
+        const pos = await audioService.getPosition();
+        if (channel && user) {
+          const eventId = `music-res-${Date.now()}`;
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+          broadcastMusicInvite(
+            channel,
+            currentSong,
+            pos,
+            user.displayName || 'Driver',
+            user.id,
+            eventId
+          );
+        }
       }
     } catch (err) {
       console.warn('[music-card] play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, positionMs, dispatch, navigation]);
+  }, [currentSong, isPlaying, channel, user, music.activeEventId, dispatch, navigation]);
 
   // ── Seek ───────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
     async (value: number) => {
       setSeekDragging(false);
       const ms = Math.round(value);
+      if (!isFinite(ms) || ms < 0 || !currentSong) return;
+
+      const activeTrack = audioService.getActiveTrack();
+      if (!activeTrack || activeTrack.songId !== currentSong.id || activeTrack.status === 'error') {
+        console.warn('[music-card] Cannot seek: native track does not match current song');
+        return;
+      }
+
       await audioService.seekAudio(ms);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
-      if (channel) broadcastMusicSeek(channel, ms);
+      if (channel && user) {
+        broadcastMusicSeek(
+          channel,
+          ms,
+          currentSong.id,
+          user.id,
+          music.activeEventId || undefined
+        );
+      }
     },
-    [channel, dispatch]
+    [channel, currentSong, user, music.activeEventId, dispatch]
   );
 
   // ── Accept partner sync ────────────────────────────────────

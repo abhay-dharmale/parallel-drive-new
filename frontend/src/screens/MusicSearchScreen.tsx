@@ -48,6 +48,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   const audioUrlCache = useRef<Record<string, string>>({});
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const selectionGenRef = useRef(0);
 
   const performSearch = useCallback(async (text: string) => {
     const trimmed = text.trim();
@@ -111,6 +112,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
   const handleSelectSong = useCallback(
     async (song: Song) => {
+      const gen = ++selectionGenRef.current;
       try {
         let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
 
@@ -118,6 +120,8 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           const response = await authFetch(
             `/api/music/play/${encodeURIComponent(song.id)}`
           );
+          if (gen !== selectionGenRef.current) return;
+
           if (!response.ok) {
             const err = (await response.json()) as { error?: string };
             if (response.status === 504) {
@@ -136,9 +140,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           audioUrlCache.current[song.id] = audioUrl;
         }
 
-        // Play locally
+        if (gen !== selectionGenRef.current) return;
+
+        // Play locally with verified readiness
         await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
+          if (gen !== selectionGenRef.current) return;
           dispatch({
             type: 'UPDATE_POSITION',
             payload: {
@@ -151,13 +158,17 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           }
         });
 
+        if (gen !== selectionGenRef.current) return;
+
         const songWithUrl: Song = { ...song, audioUrl };
+        const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
         dispatch({ type: 'SET_PLAYING', payload: true });
+        dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
         // Broadcast to partner using the handshake protocol
         if (channel && appState.user) {
-          const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: appState.user.id });
           broadcastMusicInvite(
             channel,
@@ -171,7 +182,9 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
         navigation.goBack();
       } catch {
-        setError("Couldn't load song — try another");
+        if (gen === selectionGenRef.current) {
+          setError("Couldn't load song — try another");
+        }
       }
     },
     [channel, appState.user, dispatch, navigation]

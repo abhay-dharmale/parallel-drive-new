@@ -71,6 +71,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const lastPartnerOriginRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const lastRoutedPartnerLocRef = useRef<{ latitude: number; longitude: number } | null>(null);
 
+  const destRequestIdRef = useRef(0);
+  const destTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isCalculatingDestRef = useRef(false);
+
+  const partnerRequestIdRef = useRef(0);
+  const partnerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isCalculatingPartnerRef = useRef(false);
+
   const trackingStartedRef = useRef(false);
   const channelRef = useRef(channel);
   channelRef.current = channel;
@@ -130,6 +138,16 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     return () => {
       locationService.stopLocationTracking();
       trackingStartedRef.current = false;
+      if (destTimerRef.current) {
+        clearTimeout(destTimerRef.current);
+        destTimerRef.current = null;
+      }
+      if (partnerTimerRef.current) {
+        clearTimeout(partnerTimerRef.current);
+        partnerTimerRef.current = null;
+      }
+      destRequestIdRef.current++;
+      partnerRequestIdRef.current++;
       cancelPendingRouteRequest();
     };
   }, []);
@@ -195,10 +213,15 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const { myLocation, myDestination, partner } = appState;
 
   useEffect(() => {
-    let cancelled = false;
-
+    // 1. Destination cleared or missing GPS
     if (!myLocation || !myDestination) {
+      if (destTimerRef.current) {
+        clearTimeout(destTimerRef.current);
+        destTimerRef.current = null;
+      }
+      destRequestIdRef.current++;
       cancelPendingRouteRequest('destination');
+      isCalculatingDestRef.current = false;
       setDestRoute(null);
       setIsCalculatingRoute(false);
       setRouteFailed(false);
@@ -207,57 +230,92 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       return;
     }
 
+    // 2. Check if destination target changed
     const destChanged =
       !lastRoutedDestRef.current ||
       lastRoutedDestRef.current.lat !== myDestination.lat ||
       lastRoutedDestRef.current.lng !== myDestination.lng;
 
+    // 3. Check if origin moved materially (>50m)
     const moved = hasMovedMaterially(
       lastDestOriginRef.current,
       myLocation,
       50
     );
 
-    if (!destChanged && !moved && destRoute) {
+    // 4. If destination did not change and movement is sub-threshold:
+    // Keep in-flight request or existing route intact without aborting!
+    if (!destChanged && !moved && (destRoute !== null || isCalculatingDestRef.current)) {
       return;
     }
 
+    // 5. If destination target changed, cancel prior request and reset state
+    if (destChanged) {
+      if (destTimerRef.current) {
+        clearTimeout(destTimerRef.current);
+        destTimerRef.current = null;
+      }
+      destRequestIdRef.current++;
+      cancelPendingRouteRequest('destination');
+      setDestRoute(null);
+      lastRoutedDestRef.current = { lat: myDestination.lat, lng: myDestination.lng };
+    }
+
+    // 6. If origin moved materially while calculating, abort older request to restart
+    if (moved && isCalculatingDestRef.current) {
+      if (destTimerRef.current) {
+        clearTimeout(destTimerRef.current);
+        destTimerRef.current = null;
+      }
+      destRequestIdRef.current++;
+      cancelPendingRouteRequest('destination');
+    }
+
+    const currentReqId = ++destRequestIdRef.current;
+    const reqOrigin = { latitude: myLocation.latitude, longitude: myLocation.longitude };
+    const reqDest = { latitude: myDestination.lat, longitude: myDestination.lng };
+
+    isCalculatingDestRef.current = true;
     setIsCalculatingRoute(true);
     setRouteFailed(false);
 
-    const timer = setTimeout(async () => {
+    if (destTimerRef.current) {
+      clearTimeout(destTimerRef.current);
+    }
+
+    destTimerRef.current = setTimeout(async () => {
+      destTimerRef.current = null;
       try {
         const result = await fetchDrivingRoute(
-          myLocation,
-          {
-            latitude: myDestination.lat,
-            longitude: myDestination.lng,
-          },
+          reqOrigin,
+          reqDest,
           { purpose: 'destination' }
         );
 
-        if (cancelled) return;
+        // Discard if superseded
+        if (currentReqId !== destRequestIdRef.current) {
+          return;
+        }
 
         if (result) {
           setDestRoute(result);
           setRouteFailed(false);
-          lastDestOriginRef.current = myLocation;
-          lastRoutedDestRef.current = { lat: myDestination.lat, lng: myDestination.lng };
+          lastDestOriginRef.current = reqOrigin;
+          lastRoutedDestRef.current = { lat: reqDest.latitude, lng: reqDest.longitude };
         } else {
           setRouteFailed(true);
         }
       } catch {
-        if (!cancelled) setRouteFailed(true);
+        if (currentReqId === destRequestIdRef.current) {
+          setRouteFailed(true);
+        }
       } finally {
-        if (!cancelled) setIsCalculatingRoute(false);
+        if (currentReqId === destRequestIdRef.current) {
+          isCalculatingDestRef.current = false;
+          setIsCalculatingRoute(false);
+        }
       }
     }, 350);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      cancelPendingRouteRequest('destination');
-    };
   }, [
     myLocation?.latitude,
     myLocation?.longitude,
@@ -268,56 +326,95 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
   // ── Driving Route to Partner (Optional) ───────────────────────
   useEffect(() => {
-    let cancelled = false;
-
-    if (!myLocation || !partner?.location) {
+    // 1. Partner disconnected or missing location
+    if (!myLocation || !partner?.location || !partner?.isConnected) {
+      if (partnerTimerRef.current) {
+        clearTimeout(partnerTimerRef.current);
+        partnerTimerRef.current = null;
+      }
+      partnerRequestIdRef.current++;
       cancelPendingRouteRequest('partner');
+      isCalculatingPartnerRef.current = false;
       setPartnerRoute(null);
       lastRoutedPartnerLocRef.current = null;
       lastPartnerOriginRef.current = null;
       return;
     }
 
-    const moved =
-      hasMovedMaterially(lastPartnerOriginRef.current, myLocation, 60) ||
-      hasMovedMaterially(lastRoutedPartnerLocRef.current, partner.location, 60);
+    // 2. Check if partner or self moved materially (>60m)
+    const partnerMoved = hasMovedMaterially(
+      lastRoutedPartnerLocRef.current,
+      partner.location,
+      60
+    );
 
-    if (!moved && partnerRoute) {
+    const myMoved = hasMovedMaterially(
+      lastPartnerOriginRef.current,
+      myLocation,
+      60
+    );
+
+    // 3. If movement is sub-threshold and we have a route or calculation in-flight:
+    // Keep in-flight request or existing route intact without aborting!
+    if (!partnerMoved && !myMoved && (partnerRoute !== null || isCalculatingPartnerRef.current)) {
       return;
     }
 
-    const timer = setTimeout(async () => {
+    // 4. If material movement occurred while calculating, abort older request
+    if ((partnerMoved || myMoved) && isCalculatingPartnerRef.current) {
+      if (partnerTimerRef.current) {
+        clearTimeout(partnerTimerRef.current);
+        partnerTimerRef.current = null;
+      }
+      partnerRequestIdRef.current++;
+      cancelPendingRouteRequest('partner');
+    }
+
+    const currentReqId = ++partnerRequestIdRef.current;
+    const reqOrigin = { latitude: myLocation.latitude, longitude: myLocation.longitude };
+    const reqPartnerLoc = {
+      latitude: partner.location.latitude,
+      longitude: partner.location.longitude,
+    };
+
+    isCalculatingPartnerRef.current = true;
+
+    if (partnerTimerRef.current) {
+      clearTimeout(partnerTimerRef.current);
+    }
+
+    partnerTimerRef.current = setTimeout(async () => {
+      partnerTimerRef.current = null;
       try {
         const result = await fetchDrivingRoute(
-          myLocation,
-          {
-            latitude: partner.location!.latitude,
-            longitude: partner.location!.longitude,
-          },
+          reqOrigin,
+          reqPartnerLoc,
           { purpose: 'partner' }
         );
 
-        if (cancelled) return;
+        if (currentReqId !== partnerRequestIdRef.current) {
+          return;
+        }
+
         if (result) {
           setPartnerRoute(result);
-          lastPartnerOriginRef.current = myLocation;
-          lastRoutedPartnerLocRef.current = partner.location ?? null;
+          lastPartnerOriginRef.current = reqOrigin;
+          lastRoutedPartnerLocRef.current = reqPartnerLoc;
         }
       } catch {
         // Safe ignore
+      } finally {
+        if (currentReqId === partnerRequestIdRef.current) {
+          isCalculatingPartnerRef.current = false;
+        }
       }
     }, 500);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      cancelPendingRouteRequest('partner');
-    };
   }, [
     myLocation?.latitude,
     myLocation?.longitude,
     partner?.location?.latitude,
     partner?.location?.longitude,
+    partner?.isConnected,
     partnerRoute,
   ]);
 

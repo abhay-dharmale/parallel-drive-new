@@ -198,7 +198,11 @@ export async function prepareAudio(
   try {
     if (!player) {
       player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
-    } else {
+    } else if (
+      activeTrack?.songId !== songId ||
+      activeTrack?.audioUrl !== audioUrl ||
+      !player.isLoaded
+    ) {
       player.replace({ uri: audioUrl });
     }
 
@@ -335,13 +339,17 @@ export async function pauseAudio(): Promise<void> {
   }
 }
 
-export async function resumeAudio(): Promise<void> {
-  if (player && activeTrack) {
+export async function resumeAudio(): Promise<boolean> {
+  if (player && activeTrack && activeTrack.status !== 'error') {
     try {
       player.play();
       activeTrack.status = 'playing';
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
+  return false;
 }
 
 export async function seekAudio(positionMs: number): Promise<void> {
