@@ -49,7 +49,7 @@ export default function MusicTab(): React.ReactElement {
   const [seekValue, setSeekValue] = useState(0);
 
   const { music, partner, user, alwaysAllowMusic } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncStatus } = music;
+  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId } = music;
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -168,10 +168,12 @@ export default function MusicTab(): React.ReactElement {
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
         dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
         // Play locally with verified readiness
         const played = await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
+          if (gen !== selectionGenerationRef.current) return;
           dispatch({
             type: 'UPDATE_POSITION',
             payload: {
@@ -217,13 +219,22 @@ export default function MusicTab(): React.ReactElement {
   // ── Play / Pause ──────────────────────────────────────────────
   const handlePlayPause = useCallback(async () => {
     if (!currentSong) return;
+    const gen = ++selectionGenerationRef.current;
     try {
       if (isPlaying) {
         await audioService.pauseAudio();
+        if (gen !== selectionGenerationRef.current) return;
         dispatch({ type: 'SET_PLAYING', payload: false });
         const pos = await audioService.getPosition();
         if (channel && user) {
-          broadcastMusicPause(channel, pos, user.displayName || 'Driver', currentSong.id, user.id);
+          broadcastMusicPause(
+            channel,
+            pos,
+            user.displayName || 'Driver',
+            currentSong.id,
+            user.id,
+            activeEventId || undefined
+          );
         }
       } else {
         // Verify native player track matches the UI currentSong before resuming
@@ -242,12 +253,22 @@ export default function MusicTab(): React.ReactElement {
           return;
         }
 
-        await audioService.resumeAudio();
+        const resumed = await audioService.resumeAudio();
+        if (gen !== selectionGenerationRef.current) return;
+
+        if (!resumed) {
+          console.warn('[music] resumeAudio failed. Reloading expected track:', currentSong.id);
+          await handleSelectSong(currentSong);
+          return;
+        }
+
         dispatch({ type: 'SET_PLAYING', payload: true });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
         const pos = await audioService.getPosition();
         if (channel && user) {
           const eventId = `music-res-${Date.now()}`;
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
           broadcastMusicInvite(
             channel,
             currentSong,
@@ -261,7 +282,7 @@ export default function MusicTab(): React.ReactElement {
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, dispatch, handleSelectSong]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, dispatch, handleSelectSong]);
 
   // ── Seek ───────────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
@@ -271,7 +292,7 @@ export default function MusicTab(): React.ReactElement {
       if (!isFinite(ms) || ms < 0 || !currentSong) return;
 
       const activeTrack = audioService.getActiveTrack();
-      if (!activeTrack || activeTrack.songId !== currentSong.id) {
+      if (!activeTrack || activeTrack.songId !== currentSong.id || activeTrack.status === 'error') {
         console.warn('[music] Cannot seek: native track does not match current song');
         return;
       }
@@ -279,10 +300,10 @@ export default function MusicTab(): React.ReactElement {
       await audioService.seekAudio(ms);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
       if (channel && user) {
-        broadcastMusicSeek(channel, ms, currentSong.id, user.id);
+        broadcastMusicSeek(channel, ms, currentSong.id, user.id, activeEventId || undefined);
       }
     },
-    [channel, currentSong, user, dispatch]
+    [channel, currentSong, user, activeEventId, dispatch]
   );
 
   const progressMs = seekDragging ? seekValue : positionMs;
