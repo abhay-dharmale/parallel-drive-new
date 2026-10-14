@@ -899,6 +899,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             return;
           }
 
+          // Check that native track is confirmed ready for this exact song
+          const activeTrack = audioService.getActiveTrack();
+          if (!activeTrack || activeTrack.songId !== songId || activeTrack.status === 'error') {
+            console.warn('[music_start_at] Rejected: native track not confirmed ready for songId:', songId);
+            return;
+          }
+
           if (scheduledStartTimerRef.current) {
             clearTimeout(scheduledStartTimerRef.current);
             scheduledStartTimerRef.current = null;
@@ -913,6 +920,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               return;
             }
             if (musicRef.current.currentSong?.id !== songId) {
+              return;
+            }
+
+            // Verify native track identity still matches at the moment timer fires
+            const trackAtStart = audioService.getActiveTrack();
+            if (!trackAtStart || trackAtStart.songId !== songId || trackAtStart.status === 'error') {
+              console.warn('[music_start_at] Rejected timer start: native track mismatch at trigger time');
               return;
             }
 
@@ -941,22 +955,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           eventId?: string;
         };
 
-        // Strict validation: non-empty songId, non-empty authorityUserId, finite non-negative pos
+        const activeEventId = musicRef.current.activeEventId;
+        const tickAuthority = musicRef.current.tickAuthorityUserId;
+        const currentSong = musicRef.current.currentSong;
+
+        // 1. Strict identity validation: require matching active event ID, current song ID, and established authority
         if (
+          !p.eventId ||
+          !activeEventId ||
+          p.eventId !== activeEventId ||
           !p.songId ||
+          !currentSong ||
+          p.songId !== currentSong.id ||
           !p.authorityUserId ||
+          !tickAuthority ||
+          p.authorityUserId !== tickAuthority ||
+          p.authorityUserId === userRef.current?.id ||
           typeof p.positionMs !== 'number' ||
           !isFinite(p.positionMs) ||
           p.positionMs < 0 ||
-          p.authorityUserId === userRef.current?.id ||
-          p.authorityUserId !== musicRef.current.tickAuthorityUserId ||
-          musicRef.current.currentSong?.id !== p.songId ||
           !musicRef.current.isPlaying
         ) {
           return;
         }
 
-        // Native track check: active track must match p.songId
+        // 2. Strict native player check: active track must exist and match p.songId
         const activeTrack = audioService.getActiveTrack();
         if (!activeTrack || activeTrack.songId !== p.songId) {
           return;
@@ -990,29 +1013,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        // 2. Must have active current song
-        const currentSong = musicRef.current.currentSong;
-        if (!currentSong) {
-          return;
-        }
-
-        // 3. Strict identity requirement: non-empty songId matching currentSong
-        if (!p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
-          console.warn('[music_pause] Rejected: songId missing or does not match active song:', p.songId);
-          return;
-        }
-
-        // 4. Strict identity requirement: non-empty authorityUserId matching active authority
+        // 2. Must have established authoritative source matching authorityUserId
         const expectedAuthority = musicRef.current.tickAuthorityUserId;
-        if (expectedAuthority && p.authorityUserId !== expectedAuthority) {
-          console.warn('[music_pause] Rejected: authorityUserId mismatch (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
+        if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
+          console.warn('[music_pause] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
           return;
         }
 
-        // 5. Strict native player check: active track must match songId
+        // 3. Must have active event ID and payload eventId must match it
+        const currentEventId = musicRef.current.activeEventId;
+        if (!p.eventId || !currentEventId || p.eventId !== currentEventId) {
+          console.warn('[music_pause] Rejected: eventId missing or does not match active event:', p.eventId, currentEventId);
+          return;
+        }
+
+        // 4. Must have active current song matching payload
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || !p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
+          console.warn('[music_pause] Rejected: songId missing or does not match active song:', p.songId, currentSong?.id);
+          return;
+        }
+
+        // 5. Strict native player check: native player MUST exist and match songId
         const activeTrack = audioService.getActiveTrack();
-        if (activeTrack && activeTrack.songId !== p.songId) {
-          console.warn('[music_pause] Rejected: native player track mismatch:', activeTrack.songId, p.songId);
+        if (!activeTrack || activeTrack.songId !== p.songId) {
+          console.warn('[music_pause] Rejected: native player track missing or mismatch:', activeTrack?.songId, p.songId);
           return;
         }
 
@@ -1044,35 +1069,37 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        // 2. Validate position is finite, non-negative
+        // 2. Strict authority check: must have established authority matching payload
+        const expectedAuthority = musicRef.current.tickAuthorityUserId;
+        if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
+          console.warn('[music_seek] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
+          return;
+        }
+
+        // 3. Must have active event ID and payload eventId must match it
+        const currentEventId = musicRef.current.activeEventId;
+        if (!p.eventId || !currentEventId || p.eventId !== currentEventId) {
+          console.warn('[music_seek] Rejected: eventId missing or does not match active event:', p.eventId, currentEventId);
+          return;
+        }
+
+        // 4. Validate position is finite, non-negative
         if (typeof p.positionMs !== 'number' || !isFinite(p.positionMs) || p.positionMs < 0) {
           console.warn('[music_seek] Rejected: invalid positionMs in seek event:', p.positionMs);
           return;
         }
 
-        // 3. Must have active current song
+        // 5. Must have active current song matching payload
         const currentSong = musicRef.current.currentSong;
-        if (!currentSong) {
+        if (!currentSong || !p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
+          console.warn('[music_seek] Rejected: mismatched/missing songId:', p.songId, currentSong?.id);
           return;
         }
 
-        // 4. Strict songId requirement: non-empty string matching current song
-        if (!p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
-          console.warn('[music_seek] Rejected: mismatched/missing songId:', p.songId);
-          return;
-        }
-
-        // 5. Strict native player track check
+        // 6. Strict native player track check: native player MUST exist and match songId
         const nativeTrack = audioService.getActiveTrack();
-        if (nativeTrack && nativeTrack.songId !== p.songId) {
-          console.warn('[music_seek] Rejected: native player track mismatch:', nativeTrack.songId, p.songId);
-          return;
-        }
-
-        // 6. Strict authority check
-        const expectedAuthority = musicRef.current.tickAuthorityUserId;
-        if (expectedAuthority && p.authorityUserId !== expectedAuthority) {
-          console.warn('[music_seek] Rejected: non-authoritative source:', p.authorityUserId);
+        if (!nativeTrack || nativeTrack.songId !== p.songId) {
+          console.warn('[music_seek] Rejected: native player track missing or mismatch:', nativeTrack?.songId, p.songId);
           return;
         }
 
@@ -1277,7 +1304,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const ch = channelRef.current;
       const song = musicRef.current.currentSong;
       const authorityId = musicRef.current.tickAuthorityUserId;
-      if (!ch || !song || authorityId !== userRef.current?.id) return;
+      const eventId = musicRef.current.activeEventId;
+      if (!ch || !song || !eventId || authorityId !== userRef.current?.id) return;
 
       const positionMs = await audioService.getPosition();
       ch.send({
@@ -1287,7 +1315,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           songId: song.id,
           authorityUserId: authorityId,
           positionMs,
-          eventId: musicRef.current.activeEventId || `tick-${Date.now()}`,
+          eventId,
         },
       }).catch(() => {});
     }, 3000);
@@ -1445,8 +1473,8 @@ export function broadcastMusicPause(
   authorityUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId) {
-    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId and authorityUserId');
+  if (!songId || !authorityUserId || !eventId) {
+    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId, authorityUserId, and eventId');
     return;
   }
   channel.send({
@@ -1457,7 +1485,7 @@ export function broadcastMusicPause(
       userName,
       songId,
       authorityUserId,
-      eventId: eventId || `pause-${Date.now()}`,
+      eventId,
     },
   }).catch(() => {});
 }
@@ -1469,8 +1497,8 @@ export function broadcastMusicSeek(
   authorityUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
-    console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters');
+  if (!songId || !authorityUserId || !eventId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
+    console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters or missing eventId');
     return;
   }
   channel.send({
@@ -1480,7 +1508,7 @@ export function broadcastMusicSeek(
       positionMs: Math.max(0, Math.round(positionMs)),
       songId,
       authorityUserId,
-      eventId: eventId || `seek-${Date.now()}`,
+      eventId,
     },
   }).catch(() => {});
 }
