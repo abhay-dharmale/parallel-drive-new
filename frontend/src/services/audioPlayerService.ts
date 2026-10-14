@@ -38,7 +38,7 @@ export interface ActiveTrackInfo {
 
 // ─── Module State ─────────────────────────────────────────────────────────────
 let player: AudioPlayer | null = null;
-let activeTrack: ActiveTrackInfo | null = null;
+let confirmedTrack: ActiveTrackInfo | null = null;
 let currentGeneration = 0;
 
 let currentStatusSubscription: { remove: () => void } | null = null;
@@ -57,16 +57,42 @@ function cleanupStatusSubscription() {
   }
 }
 
+function cleanupPlayer() {
+  cleanupStatusSubscription();
+  if (player) {
+    try {
+      player.pause();
+      player.remove();
+    } catch {
+      // Ignore native error during disposal
+    }
+    player = null;
+  }
+}
+
 /**
- * Attaches real-time playbackStatusUpdate listener to current player
+ * Attaches real-time playbackStatusUpdate listener to current player instance.
+ * Rejects status callbacks if the generation or track identity has changed.
  */
-function attachStatusListener(playerInstance: AudioPlayer, generation: number) {
+function attachStatusListener(
+  playerInstance: AudioPlayer,
+  generation: number,
+  expectedSongId: string
+) {
   cleanupStatusSubscription();
 
   currentStatusSubscription = playerInstance.addListener(
     'playbackStatusUpdate',
     (status: AudioStatus) => {
-      if (currentGeneration !== generation || !activeTrack) return;
+      // Discard stale events if generation changed, or if confirmed track does not match
+      if (
+        currentGeneration !== generation ||
+        !confirmedTrack ||
+        confirmedTrack.songId !== expectedSongId ||
+        confirmedTrack.generation !== generation
+      ) {
+        return;
+      }
 
       if (currentStatusCallback && status.isLoaded) {
         currentStatusCallback({
@@ -83,14 +109,19 @@ function attachStatusListener(playerInstance: AudioPlayer, generation: number) {
 
 /**
  * Observes actual native player status events to determine when the track is playable.
- * Rejects on timeout or generation cancellation.
+ * Rejects on timeout, failure, or generation cancellation.
+ * Only resolves for the specified playerInstance and expectedGeneration.
  */
 function waitForPlayerReady(
   playerInstance: AudioPlayer,
   expectedGeneration: number,
   timeoutMs = 8000
 ): Promise<{ success: boolean; durationSecs: number }> {
-  // Check if player is already loaded and ready
+  if (currentGeneration !== expectedGeneration) {
+    return Promise.resolve({ success: false, durationSecs: 0 });
+  }
+
+  // Only report immediate readiness if this specific player instance is already loaded with positive duration
   if (playerInstance.isLoaded && (playerInstance.duration ?? 0) > 0) {
     return Promise.resolve({
       success: true,
@@ -171,6 +202,7 @@ export async function getAdaptiveQuality(): Promise<'high' | 'low'> {
 /**
  * Preloads and prepares an audio source in the background without starting playback.
  * Resolves ONLY when native player confirms it is loaded and ready.
+ * Recreates the player on source change to prevent stale duration/loaded races.
  */
 export async function prepareAudio(
   songIdOrUrl: string,
@@ -183,50 +215,74 @@ export async function prepareAudio(
 
   if (!songId || !audioUrl) return false;
 
-  const gen = ++currentGeneration;
-  activeTrack = {
-    songId,
-    audioUrl,
-    generation: gen,
-    status: 'loading',
-  };
-
   if (cb) {
     currentStatusCallback = cb;
   }
 
-  try {
-    if (!player) {
-      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
-    } else if (
-      activeTrack?.songId !== songId ||
-      activeTrack?.audioUrl !== audioUrl ||
-      !player.isLoaded
-    ) {
-      player.replace({ uri: audioUrl });
-    }
+  // 1. Capture previously loaded track identity BEFORE modifying state
+  const prevConfirmed = confirmedTrack;
+  const isSameLoadedSource =
+    prevConfirmed !== null &&
+    prevConfirmed.songId === songId &&
+    prevConfirmed.audioUrl === audioUrl &&
+    player !== null &&
+    player.isLoaded &&
+    prevConfirmed.status !== 'error';
 
+  const gen = ++currentGeneration;
+
+  // 2. Reuse native player only when it is demonstrably the exact requested source
+  if (isSameLoadedSource && player) {
+    try {
+      player.pause();
+      confirmedTrack = {
+        ...prevConfirmed,
+        generation: gen,
+        status: 'ready',
+      };
+      attachStatusListener(player, gen, songId);
+      return true;
+    } catch (err) {
+      console.warn('[audioPlayerService] failed to reuse loaded player:', err);
+      // Fall through to recreation
+    }
+  }
+
+  // 3. Different source or unready player: reliably dispose old player and create fresh instance
+  cleanupPlayer();
+  confirmedTrack = null;
+
+  try {
+    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
     player.pause();
 
     const readiness = await waitForPlayerReady(player, gen, 8000);
 
-    // Stale check
-    if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId) {
+    // Stale check: superseded by newer request?
+    if (currentGeneration !== gen || !player) {
       return false;
     }
 
     if (!readiness.success) {
-      activeTrack.status = 'error';
+      cleanupPlayer();
+      confirmedTrack = null;
       return false;
     }
 
-    activeTrack.status = 'ready';
-    attachStatusListener(player, gen);
+    // 4. Promote to 'ready' ONLY after verified readiness
+    confirmedTrack = {
+      songId,
+      audioUrl,
+      generation: gen,
+      status: 'ready',
+    };
+    attachStatusListener(player, gen, songId);
     return true;
   } catch (err) {
     console.warn('[audioPlayerService] prepareAudio failed:', (err as Error)?.message);
-    if (activeTrack && activeTrack.generation === gen) {
-      activeTrack.status = 'error';
+    if (currentGeneration === gen) {
+      cleanupPlayer();
+      confirmedTrack = null;
     }
     return false;
   }
@@ -235,14 +291,20 @@ export async function prepareAudio(
 /**
  * Starts playback of an already prepared track at an optional target position.
  * Strictly verifies songId identity and awaits seek before playing.
+ * Only promotes to 'playing' after playback successfully starts.
  */
 export async function playPreparedAudio(
   songId: string,
   positionMs?: number
 ): Promise<boolean> {
-  if (!player || !activeTrack || activeTrack.songId !== songId) {
+  if (
+    !player ||
+    !confirmedTrack ||
+    confirmedTrack.songId !== songId ||
+    confirmedTrack.status === 'error'
+  ) {
     console.warn(
-      `[audioPlayerService] playPreparedAudio rejected: track identity mismatch (expected: ${songId}, active: ${activeTrack?.songId})`
+      `[audioPlayerService] playPreparedAudio rejected: track identity mismatch (expected: ${songId}, confirmed: ${confirmedTrack?.songId}, status: ${confirmedTrack?.status})`
     );
     return false;
   }
@@ -259,13 +321,18 @@ export async function playPreparedAudio(
   }
 
   // Re-verify that the track was not replaced while seeking
-  if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId || !player) {
+  if (
+    currentGeneration !== gen ||
+    !confirmedTrack ||
+    confirmedTrack.songId !== songId ||
+    !player
+  ) {
     return false;
   }
 
   try {
     player.play();
-    activeTrack.status = 'playing';
+    confirmedTrack.status = 'playing';
     return true;
   } catch (err) {
     console.warn('[audioPlayerService] player.play failed:', (err as Error)?.message);
@@ -274,7 +341,8 @@ export async function playPreparedAudio(
 }
 
 /**
- * Loads and plays an audio track from scratch with full readiness confirmation.
+ * Loads and plays an audio track with verified readiness confirmation.
+ * Recreates the player on source change so stale status cannot resolve early.
  */
 export async function playAudio(
   songIdOrUrl: string,
@@ -287,44 +355,74 @@ export async function playAudio(
 
   if (!songId || !audioUrl) return false;
 
-  const gen = ++currentGeneration;
-  activeTrack = {
-    songId,
-    audioUrl,
-    generation: gen,
-    status: 'loading',
-  };
-
   if (cb) {
     currentStatusCallback = cb;
   }
 
-  try {
-    if (!player) {
-      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
-    } else {
-      player.replace({ uri: audioUrl });
+  // 1. Capture previously loaded track identity BEFORE modifying state
+  const prevConfirmed = confirmedTrack;
+  const isSameLoadedSource =
+    prevConfirmed !== null &&
+    prevConfirmed.songId === songId &&
+    prevConfirmed.audioUrl === audioUrl &&
+    player !== null &&
+    player.isLoaded &&
+    prevConfirmed.status !== 'error';
+
+  const gen = ++currentGeneration;
+
+  // 2. Reuse native player only when it is demonstrably the exact requested source
+  if (isSameLoadedSource && player) {
+    try {
+      confirmedTrack = {
+        ...prevConfirmed,
+        generation: gen,
+        status: 'playing',
+      };
+      attachStatusListener(player, gen, songId);
+      player.play();
+      return true;
+    } catch (err) {
+      console.warn('[audioPlayerService] failed to resume loaded player in playAudio:', err);
+      // Fall through to recreation
     }
+  }
+
+  // 3. Different source: reliably dispose old player and create fresh instance
+  cleanupPlayer();
+  confirmedTrack = null;
+
+  try {
+    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
 
     const readiness = await waitForPlayerReady(player, gen, 8000);
 
-    if (currentGeneration !== gen || !activeTrack || activeTrack.songId !== songId) {
+    if (currentGeneration !== gen || !player) {
       return false;
     }
 
     if (!readiness.success) {
-      activeTrack.status = 'error';
+      cleanupPlayer();
+      confirmedTrack = null;
       return false;
     }
 
-    attachStatusListener(player, gen);
+    attachStatusListener(player, gen, songId);
     player.play();
-    activeTrack.status = 'playing';
+
+    // Promote to 'playing' ONLY after playback starts successfully
+    confirmedTrack = {
+      songId,
+      audioUrl,
+      generation: gen,
+      status: 'playing',
+    };
     return true;
   } catch (err) {
     console.warn('[audioPlayerService] playAudio failed:', (err as Error)?.message);
-    if (activeTrack && activeTrack.generation === gen) {
-      activeTrack.status = 'error';
+    if (currentGeneration === gen) {
+      cleanupPlayer();
+      confirmedTrack = null;
     }
     return false;
   }
@@ -334,16 +432,16 @@ export async function pauseAudio(): Promise<void> {
   if (player) {
     try {
       player.pause();
-      if (activeTrack) activeTrack.status = 'paused';
+      if (confirmedTrack) confirmedTrack.status = 'paused';
     } catch {}
   }
 }
 
 export async function resumeAudio(): Promise<boolean> {
-  if (player && activeTrack && activeTrack.status !== 'error') {
+  if (player && confirmedTrack && confirmedTrack.status !== 'error') {
     try {
       player.play();
-      activeTrack.status = 'playing';
+      confirmedTrack.status = 'playing';
       return true;
     } catch {
       return false;
@@ -353,7 +451,7 @@ export async function resumeAudio(): Promise<boolean> {
 }
 
 export async function seekAudio(positionMs: number): Promise<void> {
-  if (!player) return;
+  if (!player || !confirmedTrack) return;
   const targetSecs = Math.max(0, positionMs / 1000);
   try {
     await player.seekTo(targetSecs);
@@ -363,37 +461,29 @@ export async function seekAudio(positionMs: number): Promise<void> {
 }
 
 export async function getPosition(): Promise<number> {
-  if (!player) return 0;
+  if (!player || !confirmedTrack) return 0;
   return Math.round((player.currentTime ?? 0) * 1000);
 }
 
 export async function getDuration(): Promise<number | null> {
-  if (!player) return null;
+  if (!player || !confirmedTrack) return null;
   const dur = player.duration ?? 0;
   return dur > 0 ? Math.round(dur * 1000) : null;
 }
 
 export async function unloadAudio(): Promise<void> {
   currentGeneration++;
-  cleanupStatusSubscription();
+  cleanupPlayer();
   currentStatusCallback = null;
-
-  if (player) {
-    try {
-      player.pause();
-      player.remove();
-    } catch {}
-    player = null;
-  }
-  activeTrack = null;
+  confirmedTrack = null;
 }
 
 export function isPlayerActive(): boolean {
-  return player !== null;
+  return player !== null && confirmedTrack !== null;
 }
 
 export function getActiveTrack(): ActiveTrackInfo | null {
-  return activeTrack ? { ...activeTrack } : null;
+  return confirmedTrack ? { ...confirmedTrack } : null;
 }
 
 export function setStatusCallback(cb: StatusCallback | null): void {
