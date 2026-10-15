@@ -192,18 +192,22 @@ export default function MusicTab(): React.ReactElement {
 
         if (played) {
           dispatch({ type: 'SET_PLAYING', payload: true });
-        }
 
-        // Broadcast music_invite handshake to partner
-        if (channel && user) {
-          broadcastMusicInvite(
-            channel,
-            song,
-            0,
-            user.displayName || 'Driver',
-            user.id,
-            eventId
-          );
+          // Broadcast music_invite handshake to partner only after local start succeeds
+          if (channel && user) {
+            broadcastMusicInvite(
+              channel,
+              songWithUrl,
+              0,
+              user.displayName || 'Driver',
+              user.id,
+              eventId
+            );
+          }
+        } else {
+          console.warn('[music] local playback preparation failed for song:', song.id);
+          dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
         }
       } catch (err) {
         console.warn('[music] track play error:', err);
@@ -327,12 +331,14 @@ export default function MusicTab(): React.ReactElement {
             <Text style={[styles.headerTitle, { color: colors.onSurface }]}>
               Music
             </Text>
-            <Text style={[styles.headerSubtitle, { color: colors.onSurfaceVariant }]}>
+            <Text style={[styles.headerSubtitle, { color: syncStatus === 'error' ? colors.error : colors.onSurfaceVariant }]}>
               {partner?.isConnected
                 ? syncStatus === 'synced'
                   ? `Synced with ${partner.displayName}`
                   : syncStatus === 'syncing'
                   ? `Syncing with ${partner.displayName}...`
+                  : syncStatus === 'error'
+                  ? 'Could not sync — tap song to retry'
                   : `Playing alongside ${partner.displayName}`
                 : 'Free high-fidelity audio stream'}
             </Text>

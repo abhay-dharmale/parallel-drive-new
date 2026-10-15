@@ -27,3 +27,8 @@ Thumbs.db
 
 .vercel
 .env*
+scratch/
+
+.agents/
+.claude/
+skills-lock.json

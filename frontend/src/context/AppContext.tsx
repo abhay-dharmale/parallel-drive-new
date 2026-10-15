@@ -18,6 +18,7 @@ import {
 } from '../utils/proximity';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
+import { playVibeSound, categorizeVibe } from '../services/soundService';
 import { useNotification } from './NotificationContext';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -61,6 +62,12 @@ export interface AppState {
     id: string;
     code: string;
     status: 'waiting' | 'active' | 'ended';
+    activatedAt?: string | null;
+    leaseExpiresAt?: string | null;
+    maxExpiresAt?: string | null;
+    scheduledEndAt?: string | null;
+    checkinId?: string | null;
+    terminationReason?: string | null;
   } | null;
   partner: {
     id: string;
@@ -79,7 +86,7 @@ export interface AppState {
     isPlaying: boolean;
     positionMs: number;
     durationMs: number;
-    syncStatus: 'idle' | 'syncing' | 'synced';
+    syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
     playbackState: 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'error';
     tickAuthorityUserId: string | null;
     activeEventId: string | null;
@@ -94,6 +101,10 @@ export type AppAction =
   | { type: 'AUTH_READY'; payload: { id: string; displayName: string } | null }
   | { type: 'SET_USER'; payload: { id: string; displayName: string } }
   | { type: 'SET_SESSION'; payload: AppState['session'] }
+  | {
+      type: 'UPDATE_SESSION_LIFECYCLE';
+      payload: Partial<NonNullable<AppState['session']>>;
+    }
   | { type: 'CLEAR_SESSION' }
   | { type: 'SET_PARTNER'; payload: AppState['partner'] }
   | { type: 'PARTNER_CONNECTED'; payload: { id: string; displayName: string } }
@@ -116,7 +127,7 @@ export type AppAction =
   | { type: 'SET_AUDIO_URL'; payload: { songId: string; audioUrl: string } }
   | { type: 'SET_PLAYING'; payload: boolean }
   | { type: 'UPDATE_POSITION'; payload: { positionMs: number; durationMs?: number } }
-  | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' }
+  | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null };
 
@@ -163,6 +174,16 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_SESSION':
       return { ...state, session: action.payload };
+
+    case 'UPDATE_SESSION_LIFECYCLE':
+      if (!state.session) return state;
+      return {
+        ...state,
+        session: {
+          ...state.session,
+          ...action.payload,
+        },
+      };
 
     case 'CLEAR_SESSION':
       return {
@@ -703,7 +724,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_invite' },
         async ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
-          const { eventId, song, userName, sourceUserId } = payload;
+          const { eventId, song, userName, sourceUserId, audioUrl: suppliedUrl } = payload;
           if (sourceUserId === userRef.current?.id || !song || !song.id) return;
 
           // Invalidate any older scheduled start or preload timers
@@ -719,45 +740,104 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
             dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'loading' });
 
-            let resolvedAudioUrl = '';
-            try {
-              const activeSong = musicRef.current.currentSong;
-              if (
-                activeSong &&
-                activeSong.id === song.id &&
-                activeSong.audioUrl
-              ) {
-                resolvedAudioUrl = activeSong.audioUrl;
-              } else {
-                const res = await authFetch(
-                  `/api/music/play/${encodeURIComponent(song.id)}`
-                );
-                if (!res.ok) throw new Error('Audio resolution failed');
-                const data = (await res.json()) as { audioUrl: string };
-                resolvedAudioUrl = data.audioUrl;
+            let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
+            let loaded = false;
+
+            // STAGE 1: Try supplied stream URL first
+            if (resolvedAudioUrl) {
+              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl);
+              if (!loaded) {
+                console.warn('[music] Supplied stream URL failed or expired, requesting fresh URL with forceRefresh=true');
+                resolvedAudioUrl = '';
               }
-            } catch (err) {
-              console.warn('[music] track resolution error:', err);
-              notify({
-                id: `sync-err-${Date.now()}`,
-                type: 'music',
-                priority: 'high',
-                title: 'Playback Error',
-                message: `Could not load audio for ${song.title}`,
-                duration: 4000,
-              });
-              dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
-              return;
+            }
+
+            // STAGE 2: If stage 1 failed or empty, request 1 fresh URL from backend
+            if (!loaded) {
+              if (pendingInviteRef.current !== eventId) return;
+              try {
+                const res = await authFetch(
+                  `/api/music/play/${encodeURIComponent(song.id)}?forceRefresh=true`
+                );
+                if (!res.ok) {
+                  if (res.status === 429) {
+                    throw new Error('Rate limit reached. Please wait a moment.');
+                  }
+                  throw new Error(`Audio resolution failed (${res.status})`);
+                }
+                const data = (await res.json()) as { audioUrl: string };
+                if (!data.audioUrl) throw new Error('No audio URL returned');
+                resolvedAudioUrl = data.audioUrl;
+              } catch (err: any) {
+                console.warn('[music] Fresh audio resolution failed:', err);
+                if (pendingInviteRef.current !== eventId) return;
+                pendingInviteRef.current = null;
+                dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+                dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+                notify({
+                  id: `sync-err-${Date.now()}`,
+                  type: 'music',
+                  priority: 'high',
+                  title: 'Playback Error',
+                  message: err?.message || `Could not load audio for ${song.title}`,
+                  duration: 6000,
+                  actions: [
+                    {
+                      label: 'RETRY',
+                      style: 'primary',
+                      onPress: () => {
+                        pendingInviteRef.current = eventId;
+                        executeAccept();
+                      },
+                    },
+                    {
+                      label: 'CANCEL',
+                      style: 'cancel',
+                      onPress: () => {},
+                    },
+                  ],
+                });
+                return;
+              }
+
+              if (pendingInviteRef.current !== eventId) return;
+
+              // STAGE 3: Try preparing with the fresh URL
+              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl);
+              if (!loaded) {
+                console.warn('[music] Audio preparation failed on fresh URL retry for song:', song.id);
+                if (pendingInviteRef.current !== eventId) return;
+                pendingInviteRef.current = null;
+                dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+                dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+                notify({
+                  id: `sync-err-${Date.now()}`,
+                  type: 'music',
+                  priority: 'high',
+                  title: 'Playback Error',
+                  message: `Could not load audio for ${song.title}`,
+                  duration: 6000,
+                  actions: [
+                    {
+                      label: 'RETRY',
+                      style: 'primary',
+                      onPress: () => {
+                        pendingInviteRef.current = eventId;
+                        executeAccept();
+                      },
+                    },
+                    {
+                      label: 'CANCEL',
+                      style: 'cancel',
+                      onPress: () => {},
+                    },
+                  ],
+                });
+                return;
+              }
             }
 
             if (pendingInviteRef.current !== eventId) return;
-
-            // Load and await verified readiness
-            const isReady = await audioService.prepareAudio(song.id, resolvedAudioUrl);
-            if (!isReady || pendingInviteRef.current !== eventId) {
-              console.warn('[music] audio failed readiness check for eventId:', eventId);
-              return;
-            }
 
             const songWithUrl: Song = { ...song, audioUrl: resolvedAudioUrl };
             dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
@@ -1117,6 +1197,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           vibeEmoji: string;
           userName: string;
         };
+        playVibeSound(categorizeVibe(vibeEmoji));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -1134,6 +1215,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           message: string;
           userName: string;
         };
+        playVibeSound(categorizeVibe(undefined, message));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -1142,6 +1224,60 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message,
             fromName: userName,
           },
+        });
+      });
+
+      // ── Session Decision (continuation / termination broadcast) ──
+      channel.on('broadcast', { event: 'session_decision' }, ({ payload }) => {
+        if (!payload) return;
+        const { action, leaseExpiresAt, maxExpiresAt, scheduledEndAt, checkinId, userName } = payload as {
+          action: string;
+          leaseExpiresAt?: string;
+          maxExpiresAt?: string;
+          scheduledEndAt?: string | null;
+          checkinId?: string;
+          userName?: string;
+        };
+
+        if (action === 'end_now') {
+          notify({
+            id: `session-ended-${Date.now()}`,
+            type: 'session',
+            priority: 'critical',
+            title: 'Drive Ended',
+            message: `${userName || 'Your partner'} ended the driving session.`,
+            duration: 5000,
+          });
+          locationService.stopLocationTracking();
+          audioService.unloadAudio();
+          if (channelRef.current) {
+            supabase.removeChannel(channelRef.current);
+            channelRef.current = null;
+          }
+          dispatch({ type: 'CLEAR_SESSION' });
+          return;
+        }
+
+        dispatch({
+          type: 'UPDATE_SESSION_LIFECYCLE',
+          payload: {
+            leaseExpiresAt,
+            maxExpiresAt,
+            scheduledEndAt,
+            checkinId,
+          },
+        });
+
+        notify({
+          id: `session-decision-${Date.now()}`,
+          type: 'session',
+          priority: 'normal',
+          title: 'Session Updated',
+          message:
+            action === 'keep_6h'
+              ? `${userName || 'Partner'} extended the drive for 6 hours.`
+              : `${userName || 'Partner'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
+          duration: 4000,
         });
       });
 
@@ -1159,6 +1295,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             partnerId: string | null;
             creatorName: string;
             partnerName: string | null;
+            activatedAt?: string;
+            leaseExpiresAt?: string;
+            maxExpiresAt?: string;
+            scheduledEndAt?: string | null;
+            checkinId?: string;
+            terminationReason?: string;
           };
 
           if (channelRef.current !== channel) return;
@@ -1169,7 +1311,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: 'Your partner ended the driving session.',
+              message: serverSession.terminationReason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : serverSession.terminationReason === 'waiting_timeout'
+                ? 'Session expired — 30 min waiting limit.'
+                : 'Your partner ended the driving session.',
               duration: 5000,
             });
             locationService.stopLocationTracking();
@@ -1180,6 +1326,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
             dispatch({ type: 'CLEAR_SESSION' });
             return;
+          }
+
+          if (serverSession.leaseExpiresAt) {
+            dispatch({
+              type: 'UPDATE_SESSION_LIFECYCLE',
+              payload: {
+                activatedAt: serverSession.activatedAt,
+                leaseExpiresAt: serverSession.leaseExpiresAt,
+                maxExpiresAt: serverSession.maxExpiresAt,
+                scheduledEndAt: serverSession.scheduledEndAt,
+                checkinId: serverSession.checkinId,
+                terminationReason: serverSession.terminationReason,
+              },
+            });
           }
 
           const isCreator = serverSession.creatorId === userId;
@@ -1211,7 +1371,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       };
 
-      // ── Sessions DB changes (partner joined / session ended) ──
+      // ── Sessions DB changes (partner joined / session ended / lifecycle updated) ──
       channel.on(
         'postgres_changes',
         {
@@ -1225,6 +1385,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           const newRec = payload.new as {
             partner_id: string | null;
             status: 'waiting' | 'active' | 'ended';
+            lease_expires_at?: string;
+            max_expires_at?: string;
+            scheduled_end_at?: string | null;
+            checkin_id?: string;
+            termination_reason?: string;
           };
           const oldRec = payload.old as { partner_id: string | null };
 
@@ -1234,7 +1399,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: 'Your partner ended the driving session.',
+              message: newRec.termination_reason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : newRec.termination_reason === 'waiting_timeout'
+                ? 'Session expired — 30 min waiting limit.'
+                : 'Your partner ended the driving session.',
               duration: 5000,
             });
             locationService.stopLocationTracking();
@@ -1245,6 +1414,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
             dispatch({ type: 'CLEAR_SESSION' });
             return;
+          }
+
+          if (newRec.lease_expires_at || newRec.scheduled_end_at) {
+            dispatch({
+              type: 'UPDATE_SESSION_LIFECYCLE',
+              payload: {
+                leaseExpiresAt: newRec.lease_expires_at,
+                maxExpiresAt: newRec.max_expires_at,
+                scheduledEndAt: newRec.scheduled_end_at,
+                checkinId: newRec.checkin_id,
+              },
+            });
           }
 
           if (
@@ -1264,9 +1445,78 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       );
 
+      // ── Heartbeat and Lifecycle Monitor (every 45s) ───────────
+      const heartbeatInterval = setInterval(async () => {
+        if (channelRef.current !== channel) {
+          clearInterval(heartbeatInterval);
+          return;
+        }
+        try {
+          const res = await authFetch(`/api/sessions/${sessionId}/heartbeat`, {
+            method: 'POST',
+          });
+          if (!res.ok) {
+            if (res.status === 404 || res.status === 410) {
+              clearInterval(heartbeatInterval);
+              dispatch({ type: 'CLEAR_SESSION' });
+            }
+            return;
+          }
+          const data = (await res.json()) as {
+            status: string;
+            terminationReason?: string;
+            leaseExpiresAt?: string;
+            maxExpiresAt?: string;
+            scheduledEndAt?: string | null;
+            checkinId?: string;
+          };
+
+          if (data.status === 'ended') {
+            clearInterval(heartbeatInterval);
+            notify({
+              id: `session-ended-${Date.now()}`,
+              type: 'session',
+              priority: 'critical',
+              title: 'Drive Ended',
+              message: data.terminationReason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : data.terminationReason === 'waiting_timeout'
+                ? 'Session expired — 30 min waiting limit.'
+                : 'Driving session ended.',
+              duration: 5000,
+            });
+            locationService.stopLocationTracking();
+            audioService.unloadAudio();
+            if (channelRef.current) {
+              supabase.removeChannel(channelRef.current);
+              channelRef.current = null;
+            }
+            dispatch({ type: 'CLEAR_SESSION' });
+            return;
+          }
+
+          if (data.leaseExpiresAt) {
+            dispatch({
+              type: 'UPDATE_SESSION_LIFECYCLE',
+              payload: {
+                leaseExpiresAt: data.leaseExpiresAt,
+                maxExpiresAt: data.maxExpiresAt,
+                scheduledEndAt: data.scheduledEndAt,
+                checkinId: data.checkinId,
+              },
+            });
+          }
+        } catch {
+          // Safe ignore transient heartbeat network error
+        }
+      }, 45000);
+
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
-        if (channelRef.current !== channel) return;
+        if (channelRef.current !== channel) {
+          clearInterval(heartbeatInterval);
+          return;
+        }
 
         if (status === 'SUBSCRIBED') {
           reconcileSession().catch(console.warn);
@@ -1458,11 +1708,35 @@ export function broadcastMusicInvite(
       eventId: actualEventId,
       songId: song.id,
       song,
+      audioUrl: song.audioUrl,
       userName,
       sourceUserId: userId,
       positionMs,
     },
   });
+}
+
+export function broadcastSessionDecision(
+  channel: RealtimeChannel,
+  action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now',
+  leaseExpiresAt?: string,
+  maxExpiresAt?: string,
+  scheduledEndAt?: string | null,
+  checkinId?: string,
+  userName?: string
+): void {
+  channel.send({
+    type: 'broadcast',
+    event: 'session_decision',
+    payload: {
+      action,
+      leaseExpiresAt,
+      maxExpiresAt,
+      scheduledEndAt,
+      checkinId,
+      userName,
+    },
+  }).catch(() => {});
 }
 
 export function broadcastMusicPause(

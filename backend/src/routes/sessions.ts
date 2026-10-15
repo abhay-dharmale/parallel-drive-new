@@ -16,10 +16,6 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/**
- * Strip HTML tags and control characters from display names.
- * Prevents XSS in partner notification banners.
- */
 function sanitizeDisplayName(name: string): string {
   return name
     .replace(/<[^>]*>/g, '')       // strip HTML tags
@@ -30,7 +26,6 @@ function sanitizeDisplayName(name: string): string {
 }
 
 function generateCode(): string {
-  // Exclude ambiguous characters: 0, O, I, 1
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   for (let i = 0; i < 6; i++) {
@@ -48,7 +43,7 @@ async function getUniqueCode(): Promise<string> {
       .eq('code', code)
       .eq('status', 'waiting')
       .maybeSingle();
-    if (!data) return code; // code is free
+    if (!data) return code;
   }
   throw new Error('Could not generate unique session code');
 }
@@ -84,10 +79,16 @@ router.post(
       await upsertUser(userId, displayName.trim());
 
       const code = await getUniqueCode();
+      const nowIso = new Date().toISOString();
 
       const { data: session, error: sessionError } = await supabase
         .from('sessions')
-        .insert({ code, creator_id: userId, status: 'waiting' })
+        .insert({
+          code,
+          creator_id: userId,
+          status: 'waiting',
+          creator_last_seen_at: nowIso,
+        })
         .select('id, code')
         .single();
 
@@ -134,7 +135,7 @@ router.post(
       // Find the session
       const { data: session, error: findError } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status')
+        .select('id, creator_id, partner_id, status, created_at')
         .eq('code', code.trim().toUpperCase())
         .eq('status', 'waiting')
         .maybeSingle();
@@ -150,6 +151,20 @@ router.post(
         return;
       }
 
+      // Check 30-minute waiting session expiry
+      const sessionCreatedAt = new Date(session.created_at).getTime();
+      const thirtyMinutesMs = 30 * 60 * 1000;
+      if (Date.now() - sessionCreatedAt > thirtyMinutesMs) {
+        // Expire session server-side
+        await supabase
+          .from('sessions')
+          .update({ status: 'ended', termination_reason: 'waiting_timeout' })
+          .eq('id', session.id);
+
+        res.status(410).json({ error: 'Session expired — create a new session' });
+        return;
+      }
+
       if (session.partner_id) {
         res.status(409).json({ error: 'Session is already full' });
         return;
@@ -162,10 +177,23 @@ router.post(
 
       await upsertUser(userId, displayName.trim());
 
-      // Set partner and activate session atomically
+      const now = Date.now();
+      const activatedAt = new Date(now).toISOString();
+      const leaseExpiresAt = new Date(now + 6 * 60 * 60 * 1000).toISOString(); // 6-hour renewable lease
+      const maxExpiresAt = new Date(now + 24 * 60 * 60 * 1000).toISOString();   // 24-hour absolute maximum
+      const partnerLastSeenAt = activatedAt;
+
+      // Set partner and activate session atomically with lifecycle timestamps
       const { error: updateError } = await supabase
         .from('sessions')
-        .update({ partner_id: userId, status: 'active' })
+        .update({
+          partner_id: userId,
+          status: 'active',
+          activated_at: activatedAt,
+          lease_expires_at: leaseExpiresAt,
+          max_expires_at: maxExpiresAt,
+          partner_last_seen_at: partnerLastSeenAt,
+        })
         .eq('id', session.id);
 
       if (updateError) {
@@ -174,7 +202,7 @@ router.post(
         return;
       }
 
-      // Fetch creator display name for the joiner to know partner name
+      // Fetch creator display name
       const { data: creator } = await supabase
         .from('users')
         .select('display_name')
@@ -186,6 +214,9 @@ router.post(
         userId,
         creatorId: session.creator_id,
         partnerName: creator?.display_name ?? 'Driver',
+        activatedAt,
+        leaseExpiresAt,
+        maxExpiresAt,
       });
     } catch (err) {
       console.error('[sessions/join] error:', (err as Error).message);
@@ -206,7 +237,9 @@ router.get(
       const { data: session, error } = await supabase
         .from('sessions')
         .select(
-          `id, code, status, creator_id, partner_id,
+          `id, code, status, creator_id, partner_id, created_at,
+           activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
+           checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
            creator:users!sessions_creator_id_fkey(display_name),
            partner:users!sessions_partner_id_fkey(display_name)`
         )
@@ -218,10 +251,50 @@ router.get(
         return;
       }
 
-      // Only participants can read session
       if (session.creator_id !== userId && session.partner_id !== userId) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
+      }
+
+      const now = Date.now();
+
+      // Check waiting session expiry
+      if (session.status === 'waiting') {
+        const createdMs = new Date(session.created_at).getTime();
+        if (now - createdMs > 30 * 60 * 1000) {
+          await supabase
+            .from('sessions')
+            .update({ status: 'ended', termination_reason: 'waiting_timeout' })
+            .eq('id', id);
+          res.status(410).json({ error: 'Session expired — create a new session', status: 'ended' });
+          return;
+        }
+      }
+
+      // Check active session lease/max expiry
+      if (session.status === 'active') {
+        const leaseExpired = session.lease_expires_at && new Date(session.lease_expires_at).getTime() <= now;
+        const maxExpired = session.max_expires_at && new Date(session.max_expires_at).getTime() <= now;
+        const scheduledExpired = session.scheduled_end_at && new Date(session.scheduled_end_at).getTime() <= now;
+
+        if (leaseExpired || maxExpired || scheduledExpired) {
+          const reason = maxExpired
+            ? 'max_duration_reached'
+            : scheduledExpired
+            ? 'scheduled_end'
+            : 'lease_expired';
+
+          await Promise.all([
+            supabase
+              .from('sessions')
+              .update({ status: 'ended', termination_reason: reason })
+              .eq('id', id),
+            supabase.from('session_locations').delete().eq('session_id', id),
+          ]);
+
+          session.status = 'ended';
+          session.termination_reason = reason;
+        }
       }
 
       const creator = (session.creator as unknown as { display_name: string }[] | null)?.[0] ?? null;
@@ -235,10 +308,216 @@ router.get(
         partnerId: session.partner_id,
         creatorName: creator?.display_name ?? 'Driver',
         partnerName: partner?.display_name ?? null,
+        activatedAt: session.activated_at,
+        leaseExpiresAt: session.lease_expires_at,
+        maxExpiresAt: session.max_expires_at,
+        scheduledEndAt: session.scheduled_end_at,
+        checkinId: session.checkin_id,
+        creatorLastSeenAt: session.creator_last_seen_at,
+        partnerLastSeenAt: session.partner_last_seen_at,
+        terminationReason: session.termination_reason,
       });
     } catch (err) {
       console.error('[sessions/get] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to fetch session' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/heartbeat ─────────────────────────────────────────
+router.post(
+  '/:id/heartbeat',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+
+    try {
+      const { data: session, error: findErr } = await supabase
+        .from('sessions')
+        .select('id, creator_id, partner_id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .eq('id', id)
+        .single();
+
+      if (findErr || !session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+
+      const isCreator = session.creator_id === userId;
+      const isPartner = session.partner_id === userId;
+
+      if (!isCreator && !isPartner) {
+        res.status(403).json({ error: 'Not a participant of this session' });
+        return;
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+
+      // Check if session has expired
+      if (session.status === 'active') {
+        const leaseExpired = session.lease_expires_at && new Date(session.lease_expires_at).getTime() <= now;
+        const maxExpired = session.max_expires_at && new Date(session.max_expires_at).getTime() <= now;
+        const scheduledExpired = session.scheduled_end_at && new Date(session.scheduled_end_at).getTime() <= now;
+
+        if (leaseExpired || maxExpired || scheduledExpired) {
+          const reason = maxExpired
+            ? 'max_duration_reached'
+            : scheduledExpired
+            ? 'scheduled_end'
+            : 'lease_expired';
+
+          await Promise.all([
+            supabase
+              .from('sessions')
+              .update({ status: 'ended', termination_reason: reason })
+              .eq('id', id),
+            supabase.from('session_locations').delete().eq('session_id', id),
+          ]);
+
+          res.json({
+            status: 'ended',
+            terminationReason: reason,
+          });
+          return;
+        }
+      }
+
+      // Update participant heartbeat timestamp
+      const updateData: Record<string, string> = {};
+      if (isCreator) {
+        updateData.creator_last_seen_at = nowIso;
+      } else {
+        updateData.partner_last_seen_at = nowIso;
+      }
+
+      await supabase.from('sessions').update(updateData).eq('id', id);
+
+      res.json({
+        status: session.status,
+        leaseExpiresAt: session.lease_expires_at,
+        maxExpiresAt: session.max_expires_at,
+        scheduledEndAt: session.scheduled_end_at,
+        checkinId: session.checkin_id,
+      });
+    } catch (err) {
+      console.error('[sessions/heartbeat] error:', (err as Error).message);
+      res.status(500).json({ error: 'Heartbeat failed' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/decision ──────────────────────────────────────────
+// Handles global continuation/termination decision (either participant can act)
+router.post(
+  '/:id/decision',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+    const { action, checkinId } = req.body as {
+      action?: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now';
+      checkinId?: string;
+    };
+
+    if (!action || !['keep_6h', 'end_1h', 'end_2h', 'end_now'].includes(action)) {
+      res.status(400).json({ error: 'Invalid decision action' });
+      return;
+    }
+
+    try {
+      const { data: session, error: findErr } = await supabase
+        .from('sessions')
+        .select('id, creator_id, partner_id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .eq('id', id)
+        .single();
+
+      if (findErr || !session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+
+      if (session.creator_id !== userId && session.partner_id !== userId) {
+        res.status(403).json({ error: 'Not a participant of this session' });
+        return;
+      }
+
+      if (session.status === 'ended') {
+        res.json({ status: 'ended', message: 'Session already ended' });
+        return;
+      }
+
+      // Explicit "End now" always wins and immediately ends the session
+      if (action === 'end_now') {
+        await Promise.all([
+          supabase
+            .from('sessions')
+            .update({ status: 'ended', termination_reason: 'user_ended' })
+            .eq('id', id),
+          supabase.from('session_locations').delete().eq('session_id', id),
+        ]);
+
+        res.json({ status: 'ended', terminationReason: 'user_ended' });
+        return;
+      }
+
+      const now = Date.now();
+      const maxExpiryMs = session.max_expires_at
+        ? new Date(session.max_expires_at).getTime()
+        : now + 24 * 60 * 60 * 1000;
+
+      let newLeaseExpiresAt: string;
+      let newScheduledEndAt: string | null = null;
+
+      if (action === 'keep_6h') {
+        // Keep for another 6 hours, subject to 24h hard maximum
+        const currentLeaseMs = session.lease_expires_at
+          ? new Date(session.lease_expires_at).getTime()
+          : now;
+        const targetMs = Math.max(now, currentLeaseMs) + 6 * 60 * 60 * 1000;
+        const boundedMs = Math.min(targetMs, maxExpiryMs);
+        newLeaseExpiresAt = new Date(boundedMs).toISOString();
+        newScheduledEndAt = null;
+      } else if (action === 'end_1h') {
+        // Schedule to end in 1 hour
+        const boundedMs = Math.min(now + 60 * 60 * 1000, maxExpiryMs);
+        newLeaseExpiresAt = new Date(boundedMs).toISOString();
+        newScheduledEndAt = newLeaseExpiresAt;
+      } else {
+        // 'end_2h' - Schedule to end in 2 hours
+        const boundedMs = Math.min(now + 2 * 60 * 60 * 1000, maxExpiryMs);
+        newLeaseExpiresAt = new Date(boundedMs).toISOString();
+        newScheduledEndAt = newLeaseExpiresAt;
+      }
+
+      const { data: updated, error: updateErr } = await supabase
+        .from('sessions')
+        .update({
+          lease_expires_at: newLeaseExpiresAt,
+          scheduled_end_at: newScheduledEndAt,
+          checkin_id: checkinId || `checkin-${Date.now()}`,
+        })
+        .eq('id', id)
+        .select('id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .single();
+
+      if (updateErr || !updated) {
+        console.error('[sessions/decision] update error:', updateErr);
+        res.status(500).json({ error: 'Failed to record session decision' });
+        return;
+      }
+
+      res.json({
+        status: updated.status,
+        leaseExpiresAt: updated.lease_expires_at,
+        maxExpiresAt: updated.max_expires_at,
+        scheduledEndAt: updated.scheduled_end_at,
+        checkinId: updated.checkin_id,
+      });
+    } catch (err) {
+      console.error('[sessions/decision] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to process decision' });
     }
   }
 );
@@ -252,7 +531,6 @@ router.patch(
     const userId = req.userId!;
 
     try {
-      // Verify user is a participant
       const { data: session, error: findError } = await supabase
         .from('sessions')
         .select('id, creator_id, partner_id, status')
@@ -274,9 +552,12 @@ router.patch(
         return;
       }
 
-      // End session + delete location data (privacy cleanup)
+      // End session + delete location data immediately (privacy cleanup)
       const [{ error: sessionErr }, { error: locationErr }] = await Promise.all([
-        supabase.from('sessions').update({ status: 'ended' }).eq('id', id),
+        supabase
+          .from('sessions')
+          .update({ status: 'ended', termination_reason: 'user_ended' })
+          .eq('id', id),
         supabase.from('session_locations').delete().eq('session_id', id),
       ]);
 
@@ -287,7 +568,6 @@ router.patch(
       }
 
       if (locationErr) {
-        // Non-fatal — log but continue
         console.warn('[sessions/end] location cleanup error:', locationErr.message);
       }
 

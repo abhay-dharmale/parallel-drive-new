@@ -27,6 +27,7 @@ module.exports = {
     },
   },
   android: {
+    versionCode: 10,
     adaptiveIcon: {
       backgroundColor: '#1E40AF',
     },

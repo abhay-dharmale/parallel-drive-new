@@ -7,8 +7,8 @@ const router = Router();
 
 router.get(
   '/search',
-  searchLimiter,
   requireAuth,
+  searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const query = typeof req.query.q === 'string' ? req.query.q : undefined;
 
@@ -30,10 +30,13 @@ router.get(
 
 router.get(
   '/play/:trackId',
-  playLimiter,
   requireAuth,
+  playLimiter,
   async (req: Request, res: Response): Promise<void> => {
+    const startTime = Date.now();
     const trackId = typeof req.params.trackId === 'string' ? req.params.trackId : undefined;
+    const forceRefresh = req.query.forceRefresh === 'true';
+    const correlationId = (req.headers['x-correlation-id'] as string) || `m-${Date.now()}`;
 
     if (!trackId || !/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
       res.status(400).json({ error: 'Invalid track ID' });
@@ -43,14 +46,19 @@ router.get(
     try {
       const [info, audioUrl] = await Promise.all([
         getTrackInfo(trackId),
-        getAudioUrl(trackId),
+        getAudioUrl(trackId, forceRefresh),
       ]);
+      const elapsed = Date.now() - startTime;
+      console.log(`[music/play] req=${correlationId} track=${trackId} user=${req.userId} elapsed=${elapsed}ms status=200 forceRefresh=${forceRefresh}`);
       res.json({ ...info, audioUrl });
     } catch (err) {
       const message = (err as Error).message;
-      console.error('[music/play]', message);
-      res.status(message.includes('timed out') ? 504 : 502).json({
+      const elapsed = Date.now() - startTime;
+      const status = message.includes('timed out') ? 504 : 502;
+      console.error(`[music/play] req=${correlationId} track=${trackId} user=${req.userId} elapsed=${elapsed}ms status=${status} error=${message}`);
+      res.status(status).json({
         error: 'This track could not be loaded. Try another song.',
+        code: status === 504 ? 'GATEWAY_TIMEOUT' : 'UPSTREAM_UNAVAILABLE',
       });
     }
   }
