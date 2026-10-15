@@ -22,7 +22,7 @@ export async function runSessionCleanup(): Promise<{
       return {
         waitingExpired: data.waiting_expired ?? 0,
         activeExpired: data.lease_expired ?? 0,
-        locationsDeleted: data.locations_cleaned ?? 0,
+        locationsDeleted: data.locations_deleted ?? data.locations_cleaned ?? 0,
       };
     }
   } catch {
@@ -39,7 +39,7 @@ export async function runSessionCleanup(): Promise<{
     // 1. Expire waiting sessions older than 30 minutes
     const { data: waiting, error: waitErr } = await supabase
       .from('sessions')
-      .update({ status: 'ended', termination_reason: 'waiting_timeout' })
+      .update({ status: 'ended', ended_at: nowIso, termination_reason: 'waiting_timeout' })
       .eq('status', 'waiting')
       .lt('created_at', thirtyMinsAgo)
       .select('id');
@@ -48,12 +48,18 @@ export async function runSessionCleanup(): Promise<{
       waitingExpired = waiting.length;
     }
 
-    // 2. Expire active sessions whose lease_expires_at, max_expires_at, or scheduled_end_at has passed
+    // 2. Expire active sessions whose lease_expires_at, max_expires_at, or scheduled_end_at has passed,
+    // or fallback if lifecycle timestamps are NULL (enforcing 6h lease / 24h absolute ceiling from created_at)
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+
     const { data: active, error: actErr } = await supabase
       .from('sessions')
-      .update({ status: 'ended', termination_reason: 'lease_expired' })
+      .update({ status: 'ended', ended_at: nowIso, termination_reason: 'lease_expired' })
       .eq('status', 'active')
-      .or(`lease_expires_at.lte.${nowIso},max_expires_at.lte.${nowIso},scheduled_end_at.lte.${nowIso}`)
+      .or(
+        `lease_expires_at.lte.${nowIso},max_expires_at.lte.${nowIso},scheduled_end_at.lte.${nowIso},created_at.lte.${twentyFourHoursAgo},and(lease_expires_at.is.null,created_at.lte.${sixHoursAgo})`
+      )
       .select('id');
 
     if (!actErr && active) {
@@ -85,6 +91,14 @@ export async function runSessionCleanup(): Promise<{
       .from('session_locations')
       .delete()
       .lt('updated_at', tenMinsAgo);
+
+    // 5. Purge ended session tombstones older than 2 hours
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await supabase
+      .from('sessions')
+      .delete()
+      .eq('status', 'ended')
+      .or(`ended_at.lte.${twoHoursAgo},and(ended_at.is.null,created_at.lte.${twoHoursAgo})`);
 
   } catch (err) {
     console.warn('[session-cleanup] fallback cleanup warning:', (err as Error).message);

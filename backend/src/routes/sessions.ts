@@ -62,16 +62,17 @@ router.post(
   sessionLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
+    const reqId = Math.random().toString(36).slice(2, 9);
     const rawName = (req.body as { displayName?: string }).displayName ?? '';
     const displayName = sanitizeDisplayName(rawName);
     const userId = req.userId!;
 
     if (!displayName || displayName.length < 1) {
-      res.status(400).json({ error: 'Display name is required' });
+      res.status(400).json({ error: 'Display name is required', code: 'VALIDATION_ERROR' });
       return;
     }
     if (displayName.length > 30) {
-      res.status(400).json({ error: 'Display name must be 30 characters or less' });
+      res.status(400).json({ error: 'Display name must be 30 characters or less', code: 'VALIDATION_ERROR' });
       return;
     }
 
@@ -93,10 +94,15 @@ router.post(
         .single();
 
       if (sessionError || !session) {
-        console.error('[sessions/create]', sessionError);
-        res.status(500).json({ error: 'Failed to create session' });
+        console.error(`[sessions/create][${reqId}] DB insert error:`, sessionError?.message, sessionError?.code);
+        res.status(500).json({
+          error: 'Failed to create session',
+          code: sessionError?.code || 'DB_ERROR',
+        });
         return;
       }
+
+      console.log(`[sessions/create][${reqId}] Session created: ${session.id} (${session.code}) for user: ${userId}`);
 
       res.status(201).json({
         sessionId: session.id,
@@ -104,8 +110,8 @@ router.post(
         userId,
       });
     } catch (err) {
-      console.error('[sessions/create] error:', (err as Error).message);
-      res.status(500).json({ error: 'Session creation failed' });
+      console.error(`[sessions/create][${reqId}] unexpected error:`, (err as Error).message);
+      res.status(500).json({ error: 'Session creation failed', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -116,6 +122,7 @@ router.post(
   sessionLimiter,
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
+    const reqId = Math.random().toString(36).slice(2, 9);
     const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
     const rawCode = (req.body as { displayName?: string; code?: string }).code ?? '';
     const displayName = sanitizeDisplayName(rawName);
@@ -123,11 +130,11 @@ router.post(
     const userId = req.userId!;
 
     if (!displayName || displayName.length < 1) {
-      res.status(400).json({ error: 'Display name is required' });
+      res.status(400).json({ error: 'Display name is required', code: 'VALIDATION_ERROR' });
       return;
     }
     if (!code || code.trim().length !== 6) {
-      res.status(400).json({ error: 'Invalid session code format' });
+      res.status(400).json({ error: 'Invalid session code format', code: 'VALIDATION_ERROR' });
       return;
     }
 
@@ -141,13 +148,13 @@ router.post(
         .maybeSingle();
 
       if (findError) {
-        console.error('[sessions/join] find error:', findError);
-        res.status(500).json({ error: 'Database error' });
+        console.error(`[sessions/join][${reqId}] find error:`, findError.message, findError.code);
+        res.status(500).json({ error: 'Database error', code: findError.code || 'DB_ERROR' });
         return;
       }
 
       if (!session) {
-        res.status(404).json({ error: 'Session not found or already started' });
+        res.status(404).json({ error: 'Session not found or already started', code: 'SESSION_NOT_FOUND' });
         return;
       }
 
@@ -158,20 +165,24 @@ router.post(
         // Expire session server-side
         await supabase
           .from('sessions')
-          .update({ status: 'ended', termination_reason: 'waiting_timeout' })
+          .update({
+            status: 'ended',
+            ended_at: new Date().toISOString(),
+            termination_reason: 'waiting_timeout',
+          })
           .eq('id', session.id);
 
-        res.status(410).json({ error: 'Session expired — create a new session' });
+        res.status(410).json({ error: 'Session expired — create a new session', code: 'SESSION_EXPIRED' });
         return;
       }
 
       if (session.partner_id) {
-        res.status(409).json({ error: 'Session is already full' });
+        res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
         return;
       }
 
       if (session.creator_id === userId) {
-        res.status(400).json({ error: 'Cannot join your own session' });
+        res.status(400).json({ error: 'Cannot join your own session', code: 'CANNOT_JOIN_OWN_SESSION' });
         return;
       }
 
@@ -197,8 +208,8 @@ router.post(
         .eq('id', session.id);
 
       if (updateError) {
-        console.error('[sessions/join] update error:', updateError);
-        res.status(500).json({ error: 'Failed to join session' });
+        console.error(`[sessions/join][${reqId}] update error:`, updateError.message, updateError.code);
+        res.status(500).json({ error: 'Failed to join session', code: updateError.code || 'DB_ERROR' });
         return;
       }
 
@@ -208,6 +219,8 @@ router.post(
         .select('display_name')
         .eq('id', session.creator_id)
         .single();
+
+      console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (${code})`);
 
       res.status(200).json({
         sessionId: session.id,
@@ -219,8 +232,8 @@ router.post(
         maxExpiresAt,
       });
     } catch (err) {
-      console.error('[sessions/join] error:', (err as Error).message);
-      res.status(500).json({ error: 'Failed to join session' });
+      console.error(`[sessions/join][${reqId}] unexpected error:`, (err as Error).message);
+      res.status(500).json({ error: 'Failed to join session', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -262,9 +275,10 @@ router.get(
       if (session.status === 'waiting') {
         const createdMs = new Date(session.created_at).getTime();
         if (now - createdMs > 30 * 60 * 1000) {
+          const nowIso = new Date(now).toISOString();
           await supabase
             .from('sessions')
-            .update({ status: 'ended', termination_reason: 'waiting_timeout' })
+            .update({ status: 'ended', ended_at: nowIso, termination_reason: 'waiting_timeout' })
             .eq('id', id);
           res.status(410).json({ error: 'Session expired — create a new session', status: 'ended' });
           return;
@@ -273,21 +287,25 @@ router.get(
 
       // Check active session lease/max expiry
       if (session.status === 'active') {
-        const leaseExpired = session.lease_expires_at && new Date(session.lease_expires_at).getTime() <= now;
-        const maxExpired = session.max_expires_at && new Date(session.max_expires_at).getTime() <= now;
-        const scheduledExpired = session.scheduled_end_at && new Date(session.scheduled_end_at).getTime() <= now;
+        const createdMs = session.created_at ? new Date(session.created_at).getTime() : now;
+        const baseAnchorMs = session.activated_at ? new Date(session.activated_at).getTime() : createdMs;
+        const maxExpiryMs = session.max_expires_at ? new Date(session.max_expires_at).getTime() : baseAnchorMs + 24 * 60 * 60 * 1000;
+        const hardLimitReached = now >= maxExpiryMs || (now - baseAnchorMs >= 24 * 60 * 60 * 1000);
+        const leaseExpired = session.lease_expires_at ? new Date(session.lease_expires_at).getTime() <= now : (now - baseAnchorMs >= 6 * 60 * 60 * 1000);
+        const scheduledExpired = session.scheduled_end_at ? new Date(session.scheduled_end_at).getTime() <= now : false;
 
-        if (leaseExpired || maxExpired || scheduledExpired) {
-          const reason = maxExpired
+        if (leaseExpired || hardLimitReached || scheduledExpired) {
+          const reason = hardLimitReached
             ? 'max_duration_reached'
             : scheduledExpired
             ? 'scheduled_end'
             : 'lease_expired';
 
+          const nowIso = new Date(now).toISOString();
           await Promise.all([
             supabase
               .from('sessions')
-              .update({ status: 'ended', termination_reason: reason })
+              .update({ status: 'ended', ended_at: nowIso, termination_reason: reason })
               .eq('id', id),
             supabase.from('session_locations').delete().eq('session_id', id),
           ]);
@@ -335,7 +353,7 @@ router.post(
     try {
       const { data: session, error: findErr } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason')
         .eq('id', id)
         .single();
 
@@ -352,17 +370,32 @@ router.post(
         return;
       }
 
+      if (session.status === 'ended') {
+        res.json({
+          status: 'ended',
+          terminationReason: session.termination_reason || 'session_ended',
+        });
+        return;
+      }
+
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
+      const sessionCreatedMs = session.created_at ? new Date(session.created_at).getTime() : now;
+      const baseAnchorMs = session.activated_at ? new Date(session.activated_at).getTime() : sessionCreatedMs;
 
       // Check if session has expired
       if (session.status === 'active') {
-        const leaseExpired = session.lease_expires_at && new Date(session.lease_expires_at).getTime() <= now;
-        const maxExpired = session.max_expires_at && new Date(session.max_expires_at).getTime() <= now;
+        const maxExpiryMs = session.max_expires_at
+          ? new Date(session.max_expires_at).getTime()
+          : baseAnchorMs + 24 * 60 * 60 * 1000;
+        const hardLimitReached = now >= maxExpiryMs || (now - baseAnchorMs >= 24 * 60 * 60 * 1000);
+        const leaseExpired = session.lease_expires_at
+          ? new Date(session.lease_expires_at).getTime() <= now
+          : now - baseAnchorMs >= 6 * 60 * 60 * 1000; // 6h fallback from activation/creation
         const scheduledExpired = session.scheduled_end_at && new Date(session.scheduled_end_at).getTime() <= now;
 
-        if (leaseExpired || maxExpired || scheduledExpired) {
-          const reason = maxExpired
+        if (leaseExpired || hardLimitReached || scheduledExpired) {
+          const reason = hardLimitReached
             ? 'max_duration_reached'
             : scheduledExpired
             ? 'scheduled_end'
@@ -371,7 +404,7 @@ router.post(
           await Promise.all([
             supabase
               .from('sessions')
-              .update({ status: 'ended', termination_reason: reason })
+              .update({ status: 'ended', ended_at: nowIso, termination_reason: reason })
               .eq('id', id),
             supabase.from('session_locations').delete().eq('session_id', id),
           ]);
@@ -384,7 +417,7 @@ router.post(
         }
       }
 
-      // Update participant heartbeat timestamp
+      // Update participant heartbeat timestamp (only while active)
       const updateData: Record<string, string> = {};
       if (isCreator) {
         updateData.creator_last_seen_at = nowIso;
@@ -392,7 +425,7 @@ router.post(
         updateData.partner_last_seen_at = nowIso;
       }
 
-      await supabase.from('sessions').update(updateData).eq('id', id);
+      await supabase.from('sessions').update(updateData).eq('id', id).eq('status', 'active');
 
       res.json({
         status: session.status,
@@ -429,7 +462,7 @@ router.post(
     try {
       const { data: session, error: findErr } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
         .eq('id', id)
         .single();
 
@@ -448,12 +481,15 @@ router.post(
         return;
       }
 
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+
       // Explicit "End now" always wins and immediately ends the session
       if (action === 'end_now') {
         await Promise.all([
           supabase
             .from('sessions')
-            .update({ status: 'ended', termination_reason: 'user_ended' })
+            .update({ status: 'ended', ended_at: nowIso, termination_reason: 'user_ended' })
             .eq('id', id),
           supabase.from('session_locations').delete().eq('session_id', id),
         ]);
@@ -462,16 +498,40 @@ router.post(
         return;
       }
 
-      const now = Date.now();
+      // Check if session has already reached absolute deadline or expired before decision
+      const baseAnchorMs = session.activated_at
+        ? new Date(session.activated_at).getTime()
+        : session.created_at
+        ? new Date(session.created_at).getTime()
+        : now;
       const maxExpiryMs = session.max_expires_at
         ? new Date(session.max_expires_at).getTime()
-        : now + 24 * 60 * 60 * 1000;
+        : baseAnchorMs + 24 * 60 * 60 * 1000;
+
+      const hardLimitReached = now >= maxExpiryMs || (now - baseAnchorMs >= 24 * 60 * 60 * 1000);
+      const leaseExpired = session.lease_expires_at
+        ? new Date(session.lease_expires_at).getTime() <= now
+        : now - baseAnchorMs >= 6 * 60 * 60 * 1000;
+
+      if (hardLimitReached || leaseExpired) {
+        const reason = hardLimitReached ? 'max_duration_reached' : 'lease_expired';
+        await Promise.all([
+          supabase
+            .from('sessions')
+            .update({ status: 'ended', ended_at: nowIso, termination_reason: reason })
+            .eq('id', id),
+          supabase.from('session_locations').delete().eq('session_id', id),
+        ]);
+
+        res.status(410).json({ status: 'ended', terminationReason: reason, error: 'Session has already expired' });
+        return;
+      }
 
       let newLeaseExpiresAt: string;
       let newScheduledEndAt: string | null = null;
 
       if (action === 'keep_6h') {
-        // Keep for another 6 hours, subject to 24h hard maximum
+        // Keep for another 6 hours, subject to 24h hard maximum from activation
         const currentLeaseMs = session.lease_expires_at
           ? new Date(session.lease_expires_at).getTime()
           : now;
@@ -480,17 +540,18 @@ router.post(
         newLeaseExpiresAt = new Date(boundedMs).toISOString();
         newScheduledEndAt = null;
       } else if (action === 'end_1h') {
-        // Schedule to end in 1 hour
+        // Schedule to end in 1 hour (bounded by max 24h ceiling)
         const boundedMs = Math.min(now + 60 * 60 * 1000, maxExpiryMs);
         newLeaseExpiresAt = new Date(boundedMs).toISOString();
         newScheduledEndAt = newLeaseExpiresAt;
       } else {
-        // 'end_2h' - Schedule to end in 2 hours
+        // 'end_2h' - Schedule to end in 2 hours (bounded by max 24h ceiling)
         const boundedMs = Math.min(now + 2 * 60 * 60 * 1000, maxExpiryMs);
         newLeaseExpiresAt = new Date(boundedMs).toISOString();
         newScheduledEndAt = newLeaseExpiresAt;
       }
 
+      // Concurrency guard: Only update if the session is still active (prevents revival if ended concurrently)
       const { data: updated, error: updateErr } = await supabase
         .from('sessions')
         .update({
@@ -499,12 +560,19 @@ router.post(
           checkin_id: checkinId || `checkin-${Date.now()}`,
         })
         .eq('id', id)
+        .eq('status', 'active')
         .select('id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
-        .single();
+        .maybeSingle();
 
-      if (updateErr || !updated) {
+      if (updateErr) {
         console.error('[sessions/decision] update error:', updateErr);
         res.status(500).json({ error: 'Failed to record session decision' });
+        return;
+      }
+
+      if (!updated) {
+        // If no row updated, session was already ended by concurrent request or cleanup
+        res.json({ status: 'ended', message: 'Session is no longer active' });
         return;
       }
 
@@ -529,6 +597,7 @@ router.patch(
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
+    const nowIso = new Date().toISOString();
 
     try {
       const { data: session, error: findError } = await supabase
@@ -556,7 +625,7 @@ router.patch(
       const [{ error: sessionErr }, { error: locationErr }] = await Promise.all([
         supabase
           .from('sessions')
-          .update({ status: 'ended', termination_reason: 'user_ended' })
+          .update({ status: 'ended', ended_at: nowIso, termination_reason: 'user_ended' })
           .eq('id', id),
         supabase.from('session_locations').delete().eq('session_id', id),
       ]);
