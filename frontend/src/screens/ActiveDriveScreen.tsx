@@ -8,6 +8,7 @@ import {
   Alert,
   ActivityIndicator,
   useWindowDimensions,
+  PanResponder,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -20,6 +21,7 @@ import {
   useChannel,
   broadcastDestinationSet,
   broadcastDestinationClear,
+  broadcastSessionDecision,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import * as locationService from '../services/locationService';
@@ -31,6 +33,7 @@ import DriveMap, { MapFocusTarget } from '../components/DriveMap';
 import VibeBar from '../components/VibeBar';
 import VibeOverlay from '../components/VibeOverlay';
 import MusicTab from '../components/MusicTab';
+import SessionContinuationModal from '../components/SessionContinuationModal';
 import {
   fetchDrivingRoute,
   hasMovedMaterially,
@@ -58,6 +61,47 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
+
+  // Session continuation prompt state
+  const [continuationModalOpen, setContinuationModalOpen] = useState(false);
+  const [remainingMinutes, setRemainingMinutes] = useState(360);
+  const dismissedCheckinRef = useRef<string | null>(null);
+
+  // Swipe gesture between Drive and Music tabs
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_evt, gestureState) => {
+          // Deliberate horizontal swipe only (|dx| > 60 and |dx| > 2.5 * |dy|)
+          return (
+            Math.abs(gestureState.dx) > 60 &&
+            Math.abs(gestureState.dx) > 2.5 * Math.abs(gestureState.dy)
+          );
+        },
+        onPanResponderRelease: (_evt, gestureState) => {
+          if (gestureState.dx < -60) {
+            // Swipe left: Drive -> Music
+            setActiveTab('music');
+          } else if (gestureState.dx > 60) {
+            // Swipe right: Music -> Drive
+            setActiveTab('drive');
+          }
+        },
+      }),
+    []
+  );
+
+  // Formatted remaining lease time
+  const leaseRemainingFormatted = useMemo(() => {
+    const leaseExpiresAt = appState.session?.leaseExpiresAt;
+    if (!leaseExpiresAt) return 'Active';
+    const remainingMs = new Date(leaseExpiresAt).getTime() - Date.now();
+    if (remainingMs <= 0) return 'Expiring';
+    const totalMinutes = Math.floor(remainingMs / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    return hours > 0 ? `${hours}h ${mins}m left` : `${mins}m left`;
+  }, [appState.session?.leaseExpiresAt]);
 
   // Routing and target focus state
   const [focusedTarget, setFocusedTarget] = useState<MapFocusTarget>('destination');
@@ -208,6 +252,83 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       ]
     );
   }, [dispatch, navigation]);
+
+  // ── Session Continuation Prompt & Decision ───────────────────
+  useEffect(() => {
+    const leaseExpiresAt = appState.session?.leaseExpiresAt;
+    if (!leaseExpiresAt) return;
+
+    const checkLease = () => {
+      const remainingMs = new Date(leaseExpiresAt).getTime() - Date.now();
+      const mins = Math.max(0, Math.floor(remainingMs / 60000));
+      setRemainingMinutes(mins);
+
+      // Prompt 15 minutes before lease expires
+      if (mins <= 15 && mins > 0) {
+        const checkinId = appState.session?.checkinId || `checkin-${leaseExpiresAt}`;
+        if (dismissedCheckinRef.current !== checkinId) {
+          setContinuationModalOpen(true);
+        }
+      }
+    };
+
+    checkLease();
+    const interval = setInterval(checkLease, 20000);
+    return () => clearInterval(interval);
+  }, [appState.session?.leaseExpiresAt, appState.session?.checkinId]);
+
+  const handleSessionDecision = useCallback(
+    async (action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now') => {
+      const sess = sessionRef.current;
+      if (!sess) return;
+
+      const checkinId = `checkin-${Date.now()}`;
+      dismissedCheckinRef.current = checkinId;
+      setContinuationModalOpen(false);
+
+      if (action === 'end_now') {
+        handleEndDrive();
+        return;
+      }
+
+      try {
+        const res = await authFetch(`/api/sessions/${sess.id}/decision`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, checkinId }),
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          dispatch({
+            type: 'UPDATE_SESSION_LIFECYCLE',
+            payload: {
+              leaseExpiresAt: data.leaseExpiresAt,
+              maxExpiresAt: data.maxExpiresAt,
+              scheduledEndAt: data.scheduledEndAt,
+              checkinId: data.checkinId,
+            },
+          });
+
+          const ch = channelRef.current;
+          if (ch) {
+            broadcastSessionDecision(
+              ch,
+              action,
+              data.leaseExpiresAt,
+              data.maxExpiresAt,
+              data.scheduledEndAt,
+              data.checkinId,
+              userRef.current?.displayName || 'Driver'
+            );
+          }
+        }
+      } catch (err) {
+        console.warn('[ActiveDrive] session decision error:', err);
+      }
+    },
+    [dispatch, handleEndDrive]
+  );
 
   // ── Driving Route to Destination ──────────────────────────────
   const { myLocation, myDestination, partner } = appState;
@@ -545,89 +666,158 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         </View>
       </View>
 
-      {/* ── Tab Content ──────────────────────────────────────── */}
-      <View style={styles.tabContent}>
-        {activeTab === 'drive' ? (
-          <View style={styles.driveContainer}>
-            <ScrollView
-              style={styles.scroll}
-              contentContainerStyle={styles.scrollContent}
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-            >
-              {/* ── Compact Information Row (Partner & Destination) ── */}
-              <View style={[styles.infoRow, isNarrow && styles.infoRowStacked]}>
-                {/* Left Card: Partner */}
-                <View style={styles.infoCardWrapper}>
-                  <PartnerCard
-                    partner={partner}
-                    sessionCode={session?.code}
-                    sessionStatus={session?.status}
-                    roadRoute={partnerRoute}
-                    isSelectedTarget={focusedTarget === 'partner'}
-                    onFocusPress={() => setFocusedTarget('partner')}
-                  />
-                </View>
-
-                {/* Right Card: Destination */}
-                <View style={styles.infoCardWrapper}>
-                  <DestinationCard
-                    destination={myDestination}
-                    roadRoute={destRoute}
-                    isCalculatingRoute={isCalculatingRoute}
-                    routeFailed={routeFailed}
-                    isSelectedTarget={focusedTarget === 'destination'}
-                    onFocusPress={() => setFocusedTarget('destination')}
-                    onChangePress={() => setDestModalOpen(true)}
-                    onClearPress={() => {
-                      dispatch({
-                        type: 'SET_MY_DESTINATION',
-                        payload: { destination: null },
-                      });
-                      if (channel && user) {
-                        broadcastDestinationClear(
-                          channel,
-                          user.displayName || 'Driver',
-                          user.id
-                        );
-                      }
-                    }}
-                  />
-                </View>
+      {/* ── Tab Content (with Swipe between Drive and Music) ──── */}
+      <View style={styles.tabContent} {...panResponder.panHandlers}>
+        <View
+          style={[
+            styles.driveContainer,
+            { display: activeTab === 'drive' ? 'flex' : 'none' },
+          ]}
+        >
+          <ScrollView
+            style={styles.scroll}
+            contentContainerStyle={styles.scrollContent}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          >
+            {/* ── Compact Information Row (Partner & Destination) ── */}
+            <View style={[styles.infoRow, isNarrow && styles.infoRowStacked]}>
+              {/* Left Card: Partner */}
+              <View style={styles.infoCardWrapper}>
+                <PartnerCard
+                  partner={partner}
+                  sessionCode={session?.code}
+                  sessionStatus={session?.status}
+                  roadRoute={partnerRoute}
+                  isSelectedTarget={focusedTarget === 'partner'}
+                  onFocusPress={() => setFocusedTarget('partner')}
+                />
               </View>
 
-              {/* ── Interactive Navigation Map ───────────────────── */}
-              <DriveMap
-                myLocation={myLocation}
-                partnerLocation={partner?.location ?? null}
-                partnerProximity={partner?.proximity ?? null}
-                destination={myDestination}
-                routeGeometry={activeRouteGeometry}
-                focusedTarget={focusedTarget}
-              />
+              {/* Right Card: Destination */}
+              <View style={styles.infoCardWrapper}>
+                <DestinationCard
+                  destination={myDestination}
+                  roadRoute={destRoute}
+                  isCalculatingRoute={isCalculatingRoute}
+                  routeFailed={routeFailed}
+                  isSelectedTarget={focusedTarget === 'destination'}
+                  onFocusPress={() => setFocusedTarget('destination')}
+                  onChangePress={() => setDestModalOpen(true)}
+                  onClearPress={() => {
+                    dispatch({
+                      type: 'SET_MY_DESTINATION',
+                      payload: { destination: null },
+                    });
+                    if (channel && user) {
+                      broadcastDestinationClear(
+                        channel,
+                        user.displayName || 'Driver',
+                        user.id
+                      );
+                    }
+                  }}
+                />
+              </View>
+            </View>
 
-              {/* Location permission warning if denied */}
-              {locationPermission === false && (
-                <View
+            {/* ── Interactive Navigation Map ───────────────────── */}
+            <DriveMap
+              myLocation={myLocation}
+              partnerLocation={partner?.location ?? null}
+              partnerProximity={partner?.proximity ?? null}
+              destination={myDestination}
+              routeGeometry={activeRouteGeometry}
+              focusedTarget={focusedTarget}
+            />
+
+            {/* ── Compact Drive Status Strip ───────────────────── */}
+            <View
+              style={[
+                styles.statusStrip,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainer
+                    : colors.surfaceContainerLow,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
+              <View style={styles.statusCol}>
+                <Text style={[styles.statusLabel, { color: colors.onSurfaceVariant }]}>
+                  PARTNER
+                </Text>
+                <Text
                   style={[
-                    styles.warningCard,
-                    { backgroundColor: colors.errorContainer },
+                    styles.statusVal,
+                    {
+                      color: partner?.isConnected ? colors.primary : colors.error,
+                    },
                   ]}
                 >
-                  <Text style={[styles.warningText, { color: colors.error }]}>
-                    📍 Location access denied. Proximity tracking unavailable. Grant
-                    location permission in Settings to enable proximity.
-                  </Text>
-                </View>
-              )}
-            </ScrollView>
+                  {partner?.isConnected ? '● Live' : '○ Connecting'}
+                </Text>
+              </View>
 
-            {/* Quick Vibe Strip at bottom of Drive Tab */}
-            <VibeBar />
-          </View>
-        ) : (
+              <View style={styles.statusDivider} />
+
+              <View style={styles.statusCol}>
+                <Text style={[styles.statusLabel, { color: colors.onSurfaceVariant }]}>
+                  GPS
+                </Text>
+                <Text
+                  style={[
+                    styles.statusVal,
+                    {
+                      color: locationPermission ? colors.onSurface : colors.error,
+                    },
+                  ]}
+                >
+                  {locationPermission ? 'Active' : 'Denied'}
+                </Text>
+              </View>
+
+              <View style={styles.statusDivider} />
+
+              <View style={styles.statusCol}>
+                <Text style={[styles.statusLabel, { color: colors.onSurfaceVariant }]}>
+                  SESSION LEASE
+                </Text>
+                <Text style={[styles.statusVal, { color: colors.onSurface }]}>
+                  {leaseRemainingFormatted}
+                </Text>
+              </View>
+            </View>
+
+            {/* Location permission warning if denied */}
+            {locationPermission === false && (
+              <View
+                style={[
+                  styles.warningCard,
+                  { backgroundColor: colors.errorContainer },
+                ]}
+              >
+                <Text style={[styles.warningText, { color: colors.error }]}>
+                  📍 Location access denied. Proximity tracking unavailable. Grant
+                  location permission in Settings to enable proximity.
+                </Text>
+              </View>
+            )}
+          </ScrollView>
+
+          {/* Quick Vibe Strip at bottom of Drive Tab */}
+          <VibeBar />
+        </View>
+
+        {/* Music Tab stays mounted at all times to preserve search state and player! */}
+        <View
+          style={[
+            styles.musicContainer,
+            { display: activeTab === 'music' ? 'flex' : 'none' },
+          ]}
+        >
           <MusicTab />
-        )}
+        </View>
       </View>
 
       {/* ── Bottom Two-Tab Navigation Bar ─────────────────────── */}
@@ -758,6 +948,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         vibe={lastVibe}
         onFinished={() => dispatch({ type: 'SET_LAST_VIBE', payload: null })}
       />
+
+      {/* ── Session Continuation Modal ─────────────────────────── */}
+      <SessionContinuationModal
+        visible={continuationModalOpen}
+        remainingMinutes={remainingMinutes}
+        onDecision={handleSessionDecision}
+        onDismiss={() => setContinuationModalOpen(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -795,20 +993,20 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
   },
   iconBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
   },
   themeIcon: {
-    fontSize: 16,
+    fontSize: 18,
   },
   endButton: {
-    paddingHorizontal: Spacing.md + 2,
-    paddingVertical: Spacing.xs + 4,
+    paddingHorizontal: Spacing.md + 4,
+    minHeight: 44,
     borderRadius: BorderRadius.full,
-    minWidth: 64,
+    minWidth: 68,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -822,6 +1020,41 @@ const styles = StyleSheet.create({
   },
   driveContainer: {
     flex: 1,
+  },
+  musicContainer: {
+    flex: 1,
+  },
+  statusStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    ...Shadows.subtle,
+  },
+  statusCol: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.xs,
+  },
+  statusLabel: {
+    ...Typography.labelSmall,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    marginBottom: 2,
+  },
+  statusVal: {
+    ...Typography.bodySmall,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  statusDivider: {
+    width: 1,
+    height: 22,
+    backgroundColor: 'rgba(128, 128, 128, 0.25)',
   },
   scroll: {
     flex: 1,

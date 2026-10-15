@@ -1,5 +1,11 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { View, Text, StyleSheet, Animated } from 'react-native';
+import React, { useEffect, useRef, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  Animated,
+  TouchableOpacity,
+} from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 
@@ -16,24 +22,48 @@ interface VibeOverlayProps {
   onFinished?: () => void;
 }
 
-export default function VibeOverlay({ vibe, onFinished }: VibeOverlayProps): React.ReactElement | null {
+export default function VibeOverlay({
+  vibe,
+  onFinished,
+}: VibeOverlayProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
 
   const scale = useRef(new Animated.Value(0.85)).current;
   const opacity = useRef(new Animated.Value(0)).current;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeVibeIdRef = useRef<string | null>(null);
 
-  const cleanup = useCallback(() => {
+  const cleanupTimer = useCallback(() => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
   }, []);
 
+  const handleDismiss = useCallback(() => {
+    cleanupTimer();
+    Animated.parallel([
+      Animated.timing(scale, {
+        toValue: 0.9,
+        duration: 150,
+        useNativeDriver: true,
+      }),
+      Animated.timing(opacity, {
+        toValue: 0,
+        duration: 150,
+        useNativeDriver: true,
+      }),
+    ]).start(() => {
+      onFinished?.();
+    });
+  }, [scale, opacity, onFinished, cleanupTimer]);
+
   useEffect(() => {
     if (!vibe) return;
 
-    cleanup();
+    activeVibeIdRef.current = vibe.id;
+    cleanupTimer();
+
     scale.setValue(0.85);
     opacity.setValue(0);
 
@@ -41,7 +71,7 @@ export default function VibeOverlay({ vibe, onFinished }: VibeOverlayProps): Rea
     Animated.parallel([
       Animated.spring(scale, {
         toValue: 1.0,
-        tension: 90,
+        tension: 80,
         friction: 8,
         useNativeDriver: true,
       }),
@@ -52,64 +82,71 @@ export default function VibeOverlay({ vibe, onFinished }: VibeOverlayProps): Rea
       }),
     ]).start();
 
-    // Auto-dismiss after 950ms
+    // Display for at least 3.2 seconds by default
+    const currentId = vibe.id;
     timerRef.current = setTimeout(() => {
-      Animated.parallel([
-        Animated.timing(scale, {
-          toValue: 1.08,
-          duration: 200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(opacity, {
-          toValue: 0,
-          duration: 200,
-          useNativeDriver: true,
-        }),
-      ]).start(() => {
-        onFinished?.();
-      });
-    }, 950);
+      // Ensure older timer never dismisses a newer vibe
+      if (activeVibeIdRef.current === currentId) {
+        handleDismiss();
+      }
+    }, 3200);
 
-    return cleanup;
-  }, [vibe, scale, opacity, onFinished, cleanup]);
+    return () => {
+      cleanupTimer();
+    };
+  }, [vibe, scale, opacity, handleDismiss, cleanupTimer]);
 
   if (!vibe) return null;
 
   return (
-    <View style={styles.container} pointerEvents="none">
+    <View style={styles.container} pointerEvents="box-none">
       <Animated.View
         style={[
           styles.bubble,
           {
             backgroundColor: isDark
-              ? 'rgba(33, 44, 69, 0.95)'
-              : 'rgba(255, 255, 255, 0.96)',
+              ? 'rgba(28, 38, 58, 0.96)'
+              : 'rgba(255, 255, 255, 0.97)',
             borderColor: colors.divider,
             transform: [{ scale }],
             opacity,
           },
         ]}
+        pointerEvents="auto"
       >
+        {/* Close Button */}
+        <TouchableOpacity
+          onPress={handleDismiss}
+          style={styles.closeBtn}
+          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss vibe overlay"
+        >
+          <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+        </TouchableOpacity>
+
         {vibe.type === 'vibe' ? (
-          <>
+          <View style={styles.vibeContent}>
             <Text style={styles.vibeEmoji}>{vibe.emoji}</Text>
             <Text style={[styles.senderText, { color: colors.onSurface }]}>
-              {vibe.fromName} sent this
+              {vibe.fromName} sent {vibe.emoji}
             </Text>
-          </>
+          </View>
         ) : (
-          <>
-            <Text style={styles.msgIcon}>💬</Text>
-            <Text style={[styles.senderText, { color: colors.primary }]}>
-              {vibe.fromName}
-            </Text>
+          <View style={styles.msgContent}>
+            <View style={styles.msgHeader}>
+              <Text style={styles.msgIcon}>💬</Text>
+              <Text style={[styles.msgSender, { color: colors.primary }]}>
+                {vibe.fromName}
+              </Text>
+            </View>
             <Text
               style={[styles.msgText, { color: colors.onSurface }]}
               numberOfLines={3}
             >
               {vibe.message}
             </Text>
-          </>
+          </View>
         )}
       </Animated.View>
     </View>
@@ -120,43 +157,69 @@ const styles = StyleSheet.create({
   container: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: 110, // Non-blocking: sits comfortably over top of map without covering tab bar or top cards
     zIndex: 9000,
   },
   bubble: {
-    minWidth: 170,
-    maxWidth: 290,
-    paddingHorizontal: Spacing.xl,
-    paddingVertical: Spacing.xl,
+    minWidth: 200,
+    maxWidth: 320,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md,
     borderRadius: BorderRadius.xl,
-    alignItems: 'center',
-    justifyContent: 'center',
     borderWidth: 1,
     ...Shadows.ambient,
+    position: 'relative',
+  },
+  closeBtn: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 1,
+  },
+  closeIcon: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  vibeContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: Spacing.xs,
   },
   vibeEmoji: {
-    fontSize: 64,
-    lineHeight: 74,
+    fontSize: 48,
+    lineHeight: 56,
     textAlign: 'center',
-    marginBottom: Spacing.sm,
-  },
-  msgIcon: {
-    fontSize: 28,
-    marginBottom: Spacing.xs,
   },
   senderText: {
-    ...Typography.labelLg,
-    fontSize: 14,
-    fontWeight: '600',
+    ...Typography.labelMedium,
+    fontWeight: '700',
+    marginTop: 2,
     textAlign: 'center',
-    opacity: 0.9,
+  },
+  msgContent: {
+    paddingRight: Spacing.sm,
+  },
+  msgHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 2,
+  },
+  msgIcon: {
+    fontSize: 16,
+  },
+  msgSender: {
+    ...Typography.labelMedium,
+    fontWeight: '700',
   },
   msgText: {
-    ...Typography.bodyMd,
-    fontSize: 15,
+    ...Typography.bodyMedium,
     lineHeight: 20,
-    marginTop: Spacing.xs,
-    textAlign: 'center',
-    fontWeight: '500',
   },
 });

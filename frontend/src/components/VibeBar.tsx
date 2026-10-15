@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,8 @@ import {
   Vibration,
   KeyboardAvoidingView,
   Platform,
+  ScrollView,
+  Switch,
 } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
@@ -18,9 +20,36 @@ import {
   broadcastVibe,
   broadcastMessage,
 } from '../context/AppContext';
+import {
+  playVibeSound,
+  categorizeVibe,
+  isVibeSoundsEnabled,
+  setVibeSoundsEnabled,
+} from '../services/soundService';
 
-const QUICK_VIBES = ['👋', '❤️', '😂', '🚨', '☕'];
-const MORE_VIBES = ['🎶', '👍', '🔥', '👀', '🎉', '⚡'];
+interface VibeAction {
+  emoji: string;
+  label: string;
+}
+
+const DEFAULT_DRIVE_VIBES: VibeAction[] = [
+  { emoji: '🎶', label: 'Jamming' },
+  { emoji: '⛽', label: 'Low fuel' },
+  { emoji: '🛑', label: 'Pit stop' },
+  { emoji: '☕', label: 'Coffee' },
+  { emoji: '🍔', label: 'Food stop' },
+];
+
+const MORE_DRIVE_VIBES: VibeAction[] = [
+  { emoji: '👋', label: 'Hello' },
+  { emoji: '❤️', label: 'Love it' },
+  { emoji: '😂', label: 'Laugh' },
+  { emoji: '🚻', label: 'Break' },
+  { emoji: '🏁', label: 'Almost there' },
+  { emoji: '📍', label: 'Meet here' },
+  { emoji: '⚠️', label: 'Heads up' },
+  { emoji: '✋', label: 'Slow down' },
+];
 
 export default function VibeBar(): React.ReactElement {
   const appState = useAppState();
@@ -30,18 +59,29 @@ export default function VibeBar(): React.ReactElement {
   const [moreModalOpen, setMoreModalOpen] = useState(false);
   const [msgModalOpen, setMsgModalOpen] = useState(false);
   const [message, setMessage] = useState('');
+  const [soundsEnabled, setSoundsEnabled] = useState(true);
 
   const userName = appState.user?.displayName || 'Driver';
   const partnerConnected = appState.partner?.isConnected ?? false;
+
+  useEffect(() => {
+    isVibeSoundsEnabled().then(setSoundsEnabled);
+  }, []);
+
+  const handleToggleSounds = async (value: boolean) => {
+    setSoundsEnabled(value);
+    await setVibeSoundsEnabled(value);
+  };
 
   const handleSendVibe = useCallback(
     (emoji: string) => {
       if (!channel) return;
       try {
-        Vibration.vibrate(30);
+        Vibration.vibrate(25);
       } catch {
         // Safe vibration fallback
       }
+      playVibeSound(categorizeVibe(emoji));
       broadcastVibe(channel, emoji, userName);
       setMoreModalOpen(false);
     },
@@ -55,6 +95,7 @@ export default function VibeBar(): React.ReactElement {
     } catch {
       // Safe fallback
     }
+    playVibeSound(categorizeVibe(undefined, message.trim()));
     broadcastMessage(channel, message.trim(), userName);
     setMessage('');
     setMsgModalOpen(false);
@@ -62,7 +103,7 @@ export default function VibeBar(): React.ReactElement {
 
   return (
     <>
-      {/* ── Quick Vibe Strip ──────────────────────────────── */}
+      {/* ── Quick Vibe Strip with Visible Labels ──────────── */}
       <View
         style={[
           styles.bar,
@@ -74,50 +115,66 @@ export default function VibeBar(): React.ReactElement {
           },
         ]}
       >
-        <View style={styles.vibeList}>
-          {QUICK_VIBES.map((emoji) => (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.vibeScrollContent}
+        >
+          {DEFAULT_DRIVE_VIBES.map((vibe) => (
             <TouchableOpacity
-              key={emoji}
-              onPress={() => handleSendVibe(emoji)}
+              key={vibe.emoji}
+              onPress={() => handleSendVibe(vibe.emoji)}
               style={[
                 styles.vibeBtn,
                 {
                   backgroundColor: isDark
                     ? colors.surfaceContainer
                     : colors.surfaceContainerLow,
+                  borderColor: colors.divider,
                 },
               ]}
               disabled={!channel || !partnerConnected}
               accessibilityRole="button"
-              accessibilityLabel={`Send ${emoji} vibe`}
+              accessibilityLabel={`Send ${vibe.label} vibe`}
               activeOpacity={0.7}
-              hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
             >
-              <Text style={styles.vibeEmoji}>{emoji}</Text>
+              <Text style={styles.vibeEmoji}>{vibe.emoji}</Text>
+              <Text
+                style={[
+                  styles.vibeLabel,
+                  { color: partnerConnected ? colors.onSurface : colors.outline },
+                ]}
+                numberOfLines={1}
+              >
+                {vibe.label}
+              </Text>
             </TouchableOpacity>
           ))}
-        </View>
 
-        <TouchableOpacity
-          onPress={() => setMoreModalOpen(true)}
-          style={[
-            styles.moreBtn,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainerHigh
-                : colors.surfaceContainer,
-            },
-          ]}
-          disabled={!partnerConnected}
-          accessibilityRole="button"
-          accessibilityLabel="More vibes and quick message"
-          activeOpacity={0.75}
-        >
-          <Text style={[styles.moreText, { color: colors.primary }]}>More</Text>
-        </TouchableOpacity>
+          {/* More Actions Button */}
+          <TouchableOpacity
+            onPress={() => setMoreModalOpen(true)}
+            style={[
+              styles.moreBtn,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+                borderColor: colors.divider,
+              },
+            ]}
+            disabled={!partnerConnected}
+            accessibilityRole="button"
+            accessibilityLabel="More vibes and options"
+            activeOpacity={0.75}
+          >
+            <Text style={styles.moreIcon}>✨</Text>
+            <Text style={[styles.moreText, { color: colors.primary }]}>More</Text>
+          </TouchableOpacity>
+        </ScrollView>
       </View>
 
-      {/* ── More Vibes Modal (mounted ONLY when open) ───────── */}
+      {/* ── More Vibes Modal ──────────────────────────────── */}
       {moreModalOpen && (
         <Modal
           visible={moreModalOpen}
@@ -142,7 +199,7 @@ export default function VibeBar(): React.ReactElement {
             >
               <View style={styles.modalHeader}>
                 <Text style={[styles.modalTitle, { color: colors.onSurface }]}>
-                  Send a Vibe
+                  Drive Vibes & Messages
                 </Text>
                 <TouchableOpacity
                   onPress={() => setMoreModalOpen(false)}
@@ -155,13 +212,33 @@ export default function VibeBar(): React.ReactElement {
                 </TouchableOpacity>
               </View>
 
+              {/* Sound preference toggle */}
+              <View style={[styles.soundRow, { borderBottomColor: colors.divider }]}>
+                <View style={styles.soundLabelGroup}>
+                  <Text style={styles.soundIcon}>{soundsEnabled ? '🔊' : '🔇'}</Text>
+                  <Text style={[styles.soundLabel, { color: colors.onSurface }]}>
+                    Vibe Sounds
+                  </Text>
+                </View>
+                <Switch
+                  value={soundsEnabled}
+                  onValueChange={handleToggleSounds}
+                  trackColor={{ false: colors.surfaceContainerHigh, true: colors.primary }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+
+              {/* Grid of All Vibes with Labels */}
+              <Text style={[styles.sectionHeading, { color: colors.onSurfaceVariant }]}>
+                QUICK VIBES
+              </Text>
               <View style={styles.grid}>
-                {[...QUICK_VIBES, ...MORE_VIBES].map((emoji) => (
+                {[...DEFAULT_DRIVE_VIBES, ...MORE_DRIVE_VIBES].map((item) => (
                   <TouchableOpacity
-                    key={emoji}
-                    onPress={() => handleSendVibe(emoji)}
+                    key={item.emoji}
+                    onPress={() => handleSendVibe(item.emoji)}
                     style={[
-                      styles.bigVibeBtn,
+                      styles.gridItem,
                       {
                         backgroundColor: isDark
                           ? colors.surfaceContainerHigh
@@ -170,30 +247,32 @@ export default function VibeBar(): React.ReactElement {
                     ]}
                     activeOpacity={0.7}
                     accessibilityRole="button"
-                    accessibilityLabel={`Send ${emoji}`}
+                    accessibilityLabel={`Send ${item.label}`}
                   >
-                    <Text style={styles.bigVibeEmoji}>{emoji}</Text>
+                    <Text style={styles.gridEmoji}>{item.emoji}</Text>
+                    <Text
+                      style={[styles.gridLabel, { color: colors.onSurface }]}
+                      numberOfLines={1}
+                    >
+                      {item.label}
+                    </Text>
                   </TouchableOpacity>
                 ))}
               </View>
 
+              {/* Send Custom Short Message */}
               <TouchableOpacity
                 onPress={() => {
                   setMoreModalOpen(false);
                   setTimeout(() => setMsgModalOpen(true), 150);
                 }}
-                style={[
-                  styles.quickMsgBtn,
-                  {
-                    backgroundColor: colors.primary,
-                  },
-                ]}
+                style={[styles.quickMsgBtn, { backgroundColor: colors.primary }]}
                 activeOpacity={0.85}
                 accessibilityRole="button"
-                accessibilityLabel="Open quick message"
+                accessibilityLabel="Open custom short message"
               >
                 <Text style={[styles.quickMsgText, { color: colors.onPrimary }]}>
-                  💬 Send Quick Message
+                  💬 Send Custom Message
                 </Text>
               </TouchableOpacity>
             </TouchableOpacity>
@@ -201,7 +280,7 @@ export default function VibeBar(): React.ReactElement {
         </Modal>
       )}
 
-      {/* ── Quick Message Modal (mounted ONLY when open) ─────── */}
+      {/* ── Custom Message Modal ───────────────────────────── */}
       {msgModalOpen && (
         <Modal
           visible={msgModalOpen}
@@ -230,7 +309,7 @@ export default function VibeBar(): React.ReactElement {
               >
                 <View style={styles.modalHeader}>
                   <Text style={[styles.modalTitle, { color: colors.onSurface }]}>
-                    Quick Message
+                    Custom Short Message
                   </Text>
                   <TouchableOpacity
                     onPress={() => setMsgModalOpen(false)}
@@ -251,20 +330,20 @@ export default function VibeBar(): React.ReactElement {
                       borderColor: colors.divider,
                     },
                   ]}
-                  placeholder="Type a short message..."
+                  placeholder="Type a short driving note..."
                   placeholderTextColor={colors.outline}
                   value={message}
                   onChangeText={setMessage}
-                  maxLength={100}
+                  maxLength={80}
                   returnKeyType="send"
                   onSubmitEditing={handleSendMessage}
                   autoFocus
-                  accessibilityLabel="Quick message text input"
+                  accessibilityLabel="Short message input"
                 />
 
                 <View style={styles.msgFooter}>
                   <Text style={[styles.charCount, { color: colors.outline }]}>
-                    {message.length}/100
+                    {message.length}/80
                   </Text>
                   <TouchableOpacity
                     onPress={handleSendMessage}
@@ -295,38 +374,46 @@ export default function VibeBar(): React.ReactElement {
 
 const styles = StyleSheet.create({
   bar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm + 2,
     borderTopWidth: 1,
+    paddingVertical: Spacing.xs,
   },
-  vibeList: {
-    flexDirection: 'row',
+  vibeScrollContent: {
+    paddingHorizontal: Spacing.md,
+    gap: Spacing.xs,
     alignItems: 'center',
-    gap: Spacing.sm,
   },
   vibeBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: Spacing.sm,
+    height: 44, // Comfortable touch target
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    ...Shadows.subtle,
   },
   vibeEmoji: {
-    fontSize: 22,
+    fontSize: 18,
+  },
+  vibeLabel: {
+    ...Typography.labelSmall,
+    fontWeight: '600',
   },
   moreBtn: {
-    paddingHorizontal: Spacing.md + 2,
-    paddingVertical: Spacing.sm,
-    borderRadius: BorderRadius.full,
-    minHeight: 40,
-    justifyContent: 'center',
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: Spacing.md,
+    height: 44,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    ...Shadows.subtle,
+  },
+  moreIcon: {
+    fontSize: 16,
   },
   moreText: {
-    ...Typography.labelLg,
+    ...Typography.labelSmall,
     fontWeight: '700',
   },
   modalBackdrop: {
@@ -334,90 +421,124 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0, 0, 0, 0.55)',
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: Spacing.xl,
+    padding: Spacing.md,
   },
   modalBackdropInner: {
     width: '100%',
-    alignItems: 'center',
     justifyContent: 'center',
+    alignItems: 'center',
   },
   modalCard: {
     width: '100%',
     maxWidth: 380,
     borderRadius: BorderRadius.xl,
-    padding: Spacing.xl,
+    padding: Spacing.lg,
     borderWidth: 1,
-    ...Shadows.card,
+    ...Shadows.ambient,
   },
   modalHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: Spacing.lg,
+    justifyContent: 'space-between',
+    marginBottom: Spacing.sm,
   },
   modalTitle: {
-    ...Typography.titleLg,
+    ...Typography.titleMedium,
     fontWeight: '700',
   },
   closeBtn: {
     padding: Spacing.xs,
   },
   closeIcon: {
-    fontSize: 16,
+    fontSize: 20,
+    fontWeight: '600',
+  },
+  soundRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: Spacing.sm,
+    borderBottomWidth: 1,
+    marginBottom: Spacing.sm,
+  },
+  soundLabelGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+  },
+  soundIcon: {
+    fontSize: 18,
+  },
+  soundLabel: {
+    ...Typography.bodyMedium,
+    fontWeight: '600',
+  },
+  sectionHeading: {
+    ...Typography.labelSmall,
+    letterSpacing: 1,
     fontWeight: '700',
+    marginBottom: Spacing.xs,
   },
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: Spacing.md,
-    justifyContent: 'center',
-    marginBottom: Spacing.xl,
+    gap: Spacing.xs,
+    marginBottom: Spacing.md,
   },
-  bigVibeBtn: {
-    width: 52,
-    height: 52,
-    borderRadius: BorderRadius.lg,
+  gridItem: {
+    width: '31%',
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: Spacing.sm,
+    borderRadius: BorderRadius.md,
+    minHeight: 56, // >= 48dp
   },
-  bigVibeEmoji: {
-    fontSize: 26,
+  gridEmoji: {
+    fontSize: 24,
+    marginBottom: 2,
+  },
+  gridLabel: {
+    ...Typography.labelSmall,
+    fontWeight: '600',
   },
   quickMsgBtn: {
-    paddingVertical: Spacing.md,
-    borderRadius: BorderRadius.lg,
+    height: 48,
+    borderRadius: BorderRadius.md,
     alignItems: 'center',
     justifyContent: 'center',
+    ...Shadows.subtle,
   },
   quickMsgText: {
-    ...Typography.labelLg,
+    ...Typography.labelLarge,
     fontWeight: '700',
   },
   textInput: {
-    ...Typography.bodyLg,
-    borderRadius: BorderRadius.md,
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
     borderWidth: 1,
-    marginBottom: Spacing.md,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.md,
+    fontSize: 15,
+    minHeight: 52,
+    marginBottom: Spacing.xs,
   },
   msgFooter: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: Spacing.xs,
   },
   charCount: {
-    ...Typography.bodySm,
+    ...Typography.bodySmall,
   },
   sendBtn: {
-    paddingHorizontal: Spacing.xl,
-    paddingVertical: Spacing.sm + 2,
-    borderRadius: BorderRadius.full,
-    minWidth: 80,
+    minHeight: 44,
+    paddingHorizontal: Spacing.lg,
+    borderRadius: BorderRadius.md,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   sendBtnText: {
-    ...Typography.labelLg,
+    ...Typography.labelMedium,
     fontWeight: '700',
   },
 });

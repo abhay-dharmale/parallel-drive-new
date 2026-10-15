@@ -114,14 +114,16 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   return results;
 }
 
-export async function getAudioUrl(trackId: string): Promise<string> {
+export async function getAudioUrl(trackId: string, forceRefresh = false): Promise<string> {
   if (!/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
     throw new Error('Invalid Audius track ID');
   }
 
   const cacheKey = `audius:stream:${trackId}`;
-  const cached = await redisService.get(cacheKey);
-  if (cached) return cached;
+  if (!forceRefresh) {
+    const cached = await redisService.get(cacheKey);
+    if (cached) return cached;
+  }
 
   // The stream endpoint redirects to an Audius content node. Returning the
   // final URL lets the phone stream directly instead of proxying audio through Render.
@@ -143,7 +145,8 @@ export async function getAudioUrl(trackId: string): Promise<string> {
 
     const finalUrl = response.url;
     await response.body?.cancel();
-    await redisService.set(cacheKey, finalUrl, 300);
+    // Cache for 180s (3 minutes) to avoid stale content-node session expiration
+    await redisService.set(cacheKey, finalUrl, 180);
     return finalUrl;
   } catch (error) {
     if ((error as Error).name === 'AbortError') {
@@ -153,6 +156,11 @@ export async function getAudioUrl(trackId: string): Promise<string> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function invalidateAudioUrl(trackId: string): Promise<void> {
+  const cacheKey = `audius:stream:${trackId}`;
+  await redisService.del(cacheKey);
 }
 
 export async function getTrackInfo(trackId: string): Promise<SongResult> {

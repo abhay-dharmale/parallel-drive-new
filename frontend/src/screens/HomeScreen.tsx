@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,15 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import BrandLogo from '../components/BrandLogo';
+import PrivacyDisclosureModal, {
+  PRIVACY_STORAGE_KEY,
+} from '../components/PrivacyDisclosureModal';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -19,6 +23,29 @@ type Props = {
 
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const acknowledged = await AsyncStorage.getItem(PRIVACY_STORAGE_KEY);
+        if (acknowledged !== 'true') {
+          setPrivacyModalVisible(true);
+        }
+      } catch {
+        // Safe fallback
+      }
+    })();
+  }, []);
+
+  const handleAcknowledgePrivacy = async () => {
+    try {
+      await AsyncStorage.setItem(PRIVACY_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage error
+    }
+    setPrivacyModalVisible(false);
+  };
 
   return (
     <SafeAreaView
@@ -93,10 +120,26 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
         </View>
 
         {/* Privacy note */}
-        <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
-          🔒 Your exact GPS coordinates are never shared.
-        </Text>
+        <TouchableOpacity
+          onPress={() => setPrivacyModalVisible(true)}
+          activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityLabel="Read privacy and data disclosure"
+          hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
+        >
+          <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
+            🔒 Your exact GPS coordinates are never shared.{' '}
+            <Text style={{ color: colors.primary, fontWeight: '600', textDecorationLine: 'underline' }}>
+              Privacy Terms
+            </Text>
+          </Text>
+        </TouchableOpacity>
       </View>
+
+      <PrivacyDisclosureModal
+        visible={privacyModalVisible}
+        onAcknowledge={handleAcknowledgePrivacy}
+      />
     </SafeAreaView>
   );
 }

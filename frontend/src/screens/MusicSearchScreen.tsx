@@ -143,7 +143,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         if (gen !== selectionGenRef.current) return;
 
         // Play locally with verified readiness
-        await audioService.playAudio(song.id, audioUrl, (status) => {
+        const played = await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
           if (gen !== selectionGenRef.current) return;
           dispatch({
@@ -160,6 +160,13 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
         if (gen !== selectionGenRef.current) return;
 
+        if (!played) {
+          setError("Couldn't start playback for this song. Try another.");
+          dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+          return;
+        }
+
         const songWithUrl: Song = { ...song, audioUrl };
         const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
@@ -167,12 +174,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
-        // Broadcast to partner using the handshake protocol
+        // Broadcast to partner using the handshake protocol with confirmed stream URL
         if (channel && appState.user) {
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: appState.user.id });
           broadcastMusicInvite(
             channel,
-            song,
+            songWithUrl,
             0,
             appState.user.displayName || 'Driver',
             appState.user.id,
