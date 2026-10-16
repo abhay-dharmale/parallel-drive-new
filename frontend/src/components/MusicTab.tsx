@@ -146,7 +146,6 @@ export default function MusicTab(): React.ReactElement {
   const handleSelectSong = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenerationRef.current;
-      const trackGen = ++trackStatusGenerationRef.current;
       setLoadingAudioId(song.id);
       try {
         let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
@@ -168,6 +167,8 @@ export default function MusicTab(): React.ReactElement {
 
         const songWithUrl: Song = { ...song, audioUrl };
         const eventId = `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        // Invalidate the previous native status callback only once the new selection is valid.
+        const trackGen = ++trackStatusGenerationRef.current;
 
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
