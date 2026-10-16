@@ -280,6 +280,7 @@ function reducer(state: AppState, action: AppAction): AppState {
           // DO NOT auto-set isPlaying to true here!
           isPlaying: false,
           positionMs: 0,
+          durationMs: 0,
           partnerSyncRequest: null,
           playbackState: action.payload ? 'loading' : 'idle',
         },
@@ -393,6 +394,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
+  // Deduplicate partner-joined notifications across recurring session row updates/reconnects.
+  const partnerJoinNotificationKeysRef = useRef<Set<string>>(new Set());
 
   const [destModalOpenFn, setDestModalOpenFn] = useState<(() => void) | null>(null);
   const openDestinationModal = useCallback(() => {
@@ -740,12 +743,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
             dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'loading' });
 
+            // The receiving device must subscribe to native playback status too.
+            // Without this callback, position may arrive via music_tick but duration stays 0:00.
+            const onReceiverPlaybackStatus: audioService.StatusCallback = (status) => {
+              if (!status.isLoaded) return;
+              if (musicRef.current.currentSong?.id !== song.id) return;
+
+              dispatch({
+                type: 'UPDATE_POSITION',
+                payload: {
+                  positionMs: status.positionMillis,
+                  durationMs: status.durationMillis,
+                },
+              });
+              if (status.didJustFinish) {
+                dispatch({ type: 'SET_PLAYING', payload: false });
+              }
+            };
+
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
             let loaded = false;
 
             // STAGE 1: Try supplied stream URL first
             if (resolvedAudioUrl) {
-              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl);
+              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
               if (!loaded) {
                 console.warn('[music] Supplied stream URL failed or expired, requesting fresh URL with forceRefresh=true');
                 resolvedAudioUrl = '';
@@ -803,7 +824,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               if (pendingInviteRef.current !== eventId) return;
 
               // STAGE 3: Try preparing with the fresh URL
-              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl);
+              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
               if (!loaded) {
                 console.warn('[music] Audio preparation failed on fresh URL retry for song:', song.id);
                 if (pendingInviteRef.current !== eventId) return;
@@ -1391,7 +1412,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             checkin_id?: string;
             termination_reason?: string;
           };
-          const oldRec = payload.old as { partner_id: string | null };
 
           if (newRec.status === 'ended') {
             notify({
@@ -1428,19 +1448,35 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
           }
 
-          if (
-            newRec.partner_id &&
-            (!oldRec?.partner_id || newRec.partner_id !== oldRec?.partner_id)
-          ) {
-            await reconcileSession();
-            notify({
-              id: `partner-joined-${Date.now()}`,
-              type: 'session',
-              priority: 'high',
-              title: 'Partner Connected',
-              message: 'Your partner joined your drive!',
-              duration: 4000,
-            });
+          // Postgres Changes may omit old column values unless replica identity FULL is enabled.
+          // Checking oldRec.partner_id can therefore misclassify every heartbeat UPDATE as a new join.
+          // Only notify the existing participant, never the partner who just joined, and only once
+          // for this session/partner pair—even if heartbeats or reconnects repeat the row update.
+          const joinedPartnerId = newRec.partner_id;
+          if (joinedPartnerId && joinedPartnerId !== userRef.current?.id) {
+            const notificationKey = `${sessionId}:${joinedPartnerId}`;
+            const seenPartnerJoins = partnerJoinNotificationKeysRef.current;
+
+            if (!seenPartnerJoins.has(notificationKey)) {
+              // Mark before awaiting so concurrent UPDATE callbacks cannot race into duplicate toasts.
+              seenPartnerJoins.add(notificationKey);
+              if (seenPartnerJoins.size > 100) {
+                const recentKeys = Array.from(seenPartnerJoins);
+                partnerJoinNotificationKeysRef.current = new Set(recentKeys.slice(-50));
+              }
+
+              await reconcileSession();
+              if (channelRef.current !== channel) return;
+
+              notify({
+                id: `partner-joined-${notificationKey}`,
+                type: 'session',
+                priority: 'high',
+                title: 'Partner Connected',
+                message: 'Your partner joined your drive!',
+                duration: 4000,
+              });
+            }
           }
         }
       );
