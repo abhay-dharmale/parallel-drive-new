@@ -49,7 +49,7 @@ export default function MusicTab(): React.ReactElement {
   const [seekValue, setSeekValue] = useState(0);
 
   const { music, partner, user, alwaysAllowMusic } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId } = music;
+  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId, tickAuthorityUserId } = music;
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -242,6 +242,7 @@ export default function MusicTab(): React.ReactElement {
             pos,
             user.displayName || 'Driver',
             currentSong.id,
+            tickAuthorityUserId ?? user.id,
             user.id,
             activeEventId || undefined
           );
@@ -292,7 +293,7 @@ export default function MusicTab(): React.ReactElement {
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, activeEventId, dispatch, handleSelectSong]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, dispatch, handleSelectSong]);
 
   // ── Seek ───────────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
@@ -310,10 +311,10 @@ export default function MusicTab(): React.ReactElement {
       await audioService.seekAudio(ms);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
       if (channel && user) {
-        broadcastMusicSeek(channel, ms, currentSong.id, user.id, activeEventId || undefined);
+        broadcastMusicSeek(channel, ms, currentSong.id, tickAuthorityUserId ?? user.id, user.id, activeEventId || undefined);
       }
     },
-    [channel, currentSong, user, activeEventId, dispatch]
+    [channel, currentSong, user, activeEventId, tickAuthorityUserId, dispatch]
   );
 
   const progressMs = seekDragging ? seekValue : positionMs;
