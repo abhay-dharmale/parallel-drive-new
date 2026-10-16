@@ -55,6 +55,7 @@ export default function MusicTab(): React.ReactElement {
   const abortControllerRef = useRef<AbortController | null>(null);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
+  // Track status callbacks must survive play/pause requests; this changes only on track selection.
 
   // ── Always Allow Toggle ───────────────────────────────────────
   const handleToggleAlwaysAllow = useCallback(
@@ -143,6 +144,7 @@ export default function MusicTab(): React.ReactElement {
   const handleSelectSong = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenerationRef.current;
+      const trackGen = ++trackStatusGenerationRef.current;
       setLoadingAudioId(song.id);
       try {
         let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
@@ -173,7 +175,9 @@ export default function MusicTab(): React.ReactElement {
         // Play locally with verified readiness
         const played = await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
-          if (gen !== selectionGenerationRef.current) return;
+          // selectionGenerationRef also changes on pause/resume; that must not kill
+          // the native status listener for the current track.
+          if (trackGen !== trackStatusGenerationRef.current) return;
           dispatch({
             type: 'UPDATE_POSITION',
             payload: {
