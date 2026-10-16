@@ -1448,12 +1448,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
           }
 
-          // Postgres Changes may omit old column values unless replica identity FULL is enabled.
-          // Checking oldRec.partner_id can therefore misclassify every heartbeat UPDATE as a new join.
+          // Supabase may omit previous column values unless REPLICA IDENTITY FULL is enabled.
+          // Deduplicate by the stable session/partner identity instead of inferring a join from payload.old.
           // Only notify the existing participant, never the partner who just joined, and only once
-          // for this session/partner pair—even if heartbeats or reconnects repeat the row update.
+          // for an active session—even when heartbeats or reconnects repeat the row update.
           const joinedPartnerId = newRec.partner_id;
-          if (joinedPartnerId && joinedPartnerId !== userRef.current?.id) {
+          if (newRec.status === 'active' && joinedPartnerId && joinedPartnerId !== userRef.current?.id) {
             const notificationKey = `${sessionId}:${joinedPartnerId}`;
             const seenPartnerJoins = partnerJoinNotificationKeysRef.current;
 
