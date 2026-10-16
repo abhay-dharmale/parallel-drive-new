@@ -55,9 +55,8 @@ export default function MusicTab(): React.ReactElement {
   const abortControllerRef = useRef<AbortController | null>(null);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
-  // Changes only when a new track is selected, not when pause/resume controls are used.
+  // Separate track identity from control-request generations so pause/resume does not stop progress updates.
   const trackStatusGenerationRef = useRef(0);
-  // Track status callbacks must survive play/pause requests; this changes only on track selection.
 
   // ── Always Allow Toggle ───────────────────────────────────────
   const handleToggleAlwaysAllow = useCallback(
