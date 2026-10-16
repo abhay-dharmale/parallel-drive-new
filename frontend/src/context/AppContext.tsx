@@ -382,6 +382,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // AppState mirror refs for stale-free asynchronous event handlers
   const userRef = useRef(state.user);
   userRef.current = state.user;
+  const partnerRef = useRef(state.partner);
+  partnerRef.current = state.partner;
   const musicRef = useRef(state.music);
   musicRef.current = state.music;
   const myLocationRef = useRef(state.myLocation);
@@ -1106,15 +1108,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           userName?: string;
           songId: string;
           authorityUserId: string;
+          requestingUserId: string;
           eventId?: string;
         };
 
-        // 1. Ignore if event originated from this device or missing authority
-        if (!p.authorityUserId || p.authorityUserId === userRef.current?.id) {
+        // The broadcast authority identifies the active playback clock, not necessarily the controller.
+        if (!p.authorityUserId || !p.requestingUserId) {
+          console.warn('[music_pause] Rejected: missing authority or requesting user');
+          return;
+        }
+        const expectedPartnerId = partnerRef.current?.id;
+        if (
+          p.requestingUserId === userRef.current?.id ||
+          !expectedPartnerId ||
+          p.requestingUserId !== expectedPartnerId
+        ) {
+          console.warn('[music_pause] Rejected: requester is not the current session partner');
           return;
         }
 
-        // 2. Must have established authoritative source matching authorityUserId
+        // The command must target the established authoritative playback event.
         const expectedAuthority = musicRef.current.tickAuthorityUserId;
         if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
           console.warn('[music_pause] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
@@ -1162,15 +1175,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           positionMs: number;
           songId: string;
           authorityUserId: string;
+          requestingUserId: string;
           eventId?: string;
         };
 
-        // 1. Ignore if event originated from this device or missing authority
-        if (!p.authorityUserId || p.authorityUserId === userRef.current?.id) {
+        // The broadcast authority identifies the active playback clock, not necessarily the controller.
+        if (!p.authorityUserId || !p.requestingUserId) {
+          console.warn('[music_seek] Rejected: missing authority or requesting user');
+          return;
+        }
+        const expectedPartnerId = partnerRef.current?.id;
+        if (
+          p.requestingUserId === userRef.current?.id ||
+          !expectedPartnerId ||
+          p.requestingUserId !== expectedPartnerId
+        ) {
+          console.warn('[music_seek] Rejected: requester is not the current session partner');
           return;
         }
 
-        // 2. Strict authority check: must have established authority matching payload
+        // The command must target the established authoritative playback event.
         const expectedAuthority = musicRef.current.tickAuthorityUserId;
         if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
           console.warn('[music_seek] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
@@ -1781,10 +1805,11 @@ export function broadcastMusicPause(
   userName: string,
   songId: string,
   authorityUserId: string,
+  requestingUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId || !eventId) {
-    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId, authorityUserId, and eventId');
+  if (!songId || !authorityUserId || !requestingUserId || !eventId) {
+    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId, authorityUserId, requestingUserId, and eventId');
     return;
   }
   channel.send({
@@ -1795,6 +1820,7 @@ export function broadcastMusicPause(
       userName,
       songId,
       authorityUserId,
+      requestingUserId,
       eventId,
     },
   }).catch(() => {});
@@ -1805,9 +1831,10 @@ export function broadcastMusicSeek(
   positionMs: number,
   songId: string,
   authorityUserId: string,
+  requestingUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId || !eventId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
+  if (!songId || !authorityUserId || !requestingUserId || !eventId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
     console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters or missing eventId');
     return;
   }
@@ -1818,6 +1845,7 @@ export function broadcastMusicSeek(
       positionMs: Math.max(0, Math.round(positionMs)),
       songId,
       authorityUserId,
+      requestingUserId,
       eventId,
     },
   }).catch(() => {});
