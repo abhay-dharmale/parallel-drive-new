@@ -34,11 +34,11 @@ function getRedis(): Redis | null {
 }
 
 const redisService = {
-  async get(key: string): Promise<string | null> {
+  async get<T = any>(key: string): Promise<T | null> {
     const r = getRedis();
     if (!r) return null;
     try {
-      const value = await r.get<string>(key);
+      const value = await r.get<T>(key);
       return value ?? null;
     } catch (err) {
       console.warn('[redis] get error:', (err as Error).message);

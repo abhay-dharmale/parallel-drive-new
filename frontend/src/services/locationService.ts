@@ -5,6 +5,7 @@ import { supabase } from './supabaseClient';
 let locationSubscription: Location.LocationSubscription | null = null;
 let lastPersistedAt = 0;
 let isTrackingActive = false;
+let currentLocationCallback: ((coords: { latitude: number; longitude: number }) => void) | null = null;
 
 /**
  * Request foreground location permissions.
@@ -28,30 +29,43 @@ export async function requestLocationPermission(): Promise<boolean> {
 export function startLocationTracking(
   sessionId: string,
   userId: string,
-  channel: RealtimeChannel
+  channel: RealtimeChannel,
+  onLocationUpdate?: (coords: { latitude: number; longitude: number }) => void
 ): void {
   if (!sessionId || !userId || !channel) {
     console.warn('[location] startLocationTracking skipped: missing sessionId, userId, or channel');
     return;
   }
 
-  stopLocationTracking(); // clear any stale subscription
+  if (onLocationUpdate) {
+    currentLocationCallback = onLocationUpdate;
+  }
+
+  stopLocationTracking(false); // clear any stale subscription but preserve callback
   isTrackingActive = true;
 
-  // Start watching — Balanced accuracy = ±30m, uses cell/wifi for battery savings
+  // Start watching — High accuracy engages GPS provider for real driving & emulators
   Location.watchPositionAsync(
     {
-      accuracy: Location.Accuracy.Balanced,
-      timeInterval: 5000,      // min 5 s between updates
-      distanceInterval: 20,    // OR 20 m movement, whichever comes first
+      accuracy: Location.Accuracy.High,
+      timeInterval: 4000,      // min 4 s between updates
+      distanceInterval: 10,    // OR 10 m movement, whichever comes first
     },
     async (location) => {
       if (!isTrackingActive) return;
       const { latitude, longitude } = location.coords;
       const now = new Date().toISOString();
 
+      if (currentLocationCallback) {
+        try {
+          currentLocationCallback({ latitude, longitude });
+        } catch (updateErr) {
+          console.warn('[location] onLocationUpdate callback error:', updateErr);
+        }
+      }
+
       // Realtime is the hot path. Persist only every 15s; proximity updates still
-      // travel every 5s (or after 20m) without paying a database write each time.
+      // travel every 4s (or after 10m) without paying a database write each time.
       const writes: Promise<unknown>[] = [];
 
       try {
@@ -96,9 +110,12 @@ export function startLocationTracking(
  * Stop the location watcher.
  * Call on session end or component unmount.
  */
-export function stopLocationTracking(): void {
+export function stopLocationTracking(clearCallback = true): void {
   isTrackingActive = false;
   lastPersistedAt = 0;
+  if (clearCallback) {
+    currentLocationCallback = null;
+  }
   if (locationSubscription) {
     locationSubscription.remove();
     locationSubscription = null;
@@ -115,7 +132,7 @@ export async function getCurrentLocation(): Promise<{
 } | null> {
   try {
     const loc = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.Balanced,
+      accuracy: Location.Accuracy.High,
     });
     return { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
   } catch {

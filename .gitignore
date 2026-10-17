@@ -32,3 +32,6 @@ scratch/
 .agents/
 .claude/
 skills-lock.json
+
+artifacts/
+frontend/android/

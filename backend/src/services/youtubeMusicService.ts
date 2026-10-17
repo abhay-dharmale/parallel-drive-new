@@ -92,7 +92,7 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
 
   const cacheKey = `audius:search:v2:${safe.toLowerCase()}`;
   const cached = await redisService.get(cacheKey);
-  if (cached) return JSON.parse(cached) as SongResult[];
+  if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
 
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
     query: safe,
@@ -166,7 +166,7 @@ export async function invalidateAudioUrl(trackId: string): Promise<void> {
 export async function getTrackInfo(trackId: string): Promise<SongResult> {
   const cacheKey = `audius:track:v2:${trackId}`;
   const cached = await redisService.get(cacheKey);
-  if (cached) return JSON.parse(cached) as SongResult;
+  if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult;
 
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack>>(`/tracks/${trackId}`);
   if (!isFreeToStream(response.data)) {
