@@ -135,13 +135,15 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
   // ── Helper: Start Tracking Safely ─────────────────────────────
   const startTracking = useCallback(() => {
-    const ch = channelRef.current;
+    const ch = channelRef.current || channel;
     const sess = sessionRef.current;
     const usr = userRef.current;
     if (!ch || !sess || !usr || trackingStartedRef.current) return;
     trackingStartedRef.current = true;
-    locationService.startLocationTracking(sess.id, usr.id, ch);
-  }, []);
+    locationService.startLocationTracking(sess.id, usr.id, ch, (coords) => {
+      dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+    });
+  }, [channel, dispatch]);
 
   // ── Location Permission & Initial Location ────────────────────
   useEffect(() => {
@@ -156,9 +158,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         if (loc && mounted) {
           dispatch({ type: 'SET_MY_LOCATION', payload: loc });
         }
-        if (partnerConnectedRef.current) {
-          startTracking();
-        }
+        startTracking();
       }
     })();
     return () => {
@@ -166,16 +166,16 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     };
   }, [dispatch, startTracking]);
 
-  // ── Start tracking when partner connects ──────────────────────
+  // ── Start tracking when channel connects or permission granted ─
   useEffect(() => {
     if (
-      appState.partner?.isConnected &&
       locationPermission === true &&
+      (channelRef.current || channel) &&
       !trackingStartedRef.current
     ) {
       startTracking();
     }
-  }, [appState.partner?.isConnected, locationPermission, startTracking]);
+  }, [channel, locationPermission, startTracking]);
 
   // ── Cleanup on unmount ────────────────────────────────────────
   useEffect(() => {
@@ -709,11 +709,13 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                       type: 'SET_MY_DESTINATION',
                       payload: { destination: null },
                     });
-                    if (channel && user) {
+                    const ch = channelRef.current || channel;
+                    const usr = userRef.current || user;
+                    if (ch && usr) {
                       broadcastDestinationClear(
-                        channel,
-                        user.displayName || 'Driver',
-                        user.id
+                        ch,
+                        usr.displayName || 'Driver',
+                        usr.id
                       );
                     }
                   }}
@@ -919,12 +921,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             payload: { destination: dest },
           });
           setFocusedTarget('destination');
-          if (channel && user) {
+          const ch = channelRef.current || channel;
+          const usr = userRef.current || user;
+          if (ch && usr) {
             broadcastDestinationSet(
-              channel,
+              ch,
               dest,
-              user.displayName || 'Driver',
-              user.id
+              usr.displayName || 'Driver',
+              usr.id
             );
           }
         }}
@@ -933,11 +937,13 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             type: 'SET_MY_DESTINATION',
             payload: { destination: null },
           });
-          if (channel && user) {
+          const ch = channelRef.current || channel;
+          const usr = userRef.current || user;
+          if (ch && usr) {
             broadcastDestinationClear(
-              channel,
-              user.displayName || 'Driver',
-              user.id
+              ch,
+              usr.displayName || 'Driver',
+              usr.id
             );
           }
         }}

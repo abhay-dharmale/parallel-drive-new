@@ -360,9 +360,7 @@ function reducer(state: AppState, action: AppAction): AppState {
 
 const AppStateContext = createContext<AppState>(initialState);
 const AppDispatchContext = createContext<React.Dispatch<AppAction>>(() => {});
-const AppChannelContext = createContext<React.MutableRefObject<RealtimeChannel | null>>({
-  current: null,
-});
+const AppChannelContext = createContext<RealtimeChannel | null>(null);
 const SetupChannelContext = createContext<
   (sessionId: string, userId: string) => RealtimeChannel | null
 >(() => null);
@@ -372,6 +370,7 @@ const OpenDestinationModalContext = createContext<() => void>(() => {});
 
 export function AppProvider({ children }: { children: ReactNode }): React.ReactElement {
   const [state, dispatch] = useReducer(reducer, initialState);
+  const [activeChannel, setActiveChannel] = useState<RealtimeChannel | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
   const { notify } = useNotification();
 
@@ -388,6 +387,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   musicRef.current = state.music;
   const myLocationRef = useRef(state.myLocation);
   myLocationRef.current = state.myLocation;
+  const myDestinationRef = useRef(state.myDestination);
+  myDestinationRef.current = state.myDestination;
   const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
@@ -534,6 +535,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
+        setActiveChannel(null);
       }
 
       // Cancel any pending start timers on channel reset
@@ -615,11 +617,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         'broadcast',
         { event: 'destination_set' },
         ({ payload }: { payload: any }) => {
+          console.log('[destination_set] broadcast received on channel:', payload);
           if (!payload || isDuplicate(payload.eventId)) return;
           if (payload.version && payload.version <= destVersionRef.current) return;
 
           const { destination, userName, sourceUserId } = payload;
           if (sourceUserId === userRef.current?.id || !destination) return;
+
+          if (!myDestinationRef.current) {
+            dispatch({
+              type: 'SET_MY_DESTINATION',
+              payload: { destination, version: payload.version },
+            });
+            notify({
+              id: payload.eventId || `dest-${Date.now()}`,
+              type: 'destination',
+              priority: 'normal',
+              title: 'Destination Set',
+              message: `${userName} set the destination to ${destination.name}`,
+              duration: 4000,
+            });
+            return;
+          }
 
           notify({
             id: payload.eventId || `dest-${Date.now()}`,
@@ -1368,6 +1387,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             if (channelRef.current) {
               supabase.removeChannel(channelRef.current);
               channelRef.current = null;
+              setActiveChannel(null);
             }
             dispatch({ type: 'CLEAR_SESSION' });
             return;
@@ -1409,6 +1429,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 userId,
                 channelRef.current
               );
+              if (myDestinationRef.current && isCreator) {
+                broadcastDestinationSet(
+                  channelRef.current,
+                  myDestinationRef.current,
+                  userRef.current?.displayName || 'Driver',
+                  userId
+                );
+              }
             }
           }
         } catch (err) {
@@ -1500,6 +1528,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 message: 'Your partner joined your drive!',
                 duration: 4000,
               });
+
+              if (myDestinationRef.current && channelRef.current) {
+                broadcastDestinationSet(
+                  channelRef.current,
+                  myDestinationRef.current,
+                  userRef.current?.displayName || 'Driver',
+                  userRef.current?.id || ''
+                );
+              }
             }
           }
         }
@@ -1550,6 +1587,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             if (channelRef.current) {
               supabase.removeChannel(channelRef.current);
               channelRef.current = null;
+              setActiveChannel(null);
             }
             dispatch({ type: 'CLEAR_SESSION' });
             return;
@@ -1595,6 +1633,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       });
 
       channelRef.current = channel;
+      setActiveChannel(channel);
       return channel;
     },
     [notify, openDestinationModal]
@@ -1659,7 +1698,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   return (
     <AppStateContext.Provider value={state}>
       <AppDispatchContext.Provider value={dispatch}>
-        <AppChannelContext.Provider value={channelRef}>
+        <AppChannelContext.Provider value={activeChannel}>
           <SetupChannelContext.Provider value={setupChannel}>
             <OpenDestinationModalContext.Provider value={openDestinationModal}>
               {children}
@@ -1703,17 +1742,25 @@ export function broadcastDestinationSet(
   userName: string,
   userId: string
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'destination_set',
-    payload: {
-      eventId: `dest-set-${Date.now()}`,
-      destination,
-      userName,
-      sourceUserId: userId,
-      version: Date.now(),
-    },
-  });
+  console.log('[destination_set] broadcasting to channel:', { destination, userName, userId });
+  channel
+    .send({
+      type: 'broadcast',
+      event: 'destination_set',
+      payload: {
+        eventId: `dest-set-${Date.now()}`,
+        destination,
+        userName,
+        sourceUserId: userId,
+        version: Date.now(),
+      },
+    })
+    .then((res) => {
+      console.log('[destination_set] broadcast sent result:', res);
+    })
+    .catch((err) => {
+      console.error('[destination_set] broadcast sent error:', err);
+    });
 }
 
 export function broadcastDestinationChange(
@@ -1874,8 +1921,7 @@ export function useAppDispatch(): React.Dispatch<AppAction> {
 }
 
 export function useChannel(): RealtimeChannel | null {
-  const ref = useContext(AppChannelContext);
-  return ref.current;
+  return useContext(AppChannelContext);
 }
 
 export function useSetupChannel(): (

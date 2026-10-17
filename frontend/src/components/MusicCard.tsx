@@ -40,7 +40,15 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
   const [seekValue, setSeekValue] = useState(0);
 
   const { music, user, alwaysAllowMusic } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, partnerSyncRequest } = music;
+  const {
+    currentSong,
+    isPlaying,
+    positionMs,
+    durationMs,
+    partnerSyncRequest,
+    activeEventId,
+    tickAuthorityUserId,
+  } = music;
 
   // Auto-expand when partner sends sync request
   useEffect(() => {
@@ -64,8 +72,9 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
             pos,
             user.displayName || 'Driver',
             currentSong.id,
+            tickAuthorityUserId ?? user.id,
             user.id,
-            music.activeEventId || undefined
+            activeEventId || undefined
           );
         }
       } else {
@@ -120,7 +129,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
     } catch (err) {
       console.warn('[music-card] play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, music.activeEventId, dispatch, navigation]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, dispatch, navigation]);
 
   // ── Seek ───────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
@@ -142,12 +151,13 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
           channel,
           ms,
           currentSong.id,
+          tickAuthorityUserId ?? user.id,
           user.id,
-          music.activeEventId || undefined
+          activeEventId || undefined
         );
       }
     },
-    [channel, currentSong, user, music.activeEventId, dispatch]
+    [channel, currentSong, user, activeEventId, tickAuthorityUserId, dispatch]
   );
 
   // ── Accept partner sync ────────────────────────────────────

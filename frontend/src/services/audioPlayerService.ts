@@ -115,29 +115,45 @@ function attachStatusListener(
 function waitForPlayerReady(
   playerInstance: AudioPlayer,
   expectedGeneration: number,
-  timeoutMs = 8000
+  timeoutMs = 25000
 ): Promise<{ success: boolean; durationSecs: number }> {
   if (currentGeneration !== expectedGeneration) {
     return Promise.resolve({ success: false, durationSecs: 0 });
   }
 
-  // Only report immediate readiness if this specific player instance is already loaded with positive duration
-  if (playerInstance.isLoaded && (playerInstance.duration ?? 0) > 0) {
-    return Promise.resolve({
-      success: true,
-      durationSecs: playerInstance.duration ?? 0,
-    });
+  // Check immediately if native player is already in loaded/ready state
+  try {
+    const isLoaded = playerInstance.isLoaded || playerInstance.currentStatus?.isLoaded;
+    if (isLoaded) {
+      const duration =
+        (playerInstance.duration ?? 0) > 0
+          ? playerInstance.duration
+          : ((playerInstance.currentStatus?.duration ?? 0) > 0
+              ? playerInstance.currentStatus.duration
+              : 0);
+      return Promise.resolve({
+        success: true,
+        durationSecs: duration,
+      });
+    }
+  } catch {
+    // Ignore native access error during disposal
   }
 
   return new Promise((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
     let subscription: { remove: () => void } | null = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (pollInterval) {
+        clearInterval(pollInterval);
+        pollInterval = null;
       }
       if (subscription) {
         try {
@@ -147,6 +163,7 @@ function waitForPlayerReady(
       }
     };
 
+    // 1. Event-driven readiness check
     subscription = playerInstance.addListener(
       'playbackStatusUpdate',
       (status: AudioStatus) => {
@@ -159,7 +176,7 @@ function waitForPlayerReady(
           return;
         }
 
-        if (status.isLoaded && (status.duration ?? 0) > 0) {
+        if (status.isLoaded) {
           if (!settled) {
             settled = true;
             cleanup();
@@ -168,6 +185,37 @@ function waitForPlayerReady(
         }
       }
     );
+
+    // 2. Active polling fallback (every 100ms) because on Android, expo-audio's
+    // timer loop only emits status updates while playing. When preparing/paused,
+    // state changes may occur before listener registration or without event emission.
+    pollInterval = setInterval(() => {
+      if (settled) return;
+      if (currentGeneration !== expectedGeneration) {
+        settled = true;
+        cleanup();
+        resolve({ success: false, durationSecs: 0 });
+        return;
+      }
+
+      try {
+        const isLoaded =
+          playerInstance.isLoaded || playerInstance.currentStatus?.isLoaded;
+        if (isLoaded) {
+          const duration =
+            (playerInstance.duration ?? 0) > 0
+              ? playerInstance.duration
+              : ((playerInstance.currentStatus?.duration ?? 0) > 0
+                  ? playerInstance.currentStatus.duration
+                  : 0);
+          settled = true;
+          cleanup();
+          resolve({ success: true, durationSecs: duration });
+        }
+      } catch {
+        // Player may be unmounted or being disposed
+      }
+    }, 100);
 
     timer = setTimeout(() => {
       if (!settled) {
@@ -256,7 +304,7 @@ export async function prepareAudio(
     player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
     player.pause();
 
-    const readiness = await waitForPlayerReady(player, gen, 8000);
+    const readiness = await waitForPlayerReady(player, gen, 25000);
 
     // Stale check: superseded by newer request?
     if (currentGeneration !== gen || !player) {
@@ -395,7 +443,7 @@ export async function playAudio(
   try {
     player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
 
-    const readiness = await waitForPlayerReady(player, gen, 8000);
+    const readiness = await waitForPlayerReady(player, gen, 25000);
 
     if (currentGeneration !== gen || !player) {
       return false;
