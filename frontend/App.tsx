@@ -23,10 +23,16 @@ function ThemedApp(): React.ReactElement {
   );
 }
 
+// Force splash screen to hide as soon as the root app component mounts
+SplashScreen.hideAsync().catch(() => {});
+
 export default function App(): React.ReactElement {
   useEffect(() => {
-    // Force splash screen to hide as soon as the root app component mounts
     SplashScreen.hideAsync().catch(() => {});
+    const t = setTimeout(() => {
+      SplashScreen.hideAsync().catch(() => {});
+    }, 100);
+    return () => clearTimeout(t);
   }, []);
 
   return (
