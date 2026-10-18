@@ -111,33 +111,37 @@ function attachStatusListener(
  * Observes actual native player status events to determine when the track is playable.
  * Rejects on timeout, failure, or generation cancellation.
  * Only resolves for the specified playerInstance and expectedGeneration.
+ * If isReplacement is true, skips immediate synchronous readiness check to avoid stale state from previous track.
  */
 function waitForPlayerReady(
   playerInstance: AudioPlayer,
   expectedGeneration: number,
-  timeoutMs = 25000
+  timeoutMs = 25000,
+  isReplacement = false
 ): Promise<{ success: boolean; durationSecs: number }> {
   if (currentGeneration !== expectedGeneration) {
     return Promise.resolve({ success: false, durationSecs: 0 });
   }
 
-  // Check immediately if native player is already in loaded/ready state
-  try {
-    const isLoaded = playerInstance.isLoaded || playerInstance.currentStatus?.isLoaded;
-    if (isLoaded) {
-      const duration =
-        (playerInstance.duration ?? 0) > 0
-          ? playerInstance.duration
-          : ((playerInstance.currentStatus?.duration ?? 0) > 0
-              ? playerInstance.currentStatus.duration
-              : 0);
-      return Promise.resolve({
-        success: true,
-        durationSecs: duration,
-      });
+  // Check immediately if native player is already in loaded/ready state (only for fresh player)
+  if (!isReplacement) {
+    try {
+      const isLoaded = playerInstance.isLoaded || playerInstance.currentStatus?.isLoaded;
+      if (isLoaded) {
+        const duration =
+          (playerInstance.duration ?? 0) > 0
+            ? playerInstance.duration
+            : ((playerInstance.currentStatus?.duration ?? 0) > 0
+                ? playerInstance.currentStatus.duration
+                : 0);
+        return Promise.resolve({
+          success: true,
+          durationSecs: duration,
+        });
+      }
+    } catch {
+      // Ignore native access error during disposal
     }
-  } catch {
-    // Ignore native access error during disposal
   }
 
   return new Promise((resolve) => {
@@ -145,6 +149,7 @@ function waitForPlayerReady(
     let timer: ReturnType<typeof setTimeout> | null = null;
     let pollInterval: ReturnType<typeof setInterval> | null = null;
     let subscription: { remove: () => void } | null = null;
+    let pollTicks = 0;
 
     const cleanup = () => {
       if (timer) {
@@ -186,11 +191,13 @@ function waitForPlayerReady(
       }
     );
 
-    // 2. Active polling fallback (every 100ms) because on Android, expo-audio's
-    // timer loop only emits status updates while playing. When preparing/paused,
-    // state changes may occur before listener registration or without event emission.
+    // 2. Active polling fallback (every 100ms)
+    // For replacements, require at least 2 ticks (200ms) to ensure native looper has transitioned from old source
     pollInterval = setInterval(() => {
       if (settled) return;
+      pollTicks++;
+      if (isReplacement && pollTicks < 2) return;
+
       if (currentGeneration !== expectedGeneration) {
         settled = true;
         cleanup();
@@ -250,7 +257,7 @@ export async function getAdaptiveQuality(): Promise<'high' | 'low'> {
 /**
  * Preloads and prepares an audio source in the background without starting playback.
  * Resolves ONLY when native player confirms it is loaded and ready.
- * Recreates the player on source change to prevent stale duration/loaded races.
+ * Uses player.replace() if player already exists to avoid Android MediaCodec decoder exhaustion.
  */
 export async function prepareAudio(
   songIdOrUrl: string,
@@ -292,19 +299,33 @@ export async function prepareAudio(
       return true;
     } catch (err) {
       console.warn('[audioPlayerService] failed to reuse loaded player:', err);
-      // Fall through to recreation
+      // Fall through to replacement/recreation
     }
   }
 
-  // 3. Different source or unready player: reliably dispose old player and create fresh instance
-  cleanupPlayer();
+  // 3. Different source: reuse existing player with replace(), or create fresh instance
   confirmedTrack = null;
+  cleanupStatusSubscription();
 
   try {
-    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
-    player.pause();
+    let replaced = false;
+    if (player) {
+      try {
+        player.pause();
+        player.replace({ uri: audioUrl });
+        replaced = true;
+      } catch (replaceErr) {
+        console.warn('[audioPlayerService] player.replace failed in prepareAudio, recreating:', replaceErr);
+        cleanupPlayer();
+      }
+    }
 
-    const readiness = await waitForPlayerReady(player, gen, 25000);
+    if (!player) {
+      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
+      player.pause();
+    }
+
+    const readiness = await waitForPlayerReady(player, gen, 25000, replaced);
 
     // Stale check: superseded by newer request?
     if (currentGeneration !== gen || !player) {
@@ -390,7 +411,7 @@ export async function playPreparedAudio(
 
 /**
  * Loads and plays an audio track with verified readiness confirmation.
- * Recreates the player on source change so stale status cannot resolve early.
+ * Uses player.replace() if player already exists to avoid Android MediaCodec decoder exhaustion.
  */
 export async function playAudio(
   songIdOrUrl: string,
@@ -432,18 +453,32 @@ export async function playAudio(
       return true;
     } catch (err) {
       console.warn('[audioPlayerService] failed to resume loaded player in playAudio:', err);
-      // Fall through to recreation
+      // Fall through to replacement/recreation
     }
   }
 
-  // 3. Different source: reliably dispose old player and create fresh instance
-  cleanupPlayer();
+  // 3. Different source: reuse existing player with replace(), or create fresh instance
   confirmedTrack = null;
+  cleanupStatusSubscription();
 
   try {
-    player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
+    let replaced = false;
+    if (player) {
+      try {
+        player.pause();
+        player.replace({ uri: audioUrl });
+        replaced = true;
+      } catch (replaceErr) {
+        console.warn('[audioPlayerService] player.replace failed in playAudio, recreating:', replaceErr);
+        cleanupPlayer();
+      }
+    }
 
-    const readiness = await waitForPlayerReady(player, gen, 25000);
+    if (!player) {
+      player = createAudioPlayer({ uri: audioUrl }, { updateInterval: 500 });
+    }
+
+    const readiness = await waitForPlayerReady(player, gen, 25000, replaced);
 
     if (currentGeneration !== gen || !player) {
       return false;

@@ -17,6 +17,8 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 
+import { useApp } from '../context/AppContext';
+
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
   route: RouteProp<RootStackParamList, 'Setup'>;
@@ -24,8 +26,9 @@ type Props = {
 
 export default function SetupScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const { state } = useApp();
   const { mode } = route.params;
-  const [displayName, setDisplayName] = useState('');
+  const [displayName, setDisplayName] = useState(state.user?.displayName || 'Driver');
 
   const isValid = displayName.trim().length >= 1 && displayName.trim().length <= 30;
 
@@ -91,7 +94,6 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
                 value={displayName}
                 onChangeText={setDisplayName}
                 maxLength={30}
-                autoFocus
                 autoCapitalize="words"
                 returnKeyType="done"
                 onSubmitEditing={handleContinue}
