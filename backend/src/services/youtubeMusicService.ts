@@ -77,8 +77,8 @@ function mapTrack(track: AudiusTrack): SongResult {
     title: track.title ?? 'Unknown Title',
     artist: track.user?.name ?? track.user?.handle ?? 'Unknown Artist',
     thumbnail:
-      track.artwork?.['480x480'] ??
       track.artwork?.['150x150'] ??
+      track.artwork?.['480x480'] ??
       track.artwork?.['1000x1000'] ??
       '',
     duration: track.duration ?? 0,
