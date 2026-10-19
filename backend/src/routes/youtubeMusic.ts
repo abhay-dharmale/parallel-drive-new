@@ -44,10 +44,20 @@ router.get(
     }
 
     try {
-      const [info, audioUrl] = await Promise.all([
-        getTrackInfo(trackId),
-        getAudioUrl(trackId, forceRefresh),
-      ]);
+      const audioUrlPromise = getAudioUrl(trackId, forceRefresh);
+      const trackInfoPromise = getTrackInfo(trackId).catch((err) => {
+        console.warn(`[music/play] non-critical track info fetch skipped:`, (err as Error).message);
+        return {
+          id: trackId,
+          title: 'Selected Track',
+          artist: 'Artist',
+          thumbnail: '',
+          duration: 0,
+          source: 'audius' as const,
+        };
+      });
+
+      const [audioUrl, info] = await Promise.all([audioUrlPromise, trackInfoPromise]);
       const elapsed = Date.now() - startTime;
       console.log(`[music/play] req=${correlationId} track=${trackId} user=${req.userId} elapsed=${elapsed}ms status=200 forceRefresh=${forceRefresh}`);
       res.json({ ...info, audioUrl });

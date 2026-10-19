@@ -153,14 +153,14 @@ const initialState: AppState = {
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
-  alwaysAllowMusic: false,
+  alwaysAllowMusic: true,
   music: initialMusic,
   lastVibe: null,
 };
 
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 
-const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
+export const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
 
 // ─── Reducer ──────────────────────────────────────────────────────────────────
 
@@ -409,8 +409,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     AsyncStorage.getItem(ALWAYS_ALLOW_MUSIC_KEY)
       .then((val) => {
-        if (val === 'true') {
+        if (val !== null) {
+          dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: val === 'true' });
+        } else {
           dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: true });
+          AsyncStorage.setItem(ALWAYS_ALLOW_MUSIC_KEY, 'true').catch(() => {});
         }
       })
       .catch(() => {});
@@ -899,8 +902,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               .catch(() => {});
           };
 
-          // If Always Allow enabled, auto-accept immediately
+          // If Always Allow enabled, auto-accept immediately and notify user
           if (alwaysAllowRef.current) {
+            notify({
+              id: `sync-notice-${eventId}`,
+              type: 'music',
+              priority: 'high',
+              title: 'Music Synced',
+              message: `${userName} is playing ${song.title}`,
+              duration: 4000,
+            });
             await executeAccept();
             return;
           }
@@ -976,7 +987,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
 
           // Prepare synchronized future timestamp
-          const startDelay = 400; // ms transmission & buffer delay
+          const startDelay = 200; // ms transmission & buffer delay
           const startAt = Date.now() + startDelay;
           const currentPos = await audioService.getPosition();
           const targetPositionMs = currentPos + startDelay;
@@ -1126,55 +1137,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           positionMs?: number;
           userName?: string;
           songId: string;
-          authorityUserId: string;
+          authorityUserId?: string;
           requestingUserId: string;
           eventId?: string;
         };
 
-        // The broadcast authority identifies the active playback clock, not necessarily the controller.
-        if (!p.authorityUserId || !p.requestingUserId) {
-          console.warn('[music_pause] Rejected: missing authority or requesting user');
-          return;
-        }
+        if (!p.songId || !p.requestingUserId) return;
         const expectedPartnerId = partnerRef.current?.id;
         if (
           p.requestingUserId === userRef.current?.id ||
           !expectedPartnerId ||
           p.requestingUserId !== expectedPartnerId
         ) {
-          console.warn('[music_pause] Rejected: requester is not the current session partner');
           return;
         }
 
-        // The command must target the established authoritative playback event.
-        const expectedAuthority = musicRef.current.tickAuthorityUserId;
-        if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
-          console.warn('[music_pause] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
-          return;
-        }
-
-        // 3. Must have active event ID and payload eventId must match it
-        const currentEventId = musicRef.current.activeEventId;
-        if (!p.eventId || !currentEventId || p.eventId !== currentEventId) {
-          console.warn('[music_pause] Rejected: eventId missing or does not match active event:', p.eventId, currentEventId);
-          return;
-        }
-
-        // 4. Must have active current song matching payload
         const currentSong = musicRef.current.currentSong;
-        if (!currentSong || !p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
-          console.warn('[music_pause] Rejected: songId missing or does not match active song:', p.songId, currentSong?.id);
+        if (!currentSong || p.songId !== currentSong.id) {
           return;
         }
 
-        // 5. Strict native player check: native player MUST exist and match songId
         const activeTrack = audioService.getActiveTrack();
         if (!activeTrack || activeTrack.songId !== p.songId) {
-          console.warn('[music_pause] Rejected: native player track missing or mismatch:', activeTrack?.songId, p.songId);
           return;
         }
 
-        // 6. Validate position if provided
         const validPos =
           typeof p.positionMs === 'number' && isFinite(p.positionMs) && p.positionMs >= 0
             ? p.positionMs
@@ -1187,69 +1174,102 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       });
 
-      // ── music_seek ────────────────────────────────────────────
-      channel.on('broadcast', { event: 'music_seek' }, async ({ payload }) => {
+      // ── music_resume ──────────────────────────────────────────
+      channel.on('broadcast', { event: 'music_resume' }, async ({ payload }) => {
         if (!payload) return;
         const p = payload as {
-          positionMs: number;
+          positionMs?: number;
+          userName?: string;
           songId: string;
-          authorityUserId: string;
+          authorityUserId?: string;
           requestingUserId: string;
           eventId?: string;
         };
 
-        // The broadcast authority identifies the active playback clock, not necessarily the controller.
-        if (!p.authorityUserId || !p.requestingUserId) {
-          console.warn('[music_seek] Rejected: missing authority or requesting user');
-          return;
-        }
+        if (!p.songId || !p.requestingUserId) return;
         const expectedPartnerId = partnerRef.current?.id;
         if (
           p.requestingUserId === userRef.current?.id ||
           !expectedPartnerId ||
           p.requestingUserId !== expectedPartnerId
         ) {
-          console.warn('[music_seek] Rejected: requester is not the current session partner');
           return;
         }
 
-        // The command must target the established authoritative playback event.
-        const expectedAuthority = musicRef.current.tickAuthorityUserId;
-        if (!expectedAuthority || p.authorityUserId !== expectedAuthority) {
-          console.warn('[music_seek] Rejected: unestablished or mismatched authority (expected:', expectedAuthority, 'got:', p.authorityUserId, ')');
-          return;
-        }
-
-        // 3. Must have active event ID and payload eventId must match it
-        const currentEventId = musicRef.current.activeEventId;
-        if (!p.eventId || !currentEventId || p.eventId !== currentEventId) {
-          console.warn('[music_seek] Rejected: eventId missing or does not match active event:', p.eventId, currentEventId);
-          return;
-        }
-
-        // 4. Validate position is finite, non-negative
-        if (typeof p.positionMs !== 'number' || !isFinite(p.positionMs) || p.positionMs < 0) {
-          console.warn('[music_seek] Rejected: invalid positionMs in seek event:', p.positionMs);
-          return;
-        }
-
-        // 5. Must have active current song matching payload
         const currentSong = musicRef.current.currentSong;
-        if (!currentSong || !p.songId || typeof p.songId !== 'string' || p.songId !== currentSong.id) {
-          console.warn('[music_seek] Rejected: mismatched/missing songId:', p.songId, currentSong?.id);
+        if (!currentSong || p.songId !== currentSong.id) {
           return;
         }
 
-        // 6. Strict native player track check: native player MUST exist and match songId
+        const activeTrack = audioService.getActiveTrack();
+        if (activeTrack && activeTrack.songId === p.songId && activeTrack.status !== 'error') {
+          if (typeof p.positionMs === 'number' && isFinite(p.positionMs) && p.positionMs >= 0) {
+            const currentPos = await audioService.getPosition();
+            if (Math.abs(currentPos - p.positionMs) > 600) {
+              await audioService.seekAudio(p.positionMs);
+            }
+            dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
+          }
+          await audioService.resumeAudio();
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId || p.requestingUserId });
+          if (p.eventId) {
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
+          }
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+        } else if (currentSong.audioUrl) {
+          await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
+          await audioService.playPreparedAudio(currentSong.id, p.positionMs ?? 0);
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId || p.requestingUserId });
+          if (p.eventId) {
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
+          }
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+        }
+      });
+
+      // ── music_seek ────────────────────────────────────────────
+      channel.on('broadcast', { event: 'music_seek' }, async ({ payload }) => {
+        if (!payload) return;
+        const p = payload as {
+          positionMs: number;
+          songId: string;
+          authorityUserId?: string;
+          requestingUserId: string;
+          eventId?: string;
+        };
+
+        if (!p.songId || !p.requestingUserId) return;
+        const expectedPartnerId = partnerRef.current?.id;
+        if (
+          p.requestingUserId === userRef.current?.id ||
+          !expectedPartnerId ||
+          p.requestingUserId !== expectedPartnerId
+        ) {
+          return;
+        }
+
+        if (typeof p.positionMs !== 'number' || !isFinite(p.positionMs) || p.positionMs < 0) {
+          return;
+        }
+
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || p.songId !== currentSong.id) {
+          return;
+        }
+
         const nativeTrack = audioService.getActiveTrack();
         if (!nativeTrack || nativeTrack.songId !== p.songId) {
-          console.warn('[music_seek] Rejected: native player track missing or mismatch:', nativeTrack?.songId, p.songId);
           return;
         }
 
         try {
           await audioService.seekAudio(p.positionMs);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
+          if (p.authorityUserId) {
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId });
+          }
         } catch (err) {
           console.warn('[music_seek] seekAudio error:', err);
         }
@@ -1855,8 +1875,8 @@ export function broadcastMusicPause(
   requestingUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId || !requestingUserId || !eventId) {
-    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId, authorityUserId, requestingUserId, and eventId');
+  if (!songId || !requestingUserId) {
+    console.warn('[broadcastMusicPause] Cannot broadcast pause without songId and requestingUserId');
     return;
   }
   channel.send({
@@ -1866,7 +1886,34 @@ export function broadcastMusicPause(
       positionMs: Math.max(0, Math.round(positionMs)),
       userName,
       songId,
-      authorityUserId,
+      authorityUserId: authorityUserId || requestingUserId,
+      requestingUserId,
+      eventId,
+    },
+  }).catch(() => {});
+}
+
+export function broadcastMusicResume(
+  channel: RealtimeChannel,
+  positionMs: number,
+  userName: string,
+  songId: string,
+  authorityUserId: string,
+  requestingUserId: string,
+  eventId?: string
+): void {
+  if (!songId || !requestingUserId) {
+    console.warn('[broadcastMusicResume] Cannot broadcast resume without songId and requestingUserId');
+    return;
+  }
+  channel.send({
+    type: 'broadcast',
+    event: 'music_resume',
+    payload: {
+      positionMs: Math.max(0, Math.round(positionMs)),
+      userName,
+      songId,
+      authorityUserId: authorityUserId || requestingUserId,
       requestingUserId,
       eventId,
     },
@@ -1881,8 +1928,8 @@ export function broadcastMusicSeek(
   requestingUserId: string,
   eventId?: string
 ): void {
-  if (!songId || !authorityUserId || !requestingUserId || !eventId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
-    console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters or missing eventId');
+  if (!songId || !requestingUserId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
+    console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters');
     return;
   }
   channel.send({
@@ -1891,7 +1938,7 @@ export function broadcastMusicSeek(
     payload: {
       positionMs: Math.max(0, Math.round(positionMs)),
       songId,
-      authorityUserId,
+      authorityUserId: authorityUserId || requestingUserId,
       requestingUserId,
       eventId,
     },
