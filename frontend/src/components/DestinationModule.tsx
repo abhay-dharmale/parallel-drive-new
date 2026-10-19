@@ -32,7 +32,7 @@ export default function DestinationModule({
       <View style={styles.contentRow}>
         <View style={styles.leftSection}>
           <View style={styles.labelRow}>
-            <Text style={styles.pinIcon}>🎯</Text>
+            <View style={[styles.targetDot, { backgroundColor: colors.primary }]} />
             <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>
               Destination
             </Text>
@@ -128,8 +128,10 @@ const styles = StyleSheet.create({
     gap: Spacing.xs + 2,
     marginBottom: 4,
   },
-  pinIcon: {
-    fontSize: 14,
+  targetDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   label: {
     ...Typography.labelMd,

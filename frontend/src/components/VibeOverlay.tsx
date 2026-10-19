@@ -135,7 +135,7 @@ export default function VibeOverlay({
         ) : (
           <View style={styles.msgContent}>
             <View style={styles.msgHeader}>
-              <Text style={styles.msgIcon}>💬</Text>
+              <View style={[styles.msgDot, { backgroundColor: colors.primary }]} />
               <Text style={[styles.msgSender, { color: colors.primary }]}>
                 {vibe.fromName}
               </Text>
@@ -211,8 +211,10 @@ const styles = StyleSheet.create({
     gap: 6,
     marginBottom: 2,
   },
-  msgIcon: {
-    fontSize: 16,
+  msgDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   msgSender: {
     ...Typography.labelMedium,

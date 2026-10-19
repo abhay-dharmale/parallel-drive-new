@@ -17,7 +17,7 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 
-import { useApp } from '../context/AppContext';
+import { useAppState } from '../context/AppContext';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
@@ -26,7 +26,7 @@ type Props = {
 
 export default function SetupScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
-  const { state } = useApp();
+  const state = useAppState();
   const { mode } = route.params;
   const [displayName, setDisplayName] = useState(state.user?.displayName || 'Driver');
 

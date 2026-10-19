@@ -215,9 +215,8 @@ export default function VibeBar(): React.ReactElement {
               {/* Sound preference toggle */}
               <View style={[styles.soundRow, { borderBottomColor: colors.divider }]}>
                 <View style={styles.soundLabelGroup}>
-                  <Text style={styles.soundIcon}>{soundsEnabled ? '🔊' : '🔇'}</Text>
                   <Text style={[styles.soundLabel, { color: colors.onSurface }]}>
-                    Vibe Sounds
+                    Vibe Audio Feedback
                   </Text>
                 </View>
                 <Switch
@@ -272,7 +271,7 @@ export default function VibeBar(): React.ReactElement {
                 accessibilityLabel="Open custom short message"
               >
                 <Text style={[styles.quickMsgText, { color: colors.onPrimary }]}>
-                  💬 Send Custom Message
+                  Send Custom Message
                 </Text>
               </TouchableOpacity>
             </TouchableOpacity>

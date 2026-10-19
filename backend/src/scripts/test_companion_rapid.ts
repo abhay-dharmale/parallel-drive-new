@@ -28,7 +28,7 @@ async function main() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: CODE, displayName: 'Sarah' }),
   });
-  const joinData = await joinRes.json();
+  const joinData = (await joinRes.json()) as { userId?: string };
   console.log('[test] Join response:', joinRes.status, joinData);
 
   const partnerUserId = joinData.userId || 'test-partner-user-id';

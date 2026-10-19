@@ -11,6 +11,7 @@ import Slider from '@react-native-community/slider';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import {
   useAppState,
   useAppDispatch,
@@ -30,6 +31,7 @@ interface Props {
 }
 
 export default function MusicCard({ navigation }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -205,7 +207,17 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
 
   // ──────────────────────────────────────────────────────────
   return (
-    <View style={styles.card}>
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: isDark
+            ? colors.surfaceContainerLow
+            : colors.surfaceContainerLowest,
+          borderColor: colors.divider,
+        },
+      ]}
+    >
       {/* ── Collapsed header ─────────────────────────────── */}
       <TouchableOpacity
         style={styles.collapsedRow}
@@ -223,16 +235,32 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               cachePolicy="memory-disk"
             />
           ) : (
-            <View style={[styles.thumbnailSm, styles.thumbnailPlaceholder]}>
-              <Text style={styles.musicNote}>♪</Text>
+            <View
+              style={[
+                styles.thumbnailSm,
+                styles.thumbnailPlaceholder,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainer
+                    : colors.surfaceContainerHigh,
+                },
+              ]}
+            >
+              <Text style={[styles.musicNote, { color: colors.onSurfaceVariant }]}>♫</Text>
             </View>
           )}
           <View style={styles.collapsedText}>
-            <Text style={styles.collapsedTitle} numberOfLines={1}>
+            <Text
+              style={[styles.collapsedTitle, { color: colors.onSurface }]}
+              numberOfLines={1}
+            >
               {currentSong?.title ?? 'No music playing'}
             </Text>
             {currentSong && (
-              <Text style={styles.collapsedArtist} numberOfLines={1}>
+              <Text
+                style={[styles.collapsedArtist, { color: colors.onSurfaceVariant }]}
+                numberOfLines={1}
+              >
                 {currentSong.artist}
               </Text>
             )}
@@ -245,39 +273,60 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               style={styles.playPauseSm}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
-              <Text style={styles.playPauseIcon}>{isPlaying ? '⏸' : '▶️'}</Text>
+              <Text style={[styles.playPauseIcon, { color: colors.primary }]}>
+                {isPlaying ? '❚❚' : '▶'}
+              </Text>
             </TouchableOpacity>
           )}
-          <Text style={styles.chevron}>{expanded ? '▲' : '▼'}</Text>
+          <Text style={[styles.chevron, { color: colors.onSurfaceVariant }]}>
+            {expanded ? '▲' : '▼'}
+          </Text>
         </View>
       </TouchableOpacity>
 
       {/* ── Expanded player ──────────────────────────────── */}
       {expanded && (
-        <View style={styles.expandedContent}>
+        <View style={[styles.expandedContent, { borderTopColor: colors.divider }]}>
           {/* Partner sync request banner */}
           {partnerSyncRequest && (
-            <View style={styles.syncBanner}>
+            <View
+              style={[
+                styles.syncBanner,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
+            >
               <View style={styles.syncBannerLeft}>
-                <Text style={styles.syncEmoji}>🎵</Text>
+                <Text style={[styles.syncEmoji, { color: colors.primary }]}>♫</Text>
                 <View style={styles.syncTextBlock}>
-                  <Text style={styles.syncTitle} numberOfLines={1}>
+                  <Text
+                    style={[styles.syncTitle, { color: colors.onSurfaceVariant }]}
+                    numberOfLines={1}
+                  >
                     {partnerSyncRequest.fromName} is playing
                   </Text>
-                  <Text style={styles.syncSong} numberOfLines={1}>
+                  <Text
+                    style={[styles.syncSong, { color: colors.primary }]}
+                    numberOfLines={1}
+                  >
                     {partnerSyncRequest.song.title}
                   </Text>
                 </View>
               </View>
               <TouchableOpacity
                 onPress={handleAcceptSync}
-                style={styles.syncButton}
+                style={[styles.syncButton, { backgroundColor: colors.primary }]}
                 disabled={loadingPlay}
               >
                 {loadingPlay ? (
-                  <ActivityIndicator color={Colors.onPrimary} size="small" />
+                  <ActivityIndicator color={colors.onPrimary} size="small" />
                 ) : (
-                  <Text style={styles.syncButtonText}>Play Together</Text>
+                  <Text style={[styles.syncButtonText, { color: colors.onPrimary }]}>
+                    Play Together
+                  </Text>
                 )}
               </TouchableOpacity>
             </View>
@@ -294,10 +343,16 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   cachePolicy="memory-disk"
                 />
                 <View style={styles.songInfo}>
-                  <Text style={styles.songTitle} numberOfLines={2}>
+                  <Text
+                    style={[styles.songTitle, { color: colors.onSurface }]}
+                    numberOfLines={2}
+                  >
                     {currentSong.title}
                   </Text>
-                  <Text style={styles.songArtist} numberOfLines={1}>
+                  <Text
+                    style={[styles.songArtist, { color: colors.onSurfaceVariant }]}
+                    numberOfLines={1}
+                  >
                     {currentSong.artist}
                   </Text>
                 </View>
@@ -310,9 +365,11 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   minimumValue={0}
                   maximumValue={durationMs > 0 ? durationMs : 1}
                   value={Math.min(progressMs, durationMs > 0 ? durationMs : 0)}
-                  minimumTrackTintColor={Colors.primary}
-                  maximumTrackTintColor={Colors.surfaceContainerHigh}
-                  thumbTintColor={Colors.primary}
+                  minimumTrackTintColor={colors.primary}
+                  maximumTrackTintColor={
+                    isDark ? colors.surfaceContainerHigh : colors.surfaceContainer
+                  }
+                  thumbTintColor={colors.primary}
                   disabled={durationMs === 0}
                   onSlidingStart={(v) => {
                     setSeekDragging(true);
@@ -323,10 +380,14 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   accessibilityLabel="Seek music position"
                 />
                 <View style={styles.timeRow}>
-                  <Text style={styles.timeText}>
+                  <Text
+                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
+                  >
                     {formatDuration(Math.floor(progressMs / 1000))}
                   </Text>
-                  <Text style={styles.timeText}>
+                  <Text
+                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
+                  >
                     {formatDuration(Math.floor(durationMs / 1000))}
                   </Text>
                 </View>
@@ -335,12 +396,14 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               {/* Play/Pause button */}
               <TouchableOpacity
                 onPress={handlePlayPause}
-                style={styles.playPauseBig}
+                style={[styles.playPauseBig, { backgroundColor: colors.primary }]}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
               >
-                <Text style={styles.playPauseBigIcon}>{isPlaying ? '⏸' : '▶'}</Text>
+                <Text style={[styles.playPauseBigIcon, { color: colors.onPrimary }]}>
+                  {isPlaying ? '❚❚' : '▶'}
+                </Text>
               </TouchableOpacity>
             </>
           )}
@@ -349,10 +412,20 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
           <View style={styles.controlsRow}>
             {/* Auto-sync toggle */}
             <TouchableOpacity onPress={handleToggleSync} style={styles.syncToggle}>
-              <View style={[styles.syncDot, alwaysAllowMusic && styles.syncDotActive]} />
-              <Text style={styles.syncLabel}>
+              <View
+                style={[
+                  styles.syncDot,
+                  { backgroundColor: alwaysAllowMusic ? colors.primary : colors.outline },
+                ]}
+              />
+              <Text style={[styles.syncLabel, { color: colors.onSurfaceVariant }]}>
                 {'Always-allow: '}
-                <Text style={alwaysAllowMusic ? styles.syncOn : styles.syncOff}>
+                <Text
+                  style={{
+                    color: alwaysAllowMusic ? colors.primary : colors.outline,
+                    fontWeight: '700',
+                  }}
+                >
                   {alwaysAllowMusic ? 'ON' : 'OFF'}
                 </Text>
               </Text>
@@ -361,11 +434,20 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
             {/* Open music search */}
             <TouchableOpacity
               onPress={() => navigation.navigate('MusicSearch')}
-              style={styles.findMusicButton}
+              style={[
+                styles.findMusicButton,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
               accessibilityRole="button"
               accessibilityLabel="Search for music"
             >
-              <Text style={styles.findMusicText}>🔍 Find Music</Text>
+              <Text style={[styles.findMusicText, { color: colors.primary }]}>
+                Find Music
+              </Text>
             </TouchableOpacity>
           </View>
         </View>
