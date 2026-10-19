@@ -643,7 +643,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             accessibilityLabel="Toggle light or dark theme"
             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           >
-            <Text style={styles.themeIcon}>{isDark ? '☀️' : '🌙'}</Text>
+            <Text style={[styles.themeIcon, { color: colors.onSurface }]}>◐</Text>
           </TouchableOpacity>
 
           {/* End drive */}
@@ -800,7 +800,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                 ]}
               >
                 <Text style={[styles.warningText, { color: colors.error }]}>
-                  📍 Location access denied. Proximity tracking unavailable. Grant
+                  ▲ Location access denied. Proximity tracking unavailable. Grant
                   location permission in Settings to enable proximity.
                 </Text>
               </View>
@@ -853,7 +853,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
           accessibilityState={{ selected: activeTab === 'drive' }}
           accessibilityLabel="Drive view"
         >
-          <Text style={styles.navIcon}>🧭</Text>
+          <Text
+            style={[
+              styles.navIcon,
+              { color: activeTab === 'drive' ? colors.primary : colors.outline },
+            ]}
+          >
+            ◈
+          </Text>
           <Text
             style={[
               styles.navLabel,
@@ -886,7 +893,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
           accessibilityLabel="Music view"
         >
           <View style={styles.musicTabIconWrapper}>
-            <Text style={styles.navIcon}>🎵</Text>
+            <Text
+              style={[
+                styles.navIcon,
+                { color: activeTab === 'music' ? colors.primary : colors.outline },
+              ]}
+            >
+              ♫
+            </Text>
             {music.isPlaying && (
               <View
                 style={[

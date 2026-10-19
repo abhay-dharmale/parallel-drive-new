@@ -194,19 +194,19 @@ export default function NotificationHost(): React.ReactElement | null {
 function getDefaultIcon(type?: string): string {
   switch (type) {
     case 'session':
-      return '🚗';
+      return '◈';
     case 'location':
-      return '📍';
+      return '⌖';
     case 'network':
-      return '📶';
+      return '⚡';
     case 'destination':
-      return '🎯';
+      return '◆';
     case 'music':
-      return '🎵';
+      return '♫';
     case 'app':
-      return '⚙️';
+      return '✦';
     default:
-      return '🔔';
+      return '●';
   }
 }
 

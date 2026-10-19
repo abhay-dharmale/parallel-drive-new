@@ -128,7 +128,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
           hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
         >
           <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
-            🔒 Your exact GPS coordinates are never shared.{' '}
+            Your exact GPS coordinates are never shared.{' '}
             <Text style={{ color: colors.primary, fontWeight: '600', textDecorationLine: 'underline' }}>
               Privacy Terms
             </Text>

@@ -424,7 +424,7 @@ export default function MusicTab(): React.ReactElement {
               accessibilityLabel={isPlaying ? 'Pause music' : 'Play music'}
             >
               <Text style={[styles.playIcon, { color: colors.onPrimary }]}>
-                {isPlaying ? '⏸' : '▶'}
+                {isPlaying ? '❚❚' : '▶'}
               </Text>
             </TouchableOpacity>
           </View>
@@ -474,7 +474,7 @@ export default function MusicTab(): React.ReactElement {
           },
         ]}
       >
-        <Text style={styles.searchIcon}>🔍</Text>
+        <Text style={[styles.searchIcon, { color: colors.outline }]}>⚲</Text>
         <TextInput
           style={[styles.searchInput, { color: colors.onSurface }]}
           placeholder="Search any song or artist..."

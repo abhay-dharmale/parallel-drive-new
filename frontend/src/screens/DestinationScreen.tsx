@@ -300,7 +300,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                 },
               ]}
             >
-              <Text style={styles.selectedEmoji}>📍</Text>
+              <View style={[styles.pinDot, { backgroundColor: colors.primary }]} />
               <Text
                 style={[styles.selectedName, { color: colors.primary }]}
                 numberOfLines={1}
@@ -448,7 +448,11 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.lg,
     maxWidth: '90%',
   },
-  selectedEmoji: { fontSize: 14 },
+  pinDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
   selectedName: { ...Typography.labelLg, flex: 1, fontWeight: '600' },
   clearChip: { ...Typography.labelMd, fontSize: 13 },
   errorBox: {

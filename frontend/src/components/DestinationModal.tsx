@@ -265,7 +265,7 @@ export default function DestinationModal({
                 },
               ]}
             >
-              <Text style={styles.currentIcon}>📍</Text>
+              <View style={[styles.dotMarker, { backgroundColor: colors.primary }]} />
               <View style={styles.currentTextContainer}>
                 <Text
                   style={[styles.currentLabel, { color: colors.onSurfaceVariant }]}
@@ -311,7 +311,7 @@ export default function DestinationModal({
                   accessibilityLabel={`Select destination ${item.name}`}
                 >
                   <View style={styles.resultRow}>
-                    <Text style={styles.resultPin}>📍</Text>
+                    <View style={[styles.dotMarkerSm, { backgroundColor: colors.outline }]} />
                     <View style={styles.resultText}>
                       <Text
                         style={[styles.resultName, { color: colors.onSurface }]}
@@ -439,9 +439,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     marginBottom: Spacing.xs,
   },
-  currentIcon: {
-    fontSize: 14,
-    marginRight: Spacing.xs,
+  dotMarker: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginRight: Spacing.xs + 2,
+  },
+  dotMarkerSm: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: Spacing.md,
   },
   currentTextContainer: {
     flex: 1,

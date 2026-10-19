@@ -147,7 +147,7 @@ export default function DestinationSheet({
       ) : (
         <BottomSheetView style={styles.footer}>
           <TouchableOpacity onPress={onClear} style={styles.clearBtn}>
-            <Text style={styles.clearText}>🗑 Remove destination</Text>
+            <Text style={styles.clearText}>✕ Remove destination</Text>
           </TouchableOpacity>
         </BottomSheetView>
       )}

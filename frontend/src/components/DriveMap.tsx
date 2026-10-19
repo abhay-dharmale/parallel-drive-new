@@ -234,7 +234,7 @@ function DriveMapComponent({
     >
       <View style={styles.fallbackContent}>
         <View style={styles.fallbackIconBadge}>
-          <Text style={styles.fallbackIcon}>🗺️</Text>
+          <Text style={[styles.fallbackIcon, { color: colors.primary }]}>◈</Text>
         </View>
         <Text style={[styles.fallbackTitle, { color: colors.onSurface }]}>
           Live Navigation Map
@@ -314,7 +314,7 @@ function DriveMapComponent({
               lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
             >
               <View style={[styles.partnerMarker, { borderColor: colors.tertiary }]}>
-                <Text style={styles.markerEmoji}>🚗</Text>
+                <View style={[styles.partnerMarkerDot, { backgroundColor: colors.tertiary }]} />
               </View>
             </Marker>
           )}
@@ -325,8 +325,8 @@ function DriveMapComponent({
               id="destination-location-marker"
               lngLat={[destination.lng, destination.lat]}
             >
-              <View style={styles.destMarker}>
-                <Text style={styles.markerEmoji}>🎯</Text>
+              <View style={[styles.destMarker, { borderColor: colors.primary }]}>
+                <View style={[styles.destMarkerDot, { backgroundColor: colors.primary }]} />
               </View>
             </Marker>
           )}
@@ -375,7 +375,7 @@ function DriveMapComponent({
           accessibilityLabel="Recenter map bounds"
           activeOpacity={0.8}
         >
-          <Text style={styles.recenterIcon}>🎯</Text>
+          <Text style={[styles.recenterIcon, { color: colors.onSurface }]}>⌖</Text>
         </TouchableOpacity>
 
         {/* Open in external navigation button */}
@@ -393,7 +393,7 @@ function DriveMapComponent({
           accessibilityLabel="Open external navigation"
           activeOpacity={0.8}
         >
-          <Text style={styles.externalFloatingIcon}>🧭</Text>
+          <Text style={[styles.externalFloatingIcon, { color: colors.onSurface }]}>↗</Text>
         </TouchableOpacity>
 
         {/* Map Attribution */}
@@ -479,23 +479,34 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   partnerMarker: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     backgroundColor: '#FFFFFF',
-    borderWidth: 2,
+    borderWidth: 2.5,
     alignItems: 'center',
     justifyContent: 'center',
     ...Shadows.card,
   },
+  partnerMarkerDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+  },
   destMarker: {
-    width: 32,
-    height: 32,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 2.5,
     alignItems: 'center',
     justifyContent: 'center',
+    ...Shadows.card,
   },
-  markerEmoji: {
-    fontSize: 18,
+  destMarkerDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
   },
   fallbackContainer: {
     flex: 1,

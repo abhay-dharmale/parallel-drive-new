@@ -47,7 +47,20 @@ export default function PrivacyDisclosureModal({
         >
           {/* Header */}
           <View style={styles.header}>
-            <Text style={styles.badge}>🔒</Text>
+            <View
+              style={[
+                styles.badgePill,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHighest
+                    : colors.surfaceContainer,
+                },
+              ]}
+            >
+              <Text style={[styles.badgeText, { color: colors.primary }]}>
+                ENCRYPTED & PRIVATE
+              </Text>
+            </View>
             <Text style={[styles.title, { color: colors.onSurface }]}>
               Privacy & Data Disclosure
             </Text>
@@ -158,9 +171,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: Spacing.sm,
   },
-  badge: {
-    fontSize: 32,
-    marginBottom: 2,
+  badgePill: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.xs,
+    borderRadius: BorderRadius.full,
+    marginBottom: Spacing.xs,
+  },
+  badgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
   },
   title: {
     ...Typography.titleLarge,

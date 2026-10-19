@@ -124,21 +124,21 @@ export function formatRelativeDirection(
   return map[direction] ?? 'Nearby';
 }
 
-/** Direction emoji for compass bearing */
+/** Direction glyph for compass bearing */
 export function directionEmoji(dir: string | null | undefined): string {
-  if (!dir) return '📍';
+  if (!dir) return '●';
   const map: Record<string, string> = {
-    N: '⬆️',
-    NE: '↗️',
-    E: '➡️',
-    SE: '↘️',
-    S: '⬇️',
-    SW: '↙️',
-    W: '⬅️',
-    NW: '↖️',
-    NEARBY: '📍',
+    N: '↑',
+    NE: '↗',
+    E: '→',
+    SE: '↘',
+    S: '↓',
+    SW: '↙',
+    W: '←',
+    NW: '↖',
+    NEARBY: '●',
   };
-  return map[dir] ?? '📍';
+  return map[dir] ?? '●';
 }
 
 /** Format duration in seconds to e.g. "28 min", "1 h 12 min", or "Under 1 min" */
