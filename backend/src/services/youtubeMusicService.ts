@@ -90,13 +90,13 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   const safe = query.trim().slice(0, 120);
   if (!safe) return [];
 
-  const cacheKey = `audius:search:v2:${safe.toLowerCase()}`;
+  const cacheKey = `audius:search:v3:${safe.toLowerCase()}`;
   const cached = await redisService.get(cacheKey);
   if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
 
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
     query: safe,
-    limit: '12',
+    limit: '15',
     sort_method: 'relevant',
   });
 
@@ -110,7 +110,15 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
     )
     .map(mapTrack);
 
-  await redisService.set(cacheKey, JSON.stringify(results), 900);
+  await redisService.set(cacheKey, JSON.stringify(results), 1800);
+
+  // Pre-resolve stream URLs for top 3 tracks in background for instant tap-to-play
+  if (results.length > 0) {
+    for (const track of results.slice(0, 3)) {
+      getAudioUrl(track.id).catch(() => {});
+    }
+  }
+
   return results;
 }
 
@@ -125,8 +133,8 @@ export async function getAudioUrl(trackId: string, forceRefresh = false): Promis
     if (cached) return cached;
   }
 
-  // The stream endpoint redirects to an Audius content node. Returning the
-  // final URL lets the phone stream directly instead of proxying audio through Render.
+  // The stream endpoint redirects (302) to an Audius content node.
+  // Using redirect: 'manual' grabs the Location header in ~150ms without waiting for chunked audio downloads.
   const url = new URL(`${AUDIUS_BASE_URL}/tracks/${trackId}/stream`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -134,19 +142,34 @@ export async function getAudioUrl(trackId: string, forceRefresh = false): Promis
   try {
     const response = await fetch(url, {
       method: 'GET',
-      headers: { ...headers(), Range: 'bytes=0-1' },
-      redirect: 'follow',
+      headers: headers(),
+      redirect: 'manual',
       signal: controller.signal,
     });
 
-    if (!response.ok || !response.url) {
+    let finalUrl = response.headers.get('location');
+    if (!finalUrl && response.ok && response.url) {
+      finalUrl = response.url;
+    }
+
+    // Fallback if manual redirect didn't yield location
+    if (!finalUrl) {
+      const followResponse = await fetch(url, {
+        method: 'GET',
+        headers: { ...headers(), Range: 'bytes=0-1' },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      finalUrl = followResponse.url;
+      await followResponse.body?.cancel();
+    }
+
+    if (!finalUrl) {
       throw new Error(`Audius stream unavailable: ${response.status}`);
     }
 
-    const finalUrl = response.url;
-    await response.body?.cancel();
-    // Cache for 180s (3 minutes) to avoid stale content-node session expiration
-    await redisService.set(cacheKey, finalUrl, 180);
+    // Cache for 600s (10 minutes)
+    await redisService.set(cacheKey, finalUrl, 600);
     return finalUrl;
   } catch (error) {
     if ((error as Error).name === 'AbortError') {

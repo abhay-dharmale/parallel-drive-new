@@ -33,13 +33,57 @@ function getRedis(): Redis | null {
   }
 }
 
+// High-performance in-memory cache fallback with TTL support
+interface CacheEntry {
+  value: string;
+  expiresAt: number;
+}
+
+const memoryCache = new Map<string, CacheEntry>();
+const MAX_MEM_CACHE_ENTRIES = 500;
+
+function pruneMemoryCache(): void {
+  const now = Date.now();
+  for (const [k, v] of memoryCache.entries()) {
+    if (now >= v.expiresAt) {
+      memoryCache.delete(k);
+    }
+  }
+  while (memoryCache.size > MAX_MEM_CACHE_ENTRIES) {
+    const firstKey = memoryCache.keys().next().value;
+    if (firstKey) memoryCache.delete(firstKey);
+    else break;
+  }
+}
+
 const redisService = {
   async get<T = any>(key: string): Promise<T | null> {
+    // 1. Fast path: check in-memory cache first (< 0.1ms)
+    const mem = memoryCache.get(key);
+    if (mem) {
+      if (Date.now() < mem.expiresAt) {
+        try {
+          return JSON.parse(mem.value) as T;
+        } catch {
+          return mem.value as unknown as T;
+        }
+      } else {
+        memoryCache.delete(key);
+      }
+    }
+
+    // 2. Slow path: check remote Redis if available
     const r = getRedis();
     if (!r) return null;
     try {
       const value = await r.get<T>(key);
-      return value ?? null;
+      if (value !== null && value !== undefined) {
+        // Populate in-memory cache
+        const strVal = typeof value === 'string' ? value : JSON.stringify(value);
+        memoryCache.set(key, { value: strVal, expiresAt: Date.now() + 60_000 });
+        return value;
+      }
+      return null;
     } catch (err) {
       console.warn('[redis] get error:', (err as Error).message);
       return null;
@@ -47,6 +91,14 @@ const redisService = {
   },
 
   async set(key: string, value: string, ttlSeconds: number): Promise<void> {
+    // 1. Always write to in-memory cache immediately
+    pruneMemoryCache();
+    memoryCache.set(key, {
+      value,
+      expiresAt: Date.now() + Math.max(1, ttlSeconds) * 1000,
+    });
+
+    // 2. Write to remote Redis if available
     const r = getRedis();
     if (!r) return;
     try {
@@ -57,6 +109,7 @@ const redisService = {
   },
 
   async del(key: string): Promise<void> {
+    memoryCache.delete(key);
     const r = getRedis();
     if (!r) return;
     try {

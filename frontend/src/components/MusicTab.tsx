@@ -20,16 +20,16 @@ import {
   useAppDispatch,
   useChannel,
   broadcastMusicInvite,
+  broadcastMusicResume,
   broadcastMusicPause,
   broadcastMusicSeek,
+  ALWAYS_ALLOW_MUSIC_KEY,
   Song,
 } from '../context/AppContext';
 import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from './SongRow';
 import { formatDuration } from '../utils/proximity';
-
-const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
 
 // In-memory query cache for instant search results
 const searchCache = new Map<string, Song[]>();
@@ -279,12 +279,13 @@ export default function MusicTab(): React.ReactElement {
         if (channel && user) {
           const eventId = `music-res-${Date.now()}`;
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-          broadcastMusicInvite(
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+          broadcastMusicResume(
             channel,
-            currentSong,
             pos,
             user.displayName || 'Driver',
+            currentSong.id,
+            user.id,
             user.id,
             eventId
           );

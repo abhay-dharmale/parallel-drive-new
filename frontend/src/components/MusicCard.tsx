@@ -8,6 +8,7 @@ import {
 } from 'react-native';
 import { Image } from 'expo-image';
 import Slider from '@react-native-community/slider';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
@@ -17,9 +18,11 @@ import {
   useAppDispatch,
   useChannel,
   broadcastMusicInvite,
+  broadcastMusicResume,
   broadcastMusicPlay,
   broadcastMusicPause,
   broadcastMusicSeek,
+  ALWAYS_ALLOW_MUSIC_KEY,
   Song,
 } from '../context/AppContext';
 import * as audioService from '../services/audioPlayerService';
@@ -117,12 +120,13 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
         if (channel && user) {
           const eventId = `music-res-${Date.now()}`;
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-          broadcastMusicInvite(
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+          broadcastMusicResume(
             channel,
-            currentSong,
             pos,
             user.displayName || 'Driver',
+            currentSong.id,
+            user.id,
             user.id,
             eventId
           );
@@ -200,7 +204,9 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
 
   // ── Toggle sync mode ───────────────────────────────────────
   const handleToggleSync = useCallback(() => {
-    dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: !alwaysAllowMusic });
+    const nextVal = !alwaysAllowMusic;
+    dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: nextVal });
+    AsyncStorage.setItem(ALWAYS_ALLOW_MUSIC_KEY, nextVal ? 'true' : 'false').catch(() => {});
   }, [dispatch, alwaysAllowMusic]);
 
   const progressMs = seekDragging ? seekValue : positionMs;
