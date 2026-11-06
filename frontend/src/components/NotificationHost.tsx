@@ -11,6 +11,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNotification, AppNotification } from '../context/NotificationContext';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import {
+  triggerNotificationFeedback,
+  getNotificationPreferences,
+} from '../services/notificationSettingsService';
 
 export default function NotificationHost(): React.ReactElement | null {
   const { activeNotification, dismiss } = useNotification();
@@ -20,10 +24,32 @@ export default function NotificationHost(): React.ReactElement | null {
   const translateY = useRef(new Animated.Value(-120)).current;
   const opacity = useRef(new Animated.Value(0)).current;
   const currentIdRef = useRef<string | null>(null);
+  const lastSignaledIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (activeNotification) {
       currentIdRef.current = activeNotification.id;
+
+      // Check user preferences: if in-app notifications disabled and not critical/actionable, auto-dismiss
+      getNotificationPreferences().then((prefs) => {
+        const isCritical = activeNotification.priority === 'critical';
+        const hasActions = Boolean(activeNotification.actions && activeNotification.actions.length > 0);
+
+        if (!prefs.inAppNotificationsEnabled && !isCritical && !hasActions) {
+          dismiss(activeNotification.id);
+          return;
+        }
+
+        // Trigger sensory feedback once per unique notification
+        if (lastSignaledIdRef.current !== activeNotification.id) {
+          lastSignaledIdRef.current = activeNotification.id;
+          triggerNotificationFeedback(
+            (activeNotification.type as any) || 'session',
+            isCritical
+          ).catch(() => {});
+        }
+      });
+
       Animated.parallel([
         Animated.spring(translateY, {
           toValue: 0,
@@ -53,7 +79,7 @@ export default function NotificationHost(): React.ReactElement | null {
         currentIdRef.current = null;
       });
     }
-  }, [activeNotification, translateY, opacity]);
+  }, [activeNotification, translateY, opacity, dismiss]);
 
   if (!activeNotification && !currentIdRef.current) {
     return null;

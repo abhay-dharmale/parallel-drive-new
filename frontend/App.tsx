@@ -2,7 +2,10 @@ import React, { useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import { LogBox } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+
+LogBox.ignoreAllLogs(true);
 
 import { ThemeProvider, useTheme } from './src/utils/theme';
 import { AppProvider } from './src/context/AppContext';

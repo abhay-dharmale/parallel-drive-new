@@ -25,21 +25,28 @@ async function throttledFetch(url: string, signal?: AbortSignal): Promise<Respon
   lastRequestTime = Date.now();
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), 12000);
 
   // If external signal aborts, forward to internal controller
   if (signal) {
-    signal.addEventListener('abort', () => controller.abort());
+    if (typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', () => controller.abort());
+    } else {
+      (signal as any).onabort = () => controller.abort();
+    }
   }
 
   try {
     return await fetch(url, {
       headers: {
-        'User-Agent': 'ParallelDrive/1.0 (https://github.com/paralleldrive)',
+        'User-Agent': 'ParallelDrive/1.0',
         Accept: 'application/json',
       },
       signal: controller.signal,
     });
+  } catch (err) {
+    console.warn('[geocoding] throttledFetch error for url:', url, err);
+    throw err;
   } finally {
     clearTimeout(timeout);
   }

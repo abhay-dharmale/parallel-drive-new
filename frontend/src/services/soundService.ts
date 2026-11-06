@@ -24,6 +24,7 @@ export type VibeCategory =
   | 'general';
 
 const VIBE_SOUNDS_KEY = '@parallel_drive_vibe_sounds_enabled';
+const NOTIFICATION_PREFS_KEY = '@parallel_drive_notification_preferences_v2';
 
 // Bundled sound asset map
 const SOUND_ASSETS: Record<string, number> = {
@@ -63,18 +64,27 @@ export function categorizeVibe(emoji?: string, text?: string): VibeCategory {
 }
 
 /**
- * Check if vibe sound cues are enabled
+ * Check if vibe/notification sound cues are enabled (with centralized preference integration)
  */
 export async function isVibeSoundsEnabled(): Promise<boolean> {
-  if (soundsEnabledCache !== null) return soundsEnabledCache;
   try {
+    const rawPrefs = await AsyncStorage.getItem(NOTIFICATION_PREFS_KEY);
+    if (rawPrefs) {
+      const parsed = JSON.parse(rawPrefs);
+      const isSoundOn = parsed.soundEnabled ?? true;
+      const isVibeCategoryOn = parsed.categories?.vibe ?? true;
+      soundsEnabledCache = Boolean(isSoundOn && isVibeCategoryOn);
+      return soundsEnabledCache;
+    }
+
+    if (soundsEnabledCache !== null) return soundsEnabledCache;
+
     const stored = await AsyncStorage.getItem(VIBE_SOUNDS_KEY);
-    // Enabled by default
     soundsEnabledCache = stored === null ? true : stored === 'true';
   } catch {
     soundsEnabledCache = true;
   }
-  return soundsEnabledCache;
+  return soundsEnabledCache ?? true;
 }
 
 /**

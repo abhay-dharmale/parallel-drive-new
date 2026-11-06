@@ -9,12 +9,14 @@ import {
   ActivityIndicator,
   useWindowDimensions,
   PanResponder,
+  AppState as RNAppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
+import { useNotification } from '../context/NotificationContext';
 import {
   useAppState,
   useAppDispatch,
@@ -22,6 +24,8 @@ import {
   broadcastDestinationSet,
   broadcastDestinationClear,
   broadcastSessionDecision,
+  broadcastRouteProposal,
+  broadcastRouteDecision,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import * as locationService from '../services/locationService';
@@ -34,11 +38,15 @@ import VibeBar from '../components/VibeBar';
 import VibeOverlay from '../components/VibeOverlay';
 import MusicTab from '../components/MusicTab';
 import SessionContinuationModal from '../components/SessionContinuationModal';
+import RouteProposalModal from '../components/RouteProposalModal';
+import NotificationSettingsModal from '../components/NotificationSettingsModal';
+import { shareSessionInvite } from '../utils/shareUtils';
 import {
   fetchDrivingRoute,
   hasMovedMaterially,
   cancelPendingRouteRequest,
   RouteResult,
+  RouteOption,
 } from '../services/routingService';
 
 type Props = {
@@ -56,11 +64,45 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
+  const { notify } = useNotification();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('drive');
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
+  const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+
+  // Live 1-second interval ticker for active session timer
+  const [nowTick, setNowTick] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Update timer immediately upon returning to foreground
+  useEffect(() => {
+    const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        setNowTick(Date.now());
+      }
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
+
+  // Auto-dismiss expired route proposals
+  useEffect(() => {
+    if (appState.routeProposal?.expiresAt) {
+      const exp = new Date(appState.routeProposal.expiresAt).getTime();
+      if (exp <= nowTick) {
+        dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+      }
+    }
+  }, [appState.routeProposal?.expiresAt, nowTick, dispatch]);
 
   // Session continuation prompt state
   const [continuationModalOpen, setContinuationModalOpen] = useState(false);
@@ -91,17 +133,31 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     []
   );
 
+  // Formatted drive elapsed time
+  const driveTimeFormatted = useMemo(() => {
+    const activatedAt = appState.session?.activatedAt;
+    if (!activatedAt) return '00:00';
+    const elapsedSec = Math.max(0, Math.floor((nowTick - new Date(activatedAt).getTime()) / 1000));
+    const hours = Math.floor(elapsedSec / 3600);
+    const mins = Math.floor((elapsedSec % 3600) / 60);
+    const secs = elapsedSec % 60;
+    if (hours > 0) {
+      return `${hours}h ${mins.toString().padStart(2, '0')}m ${secs.toString().padStart(2, '0')}s`;
+    }
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }, [appState.session?.activatedAt, nowTick]);
+
   // Formatted remaining lease time
   const leaseRemainingFormatted = useMemo(() => {
     const leaseExpiresAt = appState.session?.leaseExpiresAt;
     if (!leaseExpiresAt) return 'Active';
-    const remainingMs = new Date(leaseExpiresAt).getTime() - Date.now();
+    const remainingMs = new Date(leaseExpiresAt).getTime() - nowTick;
     if (remainingMs <= 0) return 'Expiring';
     const totalMinutes = Math.floor(remainingMs / 60000);
     const hours = Math.floor(totalMinutes / 60);
     const mins = totalMinutes % 60;
     return hours > 0 ? `${hours}h ${mins}m left` : `${mins}m left`;
-  }, [appState.session?.leaseExpiresAt]);
+  }, [appState.session?.leaseExpiresAt, nowTick]);
 
   // Routing and target focus state
   const [focusedTarget, setFocusedTarget] = useState<MapFocusTarget>('destination');
@@ -544,8 +600,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     if (focusedTarget === 'partner' && partnerRoute) {
       return partnerRoute.geometry;
     }
+    if (selectedRouteId && destRoute?.alternatives) {
+      const chosen = destRoute.alternatives.find((a) => a.id === selectedRouteId);
+      if (chosen && chosen.geometry) {
+        return chosen.geometry;
+      }
+    }
     return destRoute?.geometry ?? null;
-  }, [focusedTarget, partnerRoute, destRoute]);
+  }, [focusedTarget, partnerRoute, destRoute, selectedRouteId]);
 
   // Fallback target if destination cleared
   useEffect(() => {
@@ -553,6 +615,170 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       setFocusedTarget(partner?.location ? 'partner' : 'user');
     }
   }, [myDestination, partner?.location, focusedTarget]);
+
+  // ── Sync Accepted Alternative Route to Local Navigation ──────
+  useEffect(() => {
+    const accepted = appState.acceptedAlternativeRoute;
+    if (!accepted) return;
+
+    const targetSummary =
+      typeof accepted === 'object' && 'summary' in accepted ? accepted.summary : '';
+    if (!targetSummary) return;
+
+    // 1. If destRoute already contains alternatives, select the matching one
+    if (destRoute?.alternatives && destRoute.alternatives.length > 0) {
+      const match = destRoute.alternatives.find(
+        (a) =>
+          a.summary.toLowerCase().includes(targetSummary.toLowerCase()) ||
+          targetSummary.toLowerCase().includes(a.summary.toLowerCase())
+      );
+      if (match) {
+        setSelectedRouteId(match.id);
+        return;
+      }
+    }
+
+    // 2. If no matching alternative is loaded, fetch routes from local GPS to destination
+    if (myLocation && myDestination) {
+      fetchDrivingRoute(
+        { latitude: myLocation.latitude, longitude: myLocation.longitude },
+        { latitude: myDestination.lat, longitude: myDestination.lng },
+        { purpose: 'destination' }
+      )
+        .then((result) => {
+          if (result) {
+            setDestRoute(result);
+            if (result.alternatives && result.alternatives.length > 0) {
+              const match = result.alternatives.find(
+                (a) =>
+                  a.summary.toLowerCase().includes(targetSummary.toLowerCase()) ||
+                  targetSummary.toLowerCase().includes(a.summary.toLowerCase())
+              );
+              if (match) {
+                setSelectedRouteId(match.id);
+              } else if (result.selectedRouteId) {
+                setSelectedRouteId(result.selectedRouteId);
+              }
+            }
+          }
+        })
+        .catch(console.warn);
+    }
+  }, [
+    appState.acceptedAlternativeRoute,
+    myLocation?.latitude,
+    myLocation?.longitude,
+    myDestination?.lat,
+    myDestination?.lng,
+    destRoute?.alternatives,
+  ]);
+
+  // ── Route Proposal & Share Handlers ───────────────────────────
+  const handleProposeRoute = useCallback(async (routeOpt: RouteOption) => {
+    const ch = channelRef.current || channel;
+    const sess = sessionRef.current;
+    const usr = userRef.current;
+    const dest = appState.myDestination;
+    if (!ch || !sess || !usr || !dest) return;
+
+    const proposalId = `prop-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const success = await broadcastRouteProposal(
+      ch,
+      {
+        proposalId,
+        proposerUserId: usr.id,
+        proposerName: usr.displayName || 'Driver',
+        destination: { name: dest.name },
+        alternativeRouteSummary: routeOpt.summary,
+        deltaDistanceMeters: routeOpt.deltaDistanceMeters,
+        deltaDurationSeconds: routeOpt.deltaDurationSeconds,
+      },
+      sess.id
+    );
+
+    if (success) {
+      notify({
+        id: proposalId,
+        type: 'route',
+        priority: 'normal',
+        title: 'Proposal Sent',
+        message: `Proposed route via ${routeOpt.summary} to ${appState.partner?.displayName || 'partner'}.`,
+        duration: 4000,
+      });
+    } else {
+      notify({
+        id: `prop-err-${Date.now()}`,
+        type: 'route',
+        priority: 'high',
+        title: 'Proposal Failed',
+        message: 'Could not send route proposal. Please check your connection and try again.',
+        duration: 4000,
+      });
+    }
+  }, [channel, appState.myDestination, appState.partner?.displayName, notify]);
+
+  const handleAcceptRouteProposal = useCallback(async () => {
+    const prop = appState.routeProposal;
+    const ch = channelRef.current || channel;
+    const sess = sessionRef.current;
+    const usr = userRef.current;
+    if (!prop || !ch || !sess || !usr) return;
+
+    const proposalId = prop.proposalId || prop.id;
+    const summary = prop.alternativeRouteSummary || prop.routeSummary?.summary || 'Alternative Route';
+
+    const success = await broadcastRouteDecision(
+      ch,
+      proposalId,
+      'accepted',
+      usr.displayName || 'Driver',
+      usr.id,
+      sess.id,
+      summary
+    );
+
+    if (success) {
+      dispatch({
+        type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
+        payload: {
+          proposalId,
+          summary,
+        },
+      });
+    }
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+  }, [appState.routeProposal, channel, dispatch]);
+
+  const handleRejectRouteProposal = useCallback(async () => {
+    const prop = appState.routeProposal;
+    const ch = channelRef.current || channel;
+    const sess = sessionRef.current;
+    const usr = userRef.current;
+    if (!prop || !ch || !sess || !usr) return;
+
+    const proposalId = prop.proposalId || prop.id;
+    const summary = prop.alternativeRouteSummary || prop.routeSummary?.summary || 'Alternative Route';
+
+    await broadcastRouteDecision(
+      ch,
+      proposalId,
+      'rejected',
+      usr.displayName || 'Driver',
+      usr.id,
+      sess.id,
+      summary
+    );
+
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+  }, [appState.routeProposal, channel, dispatch]);
+
+  const handleShareInvite = useCallback(() => {
+    if (!appState.session?.code) return;
+    shareSessionInvite({
+      code: appState.session.code,
+      senderName: appState.user?.displayName || 'Driver',
+    });
+  }, [appState.session?.code, appState.user?.displayName]);
 
   // ── Render: Transient Unresolved Startup State ────────────────
   if (!appState.session?.id) {
@@ -628,6 +854,42 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         </View>
 
         <View style={styles.headerRight}>
+          {/* Share session invitation link */}
+          <TouchableOpacity
+            onPress={handleShareInvite}
+            style={[
+              styles.iconBtn,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Share session invitation link"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={[styles.headerIconText, { color: colors.primary }]}>🔗</Text>
+          </TouchableOpacity>
+
+          {/* Notification settings */}
+          <TouchableOpacity
+            onPress={() => setNotificationSettingsVisible(true)}
+            style={[
+              styles.iconBtn,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Open notification preferences"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={[styles.headerIconText, { color: colors.onSurface }]}>⚙</Text>
+          </TouchableOpacity>
+
           {/* Theme switcher */}
           <TouchableOpacity
             onPress={toggleTheme}
@@ -719,6 +981,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                       );
                     }
                   }}
+                  alternativeRoutes={destRoute?.alternatives}
+                  selectedRouteId={selectedRouteId ?? undefined}
+                  onSelectRoute={(opt) => setSelectedRouteId(opt.id)}
+                  onProposeRoute={handleProposeRoute}
                 />
               </View>
             </View>
@@ -731,6 +997,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
               destination={myDestination}
               routeGeometry={activeRouteGeometry}
               focusedTarget={focusedTarget}
+              alternativeRoutes={focusedTarget === 'destination' ? destRoute?.alternatives : undefined}
             />
 
             {/* ── Compact Drive Status Strip ───────────────────── */}
@@ -757,7 +1024,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                     },
                   ]}
                 >
-                  {partner?.isConnected ? '● Live' : '○ Connecting'}
+                  {partner?.isConnected ? '● Live' : '○ Offline'}
                 </Text>
               </View>
 
@@ -765,17 +1032,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
               <View style={styles.statusCol}>
                 <Text style={[styles.statusLabel, { color: colors.onSurfaceVariant }]}>
-                  GPS
+                  DRIVE TIME
                 </Text>
-                <Text
-                  style={[
-                    styles.statusVal,
-                    {
-                      color: locationPermission ? colors.onSurface : colors.error,
-                    },
-                  ]}
-                >
-                  {locationPermission ? 'Active' : 'Denied'}
+                <Text style={[styles.statusVal, { color: colors.onSurface }]}>
+                  {driveTimeFormatted}
                 </Text>
               </View>
 
@@ -783,7 +1043,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
               <View style={styles.statusCol}>
                 <Text style={[styles.statusLabel, { color: colors.onSurfaceVariant }]}>
-                  SESSION LEASE
+                  LEASE LEFT
                 </Text>
                 <Text style={[styles.statusVal, { color: colors.onSurface }]}>
                   {leaseRemainingFormatted}
@@ -976,6 +1236,20 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         onDecision={handleSessionDecision}
         onDismiss={() => setContinuationModalOpen(false)}
       />
+
+      {/* ── Partner Route Proposal Modal ───────────────────────── */}
+      <RouteProposalModal
+        visible={Boolean(appState.routeProposal)}
+        proposal={appState.routeProposal}
+        onAccept={handleAcceptRouteProposal}
+        onReject={handleRejectRouteProposal}
+      />
+
+      {/* ── Notification Preferences Settings Modal ────────────── */}
+      <NotificationSettingsModal
+        visible={notificationSettingsVisible}
+        onClose={() => setNotificationSettingsVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -1020,6 +1294,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   themeIcon: {
+    fontSize: 18,
+  },
+  headerIconText: {
     fontSize: 18,
   },
   endButton: {

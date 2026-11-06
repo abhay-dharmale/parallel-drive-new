@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -27,14 +27,22 @@ type Props = {
 
 export default function JoinScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
-  const { displayName } = route.params;
-  const dispatch = useAppDispatch();
   const appState = useAppState();
+  const initialCode = (route.params?.initialCode || route.params?.code || '').trim().toUpperCase();
+  const displayName = route.params?.displayName || appState.user?.displayName || 'Driver';
+  const dispatch = useAppDispatch();
   const setupChannel = useSetupChannel();
 
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(initialCode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const nextCode = (route.params?.initialCode || route.params?.code || '').trim().toUpperCase();
+    if (nextCode && nextCode.length === 6 && nextCode !== code) {
+      setCode(nextCode);
+    }
+  }, [route.params?.initialCode, route.params?.code]);
 
   const handleJoin = useCallback(async () => {
     if (code.length !== 6) return;
@@ -177,6 +185,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
                 start={GradientCTA.start}
                 end={GradientCTA.end}
                 style={styles.ctaButton}
+                pointerEvents="none"
               >
                 <Text style={styles.ctaText}>Join Drive</Text>
               </LinearGradient>

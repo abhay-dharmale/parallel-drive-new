@@ -9,6 +9,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { useIsFocused } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
@@ -23,6 +24,7 @@ type Props = {
 
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const isFocused = useIsFocused();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
 
   useEffect(() => {
@@ -94,6 +96,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
               start={GradientCTA.start}
               end={GradientCTA.end}
               style={styles.primaryButton}
+              pointerEvents="none"
             >
               <Text style={styles.primaryText}>Start Drive</Text>
             </LinearGradient>
@@ -137,7 +140,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
       </View>
 
       <PrivacyDisclosureModal
-        visible={privacyModalVisible}
+        visible={isFocused && privacyModalVisible}
         onAcknowledge={handleAcknowledgePrivacy}
       />
     </SafeAreaView>

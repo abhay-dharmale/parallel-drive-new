@@ -20,6 +20,7 @@ import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import { useNotification } from './NotificationContext';
+import { RouteOption } from '../services/routingService';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -30,6 +31,30 @@ export interface Song {
   thumbnail: string;
   duration: number;
   audioUrl?: string;
+}
+
+export interface RouteProposalItem {
+  id: string;
+  proposalId?: string;
+  sessionId?: string;
+  proposerId: string;
+  proposerUserId?: string;
+  proposerName: string;
+  destinationVersion?: number;
+  destinationName: string;
+  alternativeRouteSummary?: string;
+  routeSummary?: {
+    summary?: string;
+    distanceMeters: number;
+    durationSeconds: number;
+    deltaDistanceMeters?: number;
+    deltaDurationSeconds?: number;
+  };
+  deltaDistanceMeters?: number;
+  deltaDurationSeconds?: number;
+  expiresAt?: string;
+  createdAt?: number;
+  status?: 'pending' | 'accepted' | 'rejected' | 'expired';
 }
 
 export type ProximityData = ProximityResult;
@@ -90,9 +115,13 @@ export interface AppState {
     playbackState: 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'error';
     tickAuthorityUserId: string | null;
     activeEventId: string | null;
+    revision: number;
+    eventSeq: number;
     partnerSyncRequest: { song: Song; fromName: string; positionMs: number } | null;
   };
   lastVibe: VibeItem | null;
+  routeProposal: RouteProposalItem | null;
+  acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
@@ -124,12 +153,16 @@ export type AppAction =
   | { type: 'SET_PLAYBACK_STATE'; payload: AppState['music']['playbackState'] }
   | { type: 'SET_TICK_AUTHORITY'; payload: string | null }
   | { type: 'SET_ACTIVE_EVENT_ID'; payload: string | null }
+  | { type: 'SET_MUSIC_REVISION'; payload: number }
+  | { type: 'SET_MUSIC_EVENT_SEQ'; payload: number }
   | { type: 'SET_AUDIO_URL'; payload: { songId: string; audioUrl: string } }
   | { type: 'SET_PLAYING'; payload: boolean }
   | { type: 'UPDATE_POSITION'; payload: { positionMs: number; durationMs?: number } }
   | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
-  | { type: 'SET_LAST_VIBE'; payload: VibeItem | null };
+  | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
+  | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
+  | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null };
 
 // ─── Initial State ────────────────────────────────────────────────────────────
 
@@ -142,6 +175,8 @@ const initialMusic: AppState['music'] = {
   playbackState: 'idle',
   tickAuthorityUserId: null,
   activeEventId: null,
+  revision: 1,
+  eventSeq: 1,
   partnerSyncRequest: null,
 };
 
@@ -156,6 +191,8 @@ const initialState: AppState = {
   alwaysAllowMusic: true,
   music: initialMusic,
   lastVibe: null,
+  routeProposal: null,
+  acceptedAlternativeRoute: null,
 };
 
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
@@ -195,6 +232,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         destinationVersion: 0,
         music: initialMusic,
         lastVibe: null,
+        routeProposal: null,
+        acceptedAlternativeRoute: null,
       };
 
     case 'SET_PARTNER':
@@ -259,12 +298,14 @@ function reducer(state: AppState, action: AppAction): AppState {
           ...state,
           myDestination: action.payload.destination,
           destinationVersion: action.payload.version ?? Date.now(),
+          routeProposal: null,
         };
       }
       return {
         ...state,
         myDestination: action.payload as DestinationData | null,
         destinationVersion: Date.now(),
+        routeProposal: null,
       };
     }
 
@@ -303,6 +344,19 @@ function reducer(state: AppState, action: AppAction): AppState {
         ...state,
         music: { ...state.music, activeEventId: action.payload },
       };
+
+    case 'SET_MUSIC_REVISION':
+    case 'SET_MUSIC_EVENT_SEQ':
+      return {
+        ...state,
+        music: { ...state.music, revision: action.payload, eventSeq: action.payload },
+      };
+
+    case 'SET_ROUTE_PROPOSAL':
+      return { ...state, routeProposal: action.payload };
+
+    case 'SET_ACCEPTED_ALTERNATIVE_ROUTE':
+      return { ...state, acceptedAlternativeRoute: action.payload };
 
     case 'SET_AUDIO_URL':
       return {
@@ -399,6 +453,83 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const processedEventIds = useRef<Set<string>>(new Set());
   // Deduplicate partner-joined notifications across recurring session row updates/reconnects.
   const partnerJoinNotificationKeysRef = useRef<Set<string>>(new Set());
+
+  // Clock skew, authoritative revision, and tick sequence tracking
+  const clockOffsetMsRef = useRef<number>(0);
+  const musicRevisionRef = useRef<number>(1);
+  musicRevisionRef.current = state.music.revision || 1;
+  const musicEventSeqRef = useRef<number>(1);
+  musicEventSeqRef.current = state.music.eventSeq || 1;
+  const lastReceivedTickSeqRef = useRef<number>(0);
+  const localTickSequenceRef = useRef<number>(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = state.session?.id || null;
+
+  // Structured sanitized logging for music sync diagnostics
+  const logMusicSync = useCallback((event: string, meta: Record<string, unknown>) => {
+    // Sanitized: no tokens, no stream URLs, no coordinates
+    console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
+  }, []);
+
+  // Clock synchronization with server (NTP-style skew estimation)
+  const syncServerClock = useCallback(async (sessionId: string) => {
+    try {
+      const t0 = Date.now();
+      const res = await authFetch(`/api/sessions/${sessionId}/time`);
+      const t1 = Date.now();
+      if (res.ok) {
+        const data = (await res.json()) as { serverTimestamp: number };
+        const rtt = Math.max(0, t1 - t0);
+        const serverEstimated = data.serverTimestamp + Math.round(rtt / 2);
+        const offset = serverEstimated - t1;
+        clockOffsetMsRef.current = offset;
+        logMusicSync('clock_synced', { rtt, clockOffsetMs: offset });
+      }
+    } catch (err) {
+      console.warn('[MusicSync] Clock sync error:', err);
+    }
+  }, [logMusicSync]);
+
+  // Persists authoritative playback state snapshot to backend
+  const persistAuthoritativeMusicState = useCallback(async (sessionId: string, stateUpdate: {
+    eventId: string;
+    revision?: number;
+    eventSeq?: number;
+    expectedRevision?: number;
+    songId: string;
+    songMetadata?: any;
+    playbackAuthorityUserId: string;
+    requestingUserId: string;
+    positionMs: number;
+    isPlaying: boolean;
+    startAtServerMs?: number | null;
+  }) => {
+    try {
+      const rev = stateUpdate.revision ?? stateUpdate.eventSeq ?? musicRevisionRef.current;
+      const res = await authFetch(`/api/sessions/${sessionId}/music-state`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...stateUpdate,
+          revision: rev,
+          expectedRevision: stateUpdate.expectedRevision ?? rev,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.state && typeof data.state.revision === 'number') {
+          musicRevisionRef.current = data.state.revision;
+          musicEventSeqRef.current = data.state.revision;
+          lastReceivedTickSeqRef.current = 0;
+          localTickSequenceRef.current = 0;
+          dispatch({ type: 'SET_MUSIC_REVISION', payload: data.state.revision });
+        }
+      } else if (res.status === 409) {
+        console.warn('[MusicSync] Stale revision rejected by backend');
+      }
+    } catch (err) {
+      console.warn('[MusicSync] State snapshot persistence error:', err);
+    }
+  }, []);
 
   const [destModalOpenFn, setDestModalOpenFn] = useState<(() => void) | null>(null);
   const openDestinationModal = useCallback(() => {
@@ -551,6 +682,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const channel = supabase.channel(`session:${sessionId}`, {
         config: { broadcast: { self: false } },
       });
+
+      activeSessionIdRef.current = sessionId;
+      syncServerClock(sessionId);
 
       // ── Helper: Check Idempotency ─────────────────────────────
       const isDuplicate = (eventId?: string) => {
@@ -751,8 +885,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_invite' },
         async ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
-          const { eventId, song, userName, sourceUserId, audioUrl: suppliedUrl } = payload;
+          const { eventId, song, userName, sourceUserId, audioUrl: suppliedUrl, eventSeq } = payload;
           if (sourceUserId === userRef.current?.id || !song || !song.id) return;
+
+          if (typeof eventSeq === 'number') {
+            if (eventSeq < musicEventSeqRef.current) {
+              logMusicSync('music_invite dropped stale sequence', {
+                incoming: eventSeq,
+                current: musicEventSeqRef.current,
+              });
+              return;
+            }
+            musicEventSeqRef.current = eventSeq;
+            dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: eventSeq });
+          }
 
           // Invalidate any older scheduled start or preload timers
           if (scheduledStartTimerRef.current) {
@@ -895,8 +1041,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 event: 'music_ready',
                 payload: {
                   eventId,
+                  eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
                   songId: song.id,
                   receiverUserId: userRef.current?.id,
+                  serverTimestamp: Date.now() + clockOffsetMsRef.current,
                 },
               })
               .catch(() => {});
@@ -961,8 +1109,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_ready' },
         async ({ payload }: { payload: any }) => {
           if (!payload) return;
-          const { eventId, songId } = payload;
+          const { eventId, songId, eventSeq } = payload;
           const currentSong = musicRef.current.currentSong;
+
+          if (typeof eventSeq === 'number' && eventSeq < musicEventSeqRef.current) {
+            logMusicSync('music_ready rejected stale sequence', {
+              incoming: eventSeq,
+              current: musicEventSeqRef.current,
+            });
+            return;
+          }
 
           // Strict identity verification: event ID and song ID must match active state
           if (
@@ -986,11 +1142,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             return;
           }
 
-          // Prepare synchronized future timestamp
-          const startDelay = 200; // ms transmission & buffer delay
-          const startAt = Date.now() + startDelay;
+          // Prepare synchronized future timestamp using server-skew-compensated time
+          const nowServerMs = Date.now() + clockOffsetMsRef.current;
+          const startDelay = 350; // ms transmission & buffer margin
+          const startAtServerMs = nowServerMs + startDelay;
           const currentPos = await audioService.getPosition();
           const targetPositionMs = currentPos + startDelay;
+          const newSeq = (musicEventSeqRef.current || 0) + 1;
+          musicEventSeqRef.current = newSeq;
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
 
           // Assign tick authority to sender
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
@@ -1001,15 +1161,37 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               event: 'music_start_at',
               payload: {
                 eventId,
+                eventSeq: newSeq,
                 songId,
                 targetPositionMs,
-                startAt,
+                startAtServerMs,
+                startAt: Date.now() + startDelay,
                 authorityUserId: userRef.current?.id,
+                serverTimestamp: nowServerMs,
               },
             })
             .catch(() => {});
 
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+
+          // Local playback starts at the exact scheduled instant
+          setTimeout(async () => {
+            await audioService.playPreparedAudio(songId, targetPositionMs);
+            dispatch({ type: 'SET_PLAYING', payload: true });
+          }, startDelay);
+
+          // Persist authoritative music state to backend
+          persistAuthoritativeMusicState(sessionId, {
+            eventId,
+            eventSeq: newSeq,
+            songId,
+            songMetadata: currentSong,
+            playbackAuthorityUserId: userRef.current?.id || '',
+            requestingUserId: userRef.current?.id || '',
+            positionMs: targetPositionMs,
+            isPlaying: true,
+            startAtServerMs,
+          });
         }
       );
 
@@ -1019,10 +1201,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_start_at' },
         ({ payload }: { payload: any }) => {
           if (!payload) return;
-          const { eventId, songId, startAt, targetPositionMs, authorityUserId } = payload;
+          const {
+            eventId,
+            eventSeq,
+            songId,
+            startAtServerMs,
+            startAt,
+            targetPositionMs,
+            authorityUserId,
+          } = payload;
 
           if (!eventId || !songId || !authorityUserId) {
             return;
+          }
+
+          if (typeof eventSeq === 'number') {
+            if (eventSeq < musicEventSeqRef.current) {
+              logMusicSync('music_start_at rejected stale sequence', {
+                incoming: eventSeq,
+                current: musicEventSeqRef.current,
+              });
+              return;
+            }
+            musicEventSeqRef.current = eventSeq;
+            dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: eventSeq });
           }
 
           if (pendingInviteRef.current && pendingInviteRef.current !== eventId) {
@@ -1044,7 +1246,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             scheduledStartTimerRef.current = null;
           }
 
-          const delay = Math.max(0, startAt - Date.now());
+          let delay = 0;
+          if (typeof startAtServerMs === 'number') {
+            const currentServerMs = Date.now() + clockOffsetMsRef.current;
+            delay = Math.max(0, startAtServerMs - currentServerMs);
+          } else if (typeof startAt === 'number') {
+            delay = Math.max(0, startAt - Date.now());
+          }
 
           scheduledStartTimerRef.current = setTimeout(async () => {
             scheduledStartTimerRef.current = null;
@@ -1086,11 +1294,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           authorityUserId: string;
           positionMs: number;
           eventId?: string;
+          revision?: number;
+          eventSeq?: number;
+          tickSequence?: number;
+          serverTimestamp?: number;
         };
 
         const activeEventId = musicRef.current.activeEventId;
         const tickAuthority = musicRef.current.tickAuthorityUserId;
         const currentSong = musicRef.current.currentSong;
+
+        const incomingRev = p.revision ?? p.eventSeq;
+        if (typeof incomingRev === 'number') {
+          if (incomingRev < musicRevisionRef.current) {
+            // Reject tick from stale revision
+            return;
+          }
+          if (incomingRev === musicRevisionRef.current && typeof p.tickSequence === 'number') {
+            if (p.tickSequence <= lastReceivedTickSeqRef.current) {
+              // Out-of-order tick within the same revision: reject!
+              return;
+            }
+            lastReceivedTickSeqRef.current = p.tickSequence;
+          }
+        }
 
         // 1. Strict identity validation: require matching active event ID, current song ID, and established authority
         if (
@@ -1118,13 +1345,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        const networkCompensation = 150;
-        const target = p.positionMs + networkCompensation;
+        let elapsedSinceServerTick = 150;
+        if (typeof p.serverTimestamp === 'number') {
+          const currentServerMs = Date.now() + clockOffsetMsRef.current;
+          elapsedSinceServerTick = Math.max(0, Math.min(2500, currentServerMs - p.serverTimestamp));
+        }
+        const target = p.positionMs + elapsedSinceServerTick;
         const currentLocalPos = await audioService.getPosition();
         const drift = Math.abs(target - currentLocalPos);
 
-        // Correct only meaningful drift (> 1000ms) to prevent audible stutter
-        if (drift > 1000) {
+        // Correct only meaningful drift (> 1200ms) to prevent audible stutter
+        if (drift > 1200) {
           await audioService.seekAudio(target);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
         }
@@ -1140,6 +1371,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           authorityUserId?: string;
           requestingUserId: string;
           eventId?: string;
+          eventSeq?: number;
+          serverTimestamp?: number;
         };
 
         if (!p.songId || !p.requestingUserId) return;
@@ -1150,6 +1383,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           p.requestingUserId !== expectedPartnerId
         ) {
           return;
+        }
+
+        if (typeof p.eventSeq === 'number') {
+          if (p.eventSeq < musicEventSeqRef.current) return;
+          musicEventSeqRef.current = p.eventSeq;
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: p.eventSeq });
         }
 
         const currentSong = musicRef.current.currentSong;
@@ -1172,6 +1411,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (validPos !== undefined) {
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: validPos } });
         }
+
+        if (musicRef.current.tickAuthorityUserId === userRef.current?.id) {
+          persistAuthoritativeMusicState(sessionId, {
+            eventId: p.eventId || musicRef.current.activeEventId || 'pause',
+            eventSeq: musicEventSeqRef.current,
+            songId: p.songId,
+            songMetadata: currentSong,
+            playbackAuthorityUserId: musicRef.current.tickAuthorityUserId,
+            requestingUserId: p.requestingUserId,
+            positionMs: validPos ?? musicRef.current.positionMs,
+            isPlaying: false,
+          });
+        }
       });
 
       // ── music_resume ──────────────────────────────────────────
@@ -1184,6 +1436,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           authorityUserId?: string;
           requestingUserId: string;
           eventId?: string;
+          eventSeq?: number;
+          serverTimestamp?: number;
         };
 
         if (!p.songId || !p.requestingUserId) return;
@@ -1196,12 +1450,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
+        if (typeof p.eventSeq === 'number') {
+          if (p.eventSeq < musicEventSeqRef.current) return;
+          musicEventSeqRef.current = p.eventSeq;
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: p.eventSeq });
+        }
+
         const currentSong = musicRef.current.currentSong;
         if (!currentSong || p.songId !== currentSong.id) {
           return;
         }
 
         const activeTrack = audioService.getActiveTrack();
+        const authorityToSet = p.authorityUserId || musicRef.current.tickAuthorityUserId || p.requestingUserId;
         if (activeTrack && activeTrack.songId === p.songId && activeTrack.status !== 'error') {
           if (typeof p.positionMs === 'number' && isFinite(p.positionMs) && p.positionMs >= 0) {
             const currentPos = await audioService.getPosition();
@@ -1212,7 +1473,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
           await audioService.resumeAudio();
           dispatch({ type: 'SET_PLAYING', payload: true });
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId || p.requestingUserId });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
           if (p.eventId) {
             dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
           }
@@ -1221,11 +1482,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
           await audioService.playPreparedAudio(currentSong.id, p.positionMs ?? 0);
           dispatch({ type: 'SET_PLAYING', payload: true });
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId || p.requestingUserId });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
           if (p.eventId) {
             dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
           }
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+        }
+
+        if (authorityToSet === userRef.current?.id) {
+          persistAuthoritativeMusicState(sessionId, {
+            eventId: p.eventId || musicRef.current.activeEventId || 'resume',
+            eventSeq: musicEventSeqRef.current,
+            songId: p.songId,
+            songMetadata: currentSong,
+            playbackAuthorityUserId: authorityToSet,
+            requestingUserId: p.requestingUserId,
+            positionMs: p.positionMs ?? musicRef.current.positionMs,
+            isPlaying: true,
+          });
         }
       });
 
@@ -1238,6 +1512,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           authorityUserId?: string;
           requestingUserId: string;
           eventId?: string;
+          eventSeq?: number;
+          serverTimestamp?: number;
         };
 
         if (!p.songId || !p.requestingUserId) return;
@@ -1248,6 +1524,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           p.requestingUserId !== expectedPartnerId
         ) {
           return;
+        }
+
+        if (typeof p.eventSeq === 'number') {
+          if (p.eventSeq < musicEventSeqRef.current) return;
+          musicEventSeqRef.current = p.eventSeq;
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: p.eventSeq });
         }
 
         if (typeof p.positionMs !== 'number' || !isFinite(p.positionMs) || p.positionMs < 0) {
@@ -1270,8 +1552,110 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (p.authorityUserId) {
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId });
           }
+
+          if (musicRef.current.tickAuthorityUserId === userRef.current?.id) {
+            persistAuthoritativeMusicState(sessionId, {
+              eventId: p.eventId || musicRef.current.activeEventId || 'seek',
+              eventSeq: musicEventSeqRef.current,
+              songId: p.songId,
+              songMetadata: currentSong,
+              playbackAuthorityUserId: musicRef.current.tickAuthorityUserId,
+              requestingUserId: p.requestingUserId,
+              positionMs: p.positionMs,
+              isPlaying: musicRef.current.isPlaying,
+            });
+          }
         } catch (err) {
           console.warn('[music_seek] seekAudio error:', err);
+        }
+      });
+
+      // ── Route Proposals (Privacy-Enforced: No Coordinates Broadcast) ──
+      channel.on('broadcast', { event: 'route_proposal' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.proposalId || payload.eventId)) return;
+        const {
+          proposalId,
+          proposerUserId,
+          proposerName,
+          destination,
+          alternativeRouteSummary,
+          deltaDistanceMeters,
+          deltaDurationSeconds,
+        } = payload;
+
+        if (proposerUserId === userRef.current?.id) return;
+
+        // Strict location privacy check: reject payload if raw coordinates were sent
+        if (payload.coordinates || payload.geometry || payload.coords || payload.polyline) {
+          console.warn('[route_proposal] Rejected broadcast violating location privacy policy.');
+          return;
+        }
+
+        const propId = proposalId || `prop-${Date.now()}`;
+        const proposal: RouteProposalItem = {
+          id: propId,
+          proposalId: propId,
+          proposerId: proposerUserId || '',
+          proposerUserId,
+          proposerName: proposerName || 'Partner',
+          destinationName: destination?.name || myDestinationRef.current?.name || 'Destination',
+          alternativeRouteSummary: alternativeRouteSummary || 'Alternative Route',
+          deltaDistanceMeters,
+          deltaDurationSeconds,
+          createdAt: Date.now(),
+        };
+
+        dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: proposal });
+
+        notify({
+          id: propId,
+          type: 'route',
+          priority: 'high',
+          title: 'Route Proposal',
+          message: `${proposal.proposerName} suggested route via ${proposal.alternativeRouteSummary}`,
+          duration: 12000,
+        });
+      });
+
+      channel.on('broadcast', { event: 'route_decision' }, ({ payload }: { payload: any }) => {
+        if (!payload) return;
+        const {
+          proposalId,
+          decisionUserId,
+          decisionUserName,
+          decision,
+          alternativeRouteSummary,
+        } = payload;
+
+        if (decisionUserId === userRef.current?.id) return;
+
+        if (decision === 'accepted') {
+          dispatch({
+            type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
+            payload: {
+              proposalId,
+              summary: alternativeRouteSummary || 'Alternative Route',
+            },
+          });
+          dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+          notify({
+            id: `route-acc-${proposalId}`,
+            type: 'route',
+            priority: 'normal',
+            title: 'Route Accepted',
+            message: `${decisionUserName || 'Partner'} accepted the route via ${alternativeRouteSummary || 'alternative route'}!`,
+            duration: 5000,
+          });
+        } else {
+          dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+          notify({
+            id: `route-rej-${proposalId}`,
+            type: 'route',
+            priority: 'normal',
+            title: 'Route Kept',
+            message: `${decisionUserName || 'Partner'} decided to stay on their current route.`,
+            duration: 4000,
+          });
         }
       });
 
@@ -1458,6 +1842,144 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 );
               }
             }
+          }
+
+          // Authoritative Music State Reconnection Catch-up
+          try {
+            const musicRes = await authFetch(`/api/sessions/${sessionId}/music-state`);
+            if (musicRes.ok) {
+              const musicSnap = await musicRes.json();
+              if (musicSnap.active && musicSnap.state) {
+                const s = musicSnap.state;
+                const sRev = Number(s.revision ?? s.eventSeq ?? 1);
+                if (sRev < musicRevisionRef.current) {
+                  // Stale snapshot arriving after newer Realtime broadcast; reject
+                } else {
+                  musicRevisionRef.current = sRev;
+                  musicEventSeqRef.current = sRev;
+                  lastReceivedTickSeqRef.current = 0;
+                  localTickSequenceRef.current = 0;
+                  dispatch({ type: 'SET_MUSIC_REVISION', payload: sRev });
+
+                  if (s.songMetadata) {
+                  const nowServerMs = Date.now() + clockOffsetMsRef.current;
+                  const isSameSong = musicRef.current.currentSong?.id === s.songId;
+
+                  dispatch({ type: 'SET_CURRENT_SONG', payload: s.songMetadata });
+                  dispatch({ type: 'SET_TICK_AUTHORITY', payload: s.playbackAuthorityUserId });
+                  dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: s.eventId });
+
+                  // Handle future scheduled start
+                  if (typeof s.startAtServerMs === 'number' && s.startAtServerMs > nowServerMs) {
+                    const delay = s.startAtServerMs - nowServerMs;
+                    if (scheduledStartTimerRef.current) {
+                      clearTimeout(scheduledStartTimerRef.current);
+                    }
+                    scheduledStartTimerRef.current = setTimeout(async () => {
+                      scheduledStartTimerRef.current = null;
+                      if (s.songId) {
+                        await audioService.playPreparedAudio(s.songId, s.positionMs);
+                        dispatch({ type: 'SET_PLAYING', payload: true });
+                        dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                      }
+                    }, delay);
+                    dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: s.positionMs } });
+                    dispatch({ type: 'SET_PLAYING', payload: false });
+                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                  } else if (s.isPlaying) {
+                    // Playback was active: extrapolate position from server timestamp
+                    const elapsed = typeof s.serverTimestamp === 'number' ? Math.max(0, nowServerMs - s.serverTimestamp) : 0;
+                    const targetPos = s.positionMs + elapsed;
+                    const activeTrack = audioService.getActiveTrack();
+
+                    if (isSameSong && activeTrack && activeTrack.songId === s.songId && activeTrack.status !== 'error') {
+                      const localPos = await audioService.getPosition();
+                      if (Math.abs(targetPos - localPos) > 1200) {
+                        await audioService.seekAudio(targetPos);
+                      }
+                      if (!musicRef.current.isPlaying) {
+                        await audioService.resumeAudio();
+                      }
+                    } else if (s.songMetadata?.audioUrl) {
+                      await audioService.prepareAudio(s.songId, s.songMetadata.audioUrl);
+                      await audioService.playPreparedAudio(s.songId, targetPos);
+                    }
+
+                    dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: targetPos } });
+                    dispatch({ type: 'SET_PLAYING', payload: true });
+                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                  } else {
+                    // Playback was paused: restore exact paused position
+                    const activeTrack = audioService.getActiveTrack();
+                    if (isSameSong && activeTrack && activeTrack.songId === s.songId) {
+                      if (musicRef.current.isPlaying) {
+                        await audioService.pauseAudio();
+                      }
+                      const localPos = await audioService.getPosition();
+                      if (Math.abs(s.positionMs - localPos) > 600) {
+                        await audioService.seekAudio(s.positionMs);
+                      }
+                    } else if (s.songMetadata?.audioUrl) {
+                      await audioService.prepareAudio(s.songId, s.songMetadata.audioUrl);
+                      await audioService.seekAudio(s.positionMs);
+                    }
+
+                    dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: s.positionMs } });
+                    dispatch({ type: 'SET_PLAYING', payload: false });
+                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                  }
+                }
+              }
+              }
+            }
+          } catch (mErr) {
+            console.warn('[reconcileSession] music-state catchup error:', mErr);
+          }
+
+          // Authoritative Active Route Proposal Reconnection Catch-up
+          try {
+            const routeRes = await authFetch(`/api/sessions/${sessionId}/route-proposals/active`);
+            if (routeRes.ok) {
+              const routeSnap = await routeRes.json();
+              if (routeSnap.proposal) {
+                const p = routeSnap.proposal;
+                const createdBy = p.createdBy || p.proposerUserId;
+                if (createdBy !== userId && p.status === 'pending') {
+                  const routeSummaryObj = typeof p.routeSummary === 'object' ? p.routeSummary : {};
+                  const summaryText = p.alternativeRouteSummary || routeSummaryObj.summary || 'Alternative Route';
+                  const deltaDist = p.deltaDistanceMeters ?? routeSummaryObj.deltaDistanceMeters ?? 0;
+                  const deltaDur = p.deltaDurationSeconds ?? routeSummaryObj.deltaDurationSeconds ?? 0;
+
+                  dispatch({
+                    type: 'SET_ROUTE_PROPOSAL',
+                    payload: {
+                      id: p.id,
+                      proposalId: p.id,
+                      sessionId,
+                      proposerId: createdBy,
+                      proposerUserId: createdBy,
+                      proposerName: p.proposerName || 'Partner',
+                      destinationName: p.destinationName || myDestinationRef.current?.name || 'Destination',
+                      alternativeRouteSummary: summaryText,
+                      routeSummary: {
+                        summary: summaryText,
+                        distanceMeters: routeSummaryObj.distanceMeters ?? 0,
+                        durationSeconds: routeSummaryObj.durationSeconds ?? 0,
+                        deltaDistanceMeters: deltaDist,
+                        deltaDurationSeconds: deltaDur,
+                      },
+                      deltaDistanceMeters: deltaDist,
+                      deltaDurationSeconds: deltaDur,
+                      expiresAt: p.expiresAt,
+                      createdAt: p.createdAt ? new Date(p.createdAt).getTime() : Date.now(),
+                      status: p.status,
+                    },
+                  });
+                }
+              }
+            }
+          } catch (rErr) {
+            console.warn('[reconcileSession] route-proposal catchup error:', rErr);
           }
         } catch (err) {
           console.warn('[session-reconciliation] error:', err);
@@ -1676,6 +2198,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const eventId = musicRef.current.activeEventId;
       if (!ch || !song || !eventId || authorityId !== userRef.current?.id) return;
 
+      localTickSequenceRef.current += 1;
       const positionMs = await audioService.getPosition();
       ch.send({
         type: 'broadcast',
@@ -1685,6 +2208,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           authorityUserId: authorityId,
           positionMs,
           eventId,
+          revision: musicRevisionRef.current,
+          eventSeq: musicRevisionRef.current,
+          tickSequence: localTickSequenceRef.current,
+          serverTimestamp: Date.now() + clockOffsetMsRef.current,
         },
       }).catch(() => {});
     }, 3000);
@@ -1825,7 +2352,9 @@ export function broadcastMusicInvite(
   positionMs: number,
   userName: string,
   userId: string,
-  eventId?: string
+  eventId?: string,
+  eventSeq?: number,
+  clockOffsetMs: number = 0
 ): void {
   const actualEventId = eventId || `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   channel.send({
@@ -1833,12 +2362,14 @@ export function broadcastMusicInvite(
     event: 'music_invite',
     payload: {
       eventId: actualEventId,
+      eventSeq: eventSeq ?? 1,
       songId: song.id,
       song,
       audioUrl: song.audioUrl,
       userName,
       sourceUserId: userId,
       positionMs,
+      serverTimestamp: Date.now() + clockOffsetMs,
     },
   });
 }
@@ -1873,12 +2404,16 @@ export function broadcastMusicPause(
   songId: string,
   authorityUserId: string,
   requestingUserId: string,
-  eventId?: string
+  eventId?: string,
+  revision?: number,
+  sessionId?: string,
+  clockOffsetMs: number = 0
 ): void {
   if (!songId || !requestingUserId) {
     console.warn('[broadcastMusicPause] Cannot broadcast pause without songId and requestingUserId');
     return;
   }
+  const rev = revision ?? 1;
   channel.send({
     type: 'broadcast',
     event: 'music_pause',
@@ -1889,6 +2424,9 @@ export function broadcastMusicPause(
       authorityUserId: authorityUserId || requestingUserId,
       requestingUserId,
       eventId,
+      revision: rev,
+      eventSeq: rev,
+      serverTimestamp: Date.now() + clockOffsetMs,
     },
   }).catch(() => {});
 }
@@ -1900,12 +2438,16 @@ export function broadcastMusicResume(
   songId: string,
   authorityUserId: string,
   requestingUserId: string,
-  eventId?: string
+  eventId?: string,
+  revision?: number,
+  sessionId?: string,
+  clockOffsetMs: number = 0
 ): void {
   if (!songId || !requestingUserId) {
     console.warn('[broadcastMusicResume] Cannot broadcast resume without songId and requestingUserId');
     return;
   }
+  const rev = revision ?? 1;
   channel.send({
     type: 'broadcast',
     event: 'music_resume',
@@ -1916,6 +2458,9 @@ export function broadcastMusicResume(
       authorityUserId: authorityUserId || requestingUserId,
       requestingUserId,
       eventId,
+      revision: rev,
+      eventSeq: rev,
+      serverTimestamp: Date.now() + clockOffsetMs,
     },
   }).catch(() => {});
 }
@@ -1926,12 +2471,16 @@ export function broadcastMusicSeek(
   songId: string,
   authorityUserId: string,
   requestingUserId: string,
-  eventId?: string
+  eventId?: string,
+  revision?: number,
+  sessionId?: string,
+  clockOffsetMs: number = 0
 ): void {
   if (!songId || !requestingUserId || typeof positionMs !== 'number' || !isFinite(positionMs) || positionMs < 0) {
     console.warn('[broadcastMusicSeek] Cannot broadcast seek with invalid parameters');
     return;
   }
+  const rev = revision ?? 1;
   channel.send({
     type: 'broadcast',
     event: 'music_seek',
@@ -1941,6 +2490,9 @@ export function broadcastMusicSeek(
       authorityUserId: authorityUserId || requestingUserId,
       requestingUserId,
       eventId,
+      revision: rev,
+      eventSeq: rev,
+      serverTimestamp: Date.now() + clockOffsetMs,
     },
   }).catch(() => {});
 }
@@ -1951,10 +2503,132 @@ export function broadcastMusicPlay(
   positionMs: number,
   userName: string,
   userId?: string,
-  eventId?: string
+  eventId?: string,
+  revision?: number,
+  clockOffsetMs: number = 0
 ): void {
   const evId = eventId || `music-play-${Date.now()}`;
-  broadcastMusicInvite(channel, song, positionMs, userName, userId || '', evId);
+  broadcastMusicInvite(channel, song, positionMs, userName, userId || '', evId, revision, clockOffsetMs);
+}
+
+export async function broadcastRouteProposal(
+  channel: RealtimeChannel,
+  proposal: {
+    proposalId?: string;
+    proposerUserId?: string;
+    proposerName?: string;
+    destination?: { name: string };
+    destinationName?: string;
+    alternativeRouteSummary: string;
+    deltaDistanceMeters?: number;
+    deltaDurationSeconds?: number;
+    destinationVersion?: number;
+  },
+  sessionId?: string
+): Promise<boolean> {
+  const destName = proposal.destinationName || proposal.destination?.name || '';
+  const allowlistedPayload = {
+    destinationName: destName,
+    alternativeRouteSummary: proposal.alternativeRouteSummary,
+    deltaDistanceMeters: Math.round(proposal.deltaDistanceMeters ?? 0),
+    deltaDurationSeconds: Math.round(proposal.deltaDurationSeconds ?? 0),
+    destinationVersion: proposal.destinationVersion,
+  };
+
+  // 1. Authoritative Backend Record first (enforces persistence & strict allowlist checks)
+  let canonicalProposal: RouteProposalItem | null = null;
+  if (sessionId) {
+    try {
+      const res = await authFetch(`/api/sessions/${sessionId}/route-proposal`, {
+        method: 'POST',
+        body: JSON.stringify(allowlistedPayload),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        console.warn('[broadcastRouteProposal] Backend rejected proposal:', errJson);
+        return false;
+      }
+      const data = await res.json();
+      canonicalProposal = data.proposal;
+    } catch (err) {
+      console.warn('[broadcastRouteProposal] Backend network error:', err);
+      return false;
+    }
+  }
+
+  // Fallback proposal representation if no sessionId was provided
+  const broadcastPayload = canonicalProposal || {
+    id: proposal.proposalId || `prop-${Date.now()}`,
+    proposalId: proposal.proposalId || `prop-${Date.now()}`,
+    proposerUserId: proposal.proposerUserId,
+    proposerName: proposal.proposerName || 'Driver',
+    destinationName: destName,
+    alternativeRouteSummary: proposal.alternativeRouteSummary,
+    deltaDistanceMeters: proposal.deltaDistanceMeters ?? 0,
+    deltaDurationSeconds: proposal.deltaDurationSeconds ?? 0,
+    status: 'pending',
+    createdAt: Date.now(),
+  };
+
+  // 2. Broadcast via Realtime only after backend acknowledges creation
+  try {
+    await channel.send({
+      type: 'broadcast',
+      event: 'route_proposal',
+      payload: broadcastPayload,
+    });
+    return true;
+  } catch (bErr) {
+    console.warn('[broadcastRouteProposal] Realtime broadcast error:', bErr);
+    return false;
+  }
+}
+
+export async function broadcastRouteDecision(
+  channel: RealtimeChannel,
+  proposalId: string,
+  decision: 'accepted' | 'rejected',
+  decisionUserName: string,
+  decisionUserId: string,
+  sessionId?: string,
+  alternativeRouteSummary?: string
+): Promise<boolean> {
+  // 1. Authoritative Backend Record first
+  if (sessionId) {
+    try {
+      const res = await authFetch(`/api/sessions/${sessionId}/route-proposal/${proposalId}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) {
+        console.warn('[broadcastRouteDecision] Backend rejected decision');
+        return false;
+      }
+    } catch (err) {
+      console.warn('[broadcastRouteDecision] Backend network error:', err);
+      return false;
+    }
+  }
+
+  // 2. Broadcast via Realtime only after backend acknowledges decision
+  try {
+    await channel.send({
+      type: 'broadcast',
+      event: 'route_decision',
+      payload: {
+        proposalId,
+        decision,
+        decisionUserName,
+        decisionUserId,
+        alternativeRouteSummary,
+        timestamp: Date.now(),
+      },
+    });
+    return true;
+  } catch (bErr) {
+    console.warn('[broadcastRouteDecision] Realtime broadcast error:', bErr);
+    return false;
+  }
 }
 
 // ─── Custom Hooks ─────────────────────────────────────────────────────────────

@@ -20,7 +20,7 @@ export interface AppNotification {
   id: string; // unique eventId
   message: string;
   title?: string;
-  type?: 'session' | 'location' | 'network' | 'destination' | 'music' | 'app' | 'info';
+  type?: 'session' | 'location' | 'network' | 'destination' | 'music' | 'route' | 'app' | 'info';
   icon?: string;
   priority?: NotificationPriority;
   duration?: number; // ms before auto-dismiss (0 = indefinite)

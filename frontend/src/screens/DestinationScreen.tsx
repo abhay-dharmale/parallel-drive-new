@@ -361,6 +361,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                   start={GradientCTA.start}
                   end={GradientCTA.end}
                   style={styles.ctaButton}
+                  pointerEvents="none"
                 >
                   <Text style={styles.ctaText}>
                     {mode === 'start' ? 'Start Driving' : 'Begin Drive'}

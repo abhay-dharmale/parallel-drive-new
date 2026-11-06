@@ -11,7 +11,7 @@ import {
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
-import { RouteGeometry } from '../services/routingService';
+import { RouteGeometry, RouteOption } from '../services/routingService';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -79,6 +79,7 @@ export interface DriveMapProps {
   partnerProximity?: ProximityData | null;
   destination: DestinationData | null;
   routeGeometry: RouteGeometry | null;
+  alternativeRoutes?: RouteOption[];
   focusedTarget?: MapFocusTarget;
   onRecenterPress?: () => void;
   style?: object;
@@ -90,6 +91,7 @@ function DriveMapComponent({
   partnerProximity,
   destination,
   routeGeometry,
+  alternativeRoutes,
   focusedTarget = 'destination',
   style,
 }: DriveMapProps): React.ReactElement {
@@ -219,6 +221,21 @@ function DriveMapComponent({
     };
   }, [routeGeometry]);
 
+  // Prepare GeoJSON for alternative road-route options
+  const alternativeGeoJSONs = useMemo(() => {
+    if (!alternativeRoutes || alternativeRoutes.length <= 1) return [];
+    return alternativeRoutes
+      .filter((r) => !r.isPrimary && r.geometry?.coordinates?.length >= 2)
+      .map((r) => ({
+        id: r.id,
+        feature: {
+          type: 'Feature' as const,
+          geometry: r.geometry,
+          properties: {},
+        },
+      }));
+  }, [alternativeRoutes]);
+
   // ── Compact Map Placeholder / Fallback ────────────────────────
   const renderFallback = () => (
     <View
@@ -330,6 +347,24 @@ function DriveMapComponent({
               </View>
             </Marker>
           )}
+
+          {/* Alternative Routes Lines (Subtle/Dashed) */}
+          {alternativeGeoJSONs.map((alt) => (
+            <GeoJSONSource key={alt.id} id={`alt-route-source-${alt.id}`} data={alt.feature}>
+              <Layer
+                id={`alt-route-line-${alt.id}`}
+                type="line"
+                paint={{
+                  'line-color': isDark ? '#7C8BA1' : '#94A3B8',
+                  'line-width': 3.5,
+                  'line-opacity': 0.7,
+                  'line-dasharray': [2, 2],
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+            </GeoJSONSource>
+          ))}
 
           {/* Road-Following Route Line */}
           {routeGeoJSON && (
