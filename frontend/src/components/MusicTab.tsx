@@ -48,8 +48,8 @@ export default function MusicTab(): React.ReactElement {
   const [seekDragging, setSeekDragging] = useState(false);
   const [seekValue, setSeekValue] = useState(0);
 
-  const { music, partner, user, alwaysAllowMusic } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId, tickAuthorityUserId } = music;
+  const { music, partner, user, alwaysAllowMusic, session } = appState;
+  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId, tickAuthorityUserId, eventSeq } = music;
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -166,12 +166,14 @@ export default function MusicTab(): React.ReactElement {
 
         const songWithUrl: Song = { ...song, audioUrl };
         const eventId = `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        const nextSeq = (eventSeq || 0) + 1;
         // Invalidate the previous native status callback only once the new selection is valid.
         const trackGen = ++trackStatusGenerationRef.current;
 
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
         dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
         // Play locally with verified readiness
@@ -207,7 +209,8 @@ export default function MusicTab(): React.ReactElement {
               0,
               user.displayName || 'Driver',
               user.id,
-              eventId
+              eventId,
+              nextSeq
             );
           }
         } else {
@@ -223,7 +226,7 @@ export default function MusicTab(): React.ReactElement {
         }
       }
     },
-    [channel, user, dispatch]
+    [channel, user, eventSeq, dispatch]
   );
 
   // ── Play / Pause ──────────────────────────────────────────────
@@ -236,6 +239,8 @@ export default function MusicTab(): React.ReactElement {
         if (gen !== selectionGenerationRef.current) return;
         dispatch({ type: 'SET_PLAYING', payload: false });
         const pos = await audioService.getPosition();
+        const nextSeq = (eventSeq || 0) + 1;
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         if (channel && user) {
           broadcastMusicPause(
             channel,
@@ -244,7 +249,9 @@ export default function MusicTab(): React.ReactElement {
             currentSong.id,
             tickAuthorityUserId ?? user.id,
             user.id,
-            activeEventId || undefined
+            activeEventId || undefined,
+            nextSeq,
+            session?.id
           );
         }
       } else {
@@ -273,8 +280,10 @@ export default function MusicTab(): React.ReactElement {
           return;
         }
 
+        const nextSeq = (eventSeq || 0) + 1;
         dispatch({ type: 'SET_PLAYING', payload: true });
-        dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
+        dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         const pos = await audioService.getPosition();
         if (channel && user) {
           const eventId = `music-res-${Date.now()}`;
@@ -285,16 +294,18 @@ export default function MusicTab(): React.ReactElement {
             pos,
             user.displayName || 'Driver',
             currentSong.id,
+            tickAuthorityUserId || user.id,
             user.id,
-            user.id,
-            eventId
+            eventId,
+            nextSeq,
+            session?.id
           );
         }
       }
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, dispatch, handleSelectSong]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong]);
 
   // ── Seek ───────────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
@@ -310,12 +321,23 @@ export default function MusicTab(): React.ReactElement {
       }
 
       await audioService.seekAudio(ms);
+      const nextSeq = (eventSeq || 0) + 1;
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
+      dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
       if (channel && user) {
-        broadcastMusicSeek(channel, ms, currentSong.id, tickAuthorityUserId ?? user.id, user.id, activeEventId || undefined);
+        broadcastMusicSeek(
+          channel,
+          ms,
+          currentSong.id,
+          tickAuthorityUserId ?? user.id,
+          user.id,
+          activeEventId || undefined,
+          nextSeq,
+          session?.id
+        );
       }
     },
-    [channel, currentSong, user, activeEventId, tickAuthorityUserId, dispatch]
+    [channel, currentSong, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch]
   );
 
   const progressMs = seekDragging ? seekValue : positionMs;

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter } from '../middleware/rateLimit';
+import redisService from '../services/redisService';
 
 const router = Router();
 
@@ -644,6 +645,900 @@ router.patch(
     } catch (err) {
       console.error('[sessions/end] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to end session' });
+    }
+  }
+);
+
+// ─── Helper: Verify Session Membership ──────────────────────────────────────
+async function getActiveSessionParticipant(
+  sessionId: string,
+  userId: string
+): Promise<{ isParticipant: boolean; session?: any }> {
+  const { data: session, error } = await supabase
+    .from('sessions')
+    .select('id, creator_id, partner_id, status')
+    .eq('id', sessionId)
+    .maybeSingle();
+
+  if (error || !session) return { isParticipant: false };
+  const isParticipant = session.creator_id === userId || session.partner_id === userId;
+  return { isParticipant, session };
+}
+
+// ─── GET /api/sessions/:id/time ──────────────────────────────────────────────
+// Authoritative server timestamp for client clock synchronization (NTP-style)
+router.get(
+  '/:id/time',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+
+    try {
+      const { isParticipant } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant) {
+        res.status(403).json({ error: 'Not a participant of this session' });
+        return;
+      }
+
+      const now = Date.now();
+      res.json({
+        serverTimestamp: now,
+        serverIso: new Date(now).toISOString(),
+      });
+    } catch (err) {
+      console.error('[sessions/time] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to retrieve server time' });
+    }
+  }
+);
+
+// ─── Music Synchronization & Route Proposal DTOs ──────────────────────────────
+
+export interface SongMetadata {
+  title: string;
+  artist: string;
+  artworkUrl?: string | null;
+  durationMs?: number;
+  streamUrl?: string | null;
+}
+
+export interface MusicStateSnapshot {
+  sessionId: string;
+  eventId: string;
+  revision: number;
+  songId: string;
+  songMetadata: SongMetadata;
+  playbackAuthorityUserId: string;
+  lastRequestedByUserId: string;
+  positionMs: number;
+  isPlaying: boolean;
+  startAtServerMs: number | null;
+  serverTimestamp: number;
+  updatedAt: string;
+}
+
+export interface MusicStateResponse {
+  active: boolean;
+  state: MusicStateSnapshot | null;
+}
+
+export interface RouteProposalSummary {
+  summary: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  deltaDistanceMeters: number;
+  deltaDurationSeconds: number;
+}
+
+export interface RouteProposal {
+  id: string;
+  proposalId: string;
+  sessionId: string;
+  createdBy: string;
+  proposerUserId: string;
+  proposerName: string;
+  destinationVersion: number;
+  destinationName: string;
+  alternativeRouteSummary: string;
+  routeSummary: RouteProposalSummary;
+  deltaDistanceMeters: number;
+  deltaDurationSeconds: number;
+  status: 'pending' | 'accepted' | 'rejected' | 'expired';
+  respondedBy?: string | null;
+  respondedAt?: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface RouteProposalResponse {
+  success: boolean;
+  proposal: RouteProposal | null;
+}
+
+// ─── Serialization & Mapping Helpers ──────────────────────────────────────────
+
+export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {
+  const metadata = typeof row.song_metadata === 'object' && row.song_metadata !== null
+    ? row.song_metadata
+    : {};
+
+  return {
+    sessionId: row.session_id,
+    eventId: row.event_id,
+    revision: Number(row.revision ?? row.event_seq ?? 1),
+    songId: row.song_id,
+    songMetadata: {
+      title: metadata.title || 'Unknown Track',
+      artist: metadata.artist || 'Unknown Artist',
+      artworkUrl: metadata.artworkUrl || metadata.thumbnail || null,
+      durationMs: Number(metadata.durationMs ?? (metadata.duration ? metadata.duration * 1000 : 0)),
+      streamUrl: metadata.streamUrl || metadata.audioUrl || null,
+    },
+    playbackAuthorityUserId: row.playback_authority_user_id,
+    lastRequestedByUserId: row.last_requested_by_user_id || row.requesting_user_id || row.playback_authority_user_id,
+    positionMs: Number(row.position_ms ?? 0),
+    isPlaying: Boolean(row.is_playing),
+    startAtServerMs: row.start_at_server_ms !== null && row.start_at_server_ms !== undefined ? Number(row.start_at_server_ms) : null,
+    serverTimestamp: row.server_timestamp ? new Date(row.server_timestamp).getTime() : Date.now(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export function normalizeMusicSnapshot(cached: any): MusicStateSnapshot {
+  const metadata = typeof cached.songMetadata === 'object' && cached.songMetadata !== null
+    ? cached.songMetadata
+    : {};
+
+  return {
+    sessionId: cached.sessionId,
+    eventId: cached.eventId,
+    revision: Number(cached.revision ?? cached.eventSeq ?? 1),
+    songId: cached.songId,
+    songMetadata: {
+      title: metadata.title || 'Unknown Track',
+      artist: metadata.artist || 'Unknown Artist',
+      artworkUrl: metadata.artworkUrl || metadata.thumbnail || null,
+      durationMs: Number(metadata.durationMs ?? (metadata.duration ? metadata.duration * 1000 : 0)),
+      streamUrl: metadata.streamUrl || metadata.audioUrl || null,
+    },
+    playbackAuthorityUserId: cached.playbackAuthorityUserId,
+    lastRequestedByUserId: cached.lastRequestedByUserId || cached.requestingUserId || cached.playbackAuthorityUserId,
+    positionMs: Number(cached.positionMs ?? 0),
+    isPlaying: Boolean(cached.isPlaying),
+    startAtServerMs: cached.startAtServerMs !== null && cached.startAtServerMs !== undefined ? Number(cached.startAtServerMs) : null,
+    serverTimestamp: typeof cached.serverTimestamp === 'number' ? cached.serverTimestamp : Date.now(),
+    updatedAt: cached.updatedAt ? new Date(cached.updatedAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+export function mapDbRowToRouteProposal(row: any, fallbackProposerName = 'Driver'): RouteProposal {
+  const summary = typeof row.route_summary === 'object' && row.route_summary !== null
+    ? row.route_summary
+    : {};
+  const summaryText = summary.summary || 'Alternative Route';
+  const distMeters = Number(summary.distanceMeters ?? 0);
+  const durSeconds = Number(summary.durationSeconds ?? 0);
+  const deltaDist = Number(summary.deltaDistanceMeters ?? 0);
+  const deltaDur = Number(summary.deltaDurationSeconds ?? 0);
+
+  return {
+    id: row.id,
+    proposalId: row.id,
+    sessionId: row.session_id,
+    createdBy: row.created_by,
+    proposerUserId: row.created_by,
+    proposerName: fallbackProposerName,
+    destinationVersion: Number(row.destination_version ?? 0),
+    destinationName: row.destination_name,
+    alternativeRouteSummary: summaryText,
+    routeSummary: {
+      summary: summaryText,
+      distanceMeters: distMeters,
+      durationSeconds: durSeconds,
+      deltaDistanceMeters: deltaDist,
+      deltaDurationSeconds: deltaDur,
+    },
+    deltaDistanceMeters: deltaDist,
+    deltaDurationSeconds: deltaDur,
+    status: row.status,
+    respondedBy: row.responded_by ?? null,
+    respondedAt: row.responded_at ? new Date(row.responded_at).toISOString() : null,
+    expiresAt: new Date(row.expires_at).toISOString(),
+    createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
+export function normalizeRouteProposal(cached: any): RouteProposal {
+  const summary = typeof cached.routeSummary === 'object' && cached.routeSummary !== null
+    ? cached.routeSummary
+    : {};
+  const summaryText = cached.alternativeRouteSummary || summary.summary || 'Alternative Route';
+  const deltaDist = Number(cached.deltaDistanceMeters ?? summary.deltaDistanceMeters ?? 0);
+  const deltaDur = Number(cached.deltaDurationSeconds ?? summary.deltaDurationSeconds ?? 0);
+
+  return {
+    id: cached.id || cached.proposalId,
+    proposalId: cached.proposalId || cached.id,
+    sessionId: cached.sessionId,
+    createdBy: cached.createdBy || cached.proposerUserId,
+    proposerUserId: cached.proposerUserId || cached.createdBy,
+    proposerName: cached.proposerName || 'Driver',
+    destinationVersion: Number(cached.destinationVersion ?? 0),
+    destinationName: cached.destinationName,
+    alternativeRouteSummary: summaryText,
+    routeSummary: {
+      summary: summaryText,
+      distanceMeters: Number(summary.distanceMeters ?? 0),
+      durationSeconds: Number(summary.durationSeconds ?? 0),
+      deltaDistanceMeters: deltaDist,
+      deltaDurationSeconds: deltaDur,
+    },
+    deltaDistanceMeters: deltaDist,
+    deltaDurationSeconds: deltaDur,
+    status: cached.status || 'pending',
+    respondedBy: cached.respondedBy ?? null,
+    respondedAt: cached.respondedAt ? new Date(cached.respondedAt).toISOString() : null,
+    expiresAt: new Date(cached.expiresAt).toISOString(),
+    createdAt: new Date(cached.createdAt).toISOString(),
+  };
+}
+
+// ─── Route Proposal Allowlist & Privacy Validator ───────────────────────────
+const ALLOWED_PROPOSAL_KEYS = new Set([
+  'destinationName',
+  'alternativeRouteSummary',
+  'deltaDistanceMeters',
+  'deltaDurationSeconds',
+  'destinationVersion',
+]);
+
+const BANNED_COORDINATE_KEYWORDS = new Set([
+  'lat',
+  'lng',
+  'latitude',
+  'longitude',
+  'coords',
+  'coordinates',
+  'polyline',
+  'points',
+  'geometry',
+  'path',
+  'waypoints',
+  'positions',
+  'osrm',
+  'legs',
+  'steps',
+]);
+
+export function validateRouteProposalBody(body: unknown): {
+  isValid: boolean;
+  error?: string;
+  isPrivacyViolation?: boolean;
+  data?: {
+    destinationName: string;
+    alternativeRouteSummary: string;
+    deltaDistanceMeters: number;
+    deltaDurationSeconds: number;
+    destinationVersion?: number;
+  };
+} {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { isValid: false, error: 'Request body must be a JSON object' };
+  }
+
+  const raw = body as Record<string, unknown>;
+
+  // Strict check: reject ANY extra keys not present in ALLOWED_PROPOSAL_KEYS
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_PROPOSAL_KEYS.has(key)) {
+      const isCoord = BANNED_COORDINATE_KEYWORDS.has(key.toLowerCase());
+      return {
+        isValid: false,
+        isPrivacyViolation: isCoord || true,
+        error: isCoord
+          ? `Privacy violation: coordinate/geometry field '${key}' is strictly prohibited`
+          : `Unrecognized field '${key}' rejected by route proposal allowlist`,
+      };
+    }
+  }
+
+  // Scan string values for embedded coordinate keywords or structured geometry JSON
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === 'object' && val !== null) {
+      return {
+        isValid: false,
+        isPrivacyViolation: true,
+        error: `Privacy violation: nested object in '${key}' is strictly prohibited`,
+      };
+    }
+    if (typeof val === 'string') {
+      const lower = val.toLowerCase();
+      for (const banned of BANNED_COORDINATE_KEYWORDS) {
+        if (lower.includes(`"${banned}"`) || lower.includes(`${banned}:`)) {
+          return {
+            isValid: false,
+            isPrivacyViolation: true,
+            error: `Privacy violation: embedded coordinate payload detected in '${key}'`,
+          };
+        }
+      }
+    }
+  }
+
+  // Validate destinationName
+  if (typeof raw.destinationName !== 'string' || raw.destinationName.trim().length === 0) {
+    return { isValid: false, error: 'destinationName is required and must be a non-empty string' };
+  }
+  if (raw.destinationName.trim().length > 100) {
+    return { isValid: false, error: 'destinationName must be 100 characters or less' };
+  }
+
+  // Validate alternativeRouteSummary
+  if (typeof raw.alternativeRouteSummary !== 'string' || raw.alternativeRouteSummary.trim().length === 0) {
+    return { isValid: false, error: 'alternativeRouteSummary is required and must be a non-empty string' };
+  }
+  if (raw.alternativeRouteSummary.trim().length > 100) {
+    return { isValid: false, error: 'alternativeRouteSummary must be 100 characters or less' };
+  }
+
+  // Validate numeric deltas
+  const deltaDistanceMeters = raw.deltaDistanceMeters !== undefined ? Number(raw.deltaDistanceMeters) : 0;
+  if (!Number.isFinite(deltaDistanceMeters)) {
+    return { isValid: false, error: 'deltaDistanceMeters must be a valid finite number' };
+  }
+
+  const deltaDurationSeconds = raw.deltaDurationSeconds !== undefined ? Number(raw.deltaDurationSeconds) : 0;
+  if (!Number.isFinite(deltaDurationSeconds)) {
+    return { isValid: false, error: 'deltaDurationSeconds must be a valid finite number' };
+  }
+
+  let destinationVersion: number | undefined = undefined;
+  if (raw.destinationVersion !== undefined) {
+    destinationVersion = Number(raw.destinationVersion);
+    if (!Number.isFinite(destinationVersion)) {
+      return { isValid: false, error: 'destinationVersion must be a valid finite number' };
+    }
+  }
+
+  return {
+    isValid: true,
+    data: {
+      destinationName: raw.destinationName.trim(),
+      alternativeRouteSummary: raw.alternativeRouteSummary.trim(),
+      deltaDistanceMeters: Math.round(deltaDistanceMeters),
+      deltaDurationSeconds: Math.round(deltaDurationSeconds),
+      destinationVersion,
+    },
+  };
+}
+
+// ─── POST /api/sessions/:id/music-state ──────────────────────────────────────
+// Persists authoritative playback state snapshot with atomic revision enforcement.
+// Creator is ALWAYS the playback authority; partners can request playback changes.
+router.post(
+  '/:id/music-state',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+    const body = req.body as {
+      eventId?: string;
+      revision?: number;
+      expectedRevision?: number;
+      songId?: string;
+      songMetadata?: any;
+      positionMs?: number;
+      isPlaying?: boolean;
+      startAtServerMs?: number | null;
+    };
+
+    if (!body.songId || !body.eventId) {
+      res.status(400).json({ error: 'Missing required songId or eventId' });
+      return;
+    }
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status === 'ended') {
+        res.status(403).json({ error: 'Session is not active or unauthorized' });
+        return;
+      }
+
+      const expectedRevision = typeof body.expectedRevision === 'number'
+        ? body.expectedRevision
+        : (typeof body.revision === 'number' ? body.revision : null);
+
+      const playbackAuthorityUserId = session.creator_id; // Creator is ALWAYS authoritative
+      const lastRequestedByUserId = userId; // Requesting actor
+      const positionMs = Math.max(0, Math.round(body.positionMs ?? 0));
+      const isPlaying = Boolean(body.isPlaying);
+      const startAtServerMs = body.startAtServerMs ?? null;
+
+      // 1. Attempt atomic persistence via PostgreSQL stored procedure (handles row lock & revision check)
+      try {
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('save_music_state', {
+          p_session_id: id,
+          p_actor_id: userId,
+          p_expected_revision: expectedRevision,
+          p_event_id: body.eventId,
+          p_song_id: body.songId,
+          p_song_metadata: body.songMetadata || {},
+          p_playback_authority_user_id: playbackAuthorityUserId,
+          p_last_requested_by_user_id: lastRequestedByUserId,
+          p_position_ms: positionMs,
+          p_is_playing: isPlaying,
+          p_start_at_server_ms: startAtServerMs,
+        });
+
+        if (!rpcErr && rpcRes) {
+          if (rpcRes.success === false && rpcRes.code === 'REVISION_CONFLICT') {
+            res.status(409).json({
+              error: 'Stale music event revision',
+              code: 'REVISION_CONFLICT',
+              currentRevision: rpcRes.currentRevision,
+              expectedRevision: rpcRes.expectedRevision,
+            });
+            return;
+          }
+
+          if (rpcRes.success === true && rpcRes.state) {
+            const canonicalState: MusicStateSnapshot = normalizeMusicSnapshot(rpcRes.state);
+            // High-speed cache write in Redis ONLY after database atomic success
+            await redisService.set(`session:${id}:music_state`, JSON.stringify(canonicalState), 86400);
+            res.json({
+              success: true,
+              active: true,
+              serverTimestamp: canonicalState.serverTimestamp,
+              revision: canonicalState.revision,
+              state: canonicalState,
+            });
+            return;
+          }
+        }
+      } catch (rpcCallErr) {
+        // Fall back to direct atomic query if RPC not yet installed in database
+      }
+
+      // 2. Direct database query fallback with explicit revision check
+      let currentRevision = 0;
+      const { data: existingRow, error: selectErr } = await supabase
+        .from('session_music_state')
+        .select('*')
+        .eq('session_id', id)
+        .maybeSingle();
+
+      if (existingRow) {
+        currentRevision = Number(existingRow.revision ?? existingRow.event_seq ?? 1);
+        if (expectedRevision !== null && expectedRevision > 0 && currentRevision !== expectedRevision) {
+          res.status(409).json({
+            error: 'Stale music event revision',
+            code: 'REVISION_CONFLICT',
+            currentRevision,
+            expectedRevision,
+          });
+          return;
+        }
+      }
+
+      const newRevision = currentRevision + 1;
+      const serverTimestamp = Date.now();
+      const canonicalState: MusicStateSnapshot = {
+        sessionId: id,
+        eventId: body.eventId,
+        revision: newRevision,
+        songId: body.songId,
+        songMetadata: body.songMetadata || {},
+        playbackAuthorityUserId,
+        lastRequestedByUserId,
+        positionMs,
+        isPlaying,
+        startAtServerMs,
+        serverTimestamp,
+        updatedAt: new Date(serverTimestamp).toISOString(),
+      };
+
+      try {
+        const { error: upsertErr } = await supabase
+          .from('session_music_state')
+          .upsert(
+            {
+              session_id: id,
+              event_id: canonicalState.eventId,
+              revision: canonicalState.revision,
+              song_id: canonicalState.songId,
+              song_metadata: canonicalState.songMetadata,
+              playback_authority_user_id: canonicalState.playbackAuthorityUserId,
+              last_requested_by_user_id: canonicalState.lastRequestedByUserId,
+              position_ms: canonicalState.positionMs,
+              is_playing: canonicalState.isPlaying,
+              start_at_server_ms: canonicalState.startAtServerMs,
+              server_timestamp: canonicalState.updatedAt,
+              updated_at: canonicalState.updatedAt,
+            },
+            { onConflict: 'session_id' }
+          );
+
+        if (upsertErr) {
+          console.warn('[sessions/music-state] DB upsert warning:', upsertErr.message);
+        }
+      } catch (dbErr) {
+        console.warn('[sessions/music-state] DB upsert skipped (offline/test mode):', (dbErr as Error).message);
+      }
+
+      // High-speed cache write in Redis
+      await redisService.set(`session:${id}:music_state`, JSON.stringify(canonicalState), 86400);
+
+      res.json({
+        success: true,
+        active: true,
+        serverTimestamp,
+        revision: canonicalState.revision,
+        state: canonicalState,
+      });
+    } catch (err) {
+      console.error('[sessions/music-state] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to update music state' });
+    }
+  }
+);
+
+// ─── GET /api/sessions/:id/music-state ───────────────────────────────────────
+// Reconciles authoritative playback state on reconnect or initial join
+router.get(
+  '/:id/music-state',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status === 'ended') {
+        res.status(403).json({ error: 'Not a participant of this session or session ended' });
+        return;
+      }
+
+      // Check cache first (< 0.1ms)
+      const cached = await redisService.get(`session:${id}:music_state`);
+      if (cached) {
+        const parsed = typeof cached === 'string' ? JSON.parse(cached) : cached;
+        res.json({ active: true, state: normalizeMusicSnapshot(parsed) });
+        return;
+      }
+
+      // Fallback to database
+      const { data: dbState, error: dbErr } = await supabase
+        .from('session_music_state')
+        .select('*')
+        .eq('session_id', id)
+        .maybeSingle();
+
+      if (dbErr) {
+        console.warn('[sessions/music-state:get] DB fetch warning:', dbErr.message);
+      }
+
+      if (dbState) {
+        const state = mapDbRowToMusicSnapshot(dbState);
+        await redisService.set(`session:${id}:music_state`, JSON.stringify(state), 86400);
+        res.json({ active: true, state });
+        return;
+      }
+
+      res.json({ active: false, state: null });
+    } catch (err) {
+      console.error('[sessions/music-state:get] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to retrieve music state' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/route-proposal ──────────────────────────────────
+// Persists an alternative route proposal.
+// STRICT PRIVACY: Enforces explicit allowlisted schema and rejects any coordinate payload.
+router.post(
+  '/:id/route-proposal',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+
+    // Strict Privacy enforcement via schema allowlist
+    const validation = validateRouteProposalBody(req.body);
+    if (!validation.isValid || !validation.data) {
+      res.status(400).json({
+        error: validation.error || 'Invalid route proposal payload',
+        code: validation.isPrivacyViolation ? 'PRIVACY_VIOLATION' : 'VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status !== 'active') {
+        res.status(403).json({ error: 'Session is not active or unauthorized' });
+        return;
+      }
+
+      const proposalId = `prop-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const now = Date.now();
+      const expiresAtMs = now + 120_000; // 2-minute decision window
+
+      // Determine proposer display name securely from session membership
+      let proposerName = 'Driver';
+      if (session.creator_id === userId) {
+        proposerName = session.creator?.displayName || 'Driver';
+      } else {
+        proposerName = session.partner?.displayName || 'Driver';
+      }
+
+      const proposal: RouteProposal = {
+        id: proposalId,
+        proposalId,
+        sessionId: id,
+        createdBy: userId,
+        proposerUserId: userId,
+        proposerName,
+        destinationVersion: validation.data.destinationVersion ?? now,
+        destinationName: validation.data.destinationName,
+        alternativeRouteSummary: validation.data.alternativeRouteSummary,
+        routeSummary: {
+          summary: validation.data.alternativeRouteSummary,
+          distanceMeters: 0,
+          durationSeconds: 0,
+          deltaDistanceMeters: validation.data.deltaDistanceMeters,
+          deltaDurationSeconds: validation.data.deltaDurationSeconds,
+        },
+        deltaDistanceMeters: validation.data.deltaDistanceMeters,
+        deltaDurationSeconds: validation.data.deltaDurationSeconds,
+        status: 'pending',
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        createdAt: new Date(now).toISOString(),
+      };
+
+      // 1. Persistent DB write first
+      try {
+        const { error: dbErr } = await supabase.from('session_route_proposals').upsert({
+          id: proposal.id,
+          session_id: id,
+          created_by: userId,
+          destination_version: proposal.destinationVersion,
+          destination_name: proposal.destinationName,
+          route_summary: proposal.routeSummary,
+          status: proposal.status,
+          expires_at: proposal.expiresAt,
+          created_at: proposal.createdAt,
+        });
+        if (dbErr) {
+          console.warn('[route-proposal] DB write error:', dbErr.message);
+        }
+      } catch (dbErr) {
+        console.warn('[route-proposal] DB write skipped (offline/test mode):', (dbErr as Error).message);
+      }
+
+      // 2. High-speed cache write in Redis
+      await redisService.set(
+        `session:${id}:active_route_proposal`,
+        JSON.stringify(proposal),
+        150
+      );
+
+      res.status(201).json({ success: true, proposal });
+    } catch (err) {
+      console.error('[sessions/route-proposal] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to create route proposal' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/route-proposal/:proposalId/decision ─────────────
+// Records partner decision on a route proposal with atomic verification.
+router.post(
+  '/:id/route-proposal/:proposalId/decision',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const proposalId = req.params.proposalId as string;
+    const userId = req.userId!;
+    const { decision } = req.body as { decision?: 'accepted' | 'rejected' };
+
+    if (decision !== 'accepted' && decision !== 'rejected') {
+      res.status(400).json({ error: 'Invalid decision: must be "accepted" or "rejected"' });
+      return;
+    }
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status !== 'active') {
+        res.status(403).json({ error: 'Session is not active or unauthorized' });
+        return;
+      }
+
+      // 1. Try atomic PostgreSQL RPC decide_route_proposal
+      try {
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('decide_route_proposal', {
+          p_session_id: id,
+          p_proposal_id: proposalId,
+          p_responder_id: userId,
+          p_decision: decision,
+        });
+
+        if (!rpcErr && rpcRes) {
+          if (rpcRes.success === true && rpcRes.proposal) {
+            const decidedProposal = normalizeRouteProposal(rpcRes.proposal);
+            await redisService.set(
+              `session:${id}:active_route_proposal`,
+              JSON.stringify(decidedProposal),
+              150
+            );
+            res.json({ success: true, proposalId, decision, proposal: decidedProposal });
+            return;
+          }
+
+          if (rpcRes.success === false) {
+            switch (rpcRes.code) {
+              case 'NOT_FOUND':
+                res.status(404).json({ error: rpcRes.error || 'Route proposal not found' });
+                return;
+              case 'SELF_DECISION':
+                res.status(403).json({ error: rpcRes.error || 'Proposer cannot decide on their own route proposal' });
+                return;
+              case 'EXPIRED':
+                res.status(410).json({ error: rpcRes.error || 'Route proposal has expired' });
+                return;
+              case 'ALREADY_DECIDED':
+                res.status(409).json({ error: rpcRes.error || 'Route proposal is already decided' });
+                return;
+              default:
+                res.status(400).json({ error: rpcRes.error || 'Could not record route decision' });
+                return;
+            }
+          }
+        }
+      } catch (rpcErr) {
+        // Fall back to direct atomic query if RPC not deployed
+      }
+
+      // 2. Direct atomic database query fallback
+      let proposal: RouteProposal | null = null;
+      const cached = await redisService.get(`session:${id}:active_route_proposal`);
+      if (cached) {
+        const parsed = typeof cached === 'string' ? JSON.parse(cached) : cached;
+        if (parsed.id === proposalId || parsed.proposalId === proposalId) {
+          proposal = normalizeRouteProposal(parsed);
+        }
+      }
+
+      if (!proposal) {
+        const { data: dbProp } = await supabase
+          .from('session_route_proposals')
+          .select('*')
+          .eq('id', proposalId)
+          .eq('session_id', id)
+          .maybeSingle();
+
+        if (dbProp) {
+          proposal = mapDbRowToRouteProposal(dbProp);
+        }
+      }
+
+      if (!proposal || proposal.id !== proposalId) {
+        res.status(404).json({ error: 'Route proposal not found' });
+        return;
+      }
+
+      // Proposer cannot decide on their own proposal
+      if (proposal.createdBy === userId || proposal.proposerUserId === userId) {
+        res.status(403).json({ error: 'Proposer cannot decide on their own route proposal' });
+        return;
+      }
+
+      // Expiration check
+      if (new Date(proposal.expiresAt).getTime() <= Date.now()) {
+        res.status(410).json({ error: 'Route proposal has expired' });
+        return;
+      }
+
+      // Status check
+      if (proposal.status !== 'pending') {
+        res.status(409).json({ error: `Route proposal is already ${proposal.status}` });
+        return;
+      }
+
+      const respondedAt = new Date().toISOString();
+      proposal.status = decision;
+      proposal.respondedBy = userId;
+      proposal.respondedAt = respondedAt;
+
+      // Update in DB
+      try {
+        await supabase
+          .from('session_route_proposals')
+          .update({
+            status: decision,
+            responded_by: userId,
+            responded_at: respondedAt,
+          })
+          .eq('id', proposalId)
+          .eq('session_id', id)
+          .eq('status', 'pending');
+      } catch (dbErr) {
+        console.warn('[route-proposal:decision] DB update skipped:', (dbErr as Error).message);
+      }
+
+      // Update in Redis
+      await redisService.set(
+        `session:${id}:active_route_proposal`,
+        JSON.stringify(proposal),
+        150
+      );
+
+      res.json({ success: true, proposalId, decision, proposal });
+    } catch (err) {
+      console.error('[sessions/route-proposal:decision] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to record route decision' });
+    }
+  }
+);
+
+// ─── GET /api/sessions/:id/route-proposals/active ────────────────────────────
+// Retrieves any active route proposal pending decision
+router.get(
+  '/:id/route-proposals/active',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status !== 'active') {
+        res.status(403).json({ error: 'Not an active participant of this session' });
+        return;
+      }
+
+      // Check Redis cache first (< 0.1ms)
+      const cached = await redisService.get(`session:${id}:active_route_proposal`);
+      if (cached) {
+        const proposal = normalizeRouteProposal(typeof cached === 'string' ? JSON.parse(cached) : cached);
+        const isExpired = new Date(proposal.expiresAt).getTime() <= Date.now();
+        if (!isExpired && proposal.status === 'pending') {
+          res.json({ proposal });
+          return;
+        }
+      }
+
+      // Fallback to Supabase database
+      const nowIso = new Date().toISOString();
+      const { data: dbProp, error: dbErr } = await supabase
+        .from('session_route_proposals')
+        .select('*')
+        .eq('session_id', id)
+        .eq('status', 'pending')
+        .gt('expires_at', nowIso)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (dbErr) {
+        console.warn('[route-proposals:active] DB fetch error:', dbErr.message);
+      }
+
+      if (dbProp) {
+        const proposal = mapDbRowToRouteProposal(dbProp);
+        await redisService.set(
+          `session:${id}:active_route_proposal`,
+          JSON.stringify(proposal),
+          120
+        );
+        res.json({ proposal });
+        return;
+      }
+
+      res.json({ proposal: null });
+    } catch (err) {
+      console.error('[sessions/route-proposal:active] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to retrieve active route proposal' });
     }
   }
 );

@@ -121,6 +121,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
                 start={GradientCTA.start}
                 end={GradientCTA.end}
                 style={styles.ctaButton}
+                pointerEvents="none"
               >
                 <Text style={styles.ctaText}>Continue</Text>
               </LinearGradient>

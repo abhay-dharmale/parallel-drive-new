@@ -1,7 +1,7 @@
 import redisService from './redisService';
 
 const AUDIUS_BASE_URL = 'https://api.audius.co/v1';
-const REQUEST_TIMEOUT_MS = 8_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface SongResult {
   id: string;
@@ -19,6 +19,7 @@ function headers(): Record<string, string> {
 
 async function audiusFetch<T>(path: string, params?: Record<string, string>): Promise<T> {
   const url = new URL(`${AUDIUS_BASE_URL}${path}`);
+  url.searchParams.set('app_name', 'ParallelDrive');
   Object.entries(params ?? {}).forEach(([key, value]) => url.searchParams.set(key, value));
 
   const controller = new AbortController();
@@ -136,6 +137,7 @@ export async function getAudioUrl(trackId: string, forceRefresh = false): Promis
   // The stream endpoint redirects (302) to an Audius content node.
   // Using redirect: 'manual' grabs the Location header in ~150ms without waiting for chunked audio downloads.
   const url = new URL(`${AUDIUS_BASE_URL}/tracks/${trackId}/stream`);
+  url.searchParams.set('app_name', 'ParallelDrive');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 

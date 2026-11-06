@@ -4,6 +4,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData } from '../context/AppContext';
 import { formatDistance, formatEta } from '../utils/proximity';
+import { RouteOption } from '../services/routingService';
 
 export interface DestinationCardProps {
   destination: DestinationData | null;
@@ -11,6 +12,10 @@ export interface DestinationCardProps {
     distanceMeters: number;
     durationSeconds: number;
   } | null;
+  alternativeRoutes?: RouteOption[];
+  selectedRouteId?: string;
+  onSelectRoute?: (route: RouteOption) => void;
+  onProposeRoute?: (route: RouteOption) => void;
   isCalculatingRoute?: boolean;
   routeFailed?: boolean;
   isSelectedTarget?: boolean;
@@ -23,6 +28,10 @@ export interface DestinationCardProps {
 function DestinationCard({
   destination,
   roadRoute,
+  alternativeRoutes,
+  selectedRouteId,
+  onSelectRoute,
+  onProposeRoute,
   isCalculatingRoute,
   routeFailed,
   isSelectedTarget,
@@ -162,6 +171,67 @@ function DestinationCard({
         )}
       </View>
 
+      {/* Alternative Routes Picker */}
+      {alternativeRoutes && alternativeRoutes.length > 1 && !isCalculatingRoute && (
+        <View style={styles.altsContainer}>
+          <Text style={[styles.altsTag, { color: colors.onSurfaceVariant }]}>
+            ROUTE CHOICES
+          </Text>
+          <View style={styles.altsPillsRow}>
+            {alternativeRoutes.map((alt, idx) => {
+              const isSelected = selectedRouteId ? selectedRouteId === alt.id : alt.isPrimary;
+              return (
+                <TouchableOpacity
+                  key={alt.id}
+                  onPress={() => onSelectRoute?.(alt)}
+                  style={[
+                    styles.altPill,
+                    {
+                      backgroundColor: isSelected
+                        ? colors.primary
+                        : isDark
+                        ? colors.surfaceContainerHigh
+                        : colors.surfaceContainer,
+                      borderColor: isSelected ? colors.primary : colors.divider,
+                    },
+                  ]}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Select route option ${idx + 1}: ${alt.summary}`}
+                >
+                  <Text
+                    style={[
+                      styles.altPillText,
+                      { color: isSelected ? colors.onPrimary : colors.onSurface },
+                    ]}
+                  >
+                    {alt.isPrimary ? 'Primary' : `Alt ${idx}`} ({formatEta(alt.durationSeconds)})
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {/* Propose route button when non-primary route is active */}
+          {selectedRouteId && !alternativeRoutes.find((r) => r.id === selectedRouteId)?.isPrimary && (
+            <TouchableOpacity
+              onPress={() => {
+                const selected = alternativeRoutes.find((r) => r.id === selectedRouteId);
+                if (selected) onProposeRoute?.(selected);
+              }}
+              style={[styles.proposeBtn, { backgroundColor: colors.secondaryContainer }]}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Propose selected alternative route to driving partner"
+            >
+              <Text style={[styles.proposeBtnText, { color: colors.onSecondary }]}>
+                Propose Route to Partner ↗
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
       {/* Footer: Focus on Route Button */}
       <View style={styles.footerRow}>
         <Text style={[styles.routeStatusText, { color: colors.outline }]}>
@@ -295,6 +365,47 @@ const styles = StyleSheet.create({
   focusBtnText: {
     ...Typography.labelMd,
     fontSize: 11,
+    fontWeight: '700',
+  },
+  altsContainer: {
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(0,0,0,0.06)',
+  },
+  altsTag: {
+    ...Typography.labelSm,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 1,
+    marginBottom: 6,
+  },
+  altsPillsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  altPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+  },
+  altPillText: {
+    ...Typography.labelSm,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  proposeBtn: {
+    marginTop: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: BorderRadius.md,
+    alignItems: 'center',
+  },
+  proposeBtnText: {
+    ...Typography.labelSm,
+    fontSize: 12,
     fontWeight: '700',
   },
   emptyTitle: {

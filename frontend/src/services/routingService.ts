@@ -21,11 +21,24 @@ export interface RouteGeometry {
   coordinates: [number, number][]; // [longitude, latitude]
 }
 
+export interface RouteOption {
+  id: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  geometry: RouteGeometry;
+  summary: string;
+  deltaDistanceMeters: number;
+  deltaDurationSeconds: number;
+  isPrimary: boolean;
+}
+
 export interface RouteResult {
   distanceMeters: number;
   durationSeconds: number;
   geometry: RouteGeometry;
   fetchedAt: number;
+  alternatives?: RouteOption[];
+  selectedRouteId?: string;
 }
 
 export interface Coordinate {
@@ -147,17 +160,30 @@ export async function fetchDrivingRoute(
 
   // Same coordinates guard (< 15 meters)
   if (getDistanceMeters(origin, destination) < 15) {
+    const geo: RouteGeometry = {
+      type: 'LineString',
+      coordinates: [
+        [origin.longitude, origin.latitude],
+        [destination.longitude, destination.latitude],
+      ],
+    };
+    const defaultOption: RouteOption = {
+      id: 'route-opt-direct',
+      distanceMeters: 0,
+      durationSeconds: 0,
+      geometry: geo,
+      summary: 'Arrived / Direct',
+      deltaDistanceMeters: 0,
+      deltaDurationSeconds: 0,
+      isPrimary: true,
+    };
     return {
       distanceMeters: 0,
       durationSeconds: 0,
-      geometry: {
-        type: 'LineString',
-        coordinates: [
-          [origin.longitude, origin.latitude],
-          [destination.longitude, destination.latitude],
-        ],
-      },
+      geometry: geo,
       fetchedAt: Date.now(),
+      alternatives: [defaultOption],
+      selectedRouteId: defaultOption.id,
     };
   }
 
@@ -194,7 +220,8 @@ export async function fetchDrivingRoute(
   }, REQUEST_TIMEOUT_MS);
 
   try {
-    const url = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=false`;
+    // Request up to 3 alternative routes from OSRM engine
+    const url = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=false&alternatives=3`;
 
     const response = await fetch(url, {
       signal: controller.signal,
@@ -220,11 +247,48 @@ export async function fetchDrivingRoute(
       return null;
     }
 
-    const primaryRoute = data.routes[0];
+    const primaryRaw = data.routes[0];
+    const primaryDistance = primaryRaw.distance ?? 0;
+    const primaryDuration = primaryRaw.duration ?? 0;
+
+    // Parse all returned routes into stable RouteOptions
+    const alternatives: RouteOption[] = (data.routes as any[]).map((r, index) => {
+      const dist = r.distance ?? 0;
+      const dur = r.duration ?? 0;
+      const legSummary = r.legs?.[0]?.summary;
+      const summaryText = legSummary
+        ? legSummary
+        : index === 0
+        ? 'Fastest Route'
+        : `Alternative Route ${index}`;
+
+      // Stable route ID based on route index, distance and duration
+      const id = `route-opt-${index}-${Math.round(dist)}-${Math.round(dur)}`;
+      const geo: RouteGeometry = r.geometry ?? {
+        type: 'LineString',
+        coordinates: [
+          [origin.longitude, origin.latitude],
+          [destination.longitude, destination.latitude],
+        ],
+      };
+
+      return {
+        id,
+        distanceMeters: dist,
+        durationSeconds: dur,
+        geometry: geo,
+        summary: summaryText,
+        deltaDistanceMeters: Math.round(dist - primaryDistance),
+        deltaDurationSeconds: Math.round(dur - primaryDuration),
+        isPrimary: index === 0,
+      };
+    });
+
+    const primaryOption = alternatives[0];
     const result: RouteResult = {
-      distanceMeters: primaryRoute.distance ?? 0,
-      durationSeconds: primaryRoute.duration ?? 0,
-      geometry: primaryRoute.geometry ?? {
+      distanceMeters: primaryDistance,
+      durationSeconds: primaryDuration,
+      geometry: primaryOption?.geometry ?? {
         type: 'LineString',
         coordinates: [
           [origin.longitude, origin.latitude],
@@ -232,6 +296,8 @@ export async function fetchDrivingRoute(
         ],
       },
       fetchedAt: Date.now(),
+      alternatives,
+      selectedRouteId: primaryOption?.id,
     };
 
     // Cache result

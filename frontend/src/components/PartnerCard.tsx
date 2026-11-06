@@ -9,6 +9,7 @@ import {
   directionEmoji,
   formatEta,
 } from '../utils/proximity';
+import { shareSessionInvite } from '../utils/shareUtils';
 
 export interface PartnerCardProps {
   partner: {
@@ -86,17 +87,29 @@ function PartnerCard({
         </Text>
 
         {sessionCode ? (
-          <View
-            style={[
-              styles.codeChip,
-              {
-                backgroundColor: isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
-          >
-            <Text style={[styles.codeText, { color: colors.primary }]}>{sessionCode}</Text>
+          <View style={styles.codeRow}>
+            <View
+              style={[
+                styles.codeChip,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
+            >
+              <Text style={[styles.codeText, { color: colors.primary }]}>{sessionCode}</Text>
+            </View>
+
+            <TouchableOpacity
+              onPress={() => shareSessionInvite({ code: sessionCode })}
+              style={[styles.shareBtn, { backgroundColor: colors.primary }]}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="Share invite link with partner"
+            >
+              <Text style={[styles.shareBtnText, { color: colors.onPrimary }]}>Share Link</Text>
+            </TouchableOpacity>
           </View>
         ) : null}
       </View>
@@ -358,17 +371,31 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 2,
   },
-  codeChip: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: Spacing.md,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
+  codeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
     marginTop: 6,
+  },
+  codeChip: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: 5,
+    borderRadius: BorderRadius.full,
   },
   codeText: {
     ...Typography.labelLg,
     fontSize: 15,
     letterSpacing: 2,
     fontWeight: '800',
+  },
+  shareBtn: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: 6,
+    borderRadius: BorderRadius.full,
+  },
+  shareBtnText: {
+    ...Typography.labelSm,
+    fontSize: 12,
+    fontWeight: '700',
   },
 });
