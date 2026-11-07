@@ -254,6 +254,7 @@ router.get(
           `id, code, status, creator_id, partner_id, created_at,
            activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
            checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
+           destination_version, destination_name,
            creator:users!sessions_creator_id_fkey(display_name),
            partner:users!sessions_partner_id_fkey(display_name)`
         )
@@ -327,6 +328,8 @@ router.get(
         partnerId: session.partner_id,
         creatorName: creator?.display_name ?? 'Driver',
         partnerName: partner?.display_name ?? null,
+        destinationVersion: Number(session.destination_version ?? 0),
+        destinationName: session.destination_name ?? null,
         activatedAt: session.activated_at,
         leaseExpiresAt: session.lease_expires_at,
         maxExpiresAt: session.max_expires_at,
@@ -603,7 +606,7 @@ router.patch(
     try {
       const { data: session, error: findError } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status')
+        .select('id, creator_id, partner_id, status, destination_version, destination_name')
         .eq('id', id)
         .single();
 
@@ -656,7 +659,7 @@ async function getActiveSessionParticipant(
 ): Promise<{ isParticipant: boolean; session?: any }> {
   const { data: session, error } = await supabase
     .from('sessions')
-    .select('id, creator_id, partner_id, status')
+    .select('id, creator_id, partner_id, status, destination_version, destination_name')
     .eq('id', sessionId)
     .maybeSingle();
 
