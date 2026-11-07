@@ -1,12 +1,12 @@
-import { createClient } from '@supabase/supabase-js';
+import supabase from './supabaseClient';
 
-const supabaseUrl = process.env.SUPABASE_URL || 'https://placeholder.supabase.co';
-const supabaseKey =
-  process.env.SUPABASE_SECRET_KEY ||
-  process.env.SUPABASE_SERVICE_KEY ||
-  'placeholder-service-key';
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+
+
+
+
+
+
 
 let cleanupTimer: NodeJS.Timeout | null = null;
 
