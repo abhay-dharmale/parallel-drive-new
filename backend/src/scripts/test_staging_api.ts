@@ -218,6 +218,7 @@ async function main() {
       },
       body: JSON.stringify({
         destinationName: 'Khandala Scenic Route',
+        alternativeRouteSummary: 'Via Express Highway',
         destinationVersion: 0,
         deltaDistanceMeters: 450,
         deltaDurationSeconds: 120,
