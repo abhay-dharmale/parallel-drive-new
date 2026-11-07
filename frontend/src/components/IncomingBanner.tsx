@@ -84,16 +84,16 @@ function getBannerContent(event: IncomingEvent): { icon: string; text: string } 
     case 'music_play': {
       const d = event.data as { fromName: string; song: Song };
       return {
-        icon: '🎵',
+        icon: '♫',
         text: `${d.fromName} is playing "${d.song.title}" — Play Together?`,
       };
     }
     case 'music_pause': {
       const d = event.data as { userName: string };
-      return { icon: '⏸', text: `${d.userName} paused the music` };
+      return { icon: '❚❚', text: `${d.userName} paused the music` };
     }
     case 'music_seek': {
-      return { icon: '⏩', text: 'Partner seeked the track' };
+      return { icon: '▶▶', text: 'Partner seeked the track' };
     }
     case 'vibe_sent': {
       const d = event.data as { vibeEmoji: string; userName: string };
@@ -101,14 +101,14 @@ function getBannerContent(event: IncomingEvent): { icon: string; text: string } 
     }
     case 'quick_message': {
       const d = event.data as { message: string; userName: string };
-      return { icon: '💬', text: `${d.userName}: ${d.message}` };
+      return { icon: '●', text: `${d.userName}: ${d.message}` };
     }
     case 'destination_changed': {
       const d = event.data as { destination: string; userName: string };
-      return { icon: '📍', text: `${d.userName} updated their destination to ${d.destination}` };
+      return { icon: '◆', text: `${d.userName} updated destination to ${d.destination}` };
     }
     default:
-      return { icon: '📣', text: 'New activity from your partner' };
+      return { icon: '✦', text: 'New activity from your partner' };
   }
 }
 

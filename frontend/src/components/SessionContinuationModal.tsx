@@ -1,0 +1,237 @@
+import React from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  Modal,
+} from 'react-native';
+import { useTheme } from '../utils/theme';
+import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+
+interface SessionContinuationModalProps {
+  visible: boolean;
+  remainingMinutes: number;
+  onDecision: (action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now') => void;
+  onDismiss: () => void;
+}
+
+export default function SessionContinuationModal({
+  visible,
+  remainingMinutes,
+  onDecision,
+  onDismiss,
+}: SessionContinuationModalProps): React.ReactElement | null {
+  const { colors, isDark } = useTheme();
+
+  if (!visible) return null;
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="slide"
+      onRequestClose={onDismiss}
+    >
+      <View style={styles.backdrop}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: isDark
+                ? colors.surfaceContainerHigh
+                : colors.surface,
+              borderColor: colors.divider,
+            },
+          ]}
+        >
+          {/* Header */}
+          <View style={styles.header}>
+            <View style={styles.titleRow}>
+              <Text style={styles.icon}>⏱️</Text>
+              <Text style={[styles.title, { color: colors.onSurface }]}>
+                Continue Driving Session?
+              </Text>
+            </View>
+            <TouchableOpacity
+              onPress={onDismiss}
+              style={styles.closeBtn}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss prompt"
+            >
+              <Text style={[styles.closeText, { color: colors.outline }]}>✕</Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
+            Current session lease expires in{' '}
+            <Text style={{ fontWeight: '700', color: colors.primary }}>
+              {Math.max(1, remainingMinutes)} min
+            </Text>
+            . Either driver can extend or end the drive for both participants.
+          </Text>
+
+          {/* Action Buttons with comfortable >= 48dp touch targets */}
+          <View style={styles.actions}>
+            <TouchableOpacity
+              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary }]}
+              onPress={() => onDecision('keep_6h')}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="Keep session for another 6 hours"
+            >
+              <Text style={[styles.btnText, { color: colors.onPrimary }]}>
+                Keep for Another 6 Hours
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.secondaryRow}>
+              <TouchableOpacity
+                style={[
+                  styles.btn,
+                  styles.secondaryBtn,
+                  {
+                    backgroundColor: isDark
+                      ? colors.surfaceContainer
+                      : colors.surfaceContainerLow,
+                    borderColor: colors.outlineVariant,
+                  },
+                ]}
+                onPress={() => onDecision('end_1h')}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="End session in 1 hour"
+              >
+                <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
+                  End in 1 Hour
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.btn,
+                  styles.secondaryBtn,
+                  {
+                    backgroundColor: isDark
+                      ? colors.surfaceContainer
+                      : colors.surfaceContainerLow,
+                    borderColor: colors.outlineVariant,
+                  },
+                ]}
+                onPress={() => onDecision('end_2h')}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="End session in 2 hours"
+              >
+                <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
+                  End in 2 Hours
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <TouchableOpacity
+              style={[
+                styles.btn,
+                styles.destructiveBtn,
+                { backgroundColor: colors.errorContainer },
+              ]}
+              onPress={() => onDecision('end_now')}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="End drive now for both participants"
+            >
+              <Text style={[styles.destructiveText, { color: colors.error }]}>
+                End Drive Now
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+    padding: Spacing.md,
+  },
+  card: {
+    borderRadius: BorderRadius.xl,
+    padding: Spacing.lg,
+    borderWidth: 1,
+    ...Shadows.ambient,
+    marginBottom: Spacing.md,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: Spacing.xs,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+    flex: 1,
+  },
+  icon: {
+    fontSize: 22,
+  },
+  title: {
+    ...Typography.titleMedium,
+    fontWeight: '700',
+    flex: 1,
+  },
+  closeBtn: {
+    padding: Spacing.xs,
+  },
+  closeText: {
+    fontSize: 18,
+    fontWeight: '600',
+  },
+  subtitle: {
+    ...Typography.bodySmall,
+    lineHeight: 18,
+    marginBottom: Spacing.md,
+  },
+  actions: {
+    gap: Spacing.sm,
+  },
+  btn: {
+    minHeight: 48,
+    borderRadius: BorderRadius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.md,
+  },
+  primaryBtn: {
+    ...Shadows.subtle,
+  },
+  btnText: {
+    ...Typography.labelLarge,
+    fontWeight: '700',
+  },
+  secondaryRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+  },
+  secondaryBtn: {
+    flex: 1,
+    borderWidth: 1,
+  },
+  secondaryText: {
+    ...Typography.labelMedium,
+    fontWeight: '600',
+  },
+  destructiveBtn: {
+    marginTop: Spacing.xs,
+  },
+  destructiveText: {
+    ...Typography.labelLarge,
+    fontWeight: '700',
+  },
+});

@@ -16,13 +16,21 @@ CREATE TABLE IF NOT EXISTS public.users (
 
 -- ─── Sessions ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.sessions (
-  id         uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
-  code       text        UNIQUE NOT NULL,
-  creator_id uuid        NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
-  partner_id uuid        REFERENCES public.users(id) ON DELETE SET NULL,
-  status     text        NOT NULL DEFAULT 'waiting'
-                         CHECK (status IN ('waiting', 'active', 'ended')),
-  created_at timestamptz NOT NULL DEFAULT now()
+  id                   uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  code                 text        UNIQUE NOT NULL,
+  creator_id           uuid        NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  partner_id           uuid        REFERENCES public.users(id) ON DELETE SET NULL,
+  status               text        NOT NULL DEFAULT 'waiting'
+                                   CHECK (status IN ('waiting', 'active', 'ended')),
+  activated_at         timestamptz,
+  lease_expires_at     timestamptz,
+  max_expires_at       timestamptz,
+  scheduled_end_at     timestamptz,
+  checkin_id           text,
+  creator_last_seen_at timestamptz DEFAULT now(),
+  partner_last_seen_at timestamptz,
+  termination_reason   text,
+  created_at           timestamptz NOT NULL DEFAULT now()
 );
 
 -- ─── Session Locations (ephemeral, privacy-first) ────────────
@@ -39,10 +47,12 @@ CREATE TABLE IF NOT EXISTS public.session_locations (
 );
 
 -- ─── Indexes ─────────────────────────────────────────────────
-CREATE INDEX IF NOT EXISTS idx_sessions_code       ON public.sessions(code);
-CREATE INDEX IF NOT EXISTS idx_sessions_creator    ON public.sessions(creator_id);
-CREATE INDEX IF NOT EXISTS idx_sessions_partner    ON public.sessions(partner_id);
-CREATE INDEX IF NOT EXISTS idx_locations_session   ON public.session_locations(session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_code          ON public.sessions(code);
+CREATE INDEX IF NOT EXISTS idx_sessions_creator       ON public.sessions(creator_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_partner       ON public.sessions(partner_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_status_lease  ON public.sessions(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_created_status ON public.sessions(created_at, status);
+CREATE INDEX IF NOT EXISTS idx_locations_session      ON public.session_locations(session_id);
 CREATE INDEX IF NOT EXISTS idx_locations_updated   ON public.session_locations(updated_at);
 
 -- ─── Enable Row Level Security ───────────────────────────────
@@ -116,11 +126,89 @@ BEGIN
 END;
 $$;
 
+-- ─── Lifecycle & Privacy: Auto-cleanup expired sessions and stale locations ───
+CREATE OR REPLACE FUNCTION public.cleanup_expired_sessions()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_waiting_expired int := 0;
+  v_lease_expired int := 0;
+  v_purged int := 0;
+  v_loc_deleted int := 0;
+BEGIN
+  -- 1. Expire waiting sessions older than 30 minutes
+  WITH exp_waiting AS (
+    UPDATE public.sessions
+    SET status = 'ended',
+        termination_reason = 'waiting_timeout'
+    WHERE status = 'waiting'
+      AND created_at < now() - INTERVAL '30 minutes'
+    RETURNING id
+  )
+  SELECT count(*) INTO v_waiting_expired FROM exp_waiting;
+
+  -- 2. Expire active sessions whose lease_expires_at, max_expires_at, or scheduled_end_at has passed
+  WITH exp_active AS (
+    UPDATE public.sessions
+    SET status = 'ended',
+        termination_reason = CASE
+          WHEN max_expires_at IS NOT NULL AND max_expires_at <= now() THEN 'max_duration_reached'
+          WHEN scheduled_end_at IS NOT NULL AND scheduled_end_at <= now() THEN 'scheduled_end'
+          ELSE 'lease_expired'
+        END
+    WHERE status = 'active'
+      AND (
+        (lease_expires_at IS NOT NULL AND lease_expires_at <= now())
+        OR (max_expires_at IS NOT NULL AND max_expires_at <= now())
+        OR (scheduled_end_at IS NOT NULL AND scheduled_end_at <= now())
+      )
+    RETURNING id
+  )
+  SELECT count(*) INTO v_lease_expired FROM exp_active;
+
+  -- 3. Delete session_locations for all ended sessions immediately (privacy first)
+  WITH del_locs AS (
+    DELETE FROM public.session_locations
+    WHERE session_id IN (
+      SELECT id FROM public.sessions WHERE status = 'ended'
+    )
+    RETURNING id
+  )
+  SELECT count(*) INTO v_loc_deleted FROM del_locs;
+
+  -- 4. Purge stale locations (> 10 min without updates)
+  DELETE FROM public.session_locations
+  WHERE updated_at < now() - INTERVAL '10 minutes';
+
+  -- 5. Purge ended sessions older than 24-hour retention window (tombstone retention)
+  WITH purged AS (
+    DELETE FROM public.sessions
+    WHERE status = 'ended'
+      AND (
+        (lease_expires_at IS NOT NULL AND lease_expires_at < now() - INTERVAL '24 hours')
+        OR (created_at < now() - INTERVAL '48 hours')
+      )
+    RETURNING id
+  )
+  SELECT count(*) INTO v_purged FROM purged;
+
+  RETURN jsonb_build_object(
+    'waiting_expired', v_waiting_expired,
+    'lease_expired', v_lease_expired,
+    'locations_cleaned', v_loc_deleted,
+    'sessions_purged', v_purged,
+    'timestamp', now()
+  );
+END;
+$$;
+
 -- ─── pg_cron job (run in Supabase dashboard after enabling pg_cron) ──────────
 -- SELECT cron.schedule(
---   'cleanup-stale-locations',
---   '*/10 * * * *',
---   'SELECT public.cleanup_old_locations()'
+--   'cleanup-expired-sessions-every-5m',
+--   '*/5 * * * *',
+--   'SELECT public.cleanup_expired_sessions()'
 -- );
 
 -- ─── Realtime: Enable postgres_changes on sessions ───────────

@@ -56,7 +56,7 @@ export default function DestinationSheet({
       const places = await searchPlaces(text);
       setResults(places);
       setSearching(false);
-    }, 800);
+    }, 350);
   }, []);
 
   const handleSelect = useCallback(
@@ -147,7 +147,7 @@ export default function DestinationSheet({
       ) : (
         <BottomSheetView style={styles.footer}>
           <TouchableOpacity onPress={onClear} style={styles.clearBtn}>
-            <Text style={styles.clearText}>🗑 Remove destination</Text>
+            <Text style={styles.clearText}>✕ Remove destination</Text>
           </TouchableOpacity>
         </BottomSheetView>
       )}
@@ -187,8 +187,6 @@ const styles = StyleSheet.create({
   },
   resultItem: {
     paddingVertical: Spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.surfaceContainerLow,
   },
   resultName: {
     ...Typography.bodyMd,

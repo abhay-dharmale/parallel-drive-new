@@ -1,0 +1,8 @@
+<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Parallel Drive logo">
+  <rect width="256" height="256" rx="64" fill="#FAF8FF"/>
+  <g transform="translate(128 128)">
+    <rect x="-50" y="-76" width="28" height="152" rx="14" transform="rotate(-18)" fill="#00288E"/>
+    <rect x="22" y="-76" width="28" height="152" rx="14" transform="rotate(18)" fill="#0058BE"/>
+    <rect x="-42" y="-11" width="84" height="22" rx="11" fill="#003D27"/>
+  </g>
+</svg>
