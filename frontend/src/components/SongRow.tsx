@@ -14,10 +14,21 @@ interface SongRowProps {
 /** Fixed row height — must match getItemLayout in MusicSearchScreen */
 export const SONG_ROW_HEIGHT = 68;
 
+import { useTheme } from '../utils/theme';
+
 function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement {
+  const { colors, isDark } = useTheme();
+
   return (
     <TouchableOpacity
-      style={[styles.row, isPlaying && styles.rowActive]}
+      style={[
+        styles.row,
+        isPlaying && {
+          backgroundColor: isDark
+            ? colors.surfaceContainerHigh
+            : colors.surfaceContainerLow,
+        },
+      ]}
       onPress={() => onPress(song)}
       activeOpacity={0.7}
       accessibilityRole="button"
@@ -33,8 +44,19 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
             cachePolicy="memory-disk"
           />
         ) : (
-          <View style={styles.noImageBox}>
-            <Text style={styles.noImageText}>♪</Text>
+          <View
+            style={[
+              styles.noImageBox,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainer
+                  : colors.surfaceContainerHigh,
+              },
+            ]}
+          >
+            <Text style={[styles.noImageText, { color: colors.onSurfaceVariant }]}>
+              ♪
+            </Text>
           </View>
         )}
       </View>
@@ -42,20 +64,32 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
       {/* Text info */}
       <View style={styles.info}>
         <Text
-          style={[styles.title, isPlaying && styles.titleActive]}
+          style={[
+            styles.title,
+            { color: isPlaying ? colors.primary : colors.onSurface },
+          ]}
           numberOfLines={1}
         >
           {song.title}
         </Text>
-        <Text style={styles.artist} numberOfLines={1}>
+        <Text
+          style={[styles.artist, { color: colors.onSurfaceVariant }]}
+          numberOfLines={1}
+        >
           {song.artist}
         </Text>
       </View>
 
       {/* Duration + playing indicator */}
       <View style={styles.right}>
-        {isPlaying && <View style={styles.playingDot} />}
-        <Text style={styles.duration}>{formatDuration(song.duration)}</Text>
+        {isPlaying && (
+          <View
+            style={[styles.playingDot, { backgroundColor: colors.primary }]}
+          />
+        )}
+        <Text style={[styles.duration, { color: colors.onSurfaceVariant }]}>
+          {formatDuration(song.duration)}
+        </Text>
       </View>
     </TouchableOpacity>
   );

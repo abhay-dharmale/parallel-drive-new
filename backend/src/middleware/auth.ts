@@ -2,10 +2,13 @@ import { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 
 // Use service key to verify tokens without RLS restrictions
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_KEY!
-);
+const supabaseUrl = process.env.SUPABASE_URL || 'https://placeholder.supabase.co';
+const supabaseKey =
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_SERVICE_KEY ||
+  'placeholder-service-key';
+
+const supabase = createClient(supabaseUrl, supabaseKey);
 
 // Extend Express Request to carry verified userId
 declare global {

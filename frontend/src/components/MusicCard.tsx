@@ -8,16 +8,21 @@ import {
 } from 'react-native';
 import { Image } from 'expo-image';
 import Slider from '@react-native-community/slider';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import {
   useAppState,
   useAppDispatch,
   useChannel,
+  broadcastMusicInvite,
+  broadcastMusicResume,
   broadcastMusicPlay,
   broadcastMusicPause,
   broadcastMusicSeek,
+  ALWAYS_ALLOW_MUSIC_KEY,
   Song,
 } from '../context/AppContext';
 import * as audioService from '../services/audioPlayerService';
@@ -29,6 +34,7 @@ interface Props {
 }
 
 export default function MusicCard({ navigation }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -38,8 +44,16 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
   const [seekDragging, setSeekDragging] = useState(false);
   const [seekValue, setSeekValue] = useState(0);
 
-  const { music, user } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncMode, partnerSyncRequest } = music;
+  const { music, user, alwaysAllowMusic } = appState;
+  const {
+    currentSong,
+    isPlaying,
+    positionMs,
+    durationMs,
+    partnerSyncRequest,
+    activeEventId,
+    tickAuthorityUserId,
+  } = music;
 
   // Auto-expand when partner sends sync request
   useEffect(() => {
@@ -57,27 +71,99 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
         await audioService.pauseAudio();
         dispatch({ type: 'SET_PLAYING', payload: false });
         const pos = await audioService.getPosition();
-        if (channel && user) broadcastMusicPause(channel, pos, user.displayName);
+        if (channel && user) {
+          broadcastMusicPause(
+            channel,
+            pos,
+            user.displayName || 'Driver',
+            currentSong.id,
+            tickAuthorityUserId ?? user.id,
+            user.id,
+            activeEventId || undefined
+          );
+        }
       } else {
-        await audioService.resumeAudio();
+        // Verify native player track matches UI currentSong before resuming
+        const activeTrack = audioService.getActiveTrack();
+        if (
+          !activeTrack ||
+          activeTrack.songId !== currentSong.id ||
+          activeTrack.status === 'error'
+        ) {
+          console.warn(
+            '[music-card] Native player track mismatch on resume. Preparing track:',
+            currentSong.id,
+            activeTrack?.songId
+          );
+          if (currentSong.audioUrl) {
+            const ready = await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
+            if (!ready) {
+              console.warn('[music-card] Failed to re-prepare track on resume');
+              navigation.navigate('MusicSearch');
+              return;
+            }
+          } else {
+            navigation.navigate('MusicSearch');
+            return;
+          }
+        }
+
+        const resumed = await audioService.resumeAudio();
+        if (!resumed) {
+          console.warn('[music-card] resumeAudio failed');
+          return;
+        }
+
         dispatch({ type: 'SET_PLAYING', payload: true });
-        if (channel && user) broadcastMusicPlay(channel, currentSong, positionMs, user.displayName);
+        dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
+        const pos = await audioService.getPosition();
+        if (channel && user) {
+          const eventId = `music-res-${Date.now()}`;
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+          broadcastMusicResume(
+            channel,
+            pos,
+            user.displayName || 'Driver',
+            currentSong.id,
+            user.id,
+            user.id,
+            eventId
+          );
+        }
       }
     } catch (err) {
       console.warn('[music-card] play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, positionMs, dispatch, navigation]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, dispatch, navigation]);
 
   // ── Seek ───────────────────────────────────────────────────
   const handleSeekComplete = useCallback(
     async (value: number) => {
       setSeekDragging(false);
       const ms = Math.round(value);
+      if (!isFinite(ms) || ms < 0 || !currentSong) return;
+
+      const activeTrack = audioService.getActiveTrack();
+      if (!activeTrack || activeTrack.songId !== currentSong.id || activeTrack.status === 'error') {
+        console.warn('[music-card] Cannot seek: native track does not match current song');
+        return;
+      }
+
       await audioService.seekAudio(ms);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
-      if (channel) broadcastMusicSeek(channel, ms);
+      if (channel && user) {
+        broadcastMusicSeek(
+          channel,
+          ms,
+          currentSong.id,
+          tickAuthorityUserId ?? user.id,
+          user.id,
+          activeEventId || undefined
+        );
+      }
     },
-    [channel, dispatch]
+    [channel, currentSong, user, activeEventId, tickAuthorityUserId, dispatch]
   );
 
   // ── Accept partner sync ────────────────────────────────────
@@ -88,14 +174,14 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
       const { song, positionMs: partnerPos } = partnerSyncRequest;
       const targetPos = partnerPos + 500; // 500ms 4G compensation
 
-      const response = await authFetch(`/api/music/play/${song.id}`);
+      const response = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
       if (!response.ok) throw new Error('fetch failed');
       const data = (await response.json()) as { audioUrl: string };
 
       const songWithUrl: Song = { ...song, audioUrl: data.audioUrl };
       dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
 
-      await audioService.playAudio(data.audioUrl, (status) => {
+      await audioService.playAudio(song.id, data.audioUrl, (status) => {
         if (!status.isLoaded) return;
         dispatch({
           type: 'UPDATE_POSITION',
@@ -118,14 +204,26 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
 
   // ── Toggle sync mode ───────────────────────────────────────
   const handleToggleSync = useCallback(() => {
-    dispatch({ type: 'TOGGLE_SYNC_MODE' });
-  }, [dispatch]);
+    const nextVal = !alwaysAllowMusic;
+    dispatch({ type: 'SET_ALWAYS_ALLOW_MUSIC', payload: nextVal });
+    AsyncStorage.setItem(ALWAYS_ALLOW_MUSIC_KEY, nextVal ? 'true' : 'false').catch(() => {});
+  }, [dispatch, alwaysAllowMusic]);
 
   const progressMs = seekDragging ? seekValue : positionMs;
 
   // ──────────────────────────────────────────────────────────
   return (
-    <View style={styles.card}>
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: isDark
+            ? colors.surfaceContainerLow
+            : colors.surfaceContainerLowest,
+          borderColor: colors.divider,
+        },
+      ]}
+    >
       {/* ── Collapsed header ─────────────────────────────── */}
       <TouchableOpacity
         style={styles.collapsedRow}
@@ -143,16 +241,32 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               cachePolicy="memory-disk"
             />
           ) : (
-            <View style={[styles.thumbnailSm, styles.thumbnailPlaceholder]}>
-              <Text style={styles.musicNote}>♪</Text>
+            <View
+              style={[
+                styles.thumbnailSm,
+                styles.thumbnailPlaceholder,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainer
+                    : colors.surfaceContainerHigh,
+                },
+              ]}
+            >
+              <Text style={[styles.musicNote, { color: colors.onSurfaceVariant }]}>♫</Text>
             </View>
           )}
           <View style={styles.collapsedText}>
-            <Text style={styles.collapsedTitle} numberOfLines={1}>
+            <Text
+              style={[styles.collapsedTitle, { color: colors.onSurface }]}
+              numberOfLines={1}
+            >
               {currentSong?.title ?? 'No music playing'}
             </Text>
             {currentSong && (
-              <Text style={styles.collapsedArtist} numberOfLines={1}>
+              <Text
+                style={[styles.collapsedArtist, { color: colors.onSurfaceVariant }]}
+                numberOfLines={1}
+              >
                 {currentSong.artist}
               </Text>
             )}
@@ -165,39 +279,60 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               style={styles.playPauseSm}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
-              <Text style={styles.playPauseIcon}>{isPlaying ? '⏸' : '▶️'}</Text>
+              <Text style={[styles.playPauseIcon, { color: colors.primary }]}>
+                {isPlaying ? '❚❚' : '▶'}
+              </Text>
             </TouchableOpacity>
           )}
-          <Text style={styles.chevron}>{expanded ? '▲' : '▼'}</Text>
+          <Text style={[styles.chevron, { color: colors.onSurfaceVariant }]}>
+            {expanded ? '▲' : '▼'}
+          </Text>
         </View>
       </TouchableOpacity>
 
       {/* ── Expanded player ──────────────────────────────── */}
       {expanded && (
-        <View style={styles.expandedContent}>
+        <View style={[styles.expandedContent, { borderTopColor: colors.divider }]}>
           {/* Partner sync request banner */}
           {partnerSyncRequest && (
-            <View style={styles.syncBanner}>
+            <View
+              style={[
+                styles.syncBanner,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
+            >
               <View style={styles.syncBannerLeft}>
-                <Text style={styles.syncEmoji}>🎵</Text>
+                <Text style={[styles.syncEmoji, { color: colors.primary }]}>♫</Text>
                 <View style={styles.syncTextBlock}>
-                  <Text style={styles.syncTitle} numberOfLines={1}>
+                  <Text
+                    style={[styles.syncTitle, { color: colors.onSurfaceVariant }]}
+                    numberOfLines={1}
+                  >
                     {partnerSyncRequest.fromName} is playing
                   </Text>
-                  <Text style={styles.syncSong} numberOfLines={1}>
+                  <Text
+                    style={[styles.syncSong, { color: colors.primary }]}
+                    numberOfLines={1}
+                  >
                     {partnerSyncRequest.song.title}
                   </Text>
                 </View>
               </View>
               <TouchableOpacity
                 onPress={handleAcceptSync}
-                style={styles.syncButton}
+                style={[styles.syncButton, { backgroundColor: colors.primary }]}
                 disabled={loadingPlay}
               >
                 {loadingPlay ? (
-                  <ActivityIndicator color={Colors.onPrimary} size="small" />
+                  <ActivityIndicator color={colors.onPrimary} size="small" />
                 ) : (
-                  <Text style={styles.syncButtonText}>Play Together</Text>
+                  <Text style={[styles.syncButtonText, { color: colors.onPrimary }]}>
+                    Play Together
+                  </Text>
                 )}
               </TouchableOpacity>
             </View>
@@ -214,10 +349,16 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   cachePolicy="memory-disk"
                 />
                 <View style={styles.songInfo}>
-                  <Text style={styles.songTitle} numberOfLines={2}>
+                  <Text
+                    style={[styles.songTitle, { color: colors.onSurface }]}
+                    numberOfLines={2}
+                  >
                     {currentSong.title}
                   </Text>
-                  <Text style={styles.songArtist} numberOfLines={1}>
+                  <Text
+                    style={[styles.songArtist, { color: colors.onSurfaceVariant }]}
+                    numberOfLines={1}
+                  >
                     {currentSong.artist}
                   </Text>
                 </View>
@@ -230,9 +371,11 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   minimumValue={0}
                   maximumValue={durationMs > 0 ? durationMs : 1}
                   value={Math.min(progressMs, durationMs > 0 ? durationMs : 0)}
-                  minimumTrackTintColor={Colors.primary}
-                  maximumTrackTintColor={Colors.surfaceContainerHigh}
-                  thumbTintColor={Colors.primary}
+                  minimumTrackTintColor={colors.primary}
+                  maximumTrackTintColor={
+                    isDark ? colors.surfaceContainerHigh : colors.surfaceContainer
+                  }
+                  thumbTintColor={colors.primary}
                   disabled={durationMs === 0}
                   onSlidingStart={(v) => {
                     setSeekDragging(true);
@@ -243,10 +386,14 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                   accessibilityLabel="Seek music position"
                 />
                 <View style={styles.timeRow}>
-                  <Text style={styles.timeText}>
+                  <Text
+                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
+                  >
                     {formatDuration(Math.floor(progressMs / 1000))}
                   </Text>
-                  <Text style={styles.timeText}>
+                  <Text
+                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
+                  >
                     {formatDuration(Math.floor(durationMs / 1000))}
                   </Text>
                 </View>
@@ -255,12 +402,14 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               {/* Play/Pause button */}
               <TouchableOpacity
                 onPress={handlePlayPause}
-                style={styles.playPauseBig}
+                style={[styles.playPauseBig, { backgroundColor: colors.primary }]}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
               >
-                <Text style={styles.playPauseBigIcon}>{isPlaying ? '⏸' : '▶'}</Text>
+                <Text style={[styles.playPauseBigIcon, { color: colors.onPrimary }]}>
+                  {isPlaying ? '❚❚' : '▶'}
+                </Text>
               </TouchableOpacity>
             </>
           )}
@@ -269,11 +418,21 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
           <View style={styles.controlsRow}>
             {/* Auto-sync toggle */}
             <TouchableOpacity onPress={handleToggleSync} style={styles.syncToggle}>
-              <View style={[styles.syncDot, syncMode === 'auto' && styles.syncDotActive]} />
-              <Text style={styles.syncLabel}>
-                {'Auto-sync: '}
-                <Text style={syncMode === 'auto' ? styles.syncOn : styles.syncOff}>
-                  {syncMode === 'auto' ? 'ON' : 'OFF'}
+              <View
+                style={[
+                  styles.syncDot,
+                  { backgroundColor: alwaysAllowMusic ? colors.primary : colors.outline },
+                ]}
+              />
+              <Text style={[styles.syncLabel, { color: colors.onSurfaceVariant }]}>
+                {'Always-allow: '}
+                <Text
+                  style={{
+                    color: alwaysAllowMusic ? colors.primary : colors.outline,
+                    fontWeight: '700',
+                  }}
+                >
+                  {alwaysAllowMusic ? 'ON' : 'OFF'}
                 </Text>
               </Text>
             </TouchableOpacity>
@@ -281,11 +440,20 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
             {/* Open music search */}
             <TouchableOpacity
               onPress={() => navigation.navigate('MusicSearch')}
-              style={styles.findMusicButton}
+              style={[
+                styles.findMusicButton,
+                {
+                  backgroundColor: isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
+              ]}
               accessibilityRole="button"
               accessibilityLabel="Search for music"
             >
-              <Text style={styles.findMusicText}>🔍 Find Music</Text>
+              <Text style={[styles.findMusicText, { color: colors.primary }]}>
+                Find Music
+              </Text>
             </TouchableOpacity>
           </View>
         </View>

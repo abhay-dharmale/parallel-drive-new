@@ -14,7 +14,10 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
+
+import { useAppState } from '../context/AppContext';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
@@ -22,8 +25,10 @@ type Props = {
 };
 
 export default function SetupScreen({ navigation, route }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
+  const state = useAppState();
   const { mode } = route.params;
-  const [displayName, setDisplayName] = useState('');
+  const [displayName, setDisplayName] = useState(state.user?.displayName || 'Driver');
 
   const isValid = displayName.trim().length >= 1 && displayName.trim().length <= 30;
 
@@ -34,7 +39,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
     if (mode === 'start') {
       navigation.navigate('Destination', {
         displayName: name,
-        sessionId: '',   // will be set after session creation in DestinationScreen
+        sessionId: '', // will be set after session creation in DestinationScreen
         mode: 'start',
       });
     } else {
@@ -43,7 +48,10 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
   }, [displayName, isValid, mode, navigation]);
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={['top', 'bottom']}
+    >
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -58,33 +66,43 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
             style={styles.backButton}
             hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
           >
-            <Text style={styles.backText}>← Back</Text>
+            <Text style={[styles.backText, { color: colors.primary }]}>← Back</Text>
           </TouchableOpacity>
 
           <View style={styles.main}>
-            <Text style={styles.heading}>
+            <Text style={[styles.heading, { color: colors.onBackground }]}>
               {mode === 'start' ? 'Start a Drive' : 'Join a Drive'}
             </Text>
-            <Text style={styles.subtitle}>
+            <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
               What should your partner call you?
             </Text>
 
             <View style={styles.inputWrapper}>
               <TextInput
-                style={styles.input}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: isDark
+                      ? colors.surfaceContainer
+                      : colors.surfaceContainerLow,
+                    color: colors.onSurface,
+                    borderColor: colors.divider,
+                  },
+                ]}
                 placeholder="Your name or nickname"
-                placeholderTextColor={Colors.outline}
+                placeholderTextColor={colors.outline}
                 value={displayName}
                 onChangeText={setDisplayName}
                 maxLength={30}
-                autoFocus
                 autoCapitalize="words"
                 returnKeyType="done"
                 onSubmitEditing={handleContinue}
                 accessibilityLabel="Enter your display name"
               />
               {displayName.length > 0 && (
-                <Text style={styles.charCount}>{displayName.length}/30</Text>
+                <Text style={[styles.charCount, { color: colors.outline }]}>
+                  {displayName.length}/30
+                </Text>
               )}
             </View>
           </View>
@@ -103,12 +121,22 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
                 start={GradientCTA.start}
                 end={GradientCTA.end}
                 style={styles.ctaButton}
+                pointerEvents="none"
               >
                 <Text style={styles.ctaText}>Continue</Text>
               </LinearGradient>
             ) : (
-              <View style={[styles.ctaButton, styles.ctaDisabledBg]}>
-                <Text style={[styles.ctaText, { color: Colors.outline }]}>
+              <View
+                style={[
+                  styles.ctaButton,
+                  {
+                    backgroundColor: isDark
+                      ? colors.surfaceContainerHigh
+                      : colors.surfaceContainer,
+                  },
+                ]}
+              >
+                <Text style={[styles.ctaText, { color: colors.outline }]}>
                   Continue
                 </Text>
               </View>
@@ -122,7 +150,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1 },
   content: {
     flexGrow: 1,
     paddingHorizontal: Spacing.xl,
@@ -132,32 +160,30 @@ const styles = StyleSheet.create({
   backButton: { marginBottom: Spacing.xl },
   backText: {
     ...Typography.bodyMd,
-    color: Colors.primary,
+    fontWeight: '600',
   },
   main: { flex: 1, justifyContent: 'center', paddingBottom: Spacing.xxl },
   heading: {
     ...Typography.headlineLg,
-    color: Colors.onBackground,
+    fontSize: 28,
+    fontWeight: '800',
     marginBottom: Spacing.sm,
   },
   subtitle: {
     ...Typography.bodyLg,
-    color: Colors.onSurfaceVariant,
     marginBottom: Spacing.xxl,
   },
   inputWrapper: { position: 'relative' },
   input: {
     ...Typography.bodyLg,
-    color: Colors.onSurface,
-    backgroundColor: Colors.surfaceContainerLow,
-    borderRadius: BorderRadius.md,
+    borderRadius: BorderRadius.lg,
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md + 2,
     paddingRight: 60,
+    borderWidth: 1,
   },
   charCount: {
     ...Typography.labelMd,
-    color: Colors.outline,
     position: 'absolute',
     right: Spacing.md,
     top: '50%',
@@ -170,10 +196,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: BorderRadius.xl,
   },
-  ctaDisabledBg: { backgroundColor: Colors.surfaceContainerHigh },
   ctaText: {
     ...Typography.titleMd,
-    color: Colors.onPrimary,
+    color: '#FFFFFF',
     fontSize: 17,
+    fontWeight: '700',
   },
 });

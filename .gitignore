@@ -24,3 +24,14 @@ backend/.env.local
 Thumbs.db
 .vscode/
 *.swp
+
+.vercel
+.env*
+scratch/
+
+.agents/
+.claude/
+skills-lock.json
+
+artifacts/
+frontend/android/

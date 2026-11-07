@@ -19,3 +19,5 @@ services:
         sync: false
       - key: UPSTASH_REDIS_TOKEN
         sync: false
+      - key: AUDIUS_API_KEY
+        sync: false

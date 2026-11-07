@@ -11,11 +11,13 @@ module.exports = {
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
   splash: {
+    image: './assets/splash-icon.png',
     backgroundColor: '#FAF8FF',
+    resizeMode: 'contain',
   },
   ios: {
     supportsTablet: false,
-    bundleIdentifier: 'com.paralleldrive.app',
+    bundleIdentifier: 'com.abhaydharmale.paralleldrive',
     infoPlist: {
       NSLocationWhenInUseUsageDescription:
         'Parallel Drive uses your location to show your partner how far apart you are, without revealing exact coordinates.',
@@ -25,10 +27,12 @@ module.exports = {
     },
   },
   android: {
+    versionCode: 10,
     adaptiveIcon: {
       backgroundColor: '#1E40AF',
     },
-    package: 'com.paralleldrive.app',
+    package: 'com.abhaydharmale.paralleldrive',
+    googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? './google-services.json',
     permissions: [
       'ACCESS_FINE_LOCATION',
       'ACCESS_COARSE_LOCATION',
@@ -38,6 +42,7 @@ module.exports = {
   },
   plugins: [
     'expo-image',
+    '@maplibre/maplibre-react-native',
     [
       'expo-location',
       {
@@ -54,7 +59,7 @@ module.exports = {
   ],
   extra: {
     eas: {
-      projectId: 'your-eas-project-id',
+      projectId: '6770a732-bdd0-491c-bb6b-3e5cb00296f2',
     },
   },
 };

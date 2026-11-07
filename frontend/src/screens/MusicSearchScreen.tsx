@@ -13,8 +13,15 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
-import { useAppState, useAppDispatch, useChannel, broadcastMusicPlay, Song } from '../context/AppContext';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
+import {
+  useAppState,
+  useAppDispatch,
+  useChannel,
+  broadcastMusicInvite,
+  Song,
+} from '../context/AppContext';
 import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
@@ -23,7 +30,12 @@ type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'MusicSearch'>;
 };
 
+// In-memory query cache for instant search results
+const searchCache = new Map<string, Song[]>();
+const MAX_SEARCH_CACHE = 20;
+
 export default function MusicSearchScreen({ navigation }: Props): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -33,23 +45,50 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Cache audio URLs fetched during this session to avoid re-fetching
   const audioUrlCache = useRef<Record<string, string>>({});
-
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const selectionGenRef = useRef(0);
 
   const performSearch = useCallback(async (text: string) => {
-    if (text.trim().length < 2) return;
+    const trimmed = text.trim();
+    if (trimmed.length < 2) return;
+
+    const lower = trimmed.toLowerCase();
+    if (searchCache.has(lower)) {
+      setResults(searchCache.get(lower)!);
+      setLoading(false);
+      return;
+    }
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    abortControllerRef.current = new AbortController();
+    const signal = abortControllerRef.current.signal;
+
     setLoading(true);
     setError(null);
     try {
-      const response = await authFetch(`/api/music/search?q=${encodeURIComponent(text.trim())}`);
+      const response = await authFetch(
+        `/api/music/search?q=${encodeURIComponent(trimmed)}`,
+        { signal }
+      );
       if (!response.ok) throw new Error('Search failed');
       const data: Song[] = await response.json();
+
+      if (searchCache.size >= MAX_SEARCH_CACHE) {
+        const firstKey = searchCache.keys().next().value;
+        if (firstKey) searchCache.delete(firstKey);
+      }
+      searchCache.set(lower, data);
+
       setResults(data);
-    } catch {
-      setError('Search failed — tap to retry');
-      setResults([]);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setError('Search failed — tap to retry');
+        setResults([]);
+      }
     } finally {
       setLoading(false);
     }
@@ -65,18 +104,24 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         setError(null);
         return;
       }
-      debounceRef.current = setTimeout(() => performSearch(text), 500);
+      // 250ms sensible debounce
+      debounceRef.current = setTimeout(() => performSearch(text), 250);
     },
     [performSearch]
   );
 
   const handleSelectSong = useCallback(
     async (song: Song) => {
+      const gen = ++selectionGenRef.current;
       try {
-        let audioUrl = audioUrlCache.current[song.id];
+        let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
 
         if (!audioUrl) {
-          const response = await authFetch(`/api/music/play/${song.id}`);
+          const response = await authFetch(
+            `/api/music/play/${encodeURIComponent(song.id)}`
+          );
+          if (gen !== selectionGenRef.current) return;
+
           if (!response.ok) {
             const err = (await response.json()) as { error?: string };
             if (response.status === 504) {
@@ -95,9 +140,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           audioUrlCache.current[song.id] = audioUrl;
         }
 
-        // Play locally
-        await audioService.playAudio(audioUrl, (status) => {
+        if (gen !== selectionGenRef.current) return;
+
+        // Play locally with verified readiness
+        const played = await audioService.playAudio(song.id, audioUrl, (status) => {
           if (!status.isLoaded) return;
+          if (gen !== selectionGenRef.current) return;
           dispatch({
             type: 'UPDATE_POSITION',
             payload: {
@@ -110,17 +158,40 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           }
         });
 
-        const songWithUrl: Song = { ...song, audioUrl };
-        dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+        if (gen !== selectionGenRef.current) return;
 
-        // Broadcast to partner
+        if (!played) {
+          setError("Couldn't start playback for this song. Try another.");
+          dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+          return;
+        }
+
+        const songWithUrl: Song = { ...song, audioUrl };
+        const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+        dispatch({ type: 'SET_PLAYING', payload: true });
+        dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+
+        // Broadcast to partner using the handshake protocol with confirmed stream URL
         if (channel && appState.user) {
-          broadcastMusicPlay(channel, song, 0, appState.user.displayName);
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: appState.user.id });
+          broadcastMusicInvite(
+            channel,
+            songWithUrl,
+            0,
+            appState.user.displayName || 'Driver',
+            appState.user.id,
+            eventId
+          );
         }
 
         navigation.goBack();
       } catch {
-        setError("Couldn't load song — try another");
+        if (gen === selectionGenRef.current) {
+          setError("Couldn't load song — try another");
+        }
       }
     },
     [channel, appState.user, dispatch, navigation]
@@ -138,17 +209,38 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   );
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={['top', 'bottom']}
+    >
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         {/* ── Header ─────────────────────────────────────── */}
-        <View style={styles.header}>
+        <View
+          style={[
+            styles.header,
+            {
+              backgroundColor: isDark
+                ? colors.surfaceContainerLow
+                : colors.surfaceContainerLowest,
+              borderBottomColor: colors.divider,
+            },
+          ]}
+        >
           <TextInput
-            style={styles.searchInput}
-            placeholder="Search YouTube Music..."
-            placeholderTextColor={Colors.outline}
+            style={[
+              styles.searchInput,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainer
+                  : colors.surfaceContainerLow,
+                color: colors.onSurface,
+              },
+            ]}
+            placeholder="Search music…"
+            placeholderTextColor={colors.outline}
             value={query}
             onChangeText={handleQueryChange}
             autoFocus
@@ -156,15 +248,27 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             onSubmitEditing={() => performSearch(query)}
             accessibilityLabel="Search for music"
           />
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeButton}>
-            <Text style={styles.closeText}>✕</Text>
+          <TouchableOpacity
+            onPress={() => navigation.goBack()}
+            style={[
+              styles.closeButton,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              },
+            ]}
+          >
+            <Text style={[styles.closeText, { color: colors.onSurfaceVariant }]}>
+              ✕
+            </Text>
           </TouchableOpacity>
         </View>
 
         {/* ── States ──────────────────────────────────────── */}
         {loading && (
           <View style={styles.centered}>
-            <ActivityIndicator color={Colors.primary} size="large" />
+            <ActivityIndicator color={colors.primary} size="large" />
           </View>
         )}
 
@@ -173,16 +277,27 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             style={styles.centered}
             onPress={() => performSearch(query)}
           >
-            <Text style={styles.errorText}>{error}</Text>
-            <Text style={styles.retryText}>Tap to retry</Text>
+            <Text style={[styles.errorText, { color: colors.error }]}>
+              {error}
+            </Text>
+            <Text style={[styles.retryText, { color: colors.primary }]}>
+              Tap to retry
+            </Text>
           </TouchableOpacity>
         )}
 
-        {!loading && !error && results.length === 0 && query.trim().length >= 2 && (
-          <View style={styles.centered}>
-            <Text style={styles.emptyText}>No songs found</Text>
-          </View>
-        )}
+        {!loading &&
+          !error &&
+          results.length === 0 &&
+          query.trim().length >= 2 && (
+            <View style={styles.centered}>
+              <Text
+                style={[styles.emptyText, { color: colors.onSurfaceVariant }]}
+              >
+                No songs found
+              </Text>
+            </View>
+          )}
 
         {!loading && results.length > 0 && (
           <FlatList
@@ -208,37 +323,39 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1 },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md,
     gap: Spacing.sm,
-    backgroundColor: Colors.surfaceContainerLow,
+    borderBottomWidth: 1,
   },
   searchInput: {
     flex: 1,
     ...Typography.bodyLg,
-    color: Colors.onSurface,
     paddingVertical: Spacing.sm,
     paddingHorizontal: Spacing.md,
-    backgroundColor: Colors.surfaceContainerLowest,
     borderRadius: BorderRadius.md,
   },
   closeButton: {
     padding: Spacing.sm,
     borderRadius: BorderRadius.full,
-    backgroundColor: Colors.surfaceContainer,
     width: 36,
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  closeText: { ...Typography.titleMd, color: Colors.onSurfaceVariant, fontSize: 14 },
-  centered: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: Spacing.sm },
-  errorText: { ...Typography.bodyMd, color: Colors.error, textAlign: 'center' },
-  retryText: { ...Typography.labelMd, color: Colors.primary },
-  emptyText: { ...Typography.bodyMd, color: Colors.onSurfaceVariant },
+  closeText: { ...Typography.titleMd, fontSize: 14 },
+  centered: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: Spacing.sm,
+  },
+  errorText: { ...Typography.bodyMd, textAlign: 'center' },
+  retryText: { ...Typography.labelMd },
+  emptyText: { ...Typography.bodyMd },
   listContent: { paddingBottom: Spacing.xxl },
 });

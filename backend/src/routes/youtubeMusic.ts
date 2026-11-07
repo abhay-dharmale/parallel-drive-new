@@ -1,15 +1,14 @@
 import { Router, Request, Response } from 'express';
-import { searchSongs, getAudioUrl, getVideoInfo } from '../services/youtubeMusicService';
+import { searchSongs, getAudioUrl, getTrackInfo } from '../services/youtubeMusicService';
 import { searchLimiter, playLimiter } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 
-// ─── GET /api/music/search?q=query ───────────────────────────────────────────
 router.get(
   '/search',
-  searchLimiter,
   requireAuth,
+  searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const query = typeof req.query.q === 'string' ? req.query.q : undefined;
 
@@ -19,46 +18,58 @@ router.get(
     }
 
     try {
-      const results = await searchSongs(query.trim());
-      res.json(results);
+      res.json(await searchSongs(query.trim()));
     } catch (err) {
-      console.error('[music/search] error:', (err as Error).message);
-      res.status(500).json({ error: 'Search failed. Please try again.' });
+      console.error('[music/search]', (err as Error).message);
+      const message = (err as Error).message;
+      const status = message.includes('timed out') ? 504 : 502;
+      res.status(status).json({ error: 'Music search is temporarily unavailable. Please try again.' });
     }
   }
 );
 
-// ─── GET /api/music/play/:videoId ─────────────────────────────────────────────
 router.get(
-  '/play/:videoId',
-  playLimiter,
+  '/play/:trackId',
   requireAuth,
+  playLimiter,
   async (req: Request, res: Response): Promise<void> => {
-    const { videoId } = req.params;
+    const startTime = Date.now();
+    const trackId = typeof req.params.trackId === 'string' ? req.params.trackId : undefined;
+    const forceRefresh = req.query.forceRefresh === 'true';
+    const correlationId = (req.headers['x-correlation-id'] as string) || `m-${Date.now()}`;
 
-    if (!videoId || typeof videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-      res.status(400).json({ error: 'Invalid video ID' });
+    if (!trackId || !/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
+      res.status(400).json({ error: 'Invalid track ID' });
       return;
     }
 
     try {
-      // Fetch info and audio URL in parallel for speed
-      const id = videoId as string;
-      const [info, audioUrl] = await Promise.all([
-        getVideoInfo(id),
-        getAudioUrl(id),
-      ]);
+      const audioUrlPromise = getAudioUrl(trackId, forceRefresh);
+      const trackInfoPromise = getTrackInfo(trackId).catch((err) => {
+        console.warn(`[music/play] non-critical track info fetch skipped:`, (err as Error).message);
+        return {
+          id: trackId,
+          title: 'Selected Track',
+          artist: 'Artist',
+          thumbnail: '',
+          duration: 0,
+          source: 'audius' as const,
+        };
+      });
 
+      const [audioUrl, info] = await Promise.all([audioUrlPromise, trackInfoPromise]);
+      const elapsed = Date.now() - startTime;
+      console.log(`[music/play] req=${correlationId} track=${trackId} user=${req.userId} elapsed=${elapsed}ms status=200 forceRefresh=${forceRefresh}`);
       res.json({ ...info, audioUrl });
     } catch (err) {
       const message = (err as Error).message;
-      console.error('[music/play] error:', message);
-
-      if (message.includes('timeout') || message.includes('ETIMEDOUT')) {
-        res.status(504).json({ error: 'Audio extraction timed out. Please retry.' });
-      } else {
-        res.status(500).json({ error: 'Could not load audio. Try another song.' });
-      }
+      const elapsed = Date.now() - startTime;
+      const status = message.includes('timed out') ? 504 : 502;
+      console.error(`[music/play] req=${correlationId} track=${trackId} user=${req.userId} elapsed=${elapsed}ms status=${status} error=${message}`);
+      res.status(status).json({
+        error: 'This track could not be loaded. Try another song.',
+        code: status === 504 ? 'GATEWAY_TIMEOUT' : 'UPSTREAM_UNAVAILABLE',
+      });
     }
   }
 );

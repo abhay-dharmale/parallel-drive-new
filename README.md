@@ -31,23 +31,15 @@ parallel drive/
 1. Go to [upstash.com](https://upstash.com) → Create Database (free tier, select region closest to your Render server)
 2. Copy: **UPSTASH_REDIS_URL** and **UPSTASH_REDIS_TOKEN** from the console
 
-### 3. yt-dlp Binary (CRITICAL)
-The entire music feature depends on this binary.
-1. Go to https://github.com/yt-dlp/yt-dlp/releases/latest
-2. Download `yt-dlp` (the Linux binary — no extension, **not** `.exe`)
-3. Place it at `backend/yt-dlp`
-4. Commit it to git (Render needs it):
-   ```
-   # In backend/.gitignore, ensure there's no rule ignoring 'yt-dlp'
-   # Add this line to explicitly include it:
-   !yt-dlp
-   ```
+### 3. Audius Music API
+Parallel Drive uses Audius for music search and direct audio streaming instead of running a `yt-dlp` extraction process for every track. Audius currently documents a free API plan with 10 requests/second and 500,000 requests/month. Set `AUDIUS_API_KEY` in the backend environment; the mobile app never receives a bearer token.
 
+Only Audius tracks marked streamable, with stream access and without an access gate, are exposed to the app. This keeps the music picker aligned with the free-to-stream requirement. The provider is kept behind `/api/music/*`, so it can be replaced later without rewriting the player or sync protocol.
 ### 4. Deploy Backend to Render.com
 1. Push code to GitHub
 2. [render.com](https://render.com) → New Web Service → connect your repo → select `backend/` as root
 3. **Build command:** `npm install && npm run build`
-4. **Start command:** `chmod +x yt-dlp && npm run start:prod`
+4. **Start command:** `npm run start:prod`
 5. **Environment variables** (add all from `backend/.env.example`):
    ```
    SUPABASE_URL=https://your-project.supabase.co
@@ -96,6 +88,7 @@ npx expo start         # scan QR with Expo Go app
 | `UPSTASH_REDIS_TOKEN` | Upstash Redis access token |
 | `PORT` | Port to listen on (Render sets this automatically) |
 | `ALLOWED_ORIGINS` | Comma-separated allowed CORS origins |
+| `AUDIUS_API_KEY` | Optional Audius API key |
 
 ### Frontend (`frontend/.env`)
 | Variable | Description |
@@ -162,10 +155,20 @@ Device A (Driver 1)                    Device B (Driver 2)
 
 | Decision | Reason |
 |---|---|
-| yt-dlp binary (not npm packages) | All npm YouTube extraction packages are broken as of 2025 |
+| Audius direct streaming | Avoids per-play media extraction and lets phones stream directly from the music provider |
 | Supabase Realtime Broadcast | No extra Socket.IO server needed; Supabase WebSocket is included |
 | 5-second location interval | Battery + data efficiency; continuous GPS streaming is unnecessary |
-| 500ms debounce on music search | Prevents yt-dlp process pile-up |
-| Redis cache audio URLs 5hr | YouTube signed URLs expire ~6hr; reduces latency for replays |
-| +500ms position compensation | Accounts for 4G latency when syncing music position |
+| 500ms debounce on music search | Limits redundant provider searches on slow/mobile networks |
+| Redis cache stream URLs 5min | Reduces repeat stream-resolution latency without keeping provider URLs stale for too long |
+| Playback clock correction | 3-second sync ticks compensate for network jitter without constant seeking |
 | Anonymous Supabase auth | No friction login; real JWT enables RLS security |
+
+
+## Performance & resilience notes
+
+- Realtime location broadcasts stay on the hot path; database persistence is throttled to once every 15 seconds.
+- Backend API requests and geocoding calls have bounded timeouts so poor connectivity does not leave the UI spinning forever.
+- Audius audio is streamed directly to the device rather than proxied through Render.
+- Playback waits for the native audio player to become ready before applying a sync seek.
+- Auto-sync sends a lightweight playback clock every 3 seconds and corrects only meaningful drift.
+- A joining/reconnecting driver can request the current music state instead of waiting for the next song change.

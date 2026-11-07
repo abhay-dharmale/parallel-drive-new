@@ -1,43 +1,7 @@
-import { exec } from 'child_process';
-import { promisify } from 'util';
-import path from 'path';
-import fs from 'fs';
 import redisService from './redisService';
 
-const execAsync = promisify(exec);
-
-/**
- * yt-dlp binary resolution:
- * - On Linux (Render): uses the `yt-dlp` binary (no extension) in the backend root
- * - On Windows (local dev): uses `yt-dlp.exe` in the backend root
- * Both must be placed in the `backend/` directory.
- */
-function getYtDlpPath(): string {
-  const base = process.cwd();
-  // Try platform-specific binary first, then generic name
-  const candidates = [
-    path.join(base, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'),
-    path.join(base, 'yt-dlp.exe'),
-    path.join(base, 'yt-dlp'),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error(
-    'yt-dlp binary not found. Place yt-dlp.exe (Windows) or yt-dlp (Linux) in the backend/ directory.'
-  );
-}
-
-let YT_DLP: string;
-try {
-  YT_DLP = getYtDlpPath();
-  console.log(`[yt-dlp] Using binary: ${YT_DLP}`);
-} catch (e) {
-  console.warn('[yt-dlp] Binary not found — music features will fail until binary is placed.');
-  YT_DLP = 'yt-dlp'; // fallback — will fail at runtime with a clear error
-}
-
-const EXEC_OPTIONS = { maxBuffer: 10 * 1024 * 1024, timeout: 45_000 };
+const AUDIUS_BASE_URL = 'https://api.audius.co/v1';
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface SongResult {
   id: string;
@@ -45,98 +9,196 @@ export interface SongResult {
   artist: string;
   thumbnail: string;
   duration: number;
+  source: 'audius';
+}
+
+function headers(): Record<string, string> {
+  const key = process.env.AUDIUS_API_KEY;
+  return key ? { 'X-API-Key': key } : {};
+}
+
+async function audiusFetch<T>(path: string, params?: Record<string, string>): Promise<T> {
+  const url = new URL(`${AUDIUS_BASE_URL}${path}`);
+  url.searchParams.set('app_name', 'ParallelDrive');
+  Object.entries(params ?? {}).forEach(([key, value]) => url.searchParams.set(key, value));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      headers: headers(),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`Audius request failed: ${response.status}`);
+    }
+
+    return (await response.json()) as T;
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') {
+      throw new Error('Audius request timed out');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type AudiusTrack = {
+  id: string;
+  title?: string;
+  user?: { name?: string; handle?: string };
+  artwork?: { '150x150'?: string; '480x480'?: string; '1000x1000'?: string } | null;
+  duration?: number;
+  is_streamable?: boolean;
+  is_stream_gated?: boolean;
+  stream_conditions?: Record<string, unknown> | null;
+  access?: { stream?: boolean } | null;
+};
+
+type AudiusEnvelope<T> = { data: T };
+
+function isFreeToStream(track: AudiusTrack): boolean {
+  // Only expose tracks that Audius marks as streamable and that are not
+  // behind a purchase/token/access gate. This prevents the UI from offering
+  // tracks that will fail later because they require payment or gated access.
+  return (
+    track.is_streamable === true &&
+    track.access?.stream === true &&
+    track.is_stream_gated !== true &&
+    !track.stream_conditions
+  );
+}
+
+function mapTrack(track: AudiusTrack): SongResult {
+  return {
+    id: track.id,
+    title: track.title ?? 'Unknown Title',
+    artist: track.user?.name ?? track.user?.handle ?? 'Unknown Artist',
+    thumbnail:
+      track.artwork?.['150x150'] ??
+      track.artwork?.['480x480'] ??
+      track.artwork?.['1000x1000'] ??
+      '',
+    duration: track.duration ?? 0,
+    source: 'audius',
+  };
 }
 
 export async function searchSongs(query: string): Promise<SongResult[]> {
-  // Truncate and sanitize: strip all shell-special characters to prevent injection
-  const safe = query.trim().slice(0, 200).replace(/["\\$`!;&|<>(){}]/g, '');
+  const safe = query.trim().slice(0, 120);
   if (!safe) return [];
 
-  const cacheKey = `search:${safe.toLowerCase()}`;
+  const cacheKey = `audius:search:v3:${safe.toLowerCase()}`;
   const cached = await redisService.get(cacheKey);
-  if (cached) return JSON.parse(cached) as SongResult[];
+  if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
 
-  const cmd = `"${YT_DLP}" "ytsearch10:${safe}" --dump-json --skip-download --no-playlist --quiet`;
-  const { stdout } = await execAsync(cmd, EXEC_OPTIONS);
-
-  if (!stdout.trim()) return [];
-
-  const results: SongResult[] = stdout
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        const v = JSON.parse(line) as {
-          id: string;
-          title?: string;
-          uploader?: string;
-          channel?: string;
-          thumbnail?: string;
-          duration?: number;
-        };
-        return [{
-          id: v.id,
-          title: v.title ?? 'Unknown Title',
-          artist: v.uploader ?? v.channel ?? 'Unknown Artist',
-          thumbnail: v.thumbnail ?? '',
-          duration: v.duration ?? 0,
-        }];
-      } catch {
-        return []; // skip malformed lines
-      }
-    });
-
-  await redisService.set(cacheKey, JSON.stringify(results), 3600); // 1 hour
-
-  // Prefetch top 3 audio URLs in background (improves tap-to-play latency)
-  results.slice(0, 3).forEach((song) => {
-    getAudioUrl(song.id).catch(() => {});
+  const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
+    query: safe,
+    limit: '15',
+    sort_method: 'relevant',
   });
+
+  const results = (response.data ?? [])
+    .filter(
+      (track) =>
+        track.id &&
+        track.duration &&
+        track.duration > 0 &&
+        isFreeToStream(track)
+    )
+    .map(mapTrack);
+
+  await redisService.set(cacheKey, JSON.stringify(results), 1800);
+
+  // Pre-resolve stream URLs for top 3 tracks in background for instant tap-to-play
+  if (results.length > 0) {
+    for (const track of results.slice(0, 3)) {
+      getAudioUrl(track.id).catch(() => {});
+    }
+  }
 
   return results;
 }
 
-export async function getAudioUrl(videoId: string): Promise<string> {
-  const cacheKey = `audio:${videoId}`;
-  const cached = await redisService.get(cacheKey);
-  if (cached) return cached;
+export async function getAudioUrl(trackId: string, forceRefresh = false): Promise<string> {
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
+    throw new Error('Invalid Audius track ID');
+  }
 
-  const cmd = `"${YT_DLP}" "https://www.youtube.com/watch?v=${videoId}" -f "bestaudio[ext=webm]/bestaudio" --get-url --quiet`;
-  const { stdout } = await execAsync(cmd, EXEC_OPTIONS);
-  const url = stdout.trim();
+  const cacheKey = `audius:stream:${trackId}`;
+  if (!forceRefresh) {
+    const cached = await redisService.get(cacheKey);
+    if (cached) return cached;
+  }
 
-  if (!url) throw new Error('yt-dlp returned empty URL');
+  // The stream endpoint redirects (302) to an Audius content node.
+  // Using redirect: 'manual' grabs the Location header in ~150ms without waiting for chunked audio downloads.
+  const url = new URL(`${AUDIUS_BASE_URL}/tracks/${trackId}/stream`);
+  url.searchParams.set('app_name', 'ParallelDrive');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-  // YouTube audio URLs expire ~6 hours — cache 5 hours to be safe
-  await redisService.set(cacheKey, url, 18_000);
-  return url;
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: headers(),
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+
+    let finalUrl = response.headers.get('location');
+    if (!finalUrl && response.ok && response.url) {
+      finalUrl = response.url;
+    }
+
+    // Fallback if manual redirect didn't yield location
+    if (!finalUrl) {
+      const followResponse = await fetch(url, {
+        method: 'GET',
+        headers: { ...headers(), Range: 'bytes=0-1' },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      finalUrl = followResponse.url;
+      await followResponse.body?.cancel();
+    }
+
+    if (!finalUrl) {
+      throw new Error(`Audius stream unavailable: ${response.status}`);
+    }
+
+    // Cache for 600s (10 minutes)
+    await redisService.set(cacheKey, finalUrl, 600);
+    return finalUrl;
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') {
+      throw new Error('Audius stream lookup timed out');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export async function getVideoInfo(videoId: string): Promise<SongResult> {
-  const cacheKey = `info:${videoId}`;
+export async function invalidateAudioUrl(trackId: string): Promise<void> {
+  const cacheKey = `audius:stream:${trackId}`;
+  await redisService.del(cacheKey);
+}
+
+export async function getTrackInfo(trackId: string): Promise<SongResult> {
+  const cacheKey = `audius:track:v2:${trackId}`;
   const cached = await redisService.get(cacheKey);
-  if (cached) return JSON.parse(cached) as SongResult;
+  if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult;
 
-  const cmd = `"${YT_DLP}" "https://www.youtube.com/watch?v=${videoId}" --dump-json --skip-download --quiet`;
-  const { stdout } = await execAsync(cmd, EXEC_OPTIONS);
-  const v = JSON.parse(stdout) as {
-    id: string;
-    title?: string;
-    uploader?: string;
-    channel?: string;
-    thumbnail?: string;
-    duration?: number;
-  };
+  const response = await audiusFetch<AudiusEnvelope<AudiusTrack>>(`/tracks/${trackId}`);
+  if (!isFreeToStream(response.data)) {
+    throw new Error('Track is not available for free streaming');
+  }
 
-  const info: SongResult = {
-    id: v.id,
-    title: v.title ?? 'Unknown Title',
-    artist: v.uploader ?? v.channel ?? 'Unknown Artist',
-    thumbnail: v.thumbnail ?? '',
-    duration: v.duration ?? 0,
-  };
-
-  await redisService.set(cacheKey, JSON.stringify(info), 21_600); // 6 hours
+  const info = mapTrack(response.data);
+  await redisService.set(cacheKey, JSON.stringify(info), 3600);
   return info;
 }
