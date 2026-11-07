@@ -366,7 +366,7 @@ async function main() {
     `);
 
     const sqlDecideA = `SELECT public.decide_route_proposal('${SESSION_1}', '${propId}', '${USER_PARTNER}', 'accepted');`;
-    const sqlDecideB = `SELECT public.decide_route_proposal('${SESSION_1}', '${propId}', '${USER_PARTNER}', 'rejected');`;
+    const sqlDecideB = `SELECT public.decide_route_proposal('${SESSION_1}', '${propId}', '${USER_PARTNER}', 'accepted');`;
 
     const [resDecA, resDecB] = await Promise.all([runPsql(sqlDecideA), runPsql(sqlDecideB)]);
     const parsedA = JSON.parse(resDecA.stdout || '{}');
@@ -474,6 +474,65 @@ async function main() {
     const res = await runPsql(sql);
     const passed = res.exitCode !== 0 && (res.stderr.includes('permission denied') || res.stderr.includes('42501'));
     recordResult(11, '[Bonus] Direct INSERT on session_music_events by authenticated role denied with 42501', passed, `stderr: ${res.stderr}`);
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Case 12: Concurrent destination updates serialize cleanly and increment version twice
+  // Session is currently at destination_version = 1 (from Case 6)
+  // Two concurrent calls to update_session_destination with different destinations
+  // Both must succeed, one returns version 2, the other returns version 3
+  // Final database state has version 3
+  // ─────────────────────────────────────────────────────────────
+  {
+    const sqlA = `SELECT public.update_session_destination('${SESSION_1}', '${USER_HOST}', 'Highway Cafe');`;
+    const sqlB = `SELECT public.update_session_destination('${SESSION_1}', '${USER_PARTNER}', 'Mountain Viewpoint');`;
+
+    const [resA, resB] = await Promise.all([runPsql(sqlA), runPsql(sqlB)]);
+    const parsedA = JSON.parse(resA.stdout || '{}');
+    const parsedB = JSON.parse(resB.stdout || '{}');
+
+    const bothSucceeded = parsedA.success === true && parsedB.success === true;
+    const versions = [Number(parsedA.destinationVersion), Number(parsedB.destinationVersion)].sort();
+    const distinctMonotonic = versions[0] === 2 && versions[1] === 3;
+
+    // Verify final DB row
+    const finalRes = await runPsql(`SELECT destination_version, destination_name FROM public.sessions WHERE id = '${SESSION_1}';`);
+    const [finalVer, finalName] = finalRes.stdout.trim().split('|');
+    const dbVerIs3 = parseInt(finalVer, 10) === 3;
+
+    recordResult(
+      12,
+      'Concurrent destination updates serialize cleanly; version increments twice monotonically (1 -> 2, 3)',
+      bothSucceeded && distinctMonotonic && dbVerIs3,
+      `A: ver=${parsedA.destinationVersion} dest=${parsedA.destinationName}; B: ver=${parsedB.destinationVersion} dest=${parsedB.destinationName}; Final DB ver=${finalVer}`
+    );
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Case 13: Direct RPC execution of update_session_destination by authenticated role denied with 42501
+  // Expected: SQLSTATE 42501 (permission denied for function update_session_destination)
+  // ─────────────────────────────────────────────────────────────
+  {
+    const sql = `
+      SET ROLE authenticated;
+      SELECT public.update_session_destination('${SESSION_1}', '${USER_HOST}', 'Hacker Destination');
+    `;
+    const res = await runPsql(sql);
+    const passed = res.exitCode !== 0 && (res.stderr.includes('permission denied') || res.stderr.includes('42501'));
+    recordResult(13, 'RPC execution of update_session_destination by authenticated role denied with 42501', passed, `stderr: ${res.stderr}`);
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Case 14: Non-participant destination update rejected with UNAUTHORIZED
+  // Attempt update using actor ID that is neither host nor partner
+  // ─────────────────────────────────────────────────────────────
+  {
+    const outsiderId = '00000000-0000-0000-0000-000000000099';
+    const sql = `SELECT public.update_session_destination('${SESSION_1}', '${outsiderId}', 'Trespasser Point');`;
+    const res = await runPsql(sql);
+    const parsed = JSON.parse(res.stdout || '{}');
+    const passed = parsed.success === false && parsed.code === 'UNAUTHORIZED';
+    recordResult(14, 'Non-participant destination update rejected with UNAUTHORIZED', passed, `Returned: ${res.stdout}`);
   }
 
   console.log('\n================================================================');

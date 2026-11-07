@@ -459,6 +459,58 @@ END;
 $$;
 
 
+-- ─── 5.1. Atomic Destination Update Function ──────────────────
+-- Authoritatively updates session destination and atomically increments destination_version
+-- using a SELECT ... FOR UPDATE row lock to serialize concurrent updates.
+CREATE OR REPLACE FUNCTION public.update_session_destination(
+  p_session_id        uuid,
+  p_actor_id          uuid,
+  p_destination_name  text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_session record;
+BEGIN
+  IF p_destination_name IS NULL OR trim(p_destination_name) = '' THEN
+    RETURN jsonb_build_object('success', false, 'code', 'INVALID_DESTINATION', 'error', 'Valid destinationName is required');
+  END IF;
+
+  -- 1. Lock session row FOR UPDATE to verify active status and membership
+  SELECT id, creator_id, partner_id, status, destination_version
+  INTO v_session
+  FROM public.sessions
+  WHERE id = p_session_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_session.status != 'active' THEN
+    RETURN jsonb_build_object('success', false, 'code', 'SESSION_NOT_ACTIVE', 'error', 'Session is not active');
+  END IF;
+
+  IF v_session.creator_id != p_actor_id AND (v_session.partner_id IS NULL OR v_session.partner_id != p_actor_id) THEN
+    RETURN jsonb_build_object('success', false, 'code', 'UNAUTHORIZED', 'error', 'User is not a participant in this session');
+  END IF;
+
+  -- 2. Atomically update destination and increment version based on locked row
+  UPDATE public.sessions
+  SET
+    destination_name = trim(p_destination_name),
+    destination_version = COALESCE(v_session.destination_version, 0) + 1
+  WHERE id = p_session_id
+  RETURNING destination_name, destination_version INTO v_session;
+
+  RETURN jsonb_build_object(
+    'success', true,
+    'destinationName', v_session.destination_name,
+    'destinationVersion', v_session.destination_version
+  );
+END;
+$$;
+
+
 -- ─── 6. Auto-cleanup Expired Route Proposals (> 1 hour old) ─────
 -- Retention Policy: Retains decided and expired proposals for 1 hour to allow
 -- post-decision polling and audit trail before purging.
@@ -486,8 +538,10 @@ $$;
 -- Only service_role (the backend) may invoke these RPCs.
 REVOKE EXECUTE ON FUNCTION public.save_music_state(uuid, uuid, integer, text, text, jsonb, uuid, uuid, integer, boolean, bigint) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION public.decide_route_proposal(uuid, text, uuid, text) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.update_session_destination(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION public.cleanup_expired_route_proposals() FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.save_music_state(uuid, uuid, integer, text, text, jsonb, uuid, uuid, integer, boolean, bigint) TO service_role;
 GRANT EXECUTE ON FUNCTION public.decide_route_proposal(uuid, text, uuid, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.update_session_destination(uuid, uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.cleanup_expired_route_proposals() TO service_role;

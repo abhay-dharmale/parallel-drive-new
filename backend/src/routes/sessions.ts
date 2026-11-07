@@ -1,19 +1,19 @@
 import { Router, Request, Response } from 'express';
-import { createClient } from '@supabase/supabase-js';
+import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter } from '../middleware/rateLimit';
 import redisService from '../services/redisService';
 
 const router = Router();
 
-// Service-key client — bypasses RLS for server-side session management
-const supabaseUrl = process.env.SUPABASE_URL || 'https://placeholder.supabase.co';
-const supabaseKey =
-  process.env.SUPABASE_SECRET_KEY ||
-  process.env.SUPABASE_SERVICE_KEY ||
-  'placeholder-service-key';
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+
+
+
+
+
+
+
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -1193,6 +1193,7 @@ router.get(
 
 // ─── POST /api/sessions/:id/destination ─────────────────────────────────────
 // Authoritatively updates session destination and atomically increments destination_version
+// via the authoritative PostgreSQL RPC update_session_destination.
 router.post(
   '/:id/destination',
   requireAuth,
@@ -1207,34 +1208,36 @@ router.post(
     }
 
     try {
-      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
-      if (!isParticipant || !session || session.status !== 'active') {
-        res.status(403).json({ error: 'Active session membership required' });
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('update_session_destination', {
+        p_session_id: id,
+        p_actor_id: userId,
+        p_destination_name: destinationName.trim(),
+      });
+
+      if (rpcErr || !rpcRes) {
+        console.error('[sessions/destination] RPC update error:', rpcErr?.message);
+        res.status(500).json({ error: 'Failed to update destination', code: 'DATABASE_ERROR' });
         return;
       }
 
-      const newVersion = (Number(session.destination_version) || 0) + 1;
-      const { data: updated, error: updateErr } = await supabase
-        .from('sessions')
-        .update({
-          destination_name: destinationName.trim(),
-          destination_version: newVersion,
-        })
-        .eq('id', id)
-        .eq('status', 'active')
-        .select('id, destination_name, destination_version')
-        .single();
-
-      if (updateErr) {
-        console.error('[sessions/destination] update error:', updateErr.message);
-        res.status(500).json({ error: 'Failed to update destination' });
-        return;
+      if (rpcRes.success === false) {
+        switch (rpcRes.code) {
+          case 'SESSION_NOT_ACTIVE':
+            res.status(403).json({ error: rpcRes.error || 'Session is not active' });
+            return;
+          case 'UNAUTHORIZED':
+            res.status(403).json({ error: rpcRes.error || 'Active session membership required' });
+            return;
+          default:
+            res.status(400).json({ error: rpcRes.error || 'Failed to update destination' });
+            return;
+        }
       }
 
       res.json({
         success: true,
-        destinationName: updated.destination_name,
-        destinationVersion: Number(updated.destination_version),
+        destinationName: rpcRes.destinationName,
+        destinationVersion: Number(rpcRes.destinationVersion),
       });
     } catch (err) {
       console.error('[sessions/destination] error:', (err as Error).message);
@@ -1247,7 +1250,7 @@ router.post(
 // Persists an alternative route proposal.
 // STRICT PRIVACY: Enforces explicit allowlisted schema and rejects any coordinate payload.
 router.post(
-  '/:id/route-proposal',
+  ['/:id/route-proposal', '/:id/route-proposals'],
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
@@ -1318,32 +1321,35 @@ router.post(
         createdAt: new Date(now).toISOString(),
       };
 
-      // 1. Persistent DB write first
-      try {
-        const { error: dbErr } = await supabase.from('session_route_proposals').upsert({
-          id: proposal.id,
-          session_id: id,
-          created_by: userId,
-          destination_version: proposal.destinationVersion,
-          destination_name: proposal.destinationName,
-          route_summary: proposal.routeSummary,
-          status: proposal.status,
-          expires_at: proposal.expiresAt,
-          created_at: proposal.createdAt,
-        });
-        if (dbErr) {
-          console.warn('[route-proposal] DB write error:', dbErr.message);
-        }
-      } catch (dbErr) {
-        console.warn('[route-proposal] DB write skipped (offline/test mode):', (dbErr as Error).message);
+      // 1. Persistent DB write first — MUST succeed before publishing or reporting success
+      const { error: dbErr } = await supabase.from('session_route_proposals').upsert({
+        id: proposal.id,
+        session_id: id,
+        created_by: userId,
+        destination_version: proposal.destinationVersion,
+        destination_name: proposal.destinationName,
+        route_summary: proposal.routeSummary,
+        status: proposal.status,
+        expires_at: proposal.expiresAt,
+        created_at: proposal.createdAt,
+      });
+
+      if (dbErr) {
+        console.error('[sessions/route-proposal] DB write failed:', dbErr.message);
+        res.status(500).json({ error: 'Failed to persist route proposal', code: 'DATABASE_ERROR' });
+        return;
       }
 
-      // 2. High-speed cache write in Redis
-      await redisService.set(
-        `session:${id}:active_route_proposal`,
-        JSON.stringify(proposal),
-        150
-      );
+      // 2. High-speed cache write in Redis (best-effort after committed DB write)
+      try {
+        await redisService.set(
+          `session:${id}:active_route_proposal`,
+          JSON.stringify(proposal),
+          150
+        );
+      } catch (redisErr) {
+        console.warn('[sessions/route-proposal] Redis cache write failed after DB commit:', (redisErr as Error).message);
+      }
 
       res.status(201).json({ success: true, proposal });
     } catch (err) {
@@ -1354,9 +1360,9 @@ router.post(
 );
 
 // ─── POST /api/sessions/:id/route-proposal/:proposalId/decision ─────────────
-// Records partner decision on a route proposal with atomic verification.
+// Records partner decision on a route proposal with atomic verification via decide_route_proposal RPC.
 router.post(
-  '/:id/route-proposal/:proposalId/decision',
+  ['/:id/route-proposal/:proposalId/decision', '/:id/route-proposals/:proposalId/decision'],
   requireAuth,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
@@ -1370,162 +1376,62 @@ router.post(
     }
 
     try {
-      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
-      if (!isParticipant || !session || session.status !== 'active') {
-        res.status(403).json({ error: 'Session is not active or unauthorized' });
+      // Authoritative PostgreSQL RPC decide_route_proposal ONLY — no non-atomic fallback
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('decide_route_proposal', {
+        p_session_id: id,
+        p_proposal_id: proposalId,
+        p_responder_id: userId,
+        p_decision: decision,
+      });
+
+      if (rpcErr || !rpcRes) {
+        console.error('[sessions/route-proposal:decision] RPC execution failed:', rpcErr?.message);
+        res.status(500).json({ error: 'Failed to record route decision', code: 'DATABASE_ERROR' });
         return;
       }
 
-      // 1. Try atomic PostgreSQL RPC decide_route_proposal
-      try {
-        const { data: rpcRes, error: rpcErr } = await supabase.rpc('decide_route_proposal', {
-          p_session_id: id,
-          p_proposal_id: proposalId,
-          p_responder_id: userId,
-          p_decision: decision,
-        });
-
-        if (!rpcErr && rpcRes) {
-          if (rpcRes.success === true && rpcRes.proposal) {
-            const decidedProposal = normalizeRouteProposal(rpcRes.proposal);
-            await redisService.set(
-              `session:${id}:active_route_proposal`,
-              JSON.stringify(decidedProposal),
-              150
-            );
-            res.json({ success: true, proposalId, decision, proposal: decidedProposal });
+      if (rpcRes.success === false) {
+        switch (rpcRes.code) {
+          case 'NOT_FOUND':
+            res.status(404).json({ error: rpcRes.error || 'Route proposal not found' });
             return;
-          }
-
-          if (rpcRes.success === false) {
-            switch (rpcRes.code) {
-              case 'NOT_FOUND':
-                res.status(404).json({ error: rpcRes.error || 'Route proposal not found' });
-                return;
-              case 'SELF_DECISION':
-                res.status(403).json({ error: rpcRes.error || 'Proposer cannot decide on their own route proposal' });
-                return;
-              case 'EXPIRED':
-                res.status(410).json({ error: rpcRes.error || 'Route proposal has expired' });
-                return;
-              case 'ALREADY_DECIDED':
-                res.status(409).json({ error: rpcRes.error || 'Route proposal is already decided' });
-                return;
-              case 'DESTINATION_OBSOLETE':
-                res.status(409).json({
-                  error: rpcRes.error || 'Route proposal destination version does not match current session destination',
-                  code: 'DESTINATION_OBSOLETE',
-                });
-                return;
-              default:
-                res.status(400).json({ error: rpcRes.error || 'Could not record route decision' });
-                return;
-            }
-          }
-        }
-      } catch (rpcErr) {
-        // Fall back to direct atomic query if RPC not deployed
-      }
-
-      // 2. Direct atomic database query fallback
-      let proposal: RouteProposal | null = null;
-      const cached = await redisService.get(`session:${id}:active_route_proposal`);
-      if (cached) {
-        const parsed = typeof cached === 'string' ? JSON.parse(cached) : cached;
-        if (parsed.id === proposalId || parsed.proposalId === proposalId) {
-          proposal = normalizeRouteProposal(parsed);
+          case 'SELF_DECISION':
+            res.status(403).json({ error: rpcRes.error || 'Proposer cannot decide on their own route proposal' });
+            return;
+          case 'EXPIRED':
+            res.status(410).json({ error: rpcRes.error || 'Route proposal has expired' });
+            return;
+          case 'ALREADY_DECIDED':
+            res.status(409).json({ error: rpcRes.error || 'Route proposal is already decided' });
+            return;
+          case 'DESTINATION_OBSOLETE':
+            res.status(409).json({
+              error: rpcRes.error || 'Route proposal destination version does not match current session destination',
+              code: 'DESTINATION_OBSOLETE',
+              sessionDestinationVersion: rpcRes.sessionDestinationVersion,
+              proposalDestinationVersion: rpcRes.proposalDestinationVersion,
+            });
+            return;
+          default:
+            res.status(400).json({ error: rpcRes.error || 'Could not record route decision' });
+            return;
         }
       }
 
-      if (!proposal) {
-        const { data: dbProp } = await supabase
-          .from('session_route_proposals')
-          .select('*')
-          .eq('id', proposalId)
-          .eq('session_id', id)
-          .maybeSingle();
+      const decidedProposal = normalizeRouteProposal(rpcRes.proposal);
 
-        if (dbProp) {
-          proposal = mapDbRowToRouteProposal(dbProp);
-        }
-      }
-
-      if (!proposal || proposal.id !== proposalId) {
-        res.status(404).json({ error: 'Route proposal not found' });
-        return;
-      }
-
-      // Proposer cannot decide on their own proposal
-      if (proposal.createdBy === userId || proposal.proposerUserId === userId) {
-        res.status(403).json({ error: 'Proposer cannot decide on their own route proposal' });
-        return;
-      }
-
-      // Expiration check
-      if (new Date(proposal.expiresAt).getTime() <= Date.now()) {
-        res.status(410).json({ error: 'Route proposal has expired' });
-        return;
-      }
-
-      // Status check
-      if (proposal.status !== 'pending') {
-        res.status(409).json({ error: `Route proposal is already ${proposal.status}` });
-        return;
-      }
-
-      // Destination version obsolescence check
-      if (decision === 'accepted') {
-        const sessionDestVer = Number(session.destination_version ?? 0);
-        if (proposal.destinationVersion !== sessionDestVer) {
-          res.status(409).json({
-            error: 'Route proposal destination version does not match current session destination',
-            code: 'DESTINATION_OBSOLETE',
-          });
-          return;
-        }
-
-        try {
-          await supabase
-            .from('sessions')
-            .update({
-              destination_version: sessionDestVer + 1,
-              destination_name: proposal.destinationName,
-            })
-            .eq('id', id);
-        } catch (dbErr) {
-          console.warn('[route-proposal:decision] session destination bump skipped:', (dbErr as Error).message);
-        }
-      }
-
-      const respondedAt = new Date().toISOString();
-      proposal.status = decision;
-      proposal.respondedBy = userId;
-      proposal.respondedAt = respondedAt;
-
-      // Update in DB
+      // Best-effort cache update in Redis; Redis failure must NOT fail the committed decision
       try {
-        await supabase
-          .from('session_route_proposals')
-          .update({
-            status: decision,
-            responded_by: userId,
-            responded_at: respondedAt,
-          })
-          .eq('id', proposalId)
-          .eq('session_id', id)
-          .eq('status', 'pending');
-      } catch (dbErr) {
-        console.warn('[route-proposal:decision] DB update skipped:', (dbErr as Error).message);
+        await redisService.set(
+          `session:${id}:active_route_proposal`,
+          JSON.stringify(decidedProposal),
+          150
+        );
+      } catch (redisErr) {
+        console.warn('[route-proposal:decision] Redis cache update failed after committed RPC:', (redisErr as Error).message);
       }
 
-      // Update in Redis
-      await redisService.set(
-        `session:${id}:active_route_proposal`,
-        JSON.stringify(proposal),
-        150
-      );
-
-      res.json({ success: true, proposalId, decision, proposal });
+      res.json({ success: true, proposalId, decision, proposal: decidedProposal });
     } catch (err) {
       console.error('[sessions/route-proposal:decision] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to record route decision' });
