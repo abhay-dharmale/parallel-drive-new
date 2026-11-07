@@ -170,8 +170,8 @@ export default function RouteProposalModal({
           <View style={styles.privacyNotice}>
             <Text style={[styles.privacyIcon, { color: colors.primary }]}>🔒</Text>
             <Text style={[styles.privacyText, { color: colors.onSurfaceVariant }]}>
-              Exact GPS coordinates are never exchanged. If accepted, your app will navigate to{' '}
-              <Text style={{ fontWeight: '600' }}>{destinationName}</Text> via the matching road alternative from your current location.
+              Exact GPS coordinates and raw routes are never exchanged. If accepted, your navigation will recalculate locally from your own current location to{' '}
+              <Text style={{ fontWeight: '700' }}>{destinationName}</Text>. Individual turn-by-turn directions may differ based on your position and traffic; identical road geometry is not guaranteed.
             </Text>
           </View>
 

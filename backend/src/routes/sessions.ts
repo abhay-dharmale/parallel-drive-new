@@ -1055,7 +1055,7 @@ router.post(
       const isPlaying = Boolean(body.isPlaying);
       const startAtServerMs = body.startAtServerMs ?? null;
 
-      // 1. Attempt atomic persistence via PostgreSQL stored procedure (handles row lock & revision check)
+      // 1. Authoritative persistence via PostgreSQL stored procedure (handles session lock & revision check)
       try {
         const { data: rpcRes, error: rpcErr } = await supabase.rpc('save_music_state', {
           p_session_id: id,
@@ -1071,7 +1071,24 @@ router.post(
           p_start_at_server_ms: startAtServerMs,
         });
 
-        if (!rpcErr && rpcRes) {
+        if (rpcErr) {
+          console.error('[sessions/music-state] RPC error:', rpcErr.message);
+          res.status(500).json({
+            error: 'Authoritative music state persistence failed',
+            code: 'PERSISTENCE_FAILED',
+          });
+          return;
+        }
+
+        if (rpcRes) {
+          if (rpcRes.success === false && rpcRes.code === 'IDEMPOTENCY_KEY_REUSE') {
+            res.status(409).json({
+              error: 'Event ID reused with conflicting payload',
+              code: 'IDEMPOTENCY_KEY_REUSE',
+            });
+            return;
+          }
+
           if (rpcRes.success === false && rpcRes.code === 'REVISION_CONFLICT') {
             res.status(409).json({
               error: 'Stale music event revision',
@@ -1084,98 +1101,41 @@ router.post(
 
           if (rpcRes.success === true && rpcRes.state) {
             const canonicalState: MusicStateSnapshot = normalizeMusicSnapshot(rpcRes.state);
-            // High-speed cache write in Redis ONLY after database atomic success
-            await redisService.set(`session:${id}:music_state`, JSON.stringify(canonicalState), 86400);
+            // Non-blocking auxiliary cache write in Redis with atomic CAS
+            redisService.setMusicStateIfNewer(`session:${id}:music_state`, canonicalState, 86400).catch((cacheErr) => {
+              console.warn('[sessions/music-state] Redis cache write non-fatal warning:', (cacheErr as Error).message);
+            });
+
             res.json({
               success: true,
               active: true,
+              idempotent: Boolean(rpcRes.idempotent),
               serverTimestamp: canonicalState.serverTimestamp,
               revision: canonicalState.revision,
               state: canonicalState,
             });
             return;
           }
-        }
-      } catch (rpcCallErr) {
-        // Fall back to direct atomic query if RPC not yet installed in database
-      }
 
-      // 2. Direct database query fallback with explicit revision check
-      let currentRevision = 0;
-      const { data: existingRow, error: selectErr } = await supabase
-        .from('session_music_state')
-        .select('*')
-        .eq('session_id', id)
-        .maybeSingle();
-
-      if (existingRow) {
-        currentRevision = Number(existingRow.revision ?? existingRow.event_seq ?? 1);
-        if (expectedRevision !== null && expectedRevision > 0 && currentRevision !== expectedRevision) {
-          res.status(409).json({
-            error: 'Stale music event revision',
-            code: 'REVISION_CONFLICT',
-            currentRevision,
-            expectedRevision,
+          res.status(400).json({
+            error: rpcRes.error || 'Failed to save music state',
+            code: rpcRes.code || 'SAVE_FAILED',
           });
           return;
         }
+
+        // If no error but also no result, fail explicitly
+        res.status(500).json({
+          error: 'Authoritative music state persistence failed',
+          code: 'PERSISTENCE_FAILED',
+        });
+      } catch (rpcCallErr) {
+        console.error('[sessions/music-state] RPC call exception:', (rpcCallErr as Error).message);
+        res.status(500).json({
+          error: 'Authoritative music state persistence failed',
+          code: 'PERSISTENCE_FAILED',
+        });
       }
-
-      const newRevision = currentRevision + 1;
-      const serverTimestamp = Date.now();
-      const canonicalState: MusicStateSnapshot = {
-        sessionId: id,
-        eventId: body.eventId,
-        revision: newRevision,
-        songId: body.songId,
-        songMetadata: body.songMetadata || {},
-        playbackAuthorityUserId,
-        lastRequestedByUserId,
-        positionMs,
-        isPlaying,
-        startAtServerMs,
-        serverTimestamp,
-        updatedAt: new Date(serverTimestamp).toISOString(),
-      };
-
-      try {
-        const { error: upsertErr } = await supabase
-          .from('session_music_state')
-          .upsert(
-            {
-              session_id: id,
-              event_id: canonicalState.eventId,
-              revision: canonicalState.revision,
-              song_id: canonicalState.songId,
-              song_metadata: canonicalState.songMetadata,
-              playback_authority_user_id: canonicalState.playbackAuthorityUserId,
-              last_requested_by_user_id: canonicalState.lastRequestedByUserId,
-              position_ms: canonicalState.positionMs,
-              is_playing: canonicalState.isPlaying,
-              start_at_server_ms: canonicalState.startAtServerMs,
-              server_timestamp: canonicalState.updatedAt,
-              updated_at: canonicalState.updatedAt,
-            },
-            { onConflict: 'session_id' }
-          );
-
-        if (upsertErr) {
-          console.warn('[sessions/music-state] DB upsert warning:', upsertErr.message);
-        }
-      } catch (dbErr) {
-        console.warn('[sessions/music-state] DB upsert skipped (offline/test mode):', (dbErr as Error).message);
-      }
-
-      // High-speed cache write in Redis
-      await redisService.set(`session:${id}:music_state`, JSON.stringify(canonicalState), 86400);
-
-      res.json({
-        success: true,
-        active: true,
-        serverTimestamp,
-        revision: canonicalState.revision,
-        state: canonicalState,
-      });
     } catch (err) {
       console.error('[sessions/music-state] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to update music state' });
@@ -1184,7 +1144,7 @@ router.post(
 );
 
 // ─── GET /api/sessions/:id/music-state ───────────────────────────────────────
-// Reconciles authoritative playback state on reconnect or initial join
+// Reconciles authoritative playback state on reconnect directly from PostgreSQL
 router.get(
   '/:id/music-state',
   requireAuth,
@@ -1199,15 +1159,7 @@ router.get(
         return;
       }
 
-      // Check cache first (< 0.1ms)
-      const cached = await redisService.get(`session:${id}:music_state`);
-      if (cached) {
-        const parsed = typeof cached === 'string' ? JSON.parse(cached) : cached;
-        res.json({ active: true, state: normalizeMusicSnapshot(parsed) });
-        return;
-      }
-
-      // Fallback to database
+      // Authoritative read directly from PostgreSQL session_music_state
       const { data: dbState, error: dbErr } = await supabase
         .from('session_music_state')
         .select('*')
@@ -1215,12 +1167,18 @@ router.get(
         .maybeSingle();
 
       if (dbErr) {
-        console.warn('[sessions/music-state:get] DB fetch warning:', dbErr.message);
+        console.error('[sessions/music-state:get] DB fetch error:', dbErr.message);
+        res.status(500).json({
+          error: 'Failed to retrieve authoritative music state',
+          code: 'DATABASE_ERROR',
+        });
+        return;
       }
 
       if (dbState) {
         const state = mapDbRowToMusicSnapshot(dbState);
-        await redisService.set(`session:${id}:music_state`, JSON.stringify(state), 86400);
+        // Non-blocking auxiliary sync to Redis
+        redisService.setMusicStateIfNewer(`session:${id}:music_state`, state, 86400).catch(() => {});
         res.json({ active: true, state });
         return;
       }
@@ -1229,6 +1187,58 @@ router.get(
     } catch (err) {
       console.error('[sessions/music-state:get] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to retrieve music state' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/destination ─────────────────────────────────────
+// Authoritatively updates session destination and atomically increments destination_version
+router.post(
+  '/:id/destination',
+  requireAuth,
+  async (req: Request, res: Response): Promise<void> => {
+    const id = req.params.id as string;
+    const userId = req.userId!;
+    const { destinationName } = req.body as { destinationName?: string };
+
+    if (!destinationName || typeof destinationName !== 'string' || !destinationName.trim()) {
+      res.status(400).json({ error: 'Valid destinationName is required' });
+      return;
+    }
+
+    try {
+      const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
+      if (!isParticipant || !session || session.status !== 'active') {
+        res.status(403).json({ error: 'Active session membership required' });
+        return;
+      }
+
+      const newVersion = (Number(session.destination_version) || 0) + 1;
+      const { data: updated, error: updateErr } = await supabase
+        .from('sessions')
+        .update({
+          destination_name: destinationName.trim(),
+          destination_version: newVersion,
+        })
+        .eq('id', id)
+        .eq('status', 'active')
+        .select('id, destination_name, destination_version')
+        .single();
+
+      if (updateErr) {
+        console.error('[sessions/destination] update error:', updateErr.message);
+        res.status(500).json({ error: 'Failed to update destination' });
+        return;
+      }
+
+      res.json({
+        success: true,
+        destinationName: updated.destination_name,
+        destinationVersion: Number(updated.destination_version),
+      });
+    } catch (err) {
+      console.error('[sessions/destination] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to update destination' });
     }
   }
 );
@@ -1260,6 +1270,18 @@ router.post(
         return;
       }
 
+      const currentDestVer = Number(session.destination_version ?? 0);
+      if (
+        validation.data.destinationVersion !== undefined &&
+        validation.data.destinationVersion !== currentDestVer
+      ) {
+        res.status(409).json({
+          error: 'Route proposal calculated against an obsolete destination version',
+          code: 'DESTINATION_OBSOLETE',
+        });
+        return;
+      }
+
       const proposalId = `prop-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
       const now = Date.now();
       const expiresAtMs = now + 120_000; // 2-minute decision window
@@ -1279,7 +1301,7 @@ router.post(
         createdBy: userId,
         proposerUserId: userId,
         proposerName,
-        destinationVersion: validation.data.destinationVersion ?? now,
+        destinationVersion: currentDestVer,
         destinationName: validation.data.destinationName,
         alternativeRouteSummary: validation.data.alternativeRouteSummary,
         routeSummary: {
@@ -1389,6 +1411,12 @@ router.post(
               case 'ALREADY_DECIDED':
                 res.status(409).json({ error: rpcRes.error || 'Route proposal is already decided' });
                 return;
+              case 'DESTINATION_OBSOLETE':
+                res.status(409).json({
+                  error: rpcRes.error || 'Route proposal destination version does not match current session destination',
+                  code: 'DESTINATION_OBSOLETE',
+                });
+                return;
               default:
                 res.status(400).json({ error: rpcRes.error || 'Could not record route decision' });
                 return;
@@ -1443,6 +1471,30 @@ router.post(
       if (proposal.status !== 'pending') {
         res.status(409).json({ error: `Route proposal is already ${proposal.status}` });
         return;
+      }
+
+      // Destination version obsolescence check
+      if (decision === 'accepted') {
+        const sessionDestVer = Number(session.destination_version ?? 0);
+        if (proposal.destinationVersion !== sessionDestVer) {
+          res.status(409).json({
+            error: 'Route proposal destination version does not match current session destination',
+            code: 'DESTINATION_OBSOLETE',
+          });
+          return;
+        }
+
+        try {
+          await supabase
+            .from('sessions')
+            .update({
+              destination_version: sessionDestVer + 1,
+              destination_name: proposal.destinationName,
+            })
+            .eq('id', id);
+        } catch (dbErr) {
+          console.warn('[route-proposal:decision] session destination bump skipped:', (dbErr as Error).message);
+        }
       }
 
       const respondedAt = new Date().toISOString();

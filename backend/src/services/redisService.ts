@@ -20,7 +20,6 @@ function getRedis(): Redis | null {
   const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.UPSTASH_REDIS_TOKEN;
 
   if (!url || !token) {
-    console.warn('[redis] UPSTASH_REDIS_REST_URL or UPSTASH_REDIS_REST_TOKEN not set — caching disabled');
     return null;
   }
 
@@ -56,6 +55,69 @@ function pruneMemoryCache(): void {
   }
 }
 
+/**
+ * Synchronously checks and sets in-memory cache to guarantee that asynchronous
+ * interleaving cannot cause a stale revision to overwrite a newer cached revision.
+ */
+function setMemoryCacheIfNewer(
+  key: string,
+  value: string,
+  incomingRevision: number,
+  incomingEventId: string,
+  ttlSeconds: number
+): boolean {
+  pruneMemoryCache();
+  const existing = memoryCache.get(key);
+  if (existing && Date.now() < existing.expiresAt) {
+    try {
+      const parsed = JSON.parse(existing.value);
+      const curRev = Number(parsed.revision ?? 0);
+      const curEventId = String(parsed.eventId ?? parsed.event_id ?? '');
+
+      // Reject if cached revision is strictly higher
+      if (curRev > incomingRevision) {
+        return false;
+      }
+      // If revisions are equal, only allow if matching identical event_id
+      if (curRev === incomingRevision && curEventId !== incomingEventId && curEventId !== '') {
+        return false;
+      }
+    } catch {
+      // Malformed entry in memory; allow overwrite
+    }
+  }
+
+  memoryCache.set(key, {
+    value,
+    expiresAt: Date.now() + Math.max(1, ttlSeconds) * 1000,
+  });
+  return true;
+}
+
+// Atomic Lua script executed inside Redis engine
+const ATOMIC_CAS_LUA_SCRIPT = `
+local current = redis.call('GET', KEYS[1])
+if current then
+  local success, parsed = pcall(cjson.decode, current)
+  if success and parsed then
+    local curRev = tonumber(parsed.revision) or 0
+    local inRev = tonumber(ARGV[2]) or 0
+    local curEventId = tostring(parsed.eventId or parsed.event_id or '')
+    local inEventId = tostring(ARGV[3] or '')
+
+    if curRev > inRev then
+      return 0
+    end
+    if curRev == inRev and curEventId ~= inEventId and curEventId ~= '' then
+      return 0
+    end
+  end
+end
+
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[4]))
+return 1
+`;
+
 const redisService = {
   async get<T = any>(key: string): Promise<T | null> {
     // 1. Fast path: check in-memory cache first (< 0.1ms)
@@ -78,7 +140,6 @@ const redisService = {
     try {
       const value = await r.get<T>(key);
       if (value !== null && value !== undefined) {
-        // Populate in-memory cache
         const strVal = typeof value === 'string' ? value : JSON.stringify(value);
         memoryCache.set(key, { value: strVal, expiresAt: Date.now() + 60_000 });
         return value;
@@ -91,14 +152,12 @@ const redisService = {
   },
 
   async set(key: string, value: string, ttlSeconds: number): Promise<void> {
-    // 1. Always write to in-memory cache immediately
     pruneMemoryCache();
     memoryCache.set(key, {
       value,
       expiresAt: Date.now() + Math.max(1, ttlSeconds) * 1000,
     });
 
-    // 2. Write to remote Redis if available
     const r = getRedis();
     if (!r) return;
     try {
@@ -106,6 +165,42 @@ const redisService = {
     } catch (err) {
       console.warn('[redis] set error:', (err as Error).message);
     }
+  },
+
+  /**
+   * Revision-aware atomic music state update.
+   * Uses an atomic Redis Lua script (EVAL) to compare the stored revision
+   * with the incoming revision directly on the server, ensuring zero race conditions.
+   * If remote Redis is unavailable, synchronous in-memory CAS is used safely.
+   */
+  async setMusicStateIfNewer(key: string, state: any, ttlSeconds: number): Promise<boolean> {
+    const newRevision = Number(state?.revision ?? 1);
+    const newEventId = String(state?.eventId ?? state?.event_id ?? '');
+    const strVal = typeof state === 'string' ? state : JSON.stringify(state);
+
+    const r = getRedis();
+    if (r) {
+      try {
+        const res = await r.eval(
+          ATOMIC_CAS_LUA_SCRIPT,
+          [key],
+          [strVal, newRevision, newEventId, ttlSeconds]
+        );
+        const wasApplied = res === 1 || res === '1';
+        if (wasApplied) {
+          setMemoryCacheIfNewer(key, strVal, newRevision, newEventId, ttlSeconds);
+          return true;
+        } else {
+          console.warn(`[redis] Atomic CAS rejected stale write for ${key} (revision ${newRevision})`);
+          return false;
+        }
+      } catch (err) {
+        console.warn('[redis] Atomic eval failed, using memory fallback:', (err as Error).message);
+        return setMemoryCacheIfNewer(key, strVal, newRevision, newEventId, ttlSeconds);
+      }
+    }
+
+    return setMemoryCacheIfNewer(key, strVal, newRevision, newEventId, ttlSeconds);
   },
 
   async del(key: string): Promise<void> {
