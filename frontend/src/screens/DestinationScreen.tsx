@@ -19,6 +19,7 @@ import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens'
 import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { authFetch, supabase } from '../services/supabaseClient';
+import { saveActiveSession } from '../services/sessionStorage';
 import {
   useAppDispatch,
   useAppState,
@@ -131,6 +132,15 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             setError('Failed to establish live session connection. Please try again.');
             return;
           }
+
+          // Persist active session context for process-death recovery
+          await saveActiveSession({
+            version: 1,
+            sessionId: finalSessionId,
+            role: 'creator',
+            userId: finalUserId,
+            createdAt: new Date().toISOString(),
+          });
         }
 
         // ── Fire-and-forget background profile sync (non-critical) ────

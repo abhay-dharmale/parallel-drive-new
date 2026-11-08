@@ -28,6 +28,7 @@ import {
   broadcastRouteDecision,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
+import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import PartnerCard from '../components/PartnerCard';
@@ -298,6 +299,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
               const ch = channelRef.current;
               if (ch) supabase.removeChannel(ch);
+              await clearActiveSession();
               dispatch({ type: 'CLEAR_SESSION' });
               navigation.replace('Home');
             } catch {
@@ -799,7 +801,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
               styles.endButton,
               { backgroundColor: colors.primary, minWidth: 140, paddingVertical: Spacing.md },
             ]}
-            onPress={() => navigation.replace('Home')}
+            onPress={() => {
+              void clearActiveSession();
+              navigation.replace('Home');
+            }}
             accessibilityRole="button"
             accessibilityLabel="Return to Home screen"
           >

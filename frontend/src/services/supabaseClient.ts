@@ -21,8 +21,28 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   },
 });
 
-export const API_URL: string =
-  process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3000';
+function resolveApiUrl(raw?: string): string {
+  const trimmed = raw?.trim().replace(/\/+$/, '');
+  if (trimmed && trimmed.length > 0) {
+    if (
+      !__DEV__ &&
+      (trimmed.includes('localhost') ||
+        trimmed.includes('127.0.0.1') ||
+        trimmed.includes('10.0.2.2'))
+    ) {
+      console.warn(
+        '[API_URL] Insecure local address in release build. Forcing production HTTPS target.'
+      );
+      return 'https://parallel-drive-new.vercel.app';
+    }
+    return trimmed;
+  }
+  return __DEV__
+    ? 'http://localhost:3000'
+    : 'https://parallel-drive-new.vercel.app';
+}
+
+export const API_URL: string = resolveApiUrl(process.env.EXPO_PUBLIC_API_URL);
 
 /**
  * Get the current Supabase access token for backend API auth.
