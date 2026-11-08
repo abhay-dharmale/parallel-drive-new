@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Linking } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Linking } from 'react-native';
 import {
   NavigationContainer,
   createNavigationContainerRef,
@@ -15,8 +15,14 @@ import MusicSearchScreen from '../screens/MusicSearchScreen';
 
 import { useTheme } from '../utils/theme';
 import LoadingScreen from '../components/LoadingScreen';
-import { useAppState } from '../context/AppContext';
+import {
+  useAppState,
+  useAppDispatch,
+  useRetrySessionRecovery,
+} from '../context/AppContext';
 import { useNotification } from '../context/NotificationContext';
+import { clearActiveSession } from '../services/sessionStorage';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 
 export type RootStackParamList = {
   Home: undefined;
@@ -63,9 +69,11 @@ export function extractSessionCodeFromUrl(url: string | null): string | null {
 }
 
 export default function RootNavigator(): React.ReactElement {
-  const { authReady, user, session } = useAppState();
+  const { authReady, user, session, sessionRecoveryReady, recoveryError } = useAppState();
+  const dispatch = useAppDispatch();
+  const retryRecovery = useRetrySessionRecovery();
   const { notify } = useNotification();
-  const { colors } = useTheme();
+  const { colors, isDark } = useTheme();
   const lastProcessedUrlRef = useRef<string | null>(null);
 
   // Handle incoming deep link URLs (cold start and warm/background state)
@@ -129,19 +137,72 @@ export default function RootNavigator(): React.ReactElement {
     };
   }, [authReady, user, session?.status, notify]);
 
-  if (!authReady) return <LoadingScreen message="Connecting securely…" />;
+  if (!authReady || !sessionRecoveryReady) {
+    return <LoadingScreen message="Connecting securely…" />;
+  }
+
+  if (recoveryError) {
+    return (
+      <View
+        style={[
+          styles.errorContainer,
+          { backgroundColor: isDark ? colors.surfaceContainerLowest : colors.background },
+        ]}
+      >
+        <Text style={[styles.errorTitle, { color: colors.onSurface }]}>Connection Error</Text>
+        <Text style={[styles.errorMessage, { color: colors.onSurfaceVariant }]}>
+          {recoveryError}
+        </Text>
+        <TouchableOpacity
+          style={[styles.actionButton, { backgroundColor: colors.primary }]}
+          onPress={() => {
+            retryRecovery().catch(console.warn);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Retry connection to active drive"
+          activeOpacity={0.8}
+        >
+          <Text style={[styles.actionButtonText, { color: colors.onPrimary }]}>
+            Retry Connection
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.secondaryButton, { borderColor: colors.outline }]}
+          onPress={async () => {
+            await clearActiveSession();
+            dispatch({ type: 'CLEAR_SESSION' });
+            dispatch({ type: 'CLEAR_RECOVERY_ERROR' });
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Leave active drive and return home"
+          activeOpacity={0.8}
+        >
+          <Text style={[styles.secondaryButtonText, { color: colors.primary }]}>
+            Leave Drive
+          </Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
   if (!user) return <LoadingScreen message="Connection unavailable — retrying…" />;
+
+  const initialRoute =
+    session?.status === 'active' || session?.status === 'waiting'
+      ? 'ActiveDrive'
+      : 'Home';
 
   return (
     <NavigationContainer ref={navigationRef}>
       <Stack.Navigator
+        initialRouteName={initialRoute}
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.background },
           animation: 'slide_from_right',
         }}
       >
-        {/* Always start at Home — session state drives progression */}
+        {/* Session state drives whether user starts directly in ActiveDrive or Home */}
         <Stack.Screen name="Home" component={HomeScreen} />
         <Stack.Screen name="Setup" component={SetupScreen} />
         <Stack.Screen name="Join" component={JoinScreen} />
@@ -159,3 +220,46 @@ export default function RootNavigator(): React.ReactElement {
     </NavigationContainer>
   );
 }
+
+const styles = StyleSheet.create({
+  errorContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.xl,
+  },
+  errorTitle: {
+    ...Typography.titleLg,
+    fontWeight: '700',
+    marginBottom: Spacing.sm,
+    textAlign: 'center',
+  },
+  errorMessage: {
+    ...Typography.bodyMd,
+    textAlign: 'center',
+    marginBottom: Spacing.xl,
+    lineHeight: 22,
+  },
+  actionButton: {
+    width: '100%',
+    paddingVertical: Spacing.md,
+    borderRadius: BorderRadius.full,
+    alignItems: 'center',
+    marginBottom: Spacing.md,
+  },
+  actionButtonText: {
+    ...Typography.labelLg,
+    fontWeight: '600',
+  },
+  secondaryButton: {
+    width: '100%',
+    paddingVertical: Spacing.md,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  secondaryButtonText: {
+    ...Typography.labelLg,
+    fontWeight: '600',
+  },
+});

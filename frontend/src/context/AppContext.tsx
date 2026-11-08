@@ -21,6 +21,11 @@ import * as audioService from '../services/audioPlayerService';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import { useNotification } from './NotificationContext';
 import { RouteOption } from '../services/routingService';
+import {
+  getActiveSession,
+  clearActiveSession,
+  PersistedSessionContext,
+} from '../services/sessionStorage';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -83,6 +88,8 @@ export interface IncomingEvent {
 export interface AppState {
   user: { id: string; displayName: string } | null;
   authReady: boolean;
+  sessionRecoveryReady: boolean;
+  recoveryError: string | null;
   session: {
     id: string;
     code: string;
@@ -162,7 +169,10 @@ export type AppAction =
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
-  | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null };
+  | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
+  | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
+  | { type: 'SESSION_RECOVERY_ERROR'; payload: string }
+  | { type: 'CLEAR_RECOVERY_ERROR' };
 
 // ─── Initial State ────────────────────────────────────────────────────────────
 
@@ -183,6 +193,8 @@ const initialMusic: AppState['music'] = {
 const initialState: AppState = {
   user: null,
   authReady: false,
+  sessionRecoveryReady: false,
+  recoveryError: null,
   session: null,
   partner: null,
   myLocation: null,
@@ -205,6 +217,26 @@ function reducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'AUTH_READY':
       return { ...state, authReady: true, user: action.payload };
+
+    case 'SESSION_RECOVERY_COMPLETE':
+      return {
+        ...state,
+        sessionRecoveryReady: true,
+        recoveryError: null,
+      };
+
+    case 'SESSION_RECOVERY_ERROR':
+      return {
+        ...state,
+        sessionRecoveryReady: true,
+        recoveryError: action.payload,
+      };
+
+    case 'CLEAR_RECOVERY_ERROR':
+      return {
+        ...state,
+        recoveryError: null,
+      };
 
     case 'SET_USER':
       return { ...state, user: action.payload };
@@ -419,6 +451,7 @@ const SetupChannelContext = createContext<
   (sessionId: string, userId: string) => RealtimeChannel | null
 >(() => null);
 const OpenDestinationModalContext = createContext<() => void>(() => {});
+const RetryRecoveryContext = createContext<() => Promise<void>>(async () => {});
 
 // ─── Provider Component ───────────────────────────────────────────────────────
 
@@ -2242,13 +2275,181 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     };
   }, []);
 
+  // ── Active Session Recovery Engine ────────────────────────────
+  const runSessionRecovery = useCallback(
+    async (currentUserId: string) => {
+      try {
+        const stored = await getActiveSession();
+        if (!stored) {
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+
+        // Security check: verify authenticated user matches stored participant identity
+        if (stored.userId !== currentUserId) {
+          console.warn('[SessionRecovery] User mismatch. Stored:', stored.userId, 'Current:', currentUserId);
+          await clearActiveSession();
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+
+        // Query backend for authoritative state
+        const res = await authFetch(`/api/sessions/${stored.sessionId}`);
+        if (!res.ok) {
+          // If session expired, deleted, or access denied -> purge storage and proceed to Home
+          if (res.status === 403 || res.status === 404 || res.status === 410) {
+            console.log(`[SessionRecovery] Session returned ${res.status}. Purging active session.`);
+            await clearActiveSession();
+            dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+            return;
+          }
+          // Server/network error: retain storage and offer retry
+          console.warn(`[SessionRecovery] Backend HTTP error ${res.status}. Retaining stored session.`);
+          dispatch({
+            type: 'SESSION_RECOVERY_ERROR',
+            payload: 'Unable to connect to your active drive. Please check your connection.',
+          });
+          return;
+        }
+
+        const serverSession = (await res.json()) as {
+          id: string;
+          code: string;
+          status: 'waiting' | 'active' | 'ended';
+          creatorId: string;
+          partnerId: string | null;
+          creatorName: string;
+          partnerName: string | null;
+          destinationVersion?: number;
+          destinationName?: string | null;
+          activatedAt?: string | null;
+          leaseExpiresAt?: string | null;
+          maxExpiresAt?: string | null;
+          scheduledEndAt?: string | null;
+          checkinId?: string | null;
+          terminationReason?: string | null;
+        };
+
+        if (serverSession.status === 'ended') {
+          console.log('[SessionRecovery] Session ended on server. Purging active session.');
+          await clearActiveSession();
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+
+        const isCreator = serverSession.creatorId === currentUserId;
+        const isPartner = serverSession.partnerId === currentUserId;
+        if (!isCreator && !isPartner) {
+          console.warn('[SessionRecovery] User is neither creator nor partner. Purging storage.');
+          await clearActiveSession();
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+
+        // Restore React state immediately
+        dispatch({
+          type: 'SET_SESSION',
+          payload: {
+            id: serverSession.id,
+            code: serverSession.code,
+            status: serverSession.status,
+          },
+        });
+
+        if (serverSession.leaseExpiresAt) {
+          dispatch({
+            type: 'UPDATE_SESSION_LIFECYCLE',
+            payload: {
+              activatedAt: serverSession.activatedAt,
+              leaseExpiresAt: serverSession.leaseExpiresAt,
+              maxExpiresAt: serverSession.maxExpiresAt,
+              scheduledEndAt: serverSession.scheduledEndAt,
+              checkinId: serverSession.checkinId,
+              terminationReason: serverSession.terminationReason,
+            },
+          });
+        }
+
+        if (serverSession.destinationName) {
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: {
+              name: serverSession.destinationName,
+              lat: 0,
+              lng: 0,
+            },
+          });
+        }
+
+        const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;
+        const partnerName = isCreator ? serverSession.partnerName ?? 'Driver' : serverSession.creatorName;
+        if (partnerId && serverSession.status === 'active') {
+          dispatch({
+            type: 'PARTNER_CONNECTED',
+            payload: {
+              id: partnerId,
+              displayName: partnerName,
+            },
+          });
+        }
+
+        // Establish Realtime connection (triggers sync clock and full reconcile)
+        setupChannel(serverSession.id, currentUserId);
+
+        dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: true } });
+      } catch (err) {
+        console.warn('[SessionRecovery] Network error during recovery:', err);
+        // Do NOT destroy stored session on network error
+        dispatch({
+          type: 'SESSION_RECOVERY_ERROR',
+          payload: 'Network connection error while recovering active drive.',
+        });
+      }
+    },
+    [setupChannel]
+  );
+
+  const hasAttemptedRecoveryRef = useRef(false);
+
+  // Trigger recovery as soon as Supabase auth is resolved
+  useEffect(() => {
+    if (state.authReady) {
+      if (state.user?.id) {
+        if (!hasAttemptedRecoveryRef.current) {
+          hasAttemptedRecoveryRef.current = true;
+          runSessionRecovery(state.user.id).catch(console.warn);
+        }
+      } else {
+        dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+      }
+    }
+  }, [state.authReady, state.user?.id, runSessionRecovery]);
+
+  const retrySessionRecovery = useCallback(async () => {
+    dispatch({ type: 'CLEAR_RECOVERY_ERROR' });
+    if (state.user?.id) {
+      await runSessionRecovery(state.user.id);
+    } else {
+      dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+    }
+  }, [state.user?.id, runSessionRecovery]);
+
+  // Automatic storage cleanup when session transitions to null
+  useEffect(() => {
+    if (state.authReady && state.session === null && state.sessionRecoveryReady) {
+      clearActiveSession().catch(console.warn);
+    }
+  }, [state.authReady, state.session, state.sessionRecoveryReady]);
+
   return (
     <AppStateContext.Provider value={state}>
       <AppDispatchContext.Provider value={dispatch}>
         <AppChannelContext.Provider value={activeChannel}>
           <SetupChannelContext.Provider value={setupChannel}>
             <OpenDestinationModalContext.Provider value={openDestinationModal}>
-              {children}
+              <RetryRecoveryContext.Provider value={retrySessionRecovery}>
+                {children}
+              </RetryRecoveryContext.Provider>
             </OpenDestinationModalContext.Provider>
           </SetupChannelContext.Provider>
         </AppChannelContext.Provider>
@@ -2654,4 +2855,8 @@ export function useSetupChannel(): (
 
 export function useOpenDestinationModal(): () => void {
   return useContext(OpenDestinationModalContext);
+}
+
+export function useRetrySessionRecovery(): () => Promise<void> {
+  return useContext(RetryRecoveryContext);
 }

@@ -17,6 +17,7 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { authFetch } from '../services/supabaseClient';
+import { saveActiveSession } from '../services/sessionStorage';
 import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
 
@@ -92,6 +93,15 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       dispatch({
         type: 'SET_SESSION',
         payload: { id: data.sessionId ?? '', code: code.toUpperCase(), status: 'active' },
+      });
+
+      // Persist active session context for process-death recovery
+      await saveActiveSession({
+        version: 1,
+        sessionId: data.sessionId ?? '',
+        role: 'partner',
+        userId: myUserId,
+        createdAt: new Date().toISOString(),
       });
       dispatch({
         type: 'PARTNER_CONNECTED',
