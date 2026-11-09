@@ -13,6 +13,9 @@
  */
 import { createAudioPlayer, AudioPlayer } from 'expo-audio';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NativeModules, Platform } from 'react-native';
+
+const { NotificationSoundModule } = NativeModules;
 
 export type VibeCategory =
   | 'jamming'
@@ -100,13 +103,26 @@ export async function setVibeSoundsEnabled(enabled: boolean): Promise<void> {
 }
 
 /**
- * Play a local sound cue for a vibe event
+ * Play a sound cue for a vibe or notification event.
+ * On Android, uses native NotificationSoundModule to route through USAGE_NOTIFICATION,
+ * respecting the device's Notification Volume slider rather than Media volume.
  */
 export async function playVibeSound(category: VibeCategory): Promise<void> {
   try {
     const enabled = await isVibeSoundsEnabled();
     if (!enabled) return;
 
+    // 1. Android native notification audio stream (respects notification volume)
+    if (Platform.OS === 'android' && NotificationSoundModule?.playNotificationSound) {
+      try {
+        const played = await NotificationSoundModule.playNotificationSound(category);
+        if (played) return;
+      } catch (nativeErr) {
+        console.warn('[soundService] Native notification sound fallback:', nativeErr);
+      }
+    }
+
+    // 2. Fallback / iOS playback using bundled assets
     const asset = SOUND_ASSETS[category] || SOUND_ASSETS.general;
     if (!asset) return;
 

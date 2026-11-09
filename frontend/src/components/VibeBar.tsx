@@ -26,6 +26,7 @@ import {
   isVibeSoundsEnabled,
   setVibeSoundsEnabled,
 } from '../services/soundService';
+import { triggerHaptic } from '../services/notificationSettingsService';
 
 interface VibeAction {
   emoji: string;
@@ -76,11 +77,7 @@ export default function VibeBar(): React.ReactElement {
   const handleSendVibe = useCallback(
     (emoji: string) => {
       if (!channel) return;
-      try {
-        Vibration.vibrate(25);
-      } catch {
-        // Safe vibration fallback
-      }
+      triggerHaptic('light').catch(() => {});
       playVibeSound(categorizeVibe(emoji));
       broadcastVibe(channel, emoji, userName);
       setMoreModalOpen(false);
@@ -90,11 +87,7 @@ export default function VibeBar(): React.ReactElement {
 
   const handleSendMessage = useCallback(() => {
     if (!channel || !message.trim()) return;
-    try {
-      Vibration.vibrate(20);
-    } catch {
-      // Safe fallback
-    }
+    triggerHaptic('light').catch(() => {});
     playVibeSound(categorizeVibe(undefined, message.trim()));
     broadcastMessage(channel, message.trim(), userName);
     setMessage('');

@@ -32,6 +32,8 @@ export default function VibeOverlay({
   const opacity = useRef(new Animated.Value(0)).current;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeVibeIdRef = useRef<string | null>(null);
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
 
   const cleanupTimer = useCallback(() => {
     if (timerRef.current) {
@@ -42,6 +44,7 @@ export default function VibeOverlay({
 
   const handleDismiss = useCallback(() => {
     cleanupTimer();
+    activeVibeIdRef.current = null;
     Animated.parallel([
       Animated.timing(scale, {
         toValue: 0.9,
@@ -54,12 +57,29 @@ export default function VibeOverlay({
         useNativeDriver: true,
       }),
     ]).start(() => {
-      onFinished?.();
+      onFinishedRef.current?.();
     });
-  }, [scale, opacity, onFinished, cleanupTimer]);
+  }, [scale, opacity, cleanupTimer]);
+
+  // Clean up on component unmount
+  useEffect(() => {
+    return () => {
+      cleanupTimer();
+    };
+  }, [cleanupTimer]);
 
   useEffect(() => {
-    if (!vibe) return;
+    if (!vibe) {
+      activeVibeIdRef.current = null;
+      cleanupTimer();
+      return;
+    }
+
+    // Only start entry animation and dismiss timer when a NEW vibe arrives
+    // This prevents parent re-renders (like the 1s elapsed timer tick) from resetting the timer
+    if (activeVibeIdRef.current === vibe.id) {
+      return;
+    }
 
     activeVibeIdRef.current = vibe.id;
     cleanupTimer();
@@ -82,73 +102,74 @@ export default function VibeOverlay({
       }),
     ]).start();
 
-    // Display for at least 3.2 seconds by default
+    // Display for 3.2 seconds
     const currentId = vibe.id;
     timerRef.current = setTimeout(() => {
-      // Ensure older timer never dismisses a newer vibe
       if (activeVibeIdRef.current === currentId) {
         handleDismiss();
       }
     }, 3200);
-
-    return () => {
-      cleanupTimer();
-    };
-  }, [vibe, scale, opacity, handleDismiss, cleanupTimer]);
+  }, [vibe?.id, handleDismiss, cleanupTimer]);
 
   if (!vibe) return null;
 
   return (
     <View style={styles.container} pointerEvents="box-none">
-      <Animated.View
-        style={[
-          styles.bubble,
-          {
-            backgroundColor: isDark
-              ? 'rgba(28, 38, 58, 0.96)'
-              : 'rgba(255, 255, 255, 0.97)',
-            borderColor: colors.divider,
-            transform: [{ scale }],
-            opacity,
-          },
-        ]}
-        pointerEvents="auto"
+      <TouchableOpacity
+        activeOpacity={0.92}
+        onPress={handleDismiss}
+        accessibilityRole="button"
+        accessibilityLabel="Dismiss vibe"
       >
-        {/* Close Button */}
-        <TouchableOpacity
-          onPress={handleDismiss}
-          style={styles.closeBtn}
-          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          accessibilityRole="button"
-          accessibilityLabel="Dismiss vibe overlay"
+        <Animated.View
+          style={[
+            styles.bubble,
+            {
+              backgroundColor: isDark
+                ? 'rgba(28, 38, 58, 0.96)'
+                : 'rgba(255, 255, 255, 0.97)',
+              borderColor: colors.divider,
+              transform: [{ scale }],
+              opacity,
+            },
+          ]}
         >
-          <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
-        </TouchableOpacity>
+          {/* Close Button */}
+          <TouchableOpacity
+            onPress={handleDismiss}
+            style={styles.closeBtn}
+            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss vibe overlay"
+          >
+            <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+          </TouchableOpacity>
 
-        {vibe.type === 'vibe' ? (
-          <View style={styles.vibeContent}>
-            <Text style={styles.vibeEmoji}>{vibe.emoji}</Text>
-            <Text style={[styles.senderText, { color: colors.onSurface }]}>
-              {vibe.fromName} sent {vibe.emoji}
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.msgContent}>
-            <View style={styles.msgHeader}>
-              <View style={[styles.msgDot, { backgroundColor: colors.primary }]} />
-              <Text style={[styles.msgSender, { color: colors.primary }]}>
-                {vibe.fromName}
+          {vibe.type === 'vibe' ? (
+            <View style={styles.vibeContent}>
+              <Text style={styles.vibeEmoji}>{vibe.emoji}</Text>
+              <Text style={[styles.senderText, { color: colors.onSurface }]}>
+                {vibe.fromName} sent {vibe.emoji}
               </Text>
             </View>
-            <Text
-              style={[styles.msgText, { color: colors.onSurface }]}
-              numberOfLines={3}
-            >
-              {vibe.message}
-            </Text>
-          </View>
-        )}
-      </Animated.View>
+          ) : (
+            <View style={styles.msgContent}>
+              <View style={styles.msgHeader}>
+                <View style={[styles.msgDot, { backgroundColor: colors.primary }]} />
+                <Text style={[styles.msgSender, { color: colors.primary }]}>
+                  {vibe.fromName}
+                </Text>
+              </View>
+              <Text
+                style={[styles.msgText, { color: colors.onSurface }]}
+                numberOfLines={3}
+              >
+                {vibe.message}
+              </Text>
+            </View>
+          )}
+        </Animated.View>
+      </TouchableOpacity>
     </View>
   );
 }

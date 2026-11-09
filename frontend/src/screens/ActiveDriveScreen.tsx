@@ -751,6 +751,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
   }, [appState.routeProposal, channel, dispatch]);
 
+  const handleDismissVibe = useCallback(() => {
+    dispatch({ type: 'SET_LAST_VIBE', payload: null });
+  }, [dispatch]);
+
   const handleRejectRouteProposal = useCallback(async () => {
     const prop = appState.routeProposal;
     const ch = channelRef.current || channel;
@@ -1003,6 +1007,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
               routeGeometry={activeRouteGeometry}
               focusedTarget={focusedTarget}
               alternativeRoutes={focusedTarget === 'destination' ? destRoute?.alternatives : undefined}
+              selectedRouteId={selectedRouteId ?? undefined}
             />
 
             {/* ── Compact Drive Status Strip ───────────────────── */}
@@ -1231,7 +1236,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       {/* ── Vibe Overlay (Non-blocking) ───────────────────────── */}
       <VibeOverlay
         vibe={lastVibe}
-        onFinished={() => dispatch({ type: 'SET_LAST_VIBE', payload: null })}
+        onFinished={handleDismissVibe}
       />
 
       {/* ── Session Continuation Modal ─────────────────────────── */}

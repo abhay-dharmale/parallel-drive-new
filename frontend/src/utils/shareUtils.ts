@@ -26,21 +26,25 @@ export async function shareSessionInvite({
   }
 
   const cleanCode = code.trim().toUpperCase();
-  const inviteUrl = `paralleldrive://join?code=${cleanCode}`;
+  const webInviteUrl = `https://parallel-drive-new.vercel.app/join?code=${cleanCode}`;
+  const appSchemeUrl = `paralleldrive://join?code=${cleanCode}`;
   const senderPrefix = senderName ? `${senderName} invited you to a drive` : 'Join my live drive';
 
+  // Include https:// web URL first so SMS, WhatsApp, Telegram, etc. make it an active, clickable link
   const message = `${senderPrefix} on Parallel Drive!
 
-Tap link to join: ${inviteUrl}
-Or enter Drive Code: ${cleanCode}
+Tap link to join:
+${webInviteUrl}
 
-(Private driving companion: distance and music sync without sharing exact GPS coordinates)`;
+Or enter Drive Code in app: ${cleanCode}
+
+(Private driving companion: distance, directions & music sync without sharing exact GPS coordinates)`;
 
   try {
     const result = await Share.share(
       {
         message,
-        url: Platform.OS === 'ios' ? inviteUrl : undefined,
+        url: Platform.OS === 'ios' ? webInviteUrl : undefined,
         title: 'Join Parallel Drive',
       },
       {

@@ -80,6 +80,7 @@ export interface DriveMapProps {
   destination: DestinationData | null;
   routeGeometry: RouteGeometry | null;
   alternativeRoutes?: RouteOption[];
+  selectedRouteId?: string;
   focusedTarget?: MapFocusTarget;
   onRecenterPress?: () => void;
   style?: object;
@@ -92,6 +93,7 @@ function DriveMapComponent({
   destination,
   routeGeometry,
   alternativeRoutes,
+  selectedRouteId,
   focusedTarget = 'destination',
   style,
 }: DriveMapProps): React.ReactElement {
@@ -222,10 +224,12 @@ function DriveMapComponent({
   }, [routeGeometry]);
 
   // Prepare GeoJSON for alternative road-route options
+  // Displays the unselected route(s) as dashed lines so all options remain visible on the map
   const alternativeGeoJSONs = useMemo(() => {
     if (!alternativeRoutes || alternativeRoutes.length <= 1) return [];
+    const activeId = selectedRouteId || alternativeRoutes.find((r) => r.isPrimary)?.id;
     return alternativeRoutes
-      .filter((r) => !r.isPrimary && r.geometry?.coordinates?.length >= 2)
+      .filter((r) => r.id !== activeId && r.geometry?.coordinates && r.geometry.coordinates.length >= 2)
       .map((r) => ({
         id: r.id,
         feature: {
@@ -234,7 +238,7 @@ function DriveMapComponent({
           properties: {},
         },
       }));
-  }, [alternativeRoutes]);
+  }, [alternativeRoutes, selectedRouteId]);
 
   // ── Compact Map Placeholder / Fallback ────────────────────────
   const renderFallback = () => (
@@ -425,10 +429,10 @@ function DriveMapComponent({
           ]}
           onPress={openExternalMaps}
           accessibilityRole="button"
-          accessibilityLabel="Open external navigation"
+          accessibilityLabel="Open turn-by-turn navigation in Google Maps"
           activeOpacity={0.8}
         >
-          <Text style={[styles.externalFloatingIcon, { color: colors.onSurface }]}>↗</Text>
+          <Text style={[styles.externalFloatingIcon, { color: colors.onSurface }]}>🗺️</Text>
         </TouchableOpacity>
 
         {/* Map Attribution */}
