@@ -1,5 +1,5 @@
 import React, { memo } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData } from '../context/AppContext';
@@ -175,7 +175,7 @@ function DestinationCard({
       {alternativeRoutes && alternativeRoutes.length > 1 && !isCalculatingRoute && (
         <View style={styles.altsContainer}>
           <Text style={[styles.altsTag, { color: colors.onSurfaceVariant }]}>
-            ROUTE CHOICES
+            ROUTE OPTIONS (TAP TO SWITCH & PROPOSE)
           </Text>
           <View style={styles.altsPillsRow}>
             {alternativeRoutes.map((alt, idx) => {
@@ -183,7 +183,11 @@ function DestinationCard({
               return (
                 <TouchableOpacity
                   key={alt.id}
-                  onPress={() => onSelectRoute?.(alt)}
+                  onPress={() => {
+                    onSelectRoute?.(alt);
+                    // Automatically propose route change to partner so their device receives a prompt modal
+                    onProposeRoute?.(alt);
+                  }}
                   style={[
                     styles.altPill,
                     {
@@ -205,7 +209,7 @@ function DestinationCard({
                       { color: isSelected ? colors.onPrimary : colors.onSurface },
                     ]}
                   >
-                    {alt.isPrimary ? 'Primary' : `Alt ${idx}`} ({formatEta(alt.durationSeconds)})
+                    {alt.isPrimary ? 'Route 1' : `Route ${idx + 1}`} ({formatEta(alt.durationSeconds)})
                   </Text>
                 </TouchableOpacity>
               );
@@ -232,39 +236,61 @@ function DestinationCard({
         </View>
       )}
 
-      {/* Footer: Focus on Route Button */}
+      {/* Footer: Google Maps Navigation & Map View Actions */}
       <View style={styles.footerRow}>
-        <Text style={[styles.routeStatusText, { color: colors.outline }]}>
-          {roadRoute ? 'Road route active' : 'Live navigation'}
-        </Text>
+        <TouchableOpacity
+          onPress={() => {
+            if (destination?.lat && destination?.lng) {
+              const url =
+                Platform.OS === 'ios'
+                  ? `http://maps.apple.com/?daddr=${destination.lat},${destination.lng}&dirflg=d`
+                  : `https://www.google.com/maps/dir/?api=1&destination=${destination.lat},${destination.lng}&travelmode=driving`;
+              Linking.openURL(url).catch((err) => {
+                console.warn('[DestinationCard] Could not open maps:', err);
+              });
+            }
+          }}
+          style={styles.gmapsBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Open Turn-by-Turn navigation in Google Maps"
+          activeOpacity={0.8}
+        >
+          <Text style={styles.gmapsBtnText}>🗺️ Google Maps</Text>
+        </TouchableOpacity>
 
-        {onFocusPress && (
-          <TouchableOpacity
-            onPress={onFocusPress}
-            style={[
-              styles.focusBtn,
-              {
-                backgroundColor: isSelectedTarget
-                  ? colors.primary
-                  : isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel="Show destination route on map"
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-          >
-            <Text
+        <View style={styles.footerActions}>
+          <Text style={[styles.routeStatusText, { color: colors.outline }]}>
+            {roadRoute ? 'Road active' : 'Live'}
+          </Text>
+
+          {onFocusPress && (
+            <TouchableOpacity
+              onPress={onFocusPress}
               style={[
-                styles.focusBtnText,
-                { color: isSelectedTarget ? colors.onPrimary : colors.primary },
+                styles.focusBtn,
+                {
+                  backgroundColor: isSelectedTarget
+                    ? colors.primary
+                    : isDark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainer,
+                },
               ]}
+              accessibilityRole="button"
+              accessibilityLabel="Show destination route on map"
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
             >
-              {isSelectedTarget ? 'On map' : 'Show route'}
-            </Text>
-          </TouchableOpacity>
-        )}
+              <Text
+                style={[
+                  styles.focusBtnText,
+                  { color: isSelectedTarget ? colors.onPrimary : colors.primary },
+                ]}
+              >
+                {isSelectedTarget ? 'On map' : 'Show route'}
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
     </View>
   );
@@ -350,7 +376,26 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 6,
+    marginTop: 8,
+  },
+  footerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  gmapsBtn: {
+    backgroundColor: '#1A73E8',
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: BorderRadius.full,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  gmapsBtnText: {
+    ...Typography.labelMd,
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 11,
   },
   routeStatusText: {
     ...Typography.bodySm,

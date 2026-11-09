@@ -152,7 +152,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
   const toggleTheme = useCallback(() => {
     const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
     setModeState((current) => {
-      const next: ThemeMode = current === 'dark' ? 'light' : 'dark';
+      // Toggle based on what the user is actually experiencing right now
+      const isCurrentlyDark = current === 'dark' || (current === 'system' && systemScheme === 'dark');
+      const next: ThemeMode = isCurrentlyDark ? 'light' : 'dark';
       AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
       requestAnimationFrame(() => {
         const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
@@ -160,7 +162,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
       });
       return next;
     });
-  }, []);
+  }, [systemScheme]);
 
   const isDark = useMemo(() => {
     if (mode === 'dark') return true;

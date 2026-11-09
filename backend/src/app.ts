@@ -41,6 +41,155 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
+// ─── WEB JOIN REDIRECT ────────────────────────────────────────────────────────
+app.get('/join', (req, res) => {
+  const rawCode = (req.query.code as string) || '';
+  const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const deepLink = `paralleldrive://join?code=${encodeURIComponent(code)}`;
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Join Parallel Drive</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #0B0F19;
+      color: #F0F3FC;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      text-align: center;
+    }
+    .card {
+      background: #161E31;
+      border: 1px solid #2B3754;
+      border-radius: 20px;
+      padding: 32px 24px;
+      max-width: 420px;
+      width: 100%;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    }
+    .icon {
+      font-size: 48px;
+      margin-bottom: 16px;
+    }
+    h1 {
+      font-size: 24px;
+      font-weight: 700;
+      color: #FFFFFF;
+      margin-bottom: 8px;
+    }
+    p {
+      font-size: 14px;
+      color: #A4B0C9;
+      line-height: 1.5;
+      margin-bottom: 24px;
+    }
+    .code-box {
+      background: #212C45;
+      border: 1px dashed #4B88FF;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 24px;
+    }
+    .code-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: #73A8FF;
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    .code-val {
+      font-size: 32px;
+      font-weight: 800;
+      letter-spacing: 6px;
+      color: #FFFFFF;
+      font-family: monospace;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      background: #1E40AF;
+      color: #FFFFFF;
+      text-decoration: none;
+      font-size: 16px;
+      font-weight: 600;
+      padding: 14px 20px;
+      border-radius: 12px;
+      margin-bottom: 12px;
+      border: none;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .btn:hover {
+      background: #2563EB;
+    }
+    .btn-secondary {
+      background: transparent;
+      border: 1px solid #353F57;
+      color: #A4B0C9;
+      font-size: 14px;
+      padding: 10px 16px;
+    }
+    .copied {
+      color: #4EDEA3;
+      font-size: 12px;
+      margin-top: 8px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🚗💨</div>
+    <h1>Parallel Drive</h1>
+    <p>You have been invited to a private drive session with proximity distance & synchronized music.</p>
+    
+    ${code ? `
+    <div class="code-box">
+      <div class="code-label">Drive Invite Code</div>
+      <div class="code-val" id="driveCode">${code}</div>
+    </div>
+    <a href="${deepLink}" class="btn" id="openAppBtn">Open in Parallel Drive</a>
+    <button class="btn btn-secondary" onclick="copyCode()">Copy Code</button>
+    <div class="copied" id="copySuccess">Drive code copied to clipboard!</div>
+    ` : `
+    <p>Please launch the Parallel Drive app to get started.</p>
+    <a href="paralleldrive://join" class="btn">Open Parallel Drive</a>
+    `}
+  </div>
+
+  <script>
+    ${code ? `
+    setTimeout(function() {
+      window.location.href = "${deepLink}";
+    }, 400);
+
+    function copyCode() {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText("${code}").then(function() {
+          var el = document.getElementById('copySuccess');
+          if (el) el.style.display = 'block';
+        });
+      }
+    }
+    ` : ''}
+  </script>
+</body>
+</html>`;
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
+});
+
 // ─── ROUTES ──────────────────────────────────────────────────────────────────
 app.use('/api/sessions', sessionsRouter);
 app.use('/api/music', musicRouter);

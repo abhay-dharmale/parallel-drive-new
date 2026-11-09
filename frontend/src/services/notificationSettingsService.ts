@@ -7,8 +7,10 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
-import { Vibration, Platform } from 'react-native';
+import { Vibration, Platform, NativeModules } from 'react-native';
 import { playVibeSound, VibeCategory } from './soundService';
+
+const { NotificationSoundModule } = NativeModules;
 
 export type VibrationStrength = 'light' | 'medium' | 'strong';
 export type NotificationCategory = 'session' | 'route' | 'music' | 'vibe' | 'network';
@@ -107,12 +109,30 @@ export function addPreferencesListener(
 }
 
 /**
- * Triggers haptic feedback based on the selected strength preset using Expo Haptics
- * with graceful fallback to React Native Vibration.
+ * Triggers physical vibration feedback based on the selected strength preset.
+ * On Android, uses native Vibrator service to bypass touch-feedback OS toggles and provide
+ * solid, palpable vibration. On iOS, uses Expo Haptics.
  */
 export async function triggerHaptic(strength?: VibrationStrength): Promise<void> {
   const effectiveStrength = strength ?? cachedPreferences?.vibrationStrength ?? 'medium';
 
+  // 1. Android: use direct native Vibrator via NotificationSoundModule
+  if (Platform.OS === 'android') {
+    if (NotificationSoundModule?.vibrateDevice) {
+      try {
+        const handled = await NotificationSoundModule.vibrateDevice(effectiveStrength);
+        if (handled) return;
+      } catch (err) {
+        console.warn('[notificationSettings] Native vibration error, falling back:', err);
+      }
+    }
+    // Fallback to React Native Vibration with palpable durations
+    const ms = effectiveStrength === 'light' ? 70 : effectiveStrength === 'medium' ? 140 : 250;
+    Vibration.vibrate(ms);
+    return;
+  }
+
+  // 2. iOS: use Expo Haptics with fallback to Vibration
   try {
     switch (effectiveStrength) {
       case 'light':
@@ -126,8 +146,7 @@ export async function triggerHaptic(strength?: VibrationStrength): Promise<void>
         break;
     }
   } catch {
-    // Fallback if native haptics is unsupported
-    const ms = effectiveStrength === 'light' ? 25 : effectiveStrength === 'medium' ? 50 : 90;
+    const ms = effectiveStrength === 'light' ? 50 : effectiveStrength === 'medium' ? 100 : 200;
     Vibration.vibrate(ms);
   }
 }
