@@ -87,17 +87,39 @@ function mapTrack(track: AudiusTrack): SongResult {
   };
 }
 
+interface SearchMemoryCacheEntry {
+  data: SongResult[];
+  expiresAt: number;
+}
+const searchMemoryCache = new Map<string, SearchMemoryCacheEntry>();
+const MEMORY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_MEMORY_CACHE_ENTRIES = 120;
+
 export async function searchSongs(query: string): Promise<SongResult[]> {
   const safe = query.trim().slice(0, 120);
   if (!safe) return [];
 
-  const cacheKey = `audius:search:v3:${safe.toLowerCase()}`;
-  const cached = await redisService.get(cacheKey);
-  if (cached) return (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
+  const lower = safe.toLowerCase();
 
+  // 1. Instant in-memory cache (< 1ms)
+  const memCached = searchMemoryCache.get(lower);
+  if (memCached && memCached.expiresAt > Date.now()) {
+    return memCached.data;
+  }
+
+  // 2. Redis distributed cache
+  const cacheKey = `audius:search:v3:${lower}`;
+  const cached = await redisService.get(cacheKey);
+  if (cached) {
+    const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
+    searchMemoryCache.set(lower, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+    return data;
+  }
+
+  // 3. Fast upstream Audius search (limit: 10 for rapid response and lean payload)
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
     query: safe,
-    limit: '15',
+    limit: '10',
     sort_method: 'relevant',
   });
 
@@ -112,6 +134,13 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
     .map(mapTrack);
 
   await redisService.set(cacheKey, JSON.stringify(results), 1800);
+
+  // Store in memory cache
+  if (searchMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    const oldestKey = searchMemoryCache.keys().next().value;
+    if (oldestKey) searchMemoryCache.delete(oldestKey);
+  }
+  searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
 
   // Pre-resolve stream URLs for top 3 tracks in background for instant tap-to-play
   if (results.length > 0) {
