@@ -33,7 +33,7 @@ import { formatDuration } from '../utils/proximity';
 
 // In-memory query cache for instant search results
 const searchCache = new Map<string, Song[]>();
-const MAX_SEARCH_CACHE = 20;
+const MAX_SEARCH_CACHE = 100;
 
 export default function MusicTab(): React.ReactElement {
   const { colors, isDark } = useTheme();
@@ -78,6 +78,11 @@ export default function MusicTab(): React.ReactElement {
       return;
     }
 
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
     const lower = trimmed.toLowerCase();
     if (searchCache.has(lower)) {
       setResults(searchCache.get(lower)!);
@@ -119,18 +124,32 @@ export default function MusicTab(): React.ReactElement {
   const handleQueryChange = useCallback(
     (text: string) => {
       setQuery(text);
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
 
-      if (text.trim().length < 2) {
+      const trimmed = text.trim();
+      if (trimmed.length < 2) {
         setResults([]);
         setSearching(false);
         return;
       }
 
-      // 250ms mobile-friendly debounce
+      const lower = trimmed.toLowerCase();
+      if (searchCache.has(lower)) {
+        setResults(searchCache.get(lower)!);
+        setSearching(false);
+        return;
+      }
+
+      // Enter searching state immediately so "no tracks found" is never flashed while typing
+      setSearching(true);
+
+      // 150ms responsive debounce
       debounceTimerRef.current = setTimeout(() => {
         performSearch(text);
-      }, 250);
+      }, 150);
     },
     [performSearch]
   );
@@ -523,7 +542,14 @@ export default function MusicTab(): React.ReactElement {
       </View>
 
       {/* ── Search Results List ──────────────────────────────── */}
-      {results.length > 0 ? (
+      {searching ? (
+        <View style={styles.searchingContainer}>
+          <ActivityIndicator size="large" color={colors.primary} />
+          <Text style={[styles.searchingText, { color: colors.onSurfaceVariant }]}>
+            Searching tracks for &quot;{query}&quot;…
+          </Text>
+        </View>
+      ) : results.length > 0 ? (
         <FlatList
           data={results}
           keyExtractor={(item) => item.id}
@@ -560,7 +586,7 @@ export default function MusicTab(): React.ReactElement {
             },
           ]}
         />
-      ) : query.trim().length >= 2 && !searching ? (
+      ) : query.trim().length >= 2 ? (
         <View style={styles.emptyContainer}>
           <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
             No tracks found for &quot;{query}&quot;
@@ -725,6 +751,16 @@ const styles = StyleSheet.create({
   emptyContainer: {
     paddingVertical: Spacing.xxl,
     alignItems: 'center',
+  },
+  searchingContainer: {
+    paddingVertical: Spacing.xxl + 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.md,
+  },
+  searchingText: {
+    ...Typography.bodyMd,
+    fontWeight: '500',
   },
   emptyText: {
     ...Typography.bodyMd,

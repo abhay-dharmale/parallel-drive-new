@@ -32,7 +32,7 @@ type Props = {
 
 // In-memory query cache for instant search results
 const searchCache = new Map<string, Song[]>();
-const MAX_SEARCH_CACHE = 20;
+const MAX_SEARCH_CACHE = 100;
 
 export default function MusicSearchScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
@@ -54,10 +54,16 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     const trimmed = text.trim();
     if (trimmed.length < 2) return;
 
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+
     const lower = trimmed.toLowerCase();
     if (searchCache.has(lower)) {
       setResults(searchCache.get(lower)!);
       setLoading(false);
+      setError(null);
       return;
     }
 
@@ -97,15 +103,33 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   const handleQueryChange = useCallback(
     (text: string) => {
       setQuery(text);
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
 
-      if (text.trim().length < 2) {
+      const trimmed = text.trim();
+      if (trimmed.length < 2) {
         setResults([]);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+
+      const lower = trimmed.toLowerCase();
+      if (searchCache.has(lower)) {
+        setResults(searchCache.get(lower)!);
+        setLoading(false);
         setError(null);
         return;
       }
-      // 250ms sensible debounce
-      debounceRef.current = setTimeout(() => performSearch(text), 250);
+
+      // Enter loading state immediately so "No songs found" is never flashed while typing
+      setLoading(true);
+      setError(null);
+
+      // 150ms responsive debounce
+      debounceRef.current = setTimeout(() => performSearch(text), 150);
     },
     [performSearch]
   );
@@ -269,6 +293,9 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         {loading && (
           <View style={styles.centered}>
             <ActivityIndicator color={colors.primary} size="large" />
+            <Text style={[styles.searchingText, { color: colors.onSurfaceVariant }]}>
+              Searching tracks for &quot;{query}&quot;…
+            </Text>
           </View>
         )}
 
@@ -294,7 +321,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               <Text
                 style={[styles.emptyText, { color: colors.onSurfaceVariant }]}
               >
-                No songs found
+                No songs found for &quot;{query}&quot;
               </Text>
             </View>
           )}
@@ -357,5 +384,10 @@ const styles = StyleSheet.create({
   errorText: { ...Typography.bodyMd, textAlign: 'center' },
   retryText: { ...Typography.labelMd },
   emptyText: { ...Typography.bodyMd },
+  searchingText: {
+    ...Typography.bodyMd,
+    fontWeight: '500',
+    marginTop: Spacing.xs,
+  },
   listContent: { paddingBottom: Spacing.xxl },
 });
