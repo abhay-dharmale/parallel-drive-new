@@ -53,6 +53,7 @@ export default function MusicTab(): React.ReactElement {
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const searchRequestIdRef = useRef(0);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
   // Separate track identity from control-request generations so pause/resume does not stop progress updates.
@@ -70,7 +71,7 @@ export default function MusicTab(): React.ReactElement {
   );
 
   // ── Search Handler ────────────────────────────────────────────
-  const performSearch = useCallback(async (text: string) => {
+  const performSearch = useCallback(async (text: string, expectedReqId?: number) => {
     const trimmed = text.trim();
     if (trimmed.length < 2) {
       setResults([]);
@@ -83,10 +84,14 @@ export default function MusicTab(): React.ReactElement {
       debounceTimerRef.current = null;
     }
 
+    const reqId = expectedReqId ?? ++searchRequestIdRef.current;
     const lower = trimmed.toLowerCase();
+
     if (searchCache.has(lower)) {
-      setResults(searchCache.get(lower)!);
-      setSearching(false);
+      if (reqId === searchRequestIdRef.current) {
+        setResults(searchCache.get(lower)!);
+        setSearching(false);
+      }
       return;
     }
 
@@ -102,8 +107,10 @@ export default function MusicTab(): React.ReactElement {
         `/api/music/search?q=${encodeURIComponent(trimmed)}`,
         { signal }
       );
+      if (reqId !== searchRequestIdRef.current) return;
       if (!res.ok) throw new Error('Search failed');
       const data: Song[] = await res.json();
+      if (reqId !== searchRequestIdRef.current) return;
 
       if (searchCache.size >= MAX_SEARCH_CACHE) {
         const firstKey = searchCache.keys().next().value;
@@ -113,11 +120,14 @@ export default function MusicTab(): React.ReactElement {
 
       setResults(data);
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
         console.warn('[music-search] search error:', err);
       }
     } finally {
-      setSearching(false);
+      // Only release the searching state if this is the authoritative active request
+      if (reqId === searchRequestIdRef.current) {
+        setSearching(false);
+      }
     }
   }, []);
 
@@ -131,6 +141,7 @@ export default function MusicTab(): React.ReactElement {
 
       const trimmed = text.trim();
       if (trimmed.length < 2) {
+        searchRequestIdRef.current++;
         setResults([]);
         setSearching(false);
         return;
@@ -138,6 +149,7 @@ export default function MusicTab(): React.ReactElement {
 
       const lower = trimmed.toLowerCase();
       if (searchCache.has(lower)) {
+        searchRequestIdRef.current++;
         setResults(searchCache.get(lower)!);
         setSearching(false);
         return;
@@ -145,16 +157,25 @@ export default function MusicTab(): React.ReactElement {
 
       // Enter searching state immediately so "no tracks found" is never flashed while typing
       setSearching(true);
+      const reqId = ++searchRequestIdRef.current;
 
       // 150ms responsive debounce
       debounceTimerRef.current = setTimeout(() => {
-        performSearch(text);
+        performSearch(text, reqId);
       }, 150);
     },
     [performSearch]
   );
 
   const handleClearQuery = useCallback(() => {
+    searchRequestIdRef.current++;
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
     setQuery('');
     setResults([]);
     setSearching(false);
