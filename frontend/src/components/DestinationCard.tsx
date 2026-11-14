@@ -83,11 +83,7 @@ function DestinationCard({
   }
 
   return (
-    <TouchableOpacity
-      activeOpacity={0.88}
-      onPress={onFocusPress}
-      accessibilityRole="button"
-      accessibilityLabel={`Show destination ${destination.name} on map`}
+    <View
       style={[
         styles.card,
         {
@@ -107,48 +103,57 @@ function DestinationCard({
           style={[styles.miniActionBtn, { backgroundColor: colors.errorContainer }]}
           accessibilityRole="button"
           accessibilityLabel="Clear destination"
-          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
           <Text style={[styles.miniActionText, { color: colors.error }]}>✕</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Destination Name */}
-      <Text
-        style={[styles.destName, { color: colors.onSurface }]}
-        numberOfLines={2}
+      {/* Main Body: Tapping focuses destination on map */}
+      <TouchableOpacity
+        activeOpacity={0.88}
+        onPress={onFocusPress}
+        style={styles.bodyTouchable}
+        accessibilityRole="button"
+        accessibilityLabel={`Show destination ${destination.name} on map`}
       >
-        {destination.name}
-      </Text>
+        {/* Destination Name */}
+        <Text
+          style={[styles.destName, { color: colors.onSurface }]}
+          numberOfLines={2}
+        >
+          {destination.name}
+        </Text>
 
-      {/* Road Routing Metrics */}
-      <View style={styles.metricsBlock}>
-        {isCalculatingRoute ? (
-          <View style={styles.calculatingRow}>
-            <ActivityIndicator size="small" color={colors.primary} />
-            <Text style={[styles.calculatingText, { color: colors.primary }]}>
-              Calculating route…
+        {/* Road Routing Metrics */}
+        <View style={styles.metricsBlock}>
+          {isCalculatingRoute ? (
+            <View style={styles.calculatingRow}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <Text style={[styles.calculatingText, { color: colors.primary }]}>
+                Calculating route…
+              </Text>
+            </View>
+          ) : roadRoute ? (
+            <>
+              <Text style={[styles.roadDistance, { color: colors.primary }]}>
+                {formatDistance(roadRoute.distanceMeters)} by road
+              </Text>
+              <Text style={[styles.roadDuration, { color: colors.onSurfaceVariant }]}>
+                {formatEta(roadRoute.durationSeconds)}
+              </Text>
+            </>
+          ) : routeFailed ? (
+            <Text style={[styles.failedText, { color: colors.error }]}>
+              Route estimate unavailable
             </Text>
-          </View>
-        ) : roadRoute ? (
-          <>
-            <Text style={[styles.roadDistance, { color: colors.primary }]}>
-              {formatDistance(roadRoute.distanceMeters)} by road
+          ) : (
+            <Text style={[styles.calculatingText, { color: colors.onSurfaceVariant }]}>
+              Waiting for GPS fix...
             </Text>
-            <Text style={[styles.roadDuration, { color: colors.onSurfaceVariant }]}>
-              {formatEta(roadRoute.durationSeconds)}
-            </Text>
-          </>
-        ) : routeFailed ? (
-          <Text style={[styles.failedText, { color: colors.error }]}>
-            Route estimate unavailable
-          </Text>
-        ) : (
-          <Text style={[styles.calculatingText, { color: colors.onSurfaceVariant }]}>
-            Waiting for GPS fix...
-          </Text>
-        )}
-      </View>
+          )}
+        </View>
+      </TouchableOpacity>
 
       {/* Footer: Status and Change Destination Button */}
       <View style={styles.footerRow}>
@@ -168,14 +173,14 @@ function DestinationCard({
           ]}
           accessibilityRole="button"
           accessibilityLabel="Change destination"
-          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
         >
           <Text style={[styles.changeBtnText, { color: colors.primary }]}>
             Change
           </Text>
         </TouchableOpacity>
       </View>
-    </TouchableOpacity>
+    </View>
   );
 }
 
@@ -217,6 +222,11 @@ const styles = StyleSheet.create({
     ...Typography.labelMd,
     fontSize: 10,
     fontWeight: '700',
+  },
+  bodyTouchable: {
+    flex: 1,
+    justifyContent: 'center',
+    marginVertical: 2,
   },
   destName: {
     ...Typography.titleMd,

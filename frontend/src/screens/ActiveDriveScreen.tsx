@@ -409,8 +409,8 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const { myLocation, myDestination, partner } = appState;
 
   useEffect(() => {
-    // 1. Destination cleared or missing GPS
-    if (!myLocation || !myDestination) {
+    // 1. Destination cleared, missing GPS, or unresolved coordinates (0, 0)
+    if (!myLocation || !myDestination || (myDestination.lat === 0 && myDestination.lng === 0)) {
       if (destTimerRef.current) {
         clearTimeout(destTimerRef.current);
         destTimerRef.current = null;

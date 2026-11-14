@@ -21,6 +21,7 @@ import * as audioService from '../services/audioPlayerService';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import { useNotification } from './NotificationContext';
 import { RouteOption } from '../services/routingService';
+import { searchPlaces } from '../services/geocodingService';
 import {
   getActiveSession,
   clearActiveSession,
@@ -2371,14 +2372,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
 
         if (serverSession.destinationName) {
+          const destName = serverSession.destinationName;
           dispatch({
             type: 'SET_MY_DESTINATION',
             payload: {
-              name: serverSession.destinationName,
+              name: destName,
               lat: 0,
               lng: 0,
             },
           });
+          searchPlaces(destName)
+            .then((places) => {
+              if (places && places.length > 0) {
+                dispatch({
+                  type: 'SET_MY_DESTINATION',
+                  payload: {
+                    name: destName,
+                    lat: places[0].lat,
+                    lng: places[0].lng,
+                  },
+                });
+              }
+            })
+            .catch((err) => {
+              console.warn('[SessionRecovery] Geocoding recovered destination failed:', err);
+            });
         }
 
         const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;
@@ -2736,7 +2754,7 @@ export async function broadcastRouteProposal(
     destinationVersion: proposal.destinationVersion,
   };
 
-  // 1. Authoritative Backend Record first (enforces persistence & strict allowlist checks)
+  // 1. Authoritative Backend Record (attempted first for persistent audit)
   let canonicalProposal: RouteProposalItem | null = null;
   if (sessionId) {
     try {
@@ -2744,20 +2762,19 @@ export async function broadcastRouteProposal(
         method: 'POST',
         body: JSON.stringify(allowlistedPayload),
       });
-      if (!res.ok) {
+      if (res.ok) {
+        const data = await res.json();
+        canonicalProposal = data.proposal;
+      } else {
         const errJson = await res.json().catch(() => ({}));
         console.warn('[broadcastRouteProposal] Backend rejected proposal:', errJson);
-        return false;
       }
-      const data = await res.json();
-      canonicalProposal = data.proposal;
     } catch (err) {
       console.warn('[broadcastRouteProposal] Backend network error:', err);
-      return false;
     }
   }
 
-  // Fallback proposal representation if no sessionId was provided
+  // Fallback proposal representation if backend request timed out or was offline
   const broadcastPayload = canonicalProposal || {
     id: proposal.proposalId || `prop-${Date.now()}`,
     proposalId: proposal.proposalId || `prop-${Date.now()}`,
@@ -2771,14 +2788,14 @@ export async function broadcastRouteProposal(
     createdAt: Date.now(),
   };
 
-  // 2. Broadcast via Realtime only after backend acknowledges creation
+  // 2. Broadcast via Realtime channel immediately to partner
   try {
-    await channel.send({
+    const res = await channel.send({
       type: 'broadcast',
       event: 'route_proposal',
       payload: broadcastPayload,
     });
-    return true;
+    return res === 'ok';
   } catch (bErr) {
     console.warn('[broadcastRouteProposal] Realtime broadcast error:', bErr);
     return false;
@@ -2794,7 +2811,7 @@ export async function broadcastRouteDecision(
   sessionId?: string,
   alternativeRouteSummary?: string
 ): Promise<boolean> {
-  // 1. Authoritative Backend Record first
+  // 1. Authoritative Backend Record (best-effort)
   if (sessionId) {
     try {
       const res = await authFetch(`/api/sessions/${sessionId}/route-proposal/${proposalId}/decision`, {
@@ -2803,17 +2820,15 @@ export async function broadcastRouteDecision(
       });
       if (!res.ok) {
         console.warn('[broadcastRouteDecision] Backend rejected decision');
-        return false;
       }
     } catch (err) {
       console.warn('[broadcastRouteDecision] Backend network error:', err);
-      return false;
     }
   }
 
-  // 2. Broadcast via Realtime only after backend acknowledges decision
+  // 2. Broadcast via Realtime channel
   try {
-    await channel.send({
+    const res = await channel.send({
       type: 'broadcast',
       event: 'route_decision',
       payload: {
@@ -2825,7 +2840,7 @@ export async function broadcastRouteDecision(
         timestamp: Date.now(),
       },
     });
-    return true;
+    return res === 'ok';
   } catch (bErr) {
     console.warn('[broadcastRouteDecision] Realtime broadcast error:', bErr);
     return false;

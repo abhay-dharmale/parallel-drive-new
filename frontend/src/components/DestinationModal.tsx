@@ -297,7 +297,7 @@ export default function DestinationModal({
             <FlatList
               data={results}
               keyExtractor={(item) => `${item.lat}-${item.lng}`}
-              keyboardShouldPersistTaps="handled"
+              keyboardShouldPersistTaps="always"
               showsVerticalScrollIndicator={true}
               renderItem={({ item }) => (
                 <TouchableOpacity
