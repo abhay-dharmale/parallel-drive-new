@@ -16,6 +16,7 @@ function parse(file) {
   }
 }
 
-parse('scripts/ui_5554.xml');
-parse('scripts/ui_5556.xml');
+const file = process.argv[2] || 'scripts/ui_5554.xml';
+parse(file);
+
 
