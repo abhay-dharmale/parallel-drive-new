@@ -37,6 +37,9 @@ export interface Song {
   thumbnail: string;
   duration: number;
   audioUrl?: string;
+  source?: 'audius' | 'spotify' | 'youtube';
+  uri?: string;
+  youtubeVideoId?: string;
 }
 
 export interface RouteProposalItem {
@@ -968,8 +971,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
             let loaded = false;
 
-            // STAGE 1: Try supplied stream URL first
-            if (resolvedAudioUrl) {
+            const unifiedTrack: audioService.UnifiedTrack = {
+              id: song.id,
+              source: song.source || 'audius',
+              title: song.title || '',
+              artist: song.artist || '',
+              thumbnail: song.thumbnail || '',
+              duration: song.duration || 0,
+              audioUrl: resolvedAudioUrl,
+              uri: song.uri,
+              youtubeVideoId: song.youtubeVideoId,
+            };
+
+            // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
+            if (unifiedTrack.source === 'spotify' || unifiedTrack.source === 'youtube') {
+              loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+            } else if (resolvedAudioUrl) {
+              // STAGE 1: Try supplied stream URL first for Audius
               loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
               if (!loaded) {
                 console.warn('[music] Supplied stream URL failed or expired, requesting fresh URL with forceRefresh=true');

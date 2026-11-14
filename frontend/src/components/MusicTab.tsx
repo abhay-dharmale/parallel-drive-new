@@ -30,6 +30,8 @@ import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from './SongRow';
 import { formatDuration } from '../utils/proximity';
+import BrandLogo from './BrandLogo';
+import YouTubePlayerHost from './YouTubePlayerHost';
 
 // In-memory query cache for instant search results
 const searchCache = new Map<string, Song[]>();
@@ -398,9 +400,12 @@ export default function MusicTab(): React.ReactElement {
       >
         <View style={styles.headerTop}>
           <View>
-            <Text style={[styles.headerTitle, { color: colors.onSurface }]}>
-              Music
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <BrandLogo size={22} showWordmark={false} animated={false} style={{ marginRight: 6 }} />
+              <Text style={[styles.headerTitle, { color: colors.onSurface }]}>
+                Music
+              </Text>
+            </View>
             <Text style={[styles.headerSubtitle, { color: syncStatus === 'error' ? colors.error : colors.onSurfaceVariant }]}>
               {partner?.isConnected
                 ? syncStatus === 'synced'
@@ -522,6 +527,9 @@ export default function MusicTab(): React.ReactElement {
               </Text>
             </View>
           </View>
+
+          {/* Official Embedded YouTube Player Host */}
+          <YouTubePlayerHost />
         </View>
       )}
 

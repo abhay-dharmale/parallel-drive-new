@@ -42,6 +42,8 @@ module.exports = {
   },
   plugins: [
     'expo-image',
+    'expo-secure-store',
+    'expo-web-browser',
     '@maplibre/maplibre-react-native',
     [
       'expo-location',
