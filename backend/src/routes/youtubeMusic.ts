@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { searchSongs, getAudioUrl, getTrackInfo } from '../services/youtubeMusicService';
+import { searchYouTube } from '../services/youtubeSearchService';
 import { searchLimiter, playLimiter } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
 
@@ -11,6 +12,7 @@ router.get(
   searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const query = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const source = typeof req.query.source === 'string' ? req.query.source : 'audius';
 
     if (!query || query.trim().length < 2) {
       res.json([]);
@@ -18,9 +20,14 @@ router.get(
     }
 
     try {
-      res.json(await searchSongs(query.trim()));
+      if (source === 'youtube') {
+        const results = await searchYouTube(query.trim());
+        res.json(results);
+      } else {
+        res.json(await searchSongs(query.trim()));
+      }
     } catch (err) {
-      console.error('[music/search]', (err as Error).message);
+      console.error(`[music/search] [source=${source}]`, (err as Error).message);
       const message = (err as Error).message;
       const status = message.includes('timed out') ? 504 : 502;
       res.status(status).json({ error: 'Music search is temporarily unavailable. Please try again.' });
