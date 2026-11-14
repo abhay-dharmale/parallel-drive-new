@@ -84,7 +84,7 @@ export default function NotificationSettingsModal({
   const handleTestHaptic = useCallback(
     (strength: VibrationStrength) => {
       updatePreference('vibrationStrength', strength);
-      triggerHaptic(strength).catch(() => {});
+      triggerHaptic(strength, true).catch(() => {});
     },
     [updatePreference]
   );

@@ -27,13 +27,19 @@ export interface AppNotification {
   actions?: NotificationAction[];
   timestamp?: number;
   sourceUserId?: string;
+  onPress?: () => void;
+  targetTab?: 'drive' | 'music';
 }
+
+export type NavigationTarget = 'drive' | 'music' | 'route' | 'destination' | 'partner';
 
 interface NotificationContextType {
   activeNotification: AppNotification | null;
   notify: (notification: AppNotification) => void;
   dismiss: (id?: string) => void;
   clearAll: () => void;
+  registerNavigationHandler: (handler: (target: NavigationTarget) => void) => () => void;
+  navigateToTarget: (target: NavigationTarget) => void;
 }
 
 const NotificationContext = createContext<NotificationContextType>({
@@ -41,6 +47,8 @@ const NotificationContext = createContext<NotificationContextType>({
   notify: () => {},
   dismiss: () => {},
   clearAll: () => {},
+  registerNavigationHandler: () => () => {},
+  navigateToTarget: () => {},
 });
 
 const PRIORITY_MAP: Record<NotificationPriority, number> = {
@@ -52,6 +60,24 @@ const PRIORITY_MAP: Record<NotificationPriority, number> = {
 
 export function NotificationProvider({ children }: { children: React.ReactNode }): React.ReactElement {
   const [activeNotification, setActiveNotification] = useState<AppNotification | null>(null);
+  const navigationHandlerRef = useRef<((target: NavigationTarget) => void) | null>(null);
+
+  const registerNavigationHandler = useCallback((handler: (target: NavigationTarget) => void) => {
+    navigationHandlerRef.current = handler;
+    return () => {
+      if (navigationHandlerRef.current === handler) {
+        navigationHandlerRef.current = null;
+      }
+    };
+  }, []);
+
+  const navigateToTarget = useCallback((target: NavigationTarget) => {
+    try {
+      navigationHandlerRef.current?.(target);
+    } catch (err) {
+      console.warn('[NotificationContext] navigateToTarget error:', err);
+    }
+  }, []);
 
   // Queue of pending notifications sorted by priority
   const queueRef = useRef<AppNotification[]>([]);
@@ -190,8 +216,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       notify,
       dismiss,
       clearAll,
+      registerNavigationHandler,
+      navigateToTarget,
     }),
-    [activeNotification, notify, dismiss, clearAll]
+    [activeNotification, notify, dismiss, clearAll, registerNavigationHandler, navigateToTarget]
   );
 
   return <NotificationContext.Provider value={value}>{children}</NotificationContext.Provider>;

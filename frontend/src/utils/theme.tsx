@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -149,26 +149,20 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
     AsyncStorage.setItem(THEME_STORAGE_KEY, newMode).catch(() => {});
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    setModeState((current) => {
-      // Toggle based on what the user is actually experiencing right now
-      const isCurrentlyDark = current === 'dark' || (current === 'system' && systemScheme === 'dark');
-      const next: ThemeMode = isCurrentlyDark ? 'light' : 'dark';
-      AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
-      requestAnimationFrame(() => {
-        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
-        console.log(`[theme] Switched to ${next} in ${elapsed.toFixed(1)}ms`);
-      });
-      return next;
-    });
-  }, [systemScheme]);
-
   const isDark = useMemo(() => {
     if (mode === 'dark') return true;
     if (mode === 'light') return false;
     return systemScheme === 'dark';
   }, [mode, systemScheme]);
+
+  const isDarkRef = useRef(isDark);
+  isDarkRef.current = isDark;
+
+  const toggleTheme = useCallback(() => {
+    const next: ThemeMode = isDarkRef.current ? 'light' : 'dark';
+    setModeState(next);
+    AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
+  }, []);
 
   const colors = useMemo(() => (isDark ? DarkColors : LightColors), [isDark]);
 

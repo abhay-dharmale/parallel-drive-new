@@ -83,7 +83,11 @@ function DestinationCard({
   }
 
   return (
-    <View
+    <TouchableOpacity
+      activeOpacity={0.88}
+      onPress={onFocusPress}
+      accessibilityRole="button"
+      accessibilityLabel={`Show destination ${destination.name} on map`}
       style={[
         styles.card,
         {
@@ -98,49 +102,24 @@ function DestinationCard({
       {/* Header Row: Label & Actions */}
       <View style={styles.headerRow}>
         <Text style={[styles.cardTag, { color: colors.onSurfaceVariant }]}>DESTINATION</Text>
-        <View style={styles.actionsRow}>
-          <TouchableOpacity
-            onPress={onChangePress}
-            style={[
-              styles.miniActionBtn,
-              {
-                backgroundColor: isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel="Change destination"
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-          >
-            <Text style={[styles.miniActionText, { color: colors.primary }]}>Change</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={onClearPress}
-            style={[styles.miniActionBtn, { backgroundColor: colors.errorContainer }]}
-            accessibilityRole="button"
-            accessibilityLabel="Clear destination"
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-          >
-            <Text style={[styles.miniActionText, { color: colors.error }]}>✕</Text>
-          </TouchableOpacity>
-        </View>
+        <TouchableOpacity
+          onPress={onClearPress}
+          style={[styles.miniActionBtn, { backgroundColor: colors.errorContainer }]}
+          accessibilityRole="button"
+          accessibilityLabel="Clear destination"
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+        >
+          <Text style={[styles.miniActionText, { color: colors.error }]}>✕</Text>
+        </TouchableOpacity>
       </View>
 
       {/* Destination Name */}
-      <TouchableOpacity
-        onPress={onChangePress}
-        activeOpacity={0.8}
-        accessibilityRole="button"
-        accessibilityLabel={`Destination: ${destination.name}. Tap to edit.`}
+      <Text
+        style={[styles.destName, { color: colors.onSurface }]}
+        numberOfLines={2}
       >
-        <Text
-          style={[styles.destName, { color: colors.onSurface }]}
-          numberOfLines={2}
-        >
-          {destination.name}
-        </Text>
-      </TouchableOpacity>
+        {destination.name}
+      </Text>
 
       {/* Road Routing Metrics */}
       <View style={styles.metricsBlock}>
@@ -171,128 +150,32 @@ function DestinationCard({
         )}
       </View>
 
-      {/* Alternative Routes Picker */}
-      {alternativeRoutes && alternativeRoutes.length > 1 && !isCalculatingRoute && (
-        <View style={styles.altsContainer}>
-          <Text style={[styles.altsTag, { color: colors.onSurfaceVariant }]}>
-            ROUTE OPTIONS (TAP TO SWITCH & PROPOSE)
-          </Text>
-          <View style={styles.altsPillsRow}>
-            {alternativeRoutes.map((alt, idx) => {
-              const isSelected = selectedRouteId ? selectedRouteId === alt.id : alt.isPrimary;
-              return (
-                <TouchableOpacity
-                  key={alt.id}
-                  onPress={() => {
-                    onSelectRoute?.(alt);
-                    // Automatically propose route change to partner so their device receives a prompt modal
-                    onProposeRoute?.(alt);
-                  }}
-                  style={[
-                    styles.altPill,
-                    {
-                      backgroundColor: isSelected
-                        ? colors.primary
-                        : isDark
-                        ? colors.surfaceContainerHigh
-                        : colors.surfaceContainer,
-                      borderColor: isSelected ? colors.primary : colors.divider,
-                    },
-                  ]}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Select route option ${idx + 1}: ${alt.summary}`}
-                >
-                  <Text
-                    style={[
-                      styles.altPillText,
-                      { color: isSelected ? colors.onPrimary : colors.onSurface },
-                    ]}
-                  >
-                    {alt.isPrimary ? 'Route 1' : `Route ${idx + 1}`} ({formatEta(alt.durationSeconds)})
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-
-          {/* Propose route button when non-primary route is active */}
-          {selectedRouteId && !alternativeRoutes.find((r) => r.id === selectedRouteId)?.isPrimary && (
-            <TouchableOpacity
-              onPress={() => {
-                const selected = alternativeRoutes.find((r) => r.id === selectedRouteId);
-                if (selected) onProposeRoute?.(selected);
-              }}
-              style={[styles.proposeBtn, { backgroundColor: colors.secondaryContainer }]}
-              activeOpacity={0.85}
-              accessibilityRole="button"
-              accessibilityLabel="Propose selected alternative route to driving partner"
-            >
-              <Text style={[styles.proposeBtnText, { color: colors.onSecondary }]}>
-                Propose Route to Partner ↗
-              </Text>
-            </TouchableOpacity>
-          )}
-        </View>
-      )}
-
-      {/* Footer: Google Maps Navigation & Map View Actions */}
+      {/* Footer: Status and Change Destination Button */}
       <View style={styles.footerRow}>
+        <Text style={[styles.routeStatusText, { color: colors.outline }]}>
+          {roadRoute ? 'Road active' : 'Live'}
+        </Text>
+
         <TouchableOpacity
-          onPress={() => {
-            if (destination?.lat && destination?.lng) {
-              const url =
-                Platform.OS === 'ios'
-                  ? `http://maps.apple.com/?daddr=${destination.lat},${destination.lng}&dirflg=d`
-                  : `https://www.google.com/maps/dir/?api=1&destination=${destination.lat},${destination.lng}&travelmode=driving`;
-              Linking.openURL(url).catch((err) => {
-                console.warn('[DestinationCard] Could not open maps:', err);
-              });
-            }
-          }}
-          style={styles.gmapsBtn}
+          onPress={onChangePress}
+          style={[
+            styles.changeBtn,
+            {
+              backgroundColor: isDark
+                ? colors.surfaceContainerHigh
+                : colors.surfaceContainer,
+            },
+          ]}
           accessibilityRole="button"
-          accessibilityLabel="Open Turn-by-Turn navigation in Google Maps"
-          activeOpacity={0.8}
+          accessibilityLabel="Change destination"
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
         >
-          <Text style={styles.gmapsBtnText}>🗺️ Google Maps</Text>
-        </TouchableOpacity>
-
-        <View style={styles.footerActions}>
-          <Text style={[styles.routeStatusText, { color: colors.outline }]}>
-            {roadRoute ? 'Road active' : 'Live'}
+          <Text style={[styles.changeBtnText, { color: colors.primary }]}>
+            Change
           </Text>
-
-          {onFocusPress && (
-            <TouchableOpacity
-              onPress={onFocusPress}
-              style={[
-                styles.focusBtn,
-                {
-                  backgroundColor: isSelectedTarget
-                    ? colors.primary
-                    : isDark
-                    ? colors.surfaceContainerHigh
-                    : colors.surfaceContainer,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel="Show destination route on map"
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            >
-              <Text
-                style={[
-                  styles.focusBtnText,
-                  { color: isSelectedTarget ? colors.onPrimary : colors.primary },
-                ]}
-              >
-                {isSelectedTarget ? 'On map' : 'Show route'}
-              </Text>
-            </TouchableOpacity>
-          )}
-        </View>
+        </TouchableOpacity>
       </View>
-    </View>
+    </TouchableOpacity>
   );
 }
 
@@ -378,36 +261,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginTop: 8,
   },
-  footerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  gmapsBtn: {
-    backgroundColor: '#1A73E8',
-    paddingVertical: 4,
-    paddingHorizontal: 10,
-    borderRadius: BorderRadius.full,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  gmapsBtnText: {
-    ...Typography.labelMd,
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 11,
-  },
   routeStatusText: {
     ...Typography.bodySm,
     fontSize: 10,
     fontWeight: '500',
   },
-  focusBtn: {
-    paddingHorizontal: Spacing.sm + 2,
+  changeBtn: {
+    paddingHorizontal: Spacing.sm + 4,
     paddingVertical: 3,
     borderRadius: BorderRadius.full,
   },
-  focusBtnText: {
+  changeBtnText: {
     ...Typography.labelMd,
     fontSize: 11,
     fontWeight: '700',

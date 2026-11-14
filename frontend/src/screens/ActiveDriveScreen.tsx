@@ -65,7 +65,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
-  const { notify } = useNotification();
+  const { notify, registerNavigationHandler } = useNotification();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('drive');
   const [destModalOpen, setDestModalOpen] = useState(false);
@@ -73,6 +73,23 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const [locationPermission, setLocationPermission] = useState<boolean | null>(null);
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+
+  // Register interactive notification tap handler
+  useEffect(() => {
+    return registerNavigationHandler((target) => {
+      if (target === 'music') {
+        setActiveTab('music');
+      } else if (target === 'drive') {
+        setActiveTab('drive');
+      } else if (target === 'destination' || target === 'route') {
+        setActiveTab('drive');
+        setFocusedTarget('destination');
+      } else if (target === 'partner') {
+        setActiveTab('drive');
+        setFocusedTarget('partner');
+      }
+    });
+  }, [registerNavigationHandler]);
 
   // Live 1-second interval ticker for active session timer
   const [nowTick, setNowTick] = useState(Date.now());
@@ -719,6 +736,14 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     }
   }, [channel, appState.myDestination, appState.partner?.displayName, notify]);
 
+  const handleSelectRoute = useCallback(
+    (route: RouteOption) => {
+      setSelectedRouteId(route.id);
+      handleProposeRoute(route);
+    },
+    [handleProposeRoute]
+  );
+
   const handleAcceptRouteProposal = useCallback(async () => {
     const prop = appState.routeProposal;
     const ch = channelRef.current || channel;
@@ -1008,6 +1033,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
               focusedTarget={focusedTarget}
               alternativeRoutes={focusedTarget === 'destination' ? destRoute?.alternatives : undefined}
               selectedRouteId={selectedRouteId ?? undefined}
+              onSelectRoute={handleSelectRoute}
             />
 
             {/* ── Compact Drive Status Strip ───────────────────── */}

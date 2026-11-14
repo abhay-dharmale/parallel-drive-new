@@ -1225,9 +1225,25 @@ router.post(
 
       if (rpcRes.success === false) {
         switch (rpcRes.code) {
-          case 'SESSION_NOT_ACTIVE':
+          case 'SESSION_NOT_ACTIVE': {
+            // Allow initial destination update on waiting sessions as well
+            const { error: directErr } = await supabase
+              .from('sessions')
+              .update({
+                destination_name: destinationName.trim(),
+              })
+              .eq('id', id);
+            if (!directErr) {
+              res.json({
+                success: true,
+                destinationName: destinationName.trim(),
+                destinationVersion: 0,
+              });
+              return;
+            }
             res.status(403).json({ error: rpcRes.error || 'Session is not active' });
             return;
+          }
           case 'UNAUTHORIZED':
             res.status(403).json({ error: rpcRes.error || 'Active session membership required' });
             return;

@@ -182,10 +182,10 @@ export default function RouteProposalModal({
               style={[styles.acceptBtn, { backgroundColor: colors.primary }]}
               activeOpacity={0.85}
               accessibilityRole="button"
-              accessibilityLabel="Accept alternative route"
+              accessibilityLabel="Switch to new route"
             >
               <Text style={[styles.acceptText, { color: colors.onPrimary }]}>
-                Accept Route
+                Switch to New Route
               </Text>
             </TouchableOpacity>
 
@@ -204,7 +204,7 @@ export default function RouteProposalModal({
               accessibilityLabel="Keep current route"
             >
               <Text style={[styles.rejectText, { color: colors.onSurface }]}>
-                Keep My Route
+                Keep Current Route
               </Text>
             </TouchableOpacity>
           </View>

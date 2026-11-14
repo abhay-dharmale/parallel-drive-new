@@ -81,6 +81,7 @@ export interface DriveMapProps {
   routeGeometry: RouteGeometry | null;
   alternativeRoutes?: RouteOption[];
   selectedRouteId?: string;
+  onSelectRoute?: (route: RouteOption) => void;
   focusedTarget?: MapFocusTarget;
   onRecenterPress?: () => void;
   style?: object;
@@ -94,6 +95,7 @@ function DriveMapComponent({
   routeGeometry,
   alternativeRoutes,
   selectedRouteId,
+  onSelectRoute,
   focusedTarget = 'destination',
   style,
 }: DriveMapProps): React.ReactElement {
@@ -399,6 +401,69 @@ function DriveMapComponent({
           )}
         </Map>
 
+        {/* Floating Route Options Bar */}
+        {alternativeRoutes && alternativeRoutes.length > 1 && (
+          <View style={styles.routePillsContainer} pointerEvents="box-none">
+            {alternativeRoutes.map((route, idx) => {
+              const isSelected = selectedRouteId
+                ? route.id === selectedRouteId
+                : route.isPrimary ?? idx === 0;
+              const mins = Math.round(route.durationSeconds / 60);
+              const km = (route.distanceMeters / 1000).toFixed(1);
+
+              return (
+                <TouchableOpacity
+                  key={route.id}
+                  style={[
+                    styles.routePill,
+                    isSelected
+                      ? [styles.routePillSelected, { backgroundColor: colors.primary }]
+                      : [
+                          styles.routePillUnselected,
+                          {
+                            backgroundColor: isDark
+                              ? 'rgba(15, 23, 42, 0.88)'
+                              : 'rgba(255, 255, 255, 0.94)',
+                            borderColor: colors.divider,
+                          },
+                        ],
+                  ]}
+                  onPress={() => onSelectRoute?.(route)}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Select Route ${idx + 1}: ${mins} min`}
+                >
+                  <View style={styles.routePillHeader}>
+                    <Text
+                      style={[
+                        styles.routePillTitle,
+                        { color: isSelected ? '#FFFFFF' : colors.onSurface },
+                      ]}
+                    >
+                      {`Route ${idx + 1}`}
+                    </Text>
+                    {isSelected && (
+                      <View style={styles.routePillCheck}>
+                        <Text style={styles.routePillCheckText}>✓</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text
+                    style={[
+                      styles.routePillSubtitle,
+                      {
+                        color: isSelected ? 'rgba(255,255,255,0.92)' : colors.onSurfaceVariant,
+                      },
+                    ]}
+                  >
+                    {`${mins} min (${km} km)`}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
+
         {/* Recenter Button */}
         <TouchableOpacity
           style={[
@@ -458,6 +523,58 @@ const styles = StyleSheet.create({
   },
   map: {
     ...StyleSheet.absoluteFillObject,
+  },
+  routePillsContainer: {
+    position: 'absolute',
+    top: Spacing.sm,
+    left: Spacing.sm,
+    flexDirection: 'row',
+    gap: Spacing.xs + 2,
+    zIndex: 15,
+    maxWidth: '85%',
+  },
+  routePill: {
+    borderRadius: BorderRadius.lg,
+    paddingHorizontal: Spacing.sm + 2,
+    paddingVertical: Spacing.xs + 1,
+    borderWidth: 1,
+    minWidth: 88,
+    ...Shadows.card,
+  },
+  routePillSelected: {
+    borderColor: 'transparent',
+  },
+  routePillUnselected: {},
+  routePillHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  routePillTitle: {
+    ...Typography.labelSm,
+    fontWeight: '800',
+    fontSize: 11,
+  },
+  routePillCheck: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  routePillCheckText: {
+    color: '#1E40AF',
+    fontSize: 9,
+    fontWeight: '900',
+    marginTop: -1,
+  },
+  routePillSubtitle: {
+    ...Typography.bodySm,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 1,
   },
   recenterBtn: {
     position: 'absolute',

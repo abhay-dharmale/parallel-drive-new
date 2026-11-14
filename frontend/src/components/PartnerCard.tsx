@@ -82,33 +82,22 @@ function PartnerCard({
         <Text style={[styles.waitingTitle, { color: colors.onSurface }]} numberOfLines={1}>
           Invite Partner
         </Text>
-        <Text style={[styles.waitingSub, { color: colors.onSurfaceVariant }]} numberOfLines={2}>
-          Share code to join live drive
+        <Text style={[styles.waitingSub, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+          Share code to join live
         </Text>
 
         {sessionCode ? (
-          <View style={styles.codeRow}>
-            <View
-              style={[
-                styles.codeChip,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainerHigh
-                    : colors.surfaceContainer,
-                },
-              ]}
-            >
-              <Text style={[styles.codeText, { color: colors.primary }]}>{sessionCode}</Text>
-            </View>
-
+          <View style={styles.codeColumn}>
             <TouchableOpacity
               onPress={() => shareSessionInvite({ code: sessionCode })}
-              style={[styles.shareBtn, { backgroundColor: colors.primary }]}
-              activeOpacity={0.8}
+              style={[styles.shareFullBtn, { backgroundColor: colors.primary }]}
+              activeOpacity={0.85}
               accessibilityRole="button"
-              accessibilityLabel="Share invite link with partner"
+              accessibilityLabel={`Share invite code ${sessionCode} with partner`}
             >
-              <Text style={[styles.shareBtnText, { color: colors.onPrimary }]}>Share Link</Text>
+              <Text style={[styles.shareFullBtnText, { color: colors.onPrimary }]}>
+                Share {sessionCode} ↗
+              </Text>
             </TouchableOpacity>
           </View>
         ) : null}
@@ -128,7 +117,11 @@ function PartnerCard({
   }
 
   return (
-    <View
+    <TouchableOpacity
+      activeOpacity={0.88}
+      onPress={onFocusPress}
+      accessibilityRole="button"
+      accessibilityLabel={`Show ${displayName} on map`}
       style={[
         styles.card,
         {
@@ -215,41 +208,13 @@ function PartnerCard({
         </View>
       )}
 
-      {/* Freshness & Focus Action */}
+      {/* Freshness Indicator */}
       <View style={styles.footerRow}>
         <Text style={[styles.freshnessText, { color: colors.outline }]}>
           {freshnessText}
         </Text>
-
-        {onFocusPress && (
-          <TouchableOpacity
-            onPress={onFocusPress}
-            style={[
-              styles.focusBtn,
-              {
-                backgroundColor: isSelectedTarget
-                  ? colors.primary
-                  : isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel={`Show ${displayName} on map`}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-          >
-            <Text
-              style={[
-                styles.focusBtnText,
-                { color: isSelectedTarget ? colors.onPrimary : colors.primary },
-              ]}
-            >
-              {isSelectedTarget ? 'On map' : 'Show'}
-            </Text>
-          </TouchableOpacity>
-        )}
       </View>
-    </View>
+    </TouchableOpacity>
   );
 }
 
@@ -371,31 +336,22 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 2,
   },
-  codeRow: {
-    flexDirection: 'row',
+  codeColumn: {
+    width: '100%',
+    marginTop: 8,
+  },
+  shareFullBtn: {
+    width: '100%',
+    paddingVertical: 7,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: BorderRadius.full,
     alignItems: 'center',
-    gap: Spacing.sm,
-    marginTop: 6,
+    justifyContent: 'center',
   },
-  codeChip: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: 5,
-    borderRadius: BorderRadius.full,
-  },
-  codeText: {
-    ...Typography.labelLg,
-    fontSize: 15,
-    letterSpacing: 2,
-    fontWeight: '800',
-  },
-  shareBtn: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: 6,
-    borderRadius: BorderRadius.full,
-  },
-  shareBtnText: {
-    ...Typography.labelSm,
+  shareFullBtnText: {
+    ...Typography.labelMd,
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '800',
+    letterSpacing: 0.5,
   },
 });

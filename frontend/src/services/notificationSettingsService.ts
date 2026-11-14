@@ -113,8 +113,12 @@ export function addPreferencesListener(
  * On Android, uses native Vibrator service to bypass touch-feedback OS toggles and provide
  * solid, palpable vibration. On iOS, uses Expo Haptics.
  */
-export async function triggerHaptic(strength?: VibrationStrength): Promise<void> {
-  const effectiveStrength = strength ?? cachedPreferences?.vibrationStrength ?? 'medium';
+export async function triggerHaptic(strength?: VibrationStrength, force = false): Promise<void> {
+  const prefs = cachedPreferences ?? (await getNotificationPreferences());
+  if (!force && !prefs.vibrationEnabled) {
+    return;
+  }
+  const effectiveStrength = strength ?? prefs.vibrationStrength ?? 'medium';
 
   // 1. Android: use direct native Vibrator via NotificationSoundModule
   if (Platform.OS === 'android') {
@@ -126,9 +130,14 @@ export async function triggerHaptic(strength?: VibrationStrength): Promise<void>
         console.warn('[notificationSettings] Native vibration error, falling back:', err);
       }
     }
-    // Fallback to React Native Vibration with palpable durations
-    const ms = effectiveStrength === 'light' ? 70 : effectiveStrength === 'medium' ? 140 : 250;
-    Vibration.vibrate(ms);
+    // Fallback to React Native Vibration with distinct pattern
+    if (effectiveStrength === 'light') {
+      Vibration.vibrate(25);
+    } else if (effectiveStrength === 'medium') {
+      Vibration.vibrate(60);
+    } else {
+      Vibration.vibrate([0, 90, 60, 140]);
+    }
     return;
   }
 
