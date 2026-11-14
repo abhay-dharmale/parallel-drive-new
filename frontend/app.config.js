@@ -10,6 +10,7 @@ module.exports = {
   orientation: 'portrait',
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
+  icon: './assets/icon.png',
   splash: {
     image: './assets/splash-icon.png',
     backgroundColor: '#FAF8FF',
@@ -29,7 +30,8 @@ module.exports = {
   android: {
     versionCode: 13,
     adaptiveIcon: {
-      backgroundColor: '#1E40AF',
+      foregroundImage: './assets/adaptive-icon.png',
+      backgroundColor: '#FAF8FF',
     },
     package: 'com.abhaydharmale.paralleldrive',
     googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? './google-services.json',
