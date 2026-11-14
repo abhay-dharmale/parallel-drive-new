@@ -41,11 +41,29 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
+// ─── ANDROID APP LINKS ASSETLINKS.JSON ─────────────────────────────────────────
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.json([
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'com.abhaydharmale.paralleldrive',
+        sha256_cert_fingerprints: [
+          '64:13:7A:F8:28:F1:3F:55:C2:30:92:1D:8C:90:A0:B6:E9:62:3E:07:F2:A4:AB:F2:B5:42:D0:0C:57:F0:F6:28',
+        ],
+      },
+    },
+  ]);
+});
+
 // ─── WEB JOIN REDIRECT ────────────────────────────────────────────────────────
 app.get('/join', (req, res) => {
   const rawCode = (req.query.code as string) || '';
   const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
   const deepLink = `paralleldrive://join?code=${encodeURIComponent(code)}`;
+  const intentUrl = `intent://join?code=${encodeURIComponent(code)}#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end`;
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -158,20 +176,22 @@ app.get('/join', (req, res) => {
       <div class="code-label">Drive Invite Code</div>
       <div class="code-val" id="driveCode">${code}</div>
     </div>
-    <a href="${deepLink}" class="btn" id="openAppBtn">Open in Parallel Drive</a>
+    <a href="${intentUrl}" class="btn" id="openAppBtn">Open in Parallel Drive</a>
     <button class="btn btn-secondary" onclick="copyCode()">Copy Code</button>
     <div class="copied" id="copySuccess">Drive code copied to clipboard!</div>
     ` : `
     <p>Please launch the Parallel Drive app to get started.</p>
-    <a href="paralleldrive://join" class="btn">Open Parallel Drive</a>
+    <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Open Parallel Drive</a>
     `}
   </div>
 
   <script>
     ${code ? `
     setTimeout(function() {
-      window.location.href = "${deepLink}";
-    }, 400);
+      // Try Android Intent URL first, falls back to deepLink
+      var isAndroid = /android/i.test(navigator.userAgent);
+      window.location.href = isAndroid ? "${intentUrl}" : "${deepLink}";
+    }, 350);
 
     function copyCode() {
       if (navigator.clipboard) {

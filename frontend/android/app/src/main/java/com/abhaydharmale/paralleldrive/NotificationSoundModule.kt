@@ -66,25 +66,64 @@ class NotificationSoundModule(reactContext: ReactApplicationContext) :
             }
 
             if (vibrator != null && vibrator.hasVibrator()) {
-                val durationMs: Long = when (strength) {
-                    "light" -> 70L
-                    "medium" -> 140L
-                    "strong" -> 250L
-                    else -> 120L
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val amplitude = when (strength) {
-                        "light" -> 120
-                        "medium" -> 180
-                        "strong" -> 255
-                        else -> 160
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    when (strength) {
+                        "light" -> {
+                            val effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                            vibrator.vibrate(effect)
+                        }
+                        "medium" -> {
+                            val effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+                            vibrator.vibrate(effect)
+                        }
+                        "strong" -> {
+                            val timings = longArrayOf(0, 90, 60, 140)
+                            val amplitudes = intArrayOf(0, 255, 0, 255)
+                            val effect = if (vibrator.hasAmplitudeControl()) {
+                                VibrationEffect.createWaveform(timings, amplitudes, -1)
+                            } else {
+                                VibrationEffect.createWaveform(timings, -1)
+                            }
+                            vibrator.vibrate(effect)
+                        }
+                        else -> {
+                            val effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+                            vibrator.vibrate(effect)
+                        }
                     }
-                    val effect = VibrationEffect.createOneShot(durationMs, amplitude)
-                    vibrator.vibrate(effect)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    when (strength) {
+                        "light" -> {
+                            val effect = VibrationEffect.createOneShot(25L, 100)
+                            vibrator.vibrate(effect)
+                        }
+                        "medium" -> {
+                            val effect = VibrationEffect.createOneShot(60L, 200)
+                            vibrator.vibrate(effect)
+                        }
+                        "strong" -> {
+                            val timings = longArrayOf(0, 90, 60, 140)
+                            val amplitudes = intArrayOf(0, 255, 0, 255)
+                            val effect = if (vibrator.hasAmplitudeControl()) {
+                                VibrationEffect.createWaveform(timings, amplitudes, -1)
+                            } else {
+                                VibrationEffect.createWaveform(timings, -1)
+                            }
+                            vibrator.vibrate(effect)
+                        }
+                        else -> {
+                            val effect = VibrationEffect.createOneShot(50L, 160)
+                            vibrator.vibrate(effect)
+                        }
+                    }
                 } else {
                     @Suppress("DEPRECATION")
-                    vibrator.vibrate(durationMs)
+                    when (strength) {
+                        "light" -> vibrator.vibrate(25L)
+                        "medium" -> vibrator.vibrate(60L)
+                        "strong" -> vibrator.vibrate(longArrayOf(0, 90, 60, 140), -1)
+                        else -> vibrator.vibrate(50L)
+                    }
                 }
             }
             promise?.resolve(true)

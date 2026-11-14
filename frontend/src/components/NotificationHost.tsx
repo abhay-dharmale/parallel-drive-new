@@ -17,7 +17,7 @@ import {
 } from '../services/notificationSettingsService';
 
 export default function NotificationHost(): React.ReactElement | null {
-  const { activeNotification, dismiss } = useNotification();
+  const { activeNotification, dismiss, navigateToTarget } = useNotification();
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
 
@@ -111,57 +111,81 @@ export default function NotificationHost(): React.ReactElement | null {
           },
         ]}
       >
-        <View style={styles.topRow}>
-          <Text style={styles.icon}>{icon}</Text>
-          <View style={styles.textContainer}>
-            {notification.title ? (
+        <TouchableOpacity
+          activeOpacity={0.88}
+          onPress={() => {
+            dismiss(notification.id);
+            try {
+              if (notification.onPress) {
+                notification.onPress();
+              } else if (notification.targetTab) {
+                navigateToTarget(notification.targetTab);
+              } else if (notification.type === 'music') {
+                navigateToTarget('music');
+              } else if (notification.type === 'route' || notification.type === 'destination') {
+                navigateToTarget('destination');
+              } else if (notification.type === 'session' || notification.type === 'location') {
+                navigateToTarget('partner');
+              }
+            } catch (err) {
+              console.warn('[NotificationHost] onPress callback error:', err);
+            }
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={notification.title ? `${notification.title}: ${notification.message}` : notification.message}
+        >
+          <View style={styles.topRow}>
+            <Text style={styles.icon}>{icon}</Text>
+            <View style={styles.textContainer}>
+              {notification.title ? (
+                <Text
+                  style={[
+                    styles.title,
+                    {
+                      color: isCritical
+                        ? colors.error
+                        : colors.onSurface,
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {notification.title}
+                </Text>
+              ) : null}
               <Text
                 style={[
-                  styles.title,
+                  styles.message,
                   {
                     color: isCritical
                       ? colors.error
                       : colors.onSurface,
                   },
                 ]}
-                numberOfLines={1}
+                numberOfLines={3}
               >
-                {notification.title}
+                {notification.message}
               </Text>
-            ) : null}
-            <Text
-              style={[
-                styles.message,
-                {
-                  color: isCritical
-                    ? colors.error
-                    : colors.onSurface,
-                },
-              ]}
-              numberOfLines={3}
+            </View>
+            <TouchableOpacity
+              onPress={() => dismiss(notification.id)}
+              style={styles.closeBtn}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss notification"
             >
-              {notification.message}
-            </Text>
+              <Text
+                style={[
+                  styles.closeText,
+                  {
+                    color: isCritical ? colors.error : colors.outlineVariant,
+                  },
+                ]}
+              >
+                ✕
+              </Text>
+            </TouchableOpacity>
           </View>
-          <TouchableOpacity
-            onPress={() => dismiss(notification.id)}
-            style={styles.closeBtn}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss notification"
-          >
-            <Text
-              style={[
-                styles.closeText,
-                {
-                  color: isCritical ? colors.error : colors.outlineVariant,
-                },
-              ]}
-            >
-              ✕
-            </Text>
-          </TouchableOpacity>
-        </View>
+        </TouchableOpacity>
 
         {/* Action buttons if actionable */}
         {notification.actions && notification.actions.length > 0 && (

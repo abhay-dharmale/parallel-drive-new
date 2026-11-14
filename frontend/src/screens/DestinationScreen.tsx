@@ -24,6 +24,8 @@ import {
   useAppDispatch,
   useAppState,
   useSetupChannel,
+  useChannel,
+  broadcastDestinationSet,
 } from '../context/AppContext';
 
 type Props = {
@@ -37,6 +39,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const dispatch = useAppDispatch();
   const appState = useAppState();
   const setupChannel = useSetupChannel();
+  const existingChannel = useChannel();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
@@ -81,6 +84,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       try {
         let finalSessionId = routeSessionId;
         let finalUserId = appState.user?.id ?? '';
+        let activeChannel = existingChannel;
 
         // ── Session creation (creator path only) ────────────────
         if (mode === 'start' && !finalSessionId) {
@@ -132,6 +136,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             setError('Failed to establish live session connection. Please try again.');
             return;
           }
+          activeChannel = channel;
 
           // Persist active session context for process-death recovery
           await saveActiveSession({
@@ -163,14 +168,40 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
         // ── Set destination if provided ──────────────────────────
         if (!skipDestination && selected) {
+          const destPayload = {
+            name: selected.name,
+            lat: selected.lat,
+            lng: selected.lng,
+          };
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: {
-              name: selected.name,
-              lat: selected.lat,
-              lng: selected.lng,
-            },
+            payload: destPayload,
           });
+
+          // 1. Authoritatively update destination in database
+          if (finalSessionId) {
+            authFetch(`/api/sessions/${finalSessionId}/destination`, {
+              method: 'POST',
+              body: JSON.stringify({
+                destinationName: selected.name,
+                lat: selected.lat,
+                lng: selected.lng,
+              }),
+            }).catch((err) => {
+              console.warn('[destination] background destination update failed:', err);
+            });
+          }
+
+          // 2. Broadcast to Realtime channel
+          const ch = activeChannel || existingChannel;
+          if (ch) {
+            broadcastDestinationSet(
+              ch,
+              destPayload,
+              displayName || 'Driver',
+              finalUserId
+            );
+          }
         }
 
         // ── Navigate to ActiveDrive ──────────────────────────────

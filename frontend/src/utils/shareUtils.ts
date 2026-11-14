@@ -30,15 +30,12 @@ export async function shareSessionInvite({
   const appSchemeUrl = `paralleldrive://join?code=${cleanCode}`;
   const senderPrefix = senderName ? `${senderName} invited you to a drive` : 'Join my live drive';
 
-  // Include https:// web URL first so SMS, WhatsApp, Telegram, etc. make it an active, clickable link
+  // Include https:// web URL clearly on its own line so SMS, WhatsApp, Telegram, etc. make it an active, clickable link
   const message = `${senderPrefix} on Parallel Drive!
 
-Tap link to join:
 ${webInviteUrl}
 
-Or enter Drive Code in app: ${cleanCode}
-
-(Private driving companion: distance, directions & music sync without sharing exact GPS coordinates)`;
+Drive Code: ${cleanCode}`;
 
   try {
     const result = await Share.share(

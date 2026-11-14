@@ -178,8 +178,8 @@ const styles = StyleSheet.create({
   container: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
-    justifyContent: 'flex-start',
-    paddingTop: 110, // Non-blocking: sits comfortably over top of map without covering tab bar or top cards
+    justifyContent: 'flex-end',
+    paddingBottom: 175, // Sits in the open gap below the map without obstructing driving view or top cards
     zIndex: 9000,
   },
   bubble: {
