@@ -23,8 +23,8 @@ import {
 WebBrowser.maybeCompleteAuthSession();
 
 const SPOTIFY_CLIENT_ID =
-  process.env.EXPO_PUBLIC_SPOTIFY_CLIENT_ID || 'd20993952ba542fca1d560c5ea933390';
-const SPOTIFY_STORAGE_KEY = '@parallel_drive_spotify_tokens';
+  process.env.EXPO_PUBLIC_SPOTIFY_CLIENT_ID || 'f4789b80cc8a41db818e320504bace91';
+const SPOTIFY_STORAGE_KEY = 'parallel_drive_spotify_tokens';
 
 const SPOTIFY_SCOPES = [
   'user-read-playback-state',
@@ -164,7 +164,7 @@ export async function connectSpotify(): Promise<{
   try {
     const redirectUri = makeRedirectUri({
       scheme: 'paralleldrive',
-      path: 'spotify-auth-callback',
+      path: 'spotify-callback',
     });
 
     const request = new AuthRequest({

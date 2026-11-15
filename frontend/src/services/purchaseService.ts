@@ -23,7 +23,7 @@ const REVENUECAT_APPLE_KEY =
 const REVENUECAT_GOOGLE_KEY =
   process.env.EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY || 'goog_demo_key';
 
-const PRO_KEYCHAIN_KEY = '@parallel_drive_pro_entitlement';
+const PRO_KEYCHAIN_KEY = 'parallel_drive_pro_entitlement';
 const ENTITLEMENT_ID = 'pro';
 
 let isInitialized = false;
@@ -80,8 +80,12 @@ export async function initPurchases(userId?: string): Promise<void> {
 }
 
 export async function isProUser(): Promise<boolean> {
-  // 1. Check native RevenueCat customer info if configured
-  if (isInitialized) {
+  const apiKey =
+    Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
+  const isDemoKey = !apiKey || apiKey.includes('demo_key');
+
+  // 1. Check native RevenueCat customer info only if configured with real production key
+  if (isInitialized && !isDemoKey) {
     try {
       const info: CustomerInfo = await Purchases.getCustomerInfo();
       const hasPro = Boolean(info.entitlements.active[ENTITLEMENT_ID]);
