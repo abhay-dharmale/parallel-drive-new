@@ -19,7 +19,7 @@ import {
   Linking,
 } from 'react-native';
 import { useTheme } from '../utils/theme';
-import { Typography, Spacing, BorderRadius, Colors } from '../utils/tokens';
+import { Typography, FontFamilies, Spacing, BorderRadius, Colors } from '../utils/tokens';
 import {
   getProPackages,
   purchasePro,
@@ -62,10 +62,10 @@ export default function ProPaywallModal({
       const result = await purchasePro(chosen);
       if (result.success) {
         setStatusMsg('Parallel Drive Pro unlocked!');
+        onSuccess();
         setTimeout(() => {
-          onSuccess();
           onClose();
-        }, 1200);
+        }, 800);
       } else if (result.error) {
         setStatusMsg(result.error);
       }
@@ -81,10 +81,10 @@ export default function ProPaywallModal({
       const res = await restorePurchases();
       if (res.isPro) {
         setStatusMsg('Active Pro subscription restored!');
+        onSuccess();
         setTimeout(() => {
-          onSuccess();
           onClose();
-        }, 1200);
+        }, 800);
       } else {
         setStatusMsg('No previous Pro purchases found for this account.');
       }
@@ -297,13 +297,13 @@ const styles = StyleSheet.create({
   },
   proBadgeText: {
     color: '#000000',
-    fontFamily: Typography.bodyBold.fontFamily,
+    fontFamily: FontFamilies.bodyBold,
     fontSize: 12,
     letterSpacing: 1,
   },
   title: {
     fontSize: 22,
-    fontFamily: Typography.heading.fontFamily,
+    fontFamily: FontFamilies.headline,
     fontWeight: '700',
     marginBottom: 4,
   },

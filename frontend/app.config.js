@@ -28,7 +28,7 @@ module.exports = {
     },
   },
   android: {
-    versionCode: 13,
+    versionCode: 23,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#FAF8FF',

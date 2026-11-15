@@ -67,14 +67,17 @@ export async function searchYouTube(query: string): Promise<YouTubeSongResult[]>
 
   // Tier 2: Upstash Redis cache (< 25ms)
   try {
-    const cached = await redisService.get(cacheKey);
+    const cached = await redisService.get<any>(cacheKey);
     if (cached) {
-      const parsed = JSON.parse(cached) as YouTubeSongResult[];
-      memoryCache.set(cacheKey, {
-        data: parsed,
-        expiresAt: Date.now() + MEMORY_CACHE_TTL_MS,
-      });
-      return parsed;
+      const parsed: YouTubeSongResult[] =
+        typeof cached === 'string' ? JSON.parse(cached) : cached;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        memoryCache.set(cacheKey, {
+          data: parsed,
+          expiresAt: Date.now() + MEMORY_CACHE_TTL_MS,
+        });
+        return parsed;
+      }
     }
   } catch (err) {
     console.warn('[youtubeSearch] redis read warning:', (err as Error).message);

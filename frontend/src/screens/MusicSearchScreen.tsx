@@ -43,6 +43,16 @@ type MusicSource = 'audius' | 'spotify' | 'youtube';
 const searchCache = new Map<string, Song[]>();
 const MAX_SEARCH_CACHE = 120;
 
+function cleanHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
+
 export default function MusicSearchScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const appState = useAppState();
@@ -65,6 +75,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
   const selectionGenRef = useRef(0);
+  const pendingSourceTabRef = useRef<MusicSource | null>(null);
 
   // Check Pro and Spotify statuses on mount
   useEffect(() => {
@@ -85,6 +96,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     const proActive = await isProUser();
     setIsPro(proActive);
     if (!proActive) {
+      pendingSourceTabRef.current = source;
       setPaywallOpen(true);
       return;
     }
@@ -188,9 +200,37 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             source: 'spotify' as const,
             uri: item.uri,
           }));
+        } else if (source === 'youtube') {
+          // Direct YouTube Data API v3 search for sub-second latency
+          const ytKey =
+            process.env.EXPO_PUBLIC_YOUTUBE_API_KEY ||
+            'AIzaSyALiLdi-XASQ5pxPTBrasYC8BOdKOzvhWE';
+          const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=20&q=${encodeURIComponent(
+            trimmed
+          )}+official+audio+music&key=${ytKey}`;
+          const res = await fetch(url, { signal });
+          if (reqId !== searchRequestIdRef.current) return;
+          if (!res.ok) throw new Error('YouTube search error');
+
+          const data = await res.json();
+          songs = (data.items || [])
+            .filter((item: any) => item.id?.videoId)
+            .map((item: any) => ({
+              id: item.id.videoId,
+              youtubeVideoId: item.id.videoId,
+              title: cleanHtmlEntities(item.snippet?.title || 'Unknown Track'),
+              artist: cleanHtmlEntities(item.snippet?.channelTitle || 'Artist'),
+              thumbnail:
+                item.snippet?.thumbnails?.medium?.url ||
+                item.snippet?.thumbnails?.high?.url ||
+                item.snippet?.thumbnails?.default?.url ||
+                '',
+              duration: 0,
+              source: 'youtube' as const,
+            }));
         } else {
-          // Audius or YouTube Music via backend proxy with 2-tier caching
-          const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=${source}`;
+          // Audius via backend proxy
+          const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
           const response = await authFetch(endpoint, { signal });
           if (reqId !== searchRequestIdRef.current) return;
           if (!response.ok) throw new Error('Search failed');
@@ -643,6 +683,9 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         onClose={() => setPaywallOpen(false)}
         onSuccess={() => {
           setIsPro(true);
+          const target = pendingSourceTabRef.current || 'spotify';
+          pendingSourceTabRef.current = null;
+          handleSelectSourceTab(target);
         }}
       />
     </SafeAreaView>
