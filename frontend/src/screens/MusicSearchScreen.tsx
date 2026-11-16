@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -13,7 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, Colors } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import {
   useAppState,
@@ -25,14 +25,33 @@ import {
 import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
+import ProPaywallModal from '../components/ProPaywallModal';
+import { isProUser } from '../services/purchaseService';
+import {
+  isSpotifyConnected,
+  connectSpotify,
+  getValidSpotifyAccessToken,
+} from '../services/music/spotifyAuthService';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'MusicSearch'>;
 };
 
-// In-memory query cache for instant search results
+type MusicSource = 'audius' | 'spotify' | 'youtube';
+
+// In-memory query cache for instant search results partitioned by source
 const searchCache = new Map<string, Song[]>();
-const MAX_SEARCH_CACHE = 100;
+const MAX_SEARCH_CACHE = 120;
+
+function cleanHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
 
 export default function MusicSearchScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
@@ -40,73 +59,206 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
   const dispatch = useAppDispatch();
   const channel = useChannel();
 
+  const [selectedSource, setSelectedSource] = useState<MusicSource>('audius');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Song[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [isPro, setIsPro] = useState(false);
+  const [paywallOpen, setPaywallOpen] = useState(false);
+  const [spotifyLinked, setSpotifyLinked] = useState(false);
+  const [connectingSpotify, setConnectingSpotify] = useState(false);
 
   const audioUrlCache = useRef<Record<string, string>>({});
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
   const selectionGenRef = useRef(0);
+  const pendingSourceTabRef = useRef<MusicSource | null>(null);
 
-  const performSearch = useCallback(async (text: string, expectedReqId?: number) => {
-    const trimmed = text.trim();
-    if (trimmed.length < 2) return;
+  // Check Pro and Spotify statuses on mount
+  useEffect(() => {
+    isProUser().then(setIsPro);
+    isSpotifyConnected().then(setSpotifyLinked);
+  }, []);
 
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
-
-    const reqId = expectedReqId ?? ++searchRequestIdRef.current;
-    const lower = trimmed.toLowerCase();
-    if (searchCache.has(lower)) {
-      if (reqId === searchRequestIdRef.current) {
-        setResults(searchCache.get(lower)!);
-        setLoading(false);
-        setError(null);
-      }
+  const handleSelectSourceTab = async (source: MusicSource) => {
+    if (source === 'audius') {
+      setSelectedSource('audius');
+      setResults([]);
+      setError(null);
+      if (query.trim().length >= 2) performSearch(query, undefined, 'audius');
       return;
     }
 
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
+    // Check Pro entitlement for Spotify and YouTube
+    const proActive = await isProUser();
+    setIsPro(proActive);
+    if (!proActive) {
+      pendingSourceTabRef.current = source;
+      setPaywallOpen(true);
+      return;
     }
-    abortControllerRef.current = new AbortController();
-    const signal = abortControllerRef.current.signal;
 
-    setLoading(true);
+    setSelectedSource(source);
+    setResults([]);
+    setError(null);
+
+    if (source === 'spotify') {
+      const connected = await isSpotifyConnected();
+      setSpotifyLinked(connected);
+      if (connected && query.trim().length >= 2) {
+        performSearch(query, undefined, 'spotify');
+      }
+    } else if (source === 'youtube') {
+      if (query.trim().length >= 2) {
+        performSearch(query, undefined, 'youtube');
+      }
+    }
+  };
+
+  const handleConnectSpotify = async () => {
+    setConnectingSpotify(true);
     setError(null);
     try {
-      const response = await authFetch(
-        `/api/music/search?q=${encodeURIComponent(trimmed)}`,
-        { signal }
-      );
-      if (reqId !== searchRequestIdRef.current) return;
-      if (!response.ok) throw new Error('Search failed');
-      const data: Song[] = await response.json();
-      if (reqId !== searchRequestIdRef.current) return;
-
-      if (searchCache.size >= MAX_SEARCH_CACHE) {
-        const firstKey = searchCache.keys().next().value;
-        if (firstKey) searchCache.delete(firstKey);
-      }
-      searchCache.set(lower, data);
-
-      setResults(data);
-    } catch (err) {
-      if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
-        setError('Search failed — tap to retry');
-        setResults([]);
+      const res = await connectSpotify();
+      if (res.success) {
+        setSpotifyLinked(true);
+        if (query.trim().length >= 2) {
+          performSearch(query, undefined, 'spotify');
+        }
+      } else if (res.error) {
+        setError(res.error);
       }
     } finally {
-      if (reqId === searchRequestIdRef.current) {
-        setLoading(false);
-      }
+      setConnectingSpotify(false);
     }
-  }, []);
+  };
+
+  const performSearch = useCallback(
+    async (text: string, expectedReqId?: number, sourceOverride?: MusicSource) => {
+      const source = sourceOverride || selectedSource;
+      const trimmed = text.trim();
+      if (trimmed.length < 2) return;
+
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+
+      const reqId = expectedReqId ?? ++searchRequestIdRef.current;
+      const cacheKey = `${source}:${trimmed.toLowerCase()}`;
+
+      if (searchCache.has(cacheKey)) {
+        if (reqId === searchRequestIdRef.current) {
+          setResults(searchCache.get(cacheKey)!);
+          setLoading(false);
+          setError(null);
+        }
+        return;
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      abortControllerRef.current = new AbortController();
+      const signal = abortControllerRef.current.signal;
+
+      setLoading(true);
+      setError(null);
+
+      try {
+        let songs: Song[] = [];
+
+        if (source === 'spotify') {
+          const token = await getValidSpotifyAccessToken();
+          if (!token) {
+            setSpotifyLinked(false);
+            setLoading(false);
+            return;
+          }
+
+          const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
+            trimmed
+          )}&type=track&limit=20`;
+          const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal,
+          });
+
+          if (reqId !== searchRequestIdRef.current) return;
+          if (!res.ok) throw new Error('Spotify search error');
+
+          const data = await res.json();
+          songs = (data.tracks?.items || []).map((item: any) => ({
+            id: item.id,
+            title: item.name,
+            artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
+            thumbnail: item.album?.images?.[0]?.url || '',
+            duration: Math.round((item.duration_ms || 0) / 1000),
+            source: 'spotify' as const,
+            uri: item.uri,
+          }));
+        } else if (source === 'youtube') {
+          // Direct YouTube Data API v3 search for sub-second latency
+          const ytKey =
+            process.env.EXPO_PUBLIC_YOUTUBE_API_KEY ||
+            'AIzaSyALiLdi-XASQ5pxPTBrasYC8BOdKOzvhWE';
+          const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=20&q=${encodeURIComponent(
+            trimmed
+          )}+official+audio+music&key=${ytKey}`;
+          const res = await fetch(url, { signal });
+          if (reqId !== searchRequestIdRef.current) return;
+          if (!res.ok) throw new Error('YouTube search error');
+
+          const data = await res.json();
+          songs = (data.items || [])
+            .filter((item: any) => item.id?.videoId)
+            .map((item: any) => ({
+              id: item.id.videoId,
+              youtubeVideoId: item.id.videoId,
+              title: cleanHtmlEntities(item.snippet?.title || 'Unknown Track'),
+              artist: cleanHtmlEntities(item.snippet?.channelTitle || 'Artist'),
+              thumbnail:
+                item.snippet?.thumbnails?.medium?.url ||
+                item.snippet?.thumbnails?.high?.url ||
+                item.snippet?.thumbnails?.default?.url ||
+                '',
+              duration: 0,
+              source: 'youtube' as const,
+            }));
+        } else {
+          // Audius via backend proxy
+          const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
+          const response = await authFetch(endpoint, { signal });
+          if (reqId !== searchRequestIdRef.current) return;
+          if (!response.ok) throw new Error('Search failed');
+          songs = await response.json();
+        }
+
+        if (reqId !== searchRequestIdRef.current) return;
+
+        if (searchCache.size >= MAX_SEARCH_CACHE) {
+          const firstKey = searchCache.keys().next().value;
+          if (firstKey) searchCache.delete(firstKey);
+        }
+        searchCache.set(cacheKey, songs);
+
+        setResults(songs);
+      } catch (err) {
+        if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
+          setError('Search failed — tap to retry');
+          setResults([]);
+        }
+      } finally {
+        if (reqId === searchRequestIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [selectedSource]
+  );
 
   const handleQueryChange = useCallback(
     (text: string) => {
@@ -125,73 +277,120 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         return;
       }
 
-      const lower = trimmed.toLowerCase();
-      if (searchCache.has(lower)) {
+      const cacheKey = `${selectedSource}:${trimmed.toLowerCase()}`;
+      if (searchCache.has(cacheKey)) {
         searchRequestIdRef.current++;
-        setResults(searchCache.get(lower)!);
+        setResults(searchCache.get(cacheKey)!);
         setLoading(false);
         setError(null);
         return;
       }
 
-      // Enter loading state immediately so "No songs found" is never flashed while typing
       setLoading(true);
       setError(null);
       const reqId = ++searchRequestIdRef.current;
 
-      // 150ms responsive debounce
-      debounceRef.current = setTimeout(() => performSearch(text, reqId), 150);
+      // Responsive 180ms debounce
+      debounceRef.current = setTimeout(() => performSearch(text, reqId), 180);
     },
-    [performSearch]
+    [performSearch, selectedSource]
   );
 
   const handleSelectSong = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenRef.current;
       try {
-        let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
+        const source = song.source || selectedSource;
+        const songWithSource: Song = { ...song, source };
 
-        if (!audioUrl) {
-          const response = await authFetch(
-            `/api/music/play/${encodeURIComponent(song.id)}`
-          );
-          if (gen !== selectionGenRef.current) return;
+        let played = false;
 
-          if (!response.ok) {
-            const err = (await response.json()) as { error?: string };
-            if (response.status === 504) {
-              setError('Audio extraction timed out. Try another song.');
-            } else {
-              setError(err.error ?? "Couldn't load song — try another");
-            }
-            return;
-          }
-          const data = (await response.json()) as { audioUrl: string };
-          if (!data.audioUrl) {
-            setError("Couldn't load song — try another");
-            return;
-          }
-          audioUrl = data.audioUrl;
-          audioUrlCache.current[song.id] = audioUrl;
-        }
-
-        if (gen !== selectionGenRef.current) return;
-
-        // Play locally with verified readiness
-        const played = await audioService.playAudio(song.id, audioUrl, (status) => {
-          if (!status.isLoaded) return;
-          if (gen !== selectionGenRef.current) return;
-          dispatch({
-            type: 'UPDATE_POSITION',
-            payload: {
-              positionMs: status.positionMillis,
-              durationMs: status.durationMillis ?? 0,
+        if (source === 'spotify') {
+          played = await audioService.playTrack(
+            {
+              id: song.id,
+              source: 'spotify',
+              title: song.title,
+              artist: song.artist,
+              thumbnail: song.thumbnail,
+              duration: song.duration,
+              uri: song.uri || `spotify:track:${song.id}`,
             },
-          });
-          if (status.didJustFinish) {
-            dispatch({ type: 'SET_PLAYING', payload: false });
+            0,
+            (status) => {
+              if (gen !== selectionGenRef.current) return;
+              dispatch({
+                type: 'UPDATE_POSITION',
+                payload: {
+                  positionMs: status.positionMillis,
+                  durationMs: status.durationMillis ?? 0,
+                },
+              });
+              if (status.didJustFinish) {
+                dispatch({ type: 'SET_PLAYING', payload: false });
+              }
+            }
+          );
+        } else if (source === 'youtube') {
+          played = await audioService.playTrack(
+            {
+              id: song.id,
+              source: 'youtube',
+              title: song.title,
+              artist: song.artist,
+              thumbnail: song.thumbnail,
+              duration: song.duration,
+              youtubeVideoId: song.youtubeVideoId || song.id,
+            },
+            0,
+            (status) => {
+              if (gen !== selectionGenRef.current) return;
+              dispatch({
+                type: 'UPDATE_POSITION',
+                payload: {
+                  positionMs: status.positionMillis,
+                  durationMs: status.durationMillis ?? 0,
+                },
+              });
+              if (status.didJustFinish) {
+                dispatch({ type: 'SET_PLAYING', payload: false });
+              }
+            }
+          );
+        } else {
+          // Audius stream resolution
+          let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
+          if (!audioUrl) {
+            const response = await authFetch(
+              `/api/music/play/${encodeURIComponent(song.id)}`
+            );
+            if (gen !== selectionGenRef.current) return;
+            if (!response.ok) {
+              setError("Couldn't load song — try another");
+              return;
+            }
+            const data = (await response.json()) as { audioUrl: string };
+            audioUrl = data.audioUrl;
+            audioUrlCache.current[song.id] = audioUrl;
           }
-        });
+
+          songWithSource.audioUrl = audioUrl;
+
+          played = await audioService.playAudio(song.id, audioUrl, (status) => {
+            if (!status.isLoaded) return;
+            if (gen !== selectionGenRef.current) return;
+            dispatch({
+              type: 'UPDATE_POSITION',
+              payload: {
+                positionMs: status.positionMillis,
+                durationMs: status.durationMillis ?? 0,
+              },
+            });
+            if (status.didJustFinish) {
+              dispatch({ type: 'SET_PLAYING', payload: false });
+            }
+          });
+        }
 
         if (gen !== selectionGenRef.current) return;
 
@@ -202,9 +401,8 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           return;
         }
 
-        const songWithUrl: Song = { ...song, audioUrl };
         const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-        dispatch({ type: 'SET_CURRENT_SONG', payload: songWithUrl });
+        dispatch({ type: 'SET_CURRENT_SONG', payload: songWithSource });
         dispatch({ type: 'SET_PLAYING', payload: true });
         dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
@@ -214,7 +412,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: appState.user.id });
           broadcastMusicInvite(
             channel,
-            songWithUrl,
+            songWithSource,
             0,
             appState.user.displayName || 'Driver',
             appState.user.id,
@@ -229,7 +427,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         }
       }
     },
-    [channel, appState.user, dispatch, navigation]
+    [channel, appState.user, dispatch, navigation, selectedSource]
   );
 
   const renderSong = useCallback(
@@ -252,7 +450,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        {/* ── Header ─────────────────────────────────────── */}
+        {/* ── Search Header ───────────────────────────────── */}
         <View
           style={[
             styles.header,
@@ -274,7 +472,13 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 color: colors.onSurface,
               },
             ]}
-            placeholder="Search music…"
+            placeholder={`Search ${
+              selectedSource === 'spotify'
+                ? 'Spotify tracks…'
+                : selectedSource === 'youtube'
+                ? 'YouTube Music…'
+                : 'Audius tracks…'
+            }`}
             placeholderTextColor={colors.outline}
             value={query}
             onChangeText={handleQueryChange}
@@ -300,12 +504,129 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           </TouchableOpacity>
         </View>
 
+        {/* ── Source Selector Tabs ────────────────────────── */}
+        <View
+          style={[
+            styles.tabsRow,
+            {
+              backgroundColor: isDark ? '#111827' : '#F3F4F6',
+              borderBottomColor: colors.divider,
+            },
+          ]}
+        >
+          <TouchableOpacity
+            style={[
+              styles.tabBtn,
+              selectedSource === 'audius' && [
+                styles.tabBtnActive,
+                { backgroundColor: Colors.primary },
+              ],
+            ]}
+            onPress={() => handleSelectSourceTab('audius')}
+          >
+            <Text
+              style={[
+                styles.tabBtnText,
+                {
+                  color:
+                    selectedSource === 'audius'
+                      ? '#FFFFFF'
+                      : colors.onSurfaceVariant,
+                },
+              ]}
+            >
+              🎵 Audius (Free)
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.tabBtn,
+              selectedSource === 'spotify' && [
+                styles.tabBtnActive,
+                { backgroundColor: '#1DB954' },
+              ],
+            ]}
+            onPress={() => handleSelectSourceTab('spotify')}
+          >
+            <Text
+              style={[
+                styles.tabBtnText,
+                {
+                  color:
+                    selectedSource === 'spotify'
+                      ? '#FFFFFF'
+                      : colors.onSurfaceVariant,
+                },
+              ]}
+            >
+              🟢 Spotify {isPro ? '' : '💎 Pro'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.tabBtn,
+              selectedSource === 'youtube' && [
+                styles.tabBtnActive,
+                { backgroundColor: '#EF4444' },
+              ],
+            ]}
+            onPress={() => handleSelectSourceTab('youtube')}
+          >
+            <Text
+              style={[
+                styles.tabBtnText,
+                {
+                  color:
+                    selectedSource === 'youtube'
+                      ? '#FFFFFF'
+                      : colors.onSurfaceVariant,
+                },
+              ]}
+            >
+              ▶️ YouTube {isPro ? '' : '💎 Pro'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* ── Spotify Not Connected Prompt ────────────────── */}
+        {selectedSource === 'spotify' && !spotifyLinked && (
+          <View style={styles.connectPromptContainer}>
+            <Text style={[styles.connectPromptTitle, { color: colors.onSurface }]}>
+              Connect Your Spotify Account
+            </Text>
+            <Text
+              style={[
+                styles.connectPromptSubtitle,
+                { color: colors.onSurfaceVariant },
+              ]}
+            >
+              Stream any song in sync with your driving partner. Requires an active
+              Spotify Premium account.
+            </Text>
+            <TouchableOpacity
+              style={[styles.connectSpotifyBtn, { opacity: connectingSpotify ? 0.7 : 1 }]}
+              onPress={handleConnectSpotify}
+              disabled={connectingSpotify}
+            >
+              {connectingSpotify ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Text style={styles.connectSpotifyBtnText}>
+                  Connect with Spotify
+                </Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* ── States ──────────────────────────────────────── */}
         {loading && (
           <View style={styles.centered}>
             <ActivityIndicator color={colors.primary} size="large" />
             <Text style={[styles.searchingText, { color: colors.onSurfaceVariant }]}>
-              Searching tracks for &quot;{query}&quot;…
+              Searching {selectedSource === 'spotify' ? 'Spotify' : selectedSource === 'youtube' ? 'YouTube Music' : 'Audius'} for &quot;{query}&quot;…
             </Text>
           </View>
         )}
@@ -340,7 +661,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         {!loading && results.length > 0 && (
           <FlatList
             data={results}
-            keyExtractor={(item) => item.id}
+            keyExtractor={(item) => `${item.source || selectedSource}:${item.id}`}
             renderItem={renderSong}
             contentContainerStyle={styles.listContent}
             keyboardShouldPersistTaps="handled"
@@ -355,6 +676,18 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           />
         )}
       </KeyboardAvoidingView>
+
+      {/* Pro Subscription Paywall Modal */}
+      <ProPaywallModal
+        visible={paywallOpen}
+        onClose={() => setPaywallOpen(false)}
+        onSuccess={() => {
+          setIsPro(true);
+          const target = pendingSourceTabRef.current || 'spotify';
+          pendingSourceTabRef.current = null;
+          handleSelectSourceTab(target);
+        }}
+      />
     </SafeAreaView>
   );
 }
@@ -369,6 +702,61 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.md,
     gap: Spacing.sm,
     borderBottomWidth: 1,
+  },
+  tabsRow: {
+    flexDirection: 'row',
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.xs,
+    gap: Spacing.xs,
+    borderBottomWidth: 1,
+  },
+  tabBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: BorderRadius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabBtnActive: {
+    shadowColor: '#000',
+    shadowOpacity: 0.1,
+    shadowRadius: 2,
+    elevation: 2,
+  },
+  tabBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  connectPromptContainer: {
+    margin: Spacing.lg,
+    padding: Spacing.lg,
+    borderRadius: BorderRadius.lg,
+    backgroundColor: '#1DB95415',
+    borderWidth: 1,
+    borderColor: '#1DB95440',
+    alignItems: 'center',
+  },
+  connectPromptTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  connectPromptSubtitle: {
+    fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 16,
+    marginBottom: Spacing.md,
+  },
+  connectSpotifyBtn: {
+    backgroundColor: '#1DB954',
+    paddingVertical: 10,
+    paddingHorizontal: 20,
+    borderRadius: BorderRadius.full,
+  },
+  connectSpotifyBtnText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 13,
   },
   searchInput: {
     flex: 1,
@@ -391,6 +779,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     gap: Spacing.sm,
+    paddingHorizontal: Spacing.lg,
   },
   errorText: { ...Typography.bodyMd, textAlign: 'center' },
   retryText: { ...Typography.labelMd },

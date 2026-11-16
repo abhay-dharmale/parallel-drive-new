@@ -1,0 +1,122 @@
+/**
+ * types.ts
+ *
+ * Core domain contracts for the Parallel Drive polymorphic music engine.
+ * Supports multiple streaming providers (Audius, Spotify, YouTube Music)
+ * while preserving identical peer-to-peer clock synchronization semantics.
+ */
+
+export type MusicSource = 'audius' | 'spotify' | 'youtube';
+
+export interface UnifiedTrack {
+  id: string;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  duration: number; // in seconds
+  source: MusicSource;
+  audioUrl?: string; // Audius stream URL
+  uri?: string; // Spotify URI (spotify:track:...)
+  youtubeVideoId?: string; // YouTube Video ID
+}
+
+export interface PlaybackStatus {
+  isLoaded: boolean;
+  playing: boolean;
+  positionMillis: number;
+  durationMillis: number;
+  didJustFinish: boolean;
+  source: MusicSource;
+}
+
+export type StatusCallback = (status: {
+  isLoaded: boolean;
+  playing: boolean;
+  positionMillis: number;
+  durationMillis: number;
+  didJustFinish: boolean;
+}) => void;
+
+export interface ActiveTrackInfo {
+  songId: string;
+  source: MusicSource;
+  audioUrl?: string;
+  uri?: string;
+  youtubeVideoId?: string;
+  generation: number;
+  status: 'loading' | 'ready' | 'playing' | 'paused' | 'error';
+}
+
+export interface IMusicProvider {
+  readonly source: MusicSource;
+  readonly name: string;
+
+  /**
+   * Pre-load/buffer audio for synchronized target start.
+   * Resolves ONLY when provider reports loaded status.
+   */
+  prepare(
+    track: UnifiedTrack,
+    onStatusUpdate?: StatusCallback,
+    timeoutMs?: number
+  ): Promise<boolean>;
+
+  /**
+   * Start playback on a previously prepared track at positionMs.
+   */
+  playPrepared(trackId: string, positionMs?: number): Promise<boolean>;
+
+  /**
+   * Direct play convenience method (prepares and immediately starts).
+   */
+  play(
+    track: UnifiedTrack,
+    positionMs?: number,
+    onStatusUpdate?: StatusCallback
+  ): Promise<boolean>;
+
+  /**
+   * Pause playback.
+   */
+  pause(): Promise<void>;
+
+  /**
+   * Resume playback.
+   */
+  resume(): Promise<boolean>;
+
+  /**
+   * Seek to an exact position in milliseconds. Fully awaited.
+   */
+  seek(positionMs: number): Promise<void>;
+
+  /**
+   * Get current playback position in milliseconds.
+   */
+  getPosition(): Promise<number>;
+
+  /**
+   * Get track duration in milliseconds.
+   */
+  getDuration(): Promise<number | null>;
+
+  /**
+   * Release resources, stop background audio, cleanup listeners.
+   */
+  unload(): Promise<void>;
+
+  /**
+   * Check whether this provider is currently actively loaded.
+   */
+  isPlayerActive(): boolean;
+
+  /**
+   * Check current active track info.
+   */
+  getActiveTrack(): ActiveTrackInfo | null;
+
+  /**
+   * Set playback status callback.
+   */
+  setStatusCallback(cb: StatusCallback | null): void;
+}

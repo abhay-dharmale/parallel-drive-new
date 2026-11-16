@@ -1,0 +1,159 @@
+/**
+ * UnifiedMusicService.ts
+ *
+ * Central dispatcher orchestrating multiple streaming providers (Audius, Spotify, YouTube).
+ * Ensures only one provider is active at any time, preventing conflicting audio output.
+ * Preserves the exact same imperative API expected by AppContext and player components.
+ */
+
+import { setAudioModeAsync } from 'expo-audio';
+import NetInfo from '@react-native-community/netinfo';
+import {
+  IMusicProvider,
+  MusicSource,
+  UnifiedTrack,
+  StatusCallback,
+  ActiveTrackInfo,
+} from './types';
+import { audiusProvider } from './AudiusProvider';
+import { spotifyProvider } from './SpotifyProvider';
+import { youtubeProvider } from './YouTubeProvider';
+
+class UnifiedMusicService {
+  private providers: Map<MusicSource, IMusicProvider> = new Map();
+  private activeSource: MusicSource = 'audius';
+  private currentStatusCallback: StatusCallback | null = null;
+
+  constructor() {
+    // Default provider is always Audius
+    this.registerProvider(audiusProvider);
+    this.registerProvider(spotifyProvider);
+    this.registerProvider(youtubeProvider);
+  }
+
+  registerProvider(provider: IMusicProvider): void {
+    this.providers.set(provider.source, provider);
+  }
+
+  getProvider(source: MusicSource): IMusicProvider {
+    const provider = this.providers.get(source);
+    if (!provider) {
+      console.warn(
+        `[UnifiedMusicService] provider for '${source}' not registered; falling back to Audius`
+      );
+      return audiusProvider;
+    }
+    return provider;
+  }
+
+  getActiveProvider(): IMusicProvider {
+    return this.getProvider(this.activeSource);
+  }
+
+  // ── Global Audio Session ──────────────────────────────────────────────────
+
+  async configureAudioSession(): Promise<void> {
+    await setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: true,
+      shouldRouteThroughEarpiece: false,
+    });
+  }
+
+  async getAdaptiveQuality(): Promise<'high' | 'low'> {
+    const net = await NetInfo.fetch();
+    return net.type === 'cellular' ? 'low' : 'high';
+  }
+
+  // ── Dispatcher API ────────────────────────────────────────────────────────
+
+  async prepare(
+    track: UnifiedTrack,
+    onStatusUpdate?: StatusCallback,
+    timeoutMs = 25000
+  ): Promise<boolean> {
+    const targetSource = track.source || 'audius';
+
+    // If switching between providers, unload previous provider first
+    if (this.activeSource !== targetSource) {
+      const prevProvider = this.getProvider(this.activeSource);
+      await prevProvider.unload();
+      this.activeSource = targetSource;
+    }
+
+    const provider = this.getProvider(targetSource);
+    const cb = onStatusUpdate || this.currentStatusCallback || undefined;
+    return provider.prepare(track, cb, timeoutMs);
+  }
+
+  async playPrepared(
+    trackId: string,
+    positionMs?: number,
+    source?: MusicSource
+  ): Promise<boolean> {
+    const provider = source ? this.getProvider(source) : this.getActiveProvider();
+    return provider.playPrepared(trackId, positionMs);
+  }
+
+  async play(
+    track: UnifiedTrack,
+    positionMs?: number,
+    onStatusUpdate?: StatusCallback
+  ): Promise<boolean> {
+    const targetSource = track.source || 'audius';
+
+    if (this.activeSource !== targetSource) {
+      const prevProvider = this.getProvider(this.activeSource);
+      await prevProvider.unload();
+      this.activeSource = targetSource;
+    }
+
+    const provider = this.getProvider(targetSource);
+    const cb = onStatusUpdate || this.currentStatusCallback || undefined;
+    return provider.play(track, positionMs, cb);
+  }
+
+  async pause(): Promise<void> {
+    await this.getActiveProvider().pause();
+  }
+
+  async resume(): Promise<boolean> {
+    return this.getActiveProvider().resume();
+  }
+
+  async seek(positionMs: number): Promise<void> {
+    await this.getActiveProvider().seek(positionMs);
+  }
+
+  async getPosition(): Promise<number> {
+    return this.getActiveProvider().getPosition();
+  }
+
+  async getDuration(): Promise<number | null> {
+    return this.getActiveProvider().getDuration();
+  }
+
+  async unload(): Promise<void> {
+    // Unload all registered providers to guarantee silence
+    for (const provider of this.providers.values()) {
+      await provider.unload();
+    }
+  }
+
+  isPlayerActive(): boolean {
+    return this.getActiveProvider().isPlayerActive();
+  }
+
+  getActiveTrack(): ActiveTrackInfo | null {
+    return this.getActiveProvider().getActiveTrack();
+  }
+
+  setStatusCallback(cb: StatusCallback | null): void {
+    this.currentStatusCallback = cb;
+    for (const provider of this.providers.values()) {
+      provider.setStatusCallback(cb);
+    }
+  }
+}
+
+export const unifiedMusicService = new UnifiedMusicService();
