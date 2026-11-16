@@ -8,6 +8,7 @@ import {
 } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import AppIcon from './AppIcon';
 
 interface SessionContinuationModalProps {
   visible: boolean;
@@ -48,7 +49,7 @@ export default function SessionContinuationModal({
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.titleRow}>
-              <Text style={styles.icon}>⏱️</Text>
+              <AppIcon name="timer" size={24} color={colors.primary} style={{ marginRight: 8 }} />
               <Text style={[styles.title, { color: colors.onSurface }]}>
                 Continue Driving Session?
               </Text>
@@ -60,7 +61,7 @@ export default function SessionContinuationModal({
               accessibilityRole="button"
               accessibilityLabel="Dismiss prompt"
             >
-              <Text style={[styles.closeText, { color: colors.outline }]}>✕</Text>
+              <AppIcon name="close" size={18} color={colors.outline} />
             </TouchableOpacity>
           </View>
 

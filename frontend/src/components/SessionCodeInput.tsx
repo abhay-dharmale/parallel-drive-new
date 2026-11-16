@@ -1,4 +1,4 @@
-import React, { useRef, useCallback } from 'react';
+import React, { useRef, useCallback, useEffect } from 'react';
 import {
   View,
   TextInput,
@@ -6,12 +6,20 @@ import {
   NativeSyntheticEvent,
   TextInputKeyPressEventData,
 } from 'react-native';
-import { Colors, Spacing, BorderRadius } from '../utils/tokens';
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
+import { Spacing, BorderRadius } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 
 interface SessionCodeInputProps {
   value: string;
   onChange: (value: string) => void;
-  onComplete: () => void;
+  onComplete?: () => void;
+  isError?: boolean;
 }
 
 const CODE_LENGTH = 6;
@@ -20,19 +28,39 @@ export default function SessionCodeInput({
   value,
   onChange,
   onComplete,
+  isError = false,
 }: SessionCodeInputProps): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const inputsRef = useRef<Array<TextInput | null>>([]);
+  const shakeX = useSharedValue(0);
 
-  const chars = value.toUpperCase().split('');
+  const cleanChars = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH).split('');
+
+  // Trigger shake animation on error
+  useEffect(() => {
+    if (isError) {
+      shakeX.value = withSequence(
+        withTiming(-8, { duration: 50 }),
+        withTiming(8, { duration: 50 }),
+        withTiming(-6, { duration: 50 }),
+        withTiming(6, { duration: 50 }),
+        withTiming(-3, { duration: 50 }),
+        withTiming(0, { duration: 50 })
+      );
+    }
+  }, [isError, shakeX]);
+
+  const animatedShakeStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: shakeX.value }],
+  }));
 
   const handleChange = useCallback(
     (text: string, index: number) => {
       const upper = text.toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (!upper) return;
 
-      // Take the last character (handles paste into single field)
       const char = upper[upper.length - 1];
-      const newChars = Array.from({ length: CODE_LENGTH }, (_, i) => chars[i] ?? '');
+      const newChars = Array.from({ length: CODE_LENGTH }, (_, i) => cleanChars[i] ?? '');
       newChars[index] = char;
 
       const newValue = newChars.join('').replace(/\s/g, '').slice(0, CODE_LENGTH);
@@ -42,10 +70,10 @@ export default function SessionCodeInput({
         inputsRef.current[index + 1]?.focus();
       } else if (newValue.length === CODE_LENGTH) {
         inputsRef.current[index]?.blur();
-        onComplete();
+        if (onComplete) onComplete();
       }
     },
-    [chars, onChange, onComplete]
+    [cleanChars, onChange, onComplete]
   );
 
   const handleKeyPress = useCallback(
@@ -53,7 +81,7 @@ export default function SessionCodeInput({
       if (e.nativeEvent.key === 'Backspace') {
         const newChars = Array.from(
           { length: CODE_LENGTH },
-          (_, i) => chars[i] ?? ''
+          (_, i) => cleanChars[i] ?? ''
         );
 
         if (newChars[index]) {
@@ -66,7 +94,7 @@ export default function SessionCodeInput({
         }
       }
     },
-    [chars, onChange]
+    [cleanChars, onChange]
   );
 
   const handlePaste = useCallback(
@@ -79,69 +107,82 @@ export default function SessionCodeInput({
         onChange(cleaned);
         const nextIndex = Math.min(cleaned.length, CODE_LENGTH - 1);
         inputsRef.current[nextIndex]?.focus();
-        if (cleaned.length === CODE_LENGTH) onComplete();
       }
     },
-    [onChange, onComplete]
+    [onChange]
   );
 
+  // Active cell index: first empty cell
+  const activeIndex = Math.min(cleanChars.length, CODE_LENGTH - 1);
+
   return (
-    <View style={styles.container} accessibilityLabel="Enter 6-digit session code">
-      {Array.from({ length: CODE_LENGTH }).map((_, i) => (
-        <TextInput
-          key={i}
-          ref={(ref) => {
-            inputsRef.current[i] = ref;
-          }}
-          style={[styles.box, chars[i] ? styles.boxFilled : styles.boxEmpty]}
-          value={chars[i] ?? ''}
-          onChangeText={(text) => {
-            // Handle paste into any box: if multi-char input arrives, treat as paste
-            if (text.length > 1) {
-              handlePaste(text);
-              return;
-            }
-            handleChange(text, i);
-          }}
-          onKeyPress={(e) => handleKeyPress(e, i)}
-          maxLength={CODE_LENGTH} // allow full paste in one field
-          autoCapitalize="characters"
-          autoCorrect={false}
-          keyboardType="default"
-          selectTextOnFocus
-          accessibilityLabel={`Code digit ${i + 1}`}
-          textAlign="center"
-        />
-      ))}
-    </View>
+    <Animated.View
+      style={[styles.container, animatedShakeStyle]}
+      accessibilityLabel="Enter 6-digit session code"
+    >
+      {Array.from({ length: CODE_LENGTH }).map((_, i) => {
+        const char = cleanChars[i] ?? '';
+        const isCurrentActive = i === activeIndex && cleanChars.length < CODE_LENGTH;
+
+        return (
+          <TextInput
+            key={i}
+            ref={(ref) => {
+              inputsRef.current[i] = ref;
+            }}
+            style={[
+              styles.cell,
+              {
+                backgroundColor: isDark ? colors.surface : colors.surface,
+                borderColor: isError
+                  ? colors.error
+                  : isCurrentActive
+                  ? colors.cobalt
+                  : char
+                  ? colors.line
+                  : colors.line,
+                borderWidth: isCurrentActive ? 2 : 1.5,
+                color: isError ? colors.error : colors.onBackground,
+              },
+            ]}
+            value={char}
+            onChangeText={(text) => {
+              if (text.length > 1) {
+                handlePaste(text);
+                return;
+              }
+              handleChange(text, i);
+            }}
+            onKeyPress={(e) => handleKeyPress(e, i)}
+            maxLength={CODE_LENGTH}
+            autoCapitalize="characters"
+            autoCorrect={false}
+            keyboardType="default"
+            selectTextOnFocus
+            accessibilityLabel={`Code digit ${i + 1}`}
+            textAlign="center"
+          />
+        );
+      })}
+    </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flexDirection: 'row',
-    gap: Spacing.sm,
+    gap: 8,
     justifyContent: 'center',
-    marginBottom: Spacing.xl,
+    marginVertical: Spacing.lg,
   },
-  box: {
+  cell: {
     width: 46,
-    height: 56,
-    borderRadius: BorderRadius.md,
-    // Typography spread intentionally avoided — TextInput and TextStyle
-    // spreads conflict when mixed with StyleSheet. Use explicit properties.
-    fontFamily: 'Manrope_600SemiBold',
-    fontSize: 22,
+    height: 62,
+    borderRadius: BorderRadius.codeCell,
+    fontSize: 26,
+    fontWeight: '700',
     textAlign: 'center',
     textAlignVertical: 'center',
-  },
-  boxEmpty: {
-    backgroundColor: Colors.surfaceContainerLow,
-    color: Colors.onSurface,
-  },
-  boxFilled: {
-    backgroundColor: Colors.primaryFixed,
-    color: Colors.primary,
-    fontFamily: 'Manrope_700Bold',
+    letterSpacing: 0,
   },
 });

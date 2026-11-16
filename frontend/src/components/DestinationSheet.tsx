@@ -16,6 +16,7 @@ import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
+import AppIcon from './AppIcon';
 
 interface DestinationSheetProps {
   isOpen: boolean;
@@ -146,8 +147,12 @@ export default function DestinationSheet({
         />
       ) : (
         <BottomSheetView style={styles.footer}>
-          <TouchableOpacity onPress={onClear} style={styles.clearBtn}>
-            <Text style={styles.clearText}>✕ Remove destination</Text>
+          <TouchableOpacity
+            onPress={onClear}
+            style={[styles.clearBtn, { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+          >
+            <AppIcon name="close" size={16} color={Colors.error} style={{ marginRight: 6 }} />
+            <Text style={styles.clearText}>Remove destination</Text>
           </TouchableOpacity>
         </BottomSheetView>
       )}

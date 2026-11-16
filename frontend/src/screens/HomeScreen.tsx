@@ -6,17 +6,17 @@ import {
   TouchableOpacity,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useIsFocused } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
-import BrandLogo from '../components/BrandLogo';
+import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
 import PrivacyDisclosureModal, {
   PRIVACY_STORAGE_KEY,
 } from '../components/PrivacyDisclosureModal';
+import AppIcon from '../components/AppIcon';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -54,89 +54,93 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
       style={[styles.container, { backgroundColor: colors.background }]}
       edges={['top', 'bottom']}
     >
-      {/* Background accent */}
-      <View
-        style={[
-          styles.backgroundBlob,
-          {
-            backgroundColor: isDark
-              ? colors.surfaceContainer
-              : colors.surfaceContainerHigh,
-          },
-        ]}
-      />
-
       <View style={styles.content}>
-        {/* Hero */}
-        <View style={styles.hero}>
-          <BrandLogo size={92} showWordmark={false} animated />
-          <Text style={[styles.eyebrow, { color: colors.primary }]}>
-            PARALLEL DRIVE
+        {/* Top 2027 Hero Diagram: Two points, one thread */}
+        <View style={styles.heroVisualContainer}>
+          <TwoPointsThreadVisual
+            mode="hero"
+            isDark={isDark}
+            size={280}
+          />
+        </View>
+
+        {/* Middle Typography */}
+        <View style={styles.heroCopy}>
+          <Text
+            style={[
+              styles.headline,
+              { color: colors.onBackground },
+            ]}
+          >
+            {'Drive together.\nStay private.'}
           </Text>
-          <Text style={[styles.tagline, { color: colors.onBackground }]}>
-            Drive together, stay private.
-          </Text>
-          <Text style={[styles.description, { color: colors.onSurfaceVariant }]}>
-            Share your proximity with a driving partner — no exact locations,
-            no tracking. Just distance, direction, and synchronized vibes.
+          <Text
+            style={[
+              styles.subtitle,
+              { color: colors.onSurfaceVariant },
+            ]}
+          >
+            See how far and which way. Never exactly where.
           </Text>
         </View>
 
-        {/* Actions */}
+        {/* Bottom Actions (Bottom 40% reachability) */}
         <View style={styles.actions}>
           <TouchableOpacity
             onPress={() => navigation.navigate('Setup', { mode: 'start' })}
-            activeOpacity={0.85}
-            style={styles.primaryWrapper}
+            activeOpacity={0.88}
+            style={[
+              styles.primaryButton,
+              {
+                backgroundColor: isDark ? colors.surfaceContainerHighest : '#0A1230',
+                shadowColor: isDark ? '#4D74FF' : '#0A1230',
+              },
+            ]}
             accessibilityRole="button"
-            accessibilityLabel="Start a new driving session"
+            accessibilityLabel="Start a drive"
           >
-            <LinearGradient
-              colors={GradientCTA.colors}
-              start={GradientCTA.start}
-              end={GradientCTA.end}
-              style={styles.primaryButton}
-              pointerEvents="none"
+            <Text
+              style={[
+                styles.primaryText,
+                { color: isDark ? '#EEF2FF' : '#FFFFFF' },
+              ]}
             >
-              <Text style={styles.primaryText}>Start Drive</Text>
-            </LinearGradient>
+              Start a drive
+            </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             onPress={() => navigation.navigate('Setup', { mode: 'join' })}
-            activeOpacity={0.85}
-            style={[
-              styles.secondaryButton,
-              {
-                backgroundColor: isDark
-                  ? colors.surfaceContainerHigh
-                  : colors.surfaceContainer,
-              },
-            ]}
+            activeOpacity={0.7}
+            style={styles.secondaryButton}
             accessibilityRole="button"
-            accessibilityLabel="Join an existing driving session"
+            accessibilityLabel="Join with a code"
           >
-            <Text style={[styles.secondaryText, { color: colors.primary }]}>
-              Join Drive
+            <Text
+              style={[
+                styles.secondaryText,
+                { color: isDark ? colors.primary : colors.primary },
+              ]}
+            >
+              Join with a code
+            </Text>
+          </TouchableOpacity>
+
+          {/* Privacy Footnote */}
+          <TouchableOpacity
+            onPress={() => setPrivacyModalVisible(true)}
+            activeOpacity={0.7}
+            style={[styles.privacyLink, { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+            accessibilityRole="button"
+            accessibilityLabel="GPS coordinates never leave your phone. View privacy terms."
+          >
+            <AppIcon name="privacy" size={14} color={colors.onSurfaceVariant} style={{ marginRight: 6 }} />
+            <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
+              GPS coordinates never leave your phone ·{' '}
+              <Text style={styles.privacyUnderline}>Privacy</Text>
             </Text>
           </TouchableOpacity>
         </View>
-
-        {/* Privacy note */}
-        <TouchableOpacity
-          onPress={() => setPrivacyModalVisible(true)}
-          activeOpacity={0.7}
-          accessibilityRole="button"
-          accessibilityLabel="Read privacy and data disclosure"
-          hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
-        >
-          <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
-            Your exact GPS coordinates are never shared.{' '}
-            <Text style={{ color: colors.primary, fontWeight: '600', textDecorationLine: 'underline' }}>
-              Privacy Terms
-            </Text>
-          </Text>
-        </TouchableOpacity>
       </View>
 
       <PrivacyDisclosureModal
@@ -151,77 +155,73 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  backgroundBlob: {
-    position: 'absolute',
-    top: -80,
-    right: -60,
-    width: 280,
-    height: 280,
-    borderRadius: 140,
-    opacity: 0.5,
-  },
   content: {
     flex: 1,
-    paddingHorizontal: Spacing.xl,
+    paddingHorizontal: 26,
     justifyContent: 'space-between',
-    paddingTop: Spacing.xxl,
-    paddingBottom: Spacing.xl,
+    paddingTop: Spacing.xl,
+    paddingBottom: Spacing.lg,
   },
-  hero: {
-    flex: 1,
+  heroVisualContainer: {
+    flex: 1.2,
+    alignItems: 'center',
     justifyContent: 'center',
-    alignItems: 'flex-start',
+    paddingTop: Spacing.sm,
   },
-  eyebrow: {
-    ...Typography.labelMd,
-    letterSpacing: 2,
-    marginBottom: Spacing.sm,
-    fontWeight: '700',
+  heroCopy: {
+    flex: 0.9,
+    justifyContent: 'center',
+    paddingBottom: Spacing.md,
   },
-  tagline: {
-    ...Typography.headlineMd,
-    fontSize: 28,
-    fontWeight: '800',
-    marginBottom: Spacing.lg,
+  headline: {
+    ...Typography.welcomeHeadline,
+    marginBottom: Spacing.md,
   },
-  description: {
-    ...Typography.bodyLg,
-    lineHeight: 26,
+  subtitle: {
+    ...Typography.body2027,
     maxWidth: 320,
+    lineHeight: 26,
   },
   actions: {
-    gap: Spacing.md,
-    marginBottom: Spacing.xl,
-  },
-  primaryWrapper: {
-    borderRadius: BorderRadius.xl,
-    overflow: 'hidden',
+    gap: Spacing.sm,
+    paddingBottom: Spacing.sm,
   },
   primaryButton: {
-    paddingVertical: Spacing.lg,
-    paddingHorizontal: Spacing.xxl,
+    height: 58,
+    borderRadius: BorderRadius.pill,
     alignItems: 'center',
-    borderRadius: BorderRadius.xl,
+    justifyContent: 'center',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.15,
+    shadowRadius: 16,
+    elevation: 3,
   },
   primaryText: {
-    ...Typography.titleMd,
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '700',
+    fontSize: 18,
+    fontWeight: '600',
+    letterSpacing: -0.3,
   },
   secondaryButton: {
-    paddingVertical: Spacing.lg,
-    paddingHorizontal: Spacing.xxl,
+    height: 48,
     alignItems: 'center',
-    borderRadius: BorderRadius.xl,
+    justifyContent: 'center',
   },
   secondaryText: {
-    ...Typography.titleMd,
-    fontSize: 17,
-    fontWeight: '700',
+    fontSize: 16,
+    fontWeight: '600',
+    letterSpacing: -0.2,
+  },
+  privacyLink: {
+    alignItems: 'center',
+    paddingVertical: Spacing.xs,
   },
   privacyNote: {
-    ...Typography.bodySm,
+    fontSize: 13,
+    letterSpacing: -0.1,
     textAlign: 'center',
+  },
+  privacyUnderline: {
+    textDecorationLine: 'underline',
+    fontWeight: '500',
   },
 });

@@ -22,6 +22,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { formatDistance, formatEta } from '../utils/proximity';
 import { RouteProposalItem } from '../context/AppContext';
+import AppIcon from './AppIcon';
 
 export type RouteProposalData = RouteProposalItem;
 
@@ -107,7 +108,7 @@ export default function RouteProposalModal({
               accessibilityRole="button"
               accessibilityLabel="Dismiss route proposal"
             >
-              <Text style={[styles.closeIcon, { color: colors.onSurface }]}>✕</Text>
+              <AppIcon name="close" size={18} color={colors.onSurface} />
             </TouchableOpacity>
           </View>
 
@@ -168,7 +169,7 @@ export default function RouteProposalModal({
 
           {/* Privacy & Local Calculation Notice */}
           <View style={styles.privacyNotice}>
-            <Text style={[styles.privacyIcon, { color: colors.primary }]}>🔒</Text>
+            <AppIcon name="privacy" size={18} color={colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
             <Text style={[styles.privacyText, { color: colors.onSurfaceVariant }]}>
               Exact GPS coordinates and raw routes are never exchanged. If accepted, your navigation will recalculate locally from your own current location to{' '}
               <Text style={{ fontWeight: '700' }}>{destinationName}</Text>. Individual turn-by-turn directions may differ based on your position and traffic; identical road geometry is not guaranteed.
@@ -179,11 +180,12 @@ export default function RouteProposalModal({
           <View style={styles.actions}>
             <TouchableOpacity
               onPress={onAccept}
-              style={[styles.acceptBtn, { backgroundColor: colors.primary }]}
+              style={[styles.acceptBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
               activeOpacity={0.85}
               accessibilityRole="button"
               accessibilityLabel="Switch to new route"
             >
+              <AppIcon name="route" size={18} color={colors.onPrimary} style={{ marginRight: 8 }} />
               <Text style={[styles.acceptText, { color: colors.onPrimary }]}>
                 Switch to New Route
               </Text>

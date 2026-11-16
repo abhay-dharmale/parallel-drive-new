@@ -28,6 +28,7 @@ import {
 import * as audioService from '../services/audioPlayerService';
 import { authFetch } from '../services/supabaseClient';
 import { formatDuration } from '../utils/proximity';
+import AppIcon from './AppIcon';
 
 interface Props {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
@@ -252,7 +253,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                 },
               ]}
             >
-              <Text style={[styles.musicNote, { color: colors.onSurfaceVariant }]}>♫</Text>
+              <AppIcon name="music" size={18} color={colors.onSurfaceVariant} />
             </View>
           )}
           <View style={styles.collapsedText}>
@@ -279,14 +280,18 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               style={styles.playPauseSm}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
-              <Text style={[styles.playPauseIcon, { color: colors.primary }]}>
-                {isPlaying ? '❚❚' : '▶'}
-              </Text>
+              <AppIcon
+                name={isPlaying ? 'pause' : 'play'}
+                size={16}
+                color={colors.primary}
+              />
             </TouchableOpacity>
           )}
-          <Text style={[styles.chevron, { color: colors.onSurfaceVariant }]}>
-            {expanded ? '▲' : '▼'}
-          </Text>
+          <AppIcon
+            name={expanded ? 'turn-left' : 'more'}
+            size={16}
+            color={colors.onSurfaceVariant}
+          />
         </View>
       </TouchableOpacity>
 
@@ -306,7 +311,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
               ]}
             >
               <View style={styles.syncBannerLeft}>
-                <Text style={[styles.syncEmoji, { color: colors.primary }]}>♫</Text>
+                <AppIcon name="waveform" size={18} color={colors.primary} style={{ marginRight: 6 }} />
                 <View style={styles.syncTextBlock}>
                   <Text
                     style={[styles.syncTitle, { color: colors.onSurfaceVariant }]}
@@ -407,9 +412,11 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                 accessibilityRole="button"
                 accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
               >
-                <Text style={[styles.playPauseBigIcon, { color: colors.onPrimary }]}>
-                  {isPlaying ? '❚❚' : '▶'}
-                </Text>
+                <AppIcon
+                  name={isPlaying ? 'pause' : 'play'}
+                  size={24}
+                  color={colors.onPrimary}
+                />
               </TouchableOpacity>
             </>
           )}

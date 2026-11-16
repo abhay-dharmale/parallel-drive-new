@@ -1,0 +1,470 @@
+{
+  "name": "Parallel Drive Icon Pack",
+  "version": "1.0.0",
+  "format": "Optimized standalone SVG",
+  "canvas": "24x24 viewBox",
+  "stroke": "1.7px with rounded caps and joins",
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "totalIcons": 76,
+  "icons": [
+    {
+      "name": "home",
+      "label": "Home",
+      "light": "light/home.svg",
+      "dark": "dark/home.svg"
+    },
+    {
+      "name": "drive",
+      "label": "Drive",
+      "light": "light/drive.svg",
+      "dark": "dark/drive.svg"
+    },
+    {
+      "name": "drive-thread",
+      "label": "Drive connection",
+      "light": "light/drive-thread.svg",
+      "dark": "dark/drive-thread.svg"
+    },
+    {
+      "name": "road",
+      "label": "Road",
+      "light": "light/road.svg",
+      "dark": "dark/road.svg"
+    },
+    {
+      "name": "map",
+      "label": "Map",
+      "light": "light/map.svg",
+      "dark": "dark/map.svg"
+    },
+    {
+      "name": "route",
+      "label": "Route",
+      "light": "light/route.svg",
+      "dark": "dark/route.svg"
+    },
+    {
+      "name": "destination",
+      "label": "Destination",
+      "light": "light/destination.svg",
+      "dark": "dark/destination.svg"
+    },
+    {
+      "name": "navigate",
+      "label": "Navigate",
+      "light": "light/navigate.svg",
+      "dark": "dark/navigate.svg"
+    },
+    {
+      "name": "location",
+      "label": "Location",
+      "light": "light/location.svg",
+      "dark": "dark/location.svg"
+    },
+    {
+      "name": "compass",
+      "label": "Compass",
+      "light": "light/compass.svg",
+      "dark": "dark/compass.svg"
+    },
+    {
+      "name": "recenter",
+      "label": "Recenter",
+      "light": "light/recenter.svg",
+      "dark": "dark/recenter.svg"
+    },
+    {
+      "name": "search",
+      "label": "Search",
+      "light": "light/search.svg",
+      "dark": "dark/search.svg"
+    },
+    {
+      "name": "settings",
+      "label": "Settings",
+      "light": "light/settings.svg",
+      "dark": "dark/settings.svg"
+    },
+    {
+      "name": "close",
+      "label": "Close",
+      "light": "light/close.svg",
+      "dark": "dark/close.svg"
+    },
+    {
+      "name": "back",
+      "label": "Back",
+      "light": "light/back.svg",
+      "dark": "dark/back.svg"
+    },
+    {
+      "name": "confirm",
+      "label": "Confirm",
+      "light": "light/confirm.svg",
+      "dark": "dark/confirm.svg"
+    },
+    {
+      "name": "share",
+      "label": "Share",
+      "light": "light/share.svg",
+      "dark": "dark/share.svg"
+    },
+    {
+      "name": "copy",
+      "label": "Copy",
+      "light": "light/copy.svg",
+      "dark": "dark/copy.svg"
+    },
+    {
+      "name": "link",
+      "label": "Link",
+      "light": "light/link.svg",
+      "dark": "dark/link.svg"
+    },
+    {
+      "name": "partner",
+      "label": "Partner",
+      "light": "light/partner.svg",
+      "dark": "dark/partner.svg"
+    },
+    {
+      "name": "profile",
+      "label": "Profile",
+      "light": "light/profile.svg",
+      "dark": "dark/profile.svg"
+    },
+    {
+      "name": "timer",
+      "label": "Timer",
+      "light": "light/timer.svg",
+      "dark": "dark/timer.svg"
+    },
+    {
+      "name": "signal",
+      "label": "Signal",
+      "light": "light/signal.svg",
+      "dark": "dark/signal.svg"
+    },
+    {
+      "name": "notifications",
+      "label": "Notifications",
+      "light": "light/notifications.svg",
+      "dark": "dark/notifications.svg"
+    },
+    {
+      "name": "privacy",
+      "label": "Privacy shield",
+      "light": "light/privacy.svg",
+      "dark": "dark/privacy.svg"
+    },
+    {
+      "name": "theme",
+      "label": "Theme",
+      "light": "light/theme.svg",
+      "dark": "dark/theme.svg"
+    },
+    {
+      "name": "add",
+      "label": "Add",
+      "light": "light/add.svg",
+      "dark": "dark/add.svg"
+    },
+    {
+      "name": "more",
+      "label": "More",
+      "light": "light/more.svg",
+      "dark": "dark/more.svg"
+    },
+    {
+      "name": "drive-code",
+      "label": "Drive code",
+      "light": "light/drive-code.svg",
+      "dark": "dark/drive-code.svg"
+    },
+    {
+      "name": "music",
+      "label": "Music",
+      "light": "light/music.svg",
+      "dark": "dark/music.svg"
+    },
+    {
+      "name": "play",
+      "label": "Play",
+      "light": "light/play.svg",
+      "dark": "dark/play.svg"
+    },
+    {
+      "name": "pause",
+      "label": "Pause",
+      "light": "light/pause.svg",
+      "dark": "dark/pause.svg"
+    },
+    {
+      "name": "previous",
+      "label": "Previous",
+      "light": "light/previous.svg",
+      "dark": "dark/previous.svg"
+    },
+    {
+      "name": "next",
+      "label": "Next",
+      "light": "light/next.svg",
+      "dark": "dark/next.svg"
+    },
+    {
+      "name": "shuffle",
+      "label": "Shuffle",
+      "light": "light/shuffle.svg",
+      "dark": "dark/shuffle.svg"
+    },
+    {
+      "name": "repeat",
+      "label": "Repeat",
+      "light": "light/repeat.svg",
+      "dark": "dark/repeat.svg"
+    },
+    {
+      "name": "volume",
+      "label": "Volume",
+      "light": "light/volume.svg",
+      "dark": "dark/volume.svg"
+    },
+    {
+      "name": "mute",
+      "label": "Mute",
+      "light": "light/mute.svg",
+      "dark": "dark/mute.svg"
+    },
+    {
+      "name": "video",
+      "label": "Video",
+      "light": "light/video.svg",
+      "dark": "dark/video.svg"
+    },
+    {
+      "name": "queue",
+      "label": "Queue",
+      "light": "light/queue.svg",
+      "dark": "dark/queue.svg"
+    },
+    {
+      "name": "waveform",
+      "label": "Waveform",
+      "light": "light/waveform.svg",
+      "dark": "dark/waveform.svg"
+    },
+    {
+      "name": "bluetooth",
+      "label": "Bluetooth",
+      "light": "light/bluetooth.svg",
+      "dark": "dark/bluetooth.svg"
+    },
+    {
+      "name": "connected",
+      "label": "Connected",
+      "light": "light/connected.svg",
+      "dark": "dark/connected.svg"
+    },
+    {
+      "name": "offline",
+      "label": "Offline",
+      "light": "light/offline.svg",
+      "dark": "dark/offline.svg"
+    },
+    {
+      "name": "warning",
+      "label": "Warning",
+      "light": "light/warning.svg",
+      "dark": "dark/warning.svg"
+    },
+    {
+      "name": "success",
+      "label": "Success",
+      "light": "light/success.svg",
+      "dark": "dark/success.svg"
+    },
+    {
+      "name": "error",
+      "label": "Error",
+      "light": "light/error.svg",
+      "dark": "dark/error.svg"
+    },
+    {
+      "name": "info",
+      "label": "Info",
+      "light": "light/info.svg",
+      "dark": "dark/info.svg"
+    },
+    {
+      "name": "reconnect",
+      "label": "Reconnect",
+      "light": "light/reconnect.svg",
+      "dark": "dark/reconnect.svg"
+    },
+    {
+      "name": "jamming",
+      "label": "Jamming",
+      "light": "light/jamming.svg",
+      "dark": "dark/jamming.svg"
+    },
+    {
+      "name": "low-fuel",
+      "label": "Low fuel",
+      "light": "light/low-fuel.svg",
+      "dark": "dark/low-fuel.svg"
+    },
+    {
+      "name": "pit-stop",
+      "label": "Pit stop",
+      "light": "light/pit-stop.svg",
+      "dark": "dark/pit-stop.svg"
+    },
+    {
+      "name": "coffee",
+      "label": "Coffee",
+      "light": "light/coffee.svg",
+      "dark": "dark/coffee.svg"
+    },
+    {
+      "name": "food-stop",
+      "label": "Food stop",
+      "light": "light/food-stop.svg",
+      "dark": "dark/food-stop.svg"
+    },
+    {
+      "name": "need-break",
+      "label": "Need a break",
+      "light": "light/need-break.svg",
+      "dark": "dark/need-break.svg"
+    },
+    {
+      "name": "hello",
+      "label": "Hello",
+      "light": "light/hello.svg",
+      "dark": "dark/hello.svg"
+    },
+    {
+      "name": "heart",
+      "label": "Love it",
+      "light": "light/heart.svg",
+      "dark": "dark/heart.svg"
+    },
+    {
+      "name": "laugh",
+      "label": "Laugh",
+      "light": "light/laugh.svg",
+      "dark": "dark/laugh.svg"
+    },
+    {
+      "name": "restroom",
+      "label": "Restroom",
+      "light": "light/restroom.svg",
+      "dark": "dark/restroom.svg"
+    },
+    {
+      "name": "finish-flag",
+      "label": "Almost there",
+      "light": "light/finish-flag.svg",
+      "dark": "dark/finish-flag.svg"
+    },
+    {
+      "name": "meet-here",
+      "label": "Meet here",
+      "light": "light/meet-here.svg",
+      "dark": "dark/meet-here.svg"
+    },
+    {
+      "name": "heads-up",
+      "label": "Heads up",
+      "light": "light/heads-up.svg",
+      "dark": "dark/heads-up.svg"
+    },
+    {
+      "name": "slow-down",
+      "label": "Slow down",
+      "light": "light/slow-down.svg",
+      "dark": "dark/slow-down.svg"
+    },
+    {
+      "name": "sparkles",
+      "label": "More",
+      "light": "light/sparkles.svg",
+      "dark": "dark/sparkles.svg"
+    },
+    {
+      "name": "turn-left",
+      "label": "Turn left",
+      "light": "light/turn-left.svg",
+      "dark": "dark/turn-left.svg"
+    },
+    {
+      "name": "turn-right",
+      "label": "Turn right",
+      "light": "light/turn-right.svg",
+      "dark": "dark/turn-right.svg"
+    },
+    {
+      "name": "go-straight",
+      "label": "Go straight",
+      "light": "light/go-straight.svg",
+      "dark": "dark/go-straight.svg"
+    },
+    {
+      "name": "u-turn",
+      "label": "U-turn",
+      "light": "light/u-turn.svg",
+      "dark": "dark/u-turn.svg"
+    },
+    {
+      "name": "roundabout",
+      "label": "Roundabout",
+      "light": "light/roundabout.svg",
+      "dark": "dark/roundabout.svg"
+    },
+    {
+      "name": "keep-left",
+      "label": "Keep left",
+      "light": "light/keep-left.svg",
+      "dark": "dark/keep-left.svg"
+    },
+    {
+      "name": "keep-right",
+      "label": "Keep right",
+      "light": "light/keep-right.svg",
+      "dark": "dark/keep-right.svg"
+    },
+    {
+      "name": "finish",
+      "label": "Finish",
+      "light": "light/finish.svg",
+      "dark": "dark/finish.svg"
+    },
+    {
+      "name": "speed",
+      "label": "Speed",
+      "light": "light/speed.svg",
+      "dark": "dark/speed.svg"
+    },
+    {
+      "name": "external-link",
+      "label": "Open externally",
+      "light": "light/external-link.svg",
+      "dark": "dark/external-link.svg"
+    },
+    {
+      "name": "logout",
+      "label": "Log out",
+      "light": "light/logout.svg",
+      "dark": "dark/logout.svg"
+    },
+    {
+      "name": "end-drive",
+      "label": "End drive",
+      "light": "light/end-drive.svg",
+      "dark": "dark/end-drive.svg"
+    }
+  ]
+}

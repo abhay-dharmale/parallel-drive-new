@@ -21,6 +21,21 @@ export interface RouteGeometry {
   coordinates: [number, number][]; // [longitude, latitude]
 }
 
+export interface ManeuverInfo {
+  type: string;
+  modifier?: string;
+  location: [number, number];
+  instruction: string;
+  icon: string;
+}
+
+export interface RouteStep {
+  name: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  maneuver: ManeuverInfo;
+}
+
 export interface RouteOption {
   id: string;
   distanceMeters: number;
@@ -30,6 +45,7 @@ export interface RouteOption {
   deltaDistanceMeters: number;
   deltaDurationSeconds: number;
   isPrimary: boolean;
+  steps?: RouteStep[];
 }
 
 export interface RouteResult {
@@ -39,6 +55,47 @@ export interface RouteResult {
   fetchedAt: number;
   alternatives?: RouteOption[];
   selectedRouteId?: string;
+  steps?: RouteStep[];
+}
+
+export function buildManeuverInstruction(
+  type: string,
+  modifier?: string,
+  streetName?: string
+): { instruction: string; icon: string } {
+  const name = streetName && streetName.trim().length > 0 ? streetName : '';
+  const roadSuffix = name ? ` onto ${name}` : '';
+
+  switch (type) {
+    case 'depart':
+      return { instruction: name ? `Head out on ${name}` : 'Head out', icon: '⇡' };
+    case 'arrive':
+      return { instruction: 'You have arrived at your destination', icon: '🏁' };
+    case 'turn':
+    case 'end of road':
+    case 'fork':
+      if (modifier === 'left') return { instruction: `Turn left${roadSuffix}`, icon: '↰' };
+      if (modifier === 'right') return { instruction: `Turn right${roadSuffix}`, icon: '↱' };
+      if (modifier === 'slight left') return { instruction: `Keep left${roadSuffix}`, icon: '↖' };
+      if (modifier === 'slight right') return { instruction: `Keep right${roadSuffix}`, icon: '↗' };
+      if (modifier === 'sharp left') return { instruction: `Sharp left${roadSuffix}`, icon: '⮢' };
+      if (modifier === 'sharp right') return { instruction: `Sharp right${roadSuffix}`, icon: '⮣' };
+      if (modifier === 'u-turn') return { instruction: `Make a U-turn${roadSuffix}`, icon: '↵' };
+      return { instruction: `Continue${roadSuffix}`, icon: '⇡' };
+    case 'on ramp':
+      return { instruction: `Take the ramp${roadSuffix}`, icon: '↗' };
+    case 'off ramp':
+      return { instruction: `Take the exit${roadSuffix}`, icon: '↘' };
+    case 'merge':
+      return { instruction: `Merge${roadSuffix}`, icon: '⇡' };
+    case 'roundabout':
+    case 'rotary':
+      return { instruction: `Enter roundabout${roadSuffix}`, icon: '🔄' };
+    case 'new name':
+      return { instruction: name ? `Continue onto ${name}` : 'Continue straight', icon: '⇡' };
+    default:
+      return { instruction: name ? `Continue on ${name}` : 'Continue straight', icon: '⇡' };
+  }
 }
 
 export interface Coordinate {
@@ -220,8 +277,8 @@ export async function fetchDrivingRoute(
   }, REQUEST_TIMEOUT_MS);
 
   try {
-    // Request up to 3 alternative routes from OSRM engine
-    const url = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=false&alternatives=3`;
+    // Request up to 3 alternative routes and turn steps from OSRM engine
+    const url = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=true&alternatives=3`;
 
     const response = await fetch(url, {
       signal: controller.signal,
@@ -251,7 +308,7 @@ export async function fetchDrivingRoute(
     const primaryDistance = primaryRaw.distance ?? 0;
     const primaryDuration = primaryRaw.duration ?? 0;
 
-    // Parse all returned routes into stable RouteOptions
+    // Parse all returned routes into stable RouteOptions with steps
     const alternatives: RouteOption[] = (data.routes as any[]).map((r, index) => {
       const dist = r.distance ?? 0;
       const dur = r.duration ?? 0;
@@ -261,6 +318,28 @@ export async function fetchDrivingRoute(
         : index === 0
         ? 'Fastest Route'
         : `Alternative Route ${index}`;
+
+      const rawSteps: any[] = r.legs?.[0]?.steps || [];
+      const parsedSteps: RouteStep[] = rawSteps.map((st) => {
+        const stepName = st.name || '';
+        const mType = st.maneuver?.type || 'turn';
+        const mModifier = st.maneuver?.modifier;
+        const mLoc = st.maneuver?.location || [origin.longitude, origin.latitude];
+        const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
+
+        return {
+          name: stepName,
+          distanceMeters: Math.round(st.distance || 0),
+          durationSeconds: Math.round(st.duration || 0),
+          maneuver: {
+            type: mType,
+            modifier: mModifier,
+            location: mLoc,
+            instruction,
+            icon,
+          },
+        };
+      });
 
       // Stable route ID based on route index, distance and duration
       const id = `route-opt-${index}-${Math.round(dist)}-${Math.round(dur)}`;
@@ -281,6 +360,7 @@ export async function fetchDrivingRoute(
         deltaDistanceMeters: Math.round(dist - primaryDistance),
         deltaDurationSeconds: Math.round(dur - primaryDuration),
         isPrimary: index === 0,
+        steps: parsedSteps,
       };
     });
 
@@ -298,6 +378,7 @@ export async function fetchDrivingRoute(
       fetchedAt: Date.now(),
       alternatives,
       selectedRouteId: primaryOption?.id,
+      steps: primaryOption?.steps,
     };
 
     // Cache result

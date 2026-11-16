@@ -27,6 +27,7 @@ import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
 import ProPaywallModal from '../components/ProPaywallModal';
 import { isProUser } from '../services/purchaseService';
+import AppIcon from '../components/AppIcon';
 import {
   isSpotifyConnected,
   connectSpotify,
@@ -201,33 +202,22 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             uri: item.uri,
           }));
         } else if (source === 'youtube') {
-          // Direct YouTube Data API v3 search for sub-second latency
-          const ytKey =
-            process.env.EXPO_PUBLIC_YOUTUBE_API_KEY ||
-            'AIzaSyALiLdi-XASQ5pxPTBrasYC8BOdKOzvhWE';
-          const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=20&q=${encodeURIComponent(
-            trimmed
-          )}+official+audio+music&key=${ytKey}`;
-          const res = await fetch(url, { signal });
+          // Route through backend cached search service (server-side key + Redis cache)
+          const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
+          const res = await authFetch(endpoint, { signal });
           if (reqId !== searchRequestIdRef.current) return;
           if (!res.ok) throw new Error('YouTube search error');
 
           const data = await res.json();
-          songs = (data.items || [])
-            .filter((item: any) => item.id?.videoId)
-            .map((item: any) => ({
-              id: item.id.videoId,
-              youtubeVideoId: item.id.videoId,
-              title: cleanHtmlEntities(item.snippet?.title || 'Unknown Track'),
-              artist: cleanHtmlEntities(item.snippet?.channelTitle || 'Artist'),
-              thumbnail:
-                item.snippet?.thumbnails?.medium?.url ||
-                item.snippet?.thumbnails?.high?.url ||
-                item.snippet?.thumbnails?.default?.url ||
-                '',
-              duration: 0,
-              source: 'youtube' as const,
-            }));
+          songs = (Array.isArray(data) ? data : []).map((item: any) => ({
+            id: item.id || item.youtubeVideoId,
+            youtubeVideoId: item.youtubeVideoId || item.id,
+            title: cleanHtmlEntities(item.title || 'Unknown Track'),
+            artist: cleanHtmlEntities(item.artist || 'Artist'),
+            thumbnail: item.thumbnail || '',
+            duration: item.duration || 0,
+            source: 'youtube' as const,
+          }));
         } else {
           // Audius via backend proxy
           const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
@@ -498,9 +488,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               },
             ]}
           >
-            <Text style={[styles.closeText, { color: colors.onSurfaceVariant }]}>
-              ✕
-            </Text>
+            <AppIcon name="close" size={18} color={colors.onSurfaceVariant} />
           </TouchableOpacity>
         </View>
 
@@ -517,6 +505,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           <TouchableOpacity
             style={[
               styles.tabBtn,
+              { flexDirection: 'row', alignItems: 'center' },
               selectedSource === 'audius' && [
                 styles.tabBtnActive,
                 { backgroundColor: Colors.primary },
@@ -524,6 +513,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             ]}
             onPress={() => handleSelectSourceTab('audius')}
           >
+            <AppIcon
+              name="music"
+              size={14}
+              color={selectedSource === 'audius' ? '#FFFFFF' : colors.onSurfaceVariant}
+              style={{ marginRight: 6 }}
+            />
             <Text
               style={[
                 styles.tabBtnText,
@@ -535,13 +530,14 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 },
               ]}
             >
-              🎵 Audius (Free)
+              Audius (Free)
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             style={[
               styles.tabBtn,
+              { flexDirection: 'row', alignItems: 'center' },
               selectedSource === 'spotify' && [
                 styles.tabBtnActive,
                 { backgroundColor: '#1DB954' },
@@ -549,6 +545,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             ]}
             onPress={() => handleSelectSourceTab('spotify')}
           >
+            <AppIcon
+              name="music"
+              size={14}
+              color={selectedSource === 'spotify' ? '#FFFFFF' : '#1DB954'}
+              style={{ marginRight: 6 }}
+            />
             <Text
               style={[
                 styles.tabBtnText,
@@ -560,13 +562,14 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 },
               ]}
             >
-              🟢 Spotify {isPro ? '' : '💎 Pro'}
+              Spotify {isPro ? '' : 'Pro'}
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             style={[
               styles.tabBtn,
+              { flexDirection: 'row', alignItems: 'center' },
               selectedSource === 'youtube' && [
                 styles.tabBtnActive,
                 { backgroundColor: '#EF4444' },
@@ -574,6 +577,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             ]}
             onPress={() => handleSelectSourceTab('youtube')}
           >
+            <AppIcon
+              name="play"
+              size={14}
+              color={selectedSource === 'youtube' ? '#FFFFFF' : '#EF4444'}
+              style={{ marginRight: 6 }}
+            />
             <Text
               style={[
                 styles.tabBtnText,
@@ -585,7 +594,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 },
               ]}
             >
-              ▶️ YouTube {isPro ? '' : '💎 Pro'}
+              YouTube {isPro ? '' : 'Pro'}
             </Text>
           </TouchableOpacity>
         </View>

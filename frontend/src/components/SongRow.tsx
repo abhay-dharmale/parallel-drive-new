@@ -4,6 +4,7 @@ import { Image, ImageStyle } from 'expo-image';
 import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { Song } from '../context/AppContext';
 import { formatDuration } from '../utils/proximity';
+import AppIcon from './AppIcon';
 
 interface SongRowProps {
   song: Song;
@@ -54,9 +55,7 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
               },
             ]}
           >
-            <Text style={[styles.noImageText, { color: colors.onSurfaceVariant }]}>
-              ♪
-            </Text>
+            <AppIcon name="music" size={18} color={colors.onSurfaceVariant} />
           </View>
         )}
       </View>

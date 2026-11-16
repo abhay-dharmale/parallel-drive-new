@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -7,19 +7,19 @@ import {
   KeyboardAvoidingView,
   Platform,
   ActivityIndicator,
-  ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { LinearGradient } from 'expo-linear-gradient';
+import * as Clipboard from 'expo-clipboard';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { authFetch } from '../services/supabaseClient';
 import { saveActiveSession } from '../services/sessionStorage';
 import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
+import AppIcon from '../components/AppIcon';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Join'>;
@@ -37,23 +37,51 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
   const [code, setCode] = useState(initialCode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [clipboardCode, setClipboardCode] = useState<string | null>(null);
+  const isJoiningRef = useRef(false);
 
+  // Check clipboard on mount
+  useEffect(() => {
+    (async () => {
+      try {
+        const text = await Clipboard.getStringAsync();
+        const clean = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (clean.length === 6 && clean !== initialCode) {
+          setClipboardCode(clean);
+        }
+      } catch {}
+    })();
+  }, [initialCode]);
+
+  // If a deep link delivered a code, prefill it (DO NOT auto-submit)
   useEffect(() => {
     const nextCode = (route.params?.initialCode || route.params?.code || '').trim().toUpperCase();
     if (nextCode && nextCode.length === 6 && nextCode !== code) {
       setCode(nextCode);
+      setError(null);
     }
   }, [route.params?.initialCode, route.params?.code]);
 
+  const handlePasteClipboard = useCallback(() => {
+    if (clipboardCode) {
+      setCode(clipboardCode);
+      setClipboardCode(null);
+      setError(null);
+    }
+  }, [clipboardCode]);
+
   const handleJoin = useCallback(async () => {
-    if (code.length !== 6) return;
+    const cleanCode = code.trim().toUpperCase();
+    if (cleanCode.length !== 6 || isJoiningRef.current) return;
+
+    isJoiningRef.current = true;
     setLoading(true);
     setError(null);
 
     try {
       const response = await authFetch('/api/sessions/join', {
         method: 'POST',
-        body: JSON.stringify({ displayName, code: code.toUpperCase() }),
+        body: JSON.stringify({ displayName, code: cleanCode }),
       });
 
       const data = (await response.json()) as {
@@ -65,22 +93,9 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       };
 
       if (!response.ok) {
-        const serverError = data.error ?? '';
-        if (
-          serverError.toLowerCase().includes('not found') ||
-          serverError.toLowerCase().includes('already started')
-        ) {
-          setError(
-            'This session code has expired or already started. Ask your partner to share a new code.'
-          );
-        } else if (serverError.toLowerCase().includes('full')) {
-          setError('This session already has two drivers. Only two people can share a drive.');
-        } else if (serverError.toLowerCase().includes('own session')) {
-          setError('You cannot join your own session. Share this code with your partner.');
-        } else {
-          setError(serverError || 'Failed to join session. Please try again.');
-        }
+        setError('No drive with that code. Check the letters and try again.');
         setLoading(false);
+        isJoiningRef.current = false;
         return;
       }
 
@@ -92,7 +107,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       });
       dispatch({
         type: 'SET_SESSION',
-        payload: { id: data.sessionId ?? '', code: code.toUpperCase(), status: 'active' },
+        payload: { id: data.sessionId ?? '', code: cleanCode, status: 'active' },
       });
 
       // Persist active session context for process-death recovery
@@ -127,8 +142,11 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       setError('Connection error. Check your internet and try again.');
     } finally {
       setLoading(false);
+      isJoiningRef.current = false;
     }
   }, [code, displayName, dispatch, navigation, appState.user, setupChannel]);
+
+  const isValidCode = code.trim().length === 6;
 
   return (
     <SafeAreaView
@@ -136,42 +154,69 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       edges={['top', 'bottom']}
     >
       <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.keyboardContainer}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <ScrollView
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-        >
-          <TouchableOpacity
-            onPress={() => navigation.goBack()}
-            style={styles.backButton}
-            hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
-          >
-            <Text style={[styles.backText, { color: colors.primary }]}>← Back</Text>
-          </TouchableOpacity>
+        <View style={styles.content}>
+          {/* Top Bar with Back Chevron */}
+          <View style={styles.topBar}>
+            <TouchableOpacity
+              onPress={() => navigation.goBack()}
+              style={styles.backButton}
+              hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="Back"
+            >
+              <AppIcon name="back" size={24} color={colors.onBackground} />
+            </TouchableOpacity>
+          </View>
 
+          {/* Main Content */}
           <View style={styles.main}>
             <Text style={[styles.heading, { color: colors.onBackground }]}>
-              Enter Session Code
-            </Text>
-            <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-              Ask your partner to share the 6-digit code from their drive.
+              {'Enter the\ndrive code'}
             </Text>
 
+            {/* 6 Code Cells */}
             <SessionCodeInput
               value={code}
-              onChange={setCode}
+              onChange={(newVal) => {
+                setCode(newVal);
+                if (error) setError(null);
+              }}
               onComplete={handleJoin}
+              isError={!!error}
             />
 
-            {error && (
-              <View
+            {/* Clipboard Chip (Paste KE8VFN) */}
+            {clipboardCode && code !== clipboardCode && (
+              <TouchableOpacity
+                onPress={handlePasteClipboard}
+                activeOpacity={0.8}
                 style={[
-                  styles.errorBox,
-                  { backgroundColor: colors.errorContainer },
+                  styles.clipboardChip,
+                  {
+                    backgroundColor: isDark
+                      ? 'rgba(77, 116, 255, 0.15)'
+                      : 'rgba(27, 70, 245, 0.08)',
+                    borderColor: isDark
+                      ? 'rgba(77, 116, 255, 0.3)'
+                      : 'rgba(27, 70, 245, 0.2)',
+                  },
                 ]}
+                accessibilityRole="button"
+                accessibilityLabel={`Paste code ${clipboardCode}`}
               >
+                <AppIcon name="copy" size={16} color={colors.cobalt} style={{ marginRight: 6 }} />
+                <Text style={[styles.clipboardText, { color: colors.cobalt }]}>
+                  Paste {clipboardCode}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Error Message */}
+            {error && (
+              <View style={styles.errorContainer}>
                 <Text style={[styles.errorText, { color: colors.error }]}>
                   {error}
                 </Text>
@@ -179,92 +224,135 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
             )}
           </View>
 
-          <TouchableOpacity
-            onPress={handleJoin}
-            disabled={code.length !== 6 || loading}
-            activeOpacity={0.85}
-            style={[
-              styles.ctaWrapper,
-              (code.length !== 6 || loading) && styles.ctaDisabled,
-            ]}
-            accessibilityRole="button"
-          >
-            {code.length === 6 && !loading ? (
-              <LinearGradient
-                colors={GradientCTA.colors}
-                start={GradientCTA.start}
-                end={GradientCTA.end}
-                style={styles.ctaButton}
-                pointerEvents="none"
-              >
-                <Text style={styles.ctaText}>Join Drive</Text>
-              </LinearGradient>
-            ) : (
-              <View
-                style={[
-                  styles.ctaButton,
-                  {
-                    backgroundColor: isDark
-                      ? colors.surfaceContainerHigh
-                      : colors.surfaceContainer,
-                  },
-                ]}
-              >
-                {loading ? (
-                  <ActivityIndicator color={colors.primary} size="small" />
-                ) : (
-                  <Text style={[styles.ctaText, { color: colors.outline }]}>
-                    Join Drive
-                  </Text>
-                )}
-              </View>
-            )}
-          </TouchableOpacity>
-        </ScrollView>
+          {/* Bottom Action: Join Drive */}
+          <View style={styles.bottomArea}>
+            <TouchableOpacity
+              onPress={handleJoin}
+              disabled={!isValidCode || loading}
+              activeOpacity={0.88}
+              style={[
+                styles.primaryButton,
+                {
+                  backgroundColor: isValidCode
+                    ? colors.cobalt
+                    : isDark
+                    ? colors.surfaceContainerHigh
+                    : 'rgba(27, 70, 245, 0.25)',
+                  shadowColor: colors.cobalt,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Join drive"
+            >
+              {loading ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Text
+                  style={[
+                    styles.primaryButtonText,
+                    {
+                      color: isValidCode
+                        ? '#FFFFFF'
+                        : isDark
+                        ? colors.outline
+                        : '#A0AEC0',
+                    },
+                  ]}
+                >
+                  Join drive
+                </Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  container: { flex: 1 },
+  container: {
+    flex: 1,
+  },
+  keyboardContainer: {
+    flex: 1,
+  },
   content: {
-    flexGrow: 1,
-    paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.lg,
-    paddingBottom: Spacing.xl,
+    flex: 1,
+    paddingHorizontal: 26,
+    justifyContent: 'space-between',
+    paddingTop: Spacing.md,
+    paddingBottom: Spacing.lg,
   },
-  backButton: { marginBottom: Spacing.xl },
-  backText: { ...Typography.bodyMd, fontWeight: '600' },
-  main: { flex: 1, justifyContent: 'center', paddingBottom: Spacing.xxl },
+  topBar: {
+    height: 48,
+    justifyContent: 'center',
+  },
+  backButton: {
+    width: 44,
+    height: 44,
+    justifyContent: 'center',
+  },
+  backChevron: {
+    fontSize: 34,
+    fontWeight: '300',
+    lineHeight: 36,
+  },
+  main: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingBottom: 40,
+  },
   heading: {
-    ...Typography.headlineLg,
-    fontSize: 28,
-    fontWeight: '800',
-    marginBottom: Spacing.sm,
+    ...Typography.screenTitle,
+    marginBottom: Spacing.xl,
   },
-  subtitle: {
-    ...Typography.bodyLg,
-    marginBottom: Spacing.xxl,
-  },
-  errorBox: {
-    marginTop: Spacing.lg,
-    padding: Spacing.md,
-    borderRadius: BorderRadius.md,
-  },
-  errorText: { ...Typography.bodySm, fontWeight: '600' },
-  ctaWrapper: { borderRadius: BorderRadius.xl, overflow: 'hidden' },
-  ctaDisabled: { opacity: 0.5 },
-  ctaButton: {
-    paddingVertical: Spacing.lg,
+  clipboardChip: {
+    flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: BorderRadius.xl,
+    alignSelf: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: BorderRadius.pill,
+    borderWidth: 1,
+    marginTop: Spacing.sm,
+    gap: 8,
   },
-  ctaText: {
-    ...Typography.titleMd,
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '700',
+  clipboardIcon: {
+    fontSize: 14,
+  },
+  clipboardText: {
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: -0.2,
+  },
+  errorContainer: {
+    marginTop: Spacing.lg,
+    paddingHorizontal: Spacing.md,
+    alignItems: 'center',
+  },
+  errorText: {
+    fontSize: 14,
+    fontWeight: '500',
+    textAlign: 'center',
+    lineHeight: 20,
+  },
+  bottomArea: {
+    paddingBottom: Spacing.sm,
+  },
+  primaryButton: {
+    height: 58,
+    borderRadius: BorderRadius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.25,
+    shadowRadius: 18,
+    elevation: 4,
+  },
+  primaryButtonText: {
+    fontSize: 18,
+    fontWeight: '600',
+    letterSpacing: -0.3,
   },
 });

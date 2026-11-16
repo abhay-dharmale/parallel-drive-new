@@ -5,12 +5,23 @@
 import { TextStyle, ViewStyle } from 'react-native';
 
 export const Colors = {
+  // 2027 Core Design Tokens
+  cobalt: '#1B46F5',
+  moss: '#0F4D38',
+  mint: '#BDEFD8',
+  mintDark: '#5CE0A8',
+  ink: '#0A1230',
+  muted: '#6B7391',
+  bgDay: '#F4F6FC',
+  bgNight: '#060A1C',
+  bgNightRadial: '#10205E',
+
   // Brand
-  primary: '#00288E',
-  primaryContainer: '#1E40AF',
-  secondary: '#0058BE',
-  secondaryContainer: '#2170E4',
-  tertiary: '#003D27',
+  primary: '#1B46F5',
+  primaryContainer: '#0A1230',
+  secondary: '#0F4D38',
+  secondaryContainer: '#BDEFD8',
+  tertiary: '#0F4D38',
   tertiaryContainer: '#00563A',
 
   // Surfaces (layered, no-border approach)
@@ -83,8 +94,12 @@ export const Spacing = {
 export const BorderRadius = {
   sm: 8,
   md: 12,
+  codeCell: 18,
   lg: 16,
   xl: 24,
+  tile: 26,
+  pill: 30,
+  sheet: 36,
   full: 999,
 } as const;
 
@@ -93,6 +108,66 @@ export const BorderRadius = {
  * Never use these on ViewStyle-only properties.
  */
 export const Typography: Record<string, TextStyle> = {
+  liveDistance: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 112,
+    lineHeight: 112,
+    fontWeight: '700',
+    letterSpacing: -4,
+  },
+  nameInput: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 64,
+    lineHeight: 70,
+    fontWeight: '700',
+    letterSpacing: -2,
+  },
+  welcomeHeadline: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 50,
+    lineHeight: 52,
+    fontWeight: '700',
+    letterSpacing: -2,
+  },
+  screenTitle: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 40,
+    lineHeight: 44,
+    fontWeight: '700',
+    letterSpacing: -1.5,
+  },
+  secondaryHeading: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 34,
+    lineHeight: 40,
+    fontWeight: '600',
+    letterSpacing: -1,
+  },
+  sectionTitle: {
+    fontFamily: FontFamilies.headline,
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: '600',
+    letterSpacing: -0.5,
+  },
+  body2027: {
+    fontFamily: FontFamilies.body,
+    fontSize: 18,
+    lineHeight: 26,
+    letterSpacing: -0.2,
+  },
+  secondary2027: {
+    fontFamily: FontFamilies.body,
+    fontSize: 16,
+    lineHeight: 22,
+    letterSpacing: -0.1,
+  },
+  meta2027: {
+    fontFamily: FontFamilies.bodyMedium,
+    fontSize: 14,
+    lineHeight: 18,
+    letterSpacing: 0,
+  },
   displayLg: {
     fontFamily: FontFamilies.headline,
     fontSize: 32,
@@ -147,7 +222,7 @@ export const Typography: Record<string, TextStyle> = {
 
 // Gradient for CTAs — 135° deep blue
 export const GradientCTA = {
-  colors: ['#00288E', '#0058BE'] as [string, string],
+  colors: ['#1B46F5', '#2563EB'] as [string, string],
   start: { x: 0, y: 0 },
   end: { x: 1, y: 1 },
 };
