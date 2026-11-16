@@ -10,6 +10,7 @@ import {
   formatEta,
 } from '../utils/proximity';
 import { shareSessionInvite } from '../utils/shareUtils';
+import AppIcon from './AppIcon';
 
 export interface PartnerCardProps {
   partner: {
@@ -90,13 +91,14 @@ function PartnerCard({
           <View style={styles.codeColumn}>
             <TouchableOpacity
               onPress={() => shareSessionInvite({ code: sessionCode })}
-              style={[styles.shareFullBtn, { backgroundColor: colors.primary }]}
+              style={[styles.shareFullBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
               activeOpacity={0.85}
               accessibilityRole="button"
               accessibilityLabel={`Share invite code ${sessionCode} with partner`}
             >
+              <AppIcon name="share" size={16} color={colors.onPrimary} style={{ marginRight: 6 }} />
               <Text style={[styles.shareFullBtnText, { color: colors.onPrimary }]}>
-                Share {sessionCode} ↗
+                Share {sessionCode}
               </Text>
             </TouchableOpacity>
           </View>

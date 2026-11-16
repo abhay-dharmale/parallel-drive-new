@@ -5,6 +5,7 @@ import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData } from '../context/AppContext';
 import { formatDistance, formatEta } from '../utils/proximity';
 import { RouteOption } from '../services/routingService';
+import AppIcon from './AppIcon';
 
 export interface DestinationCardProps {
   destination: DestinationData | null;
@@ -105,7 +106,7 @@ function DestinationCard({
           accessibilityLabel="Clear destination"
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          <Text style={[styles.miniActionText, { color: colors.error }]}>✕</Text>
+          <AppIcon name="close" size={14} color={colors.error} />
         </TouchableOpacity>
       </View>
 

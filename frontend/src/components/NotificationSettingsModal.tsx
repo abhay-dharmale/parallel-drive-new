@@ -28,6 +28,7 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
 } from '../services/notificationSettingsService';
 import { playVibeSound } from '../services/soundService';
+import AppIcon from './AppIcon';
 
 interface Props {
   visible: boolean;
@@ -137,7 +138,7 @@ export default function NotificationSettingsModal({
               accessibilityRole="button"
               accessibilityLabel="Close notification settings"
             >
-              <Text style={[styles.closeIcon, { color: colors.onSurface }]}>✕</Text>
+              <AppIcon name="close" size={18} color={colors.onSurface} />
             </TouchableOpacity>
           </View>
 

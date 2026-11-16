@@ -2,11 +2,21 @@ const { getDefaultConfig } = require('expo/metro-config');
 
 const config = getDefaultConfig(__dirname);
 
-// Block Android native build trees and intermediate files from Metro watcher
-config.resolver.blockList = [
-  ...(Array.isArray(config.resolver.blockList) ? config.resolver.blockList : [config.resolver.blockList].filter(Boolean)),
-  /.*[\\\/]android[\\\/].*/,
-];
+const { transformer, resolver } = config;
+
+config.transformer = {
+  ...transformer,
+  babelTransformerPath: require.resolve('react-native-svg-transformer'),
+};
+
+config.resolver = {
+  ...resolver,
+  assetExts: resolver.assetExts.filter((ext) => ext !== 'svg'),
+  sourceExts: [...resolver.sourceExts, 'svg'],
+  blockList: [
+    ...(Array.isArray(resolver.blockList) ? resolver.blockList : [resolver.blockList].filter(Boolean)),
+    /.*[\\\/]android[\\\/].*/,
+  ],
+};
 
 module.exports = config;
-

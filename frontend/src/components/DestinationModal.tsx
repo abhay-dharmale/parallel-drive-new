@@ -17,6 +17,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
+import AppIcon from './AppIcon';
 
 interface DestinationModalProps {
   isOpen: boolean;
@@ -210,7 +211,7 @@ export default function DestinationModal({
               accessibilityRole="button"
               accessibilityLabel="Close destination search"
             >
-              <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+              <AppIcon name="close" size={18} color={colors.outline} />
             </TouchableOpacity>
           </View>
 
@@ -247,7 +248,7 @@ export default function DestinationModal({
                 accessibilityRole="button"
                 accessibilityLabel="Clear search text"
               >
-                <Text style={[styles.clearInputIcon, { color: colors.outline }]}>✕</Text>
+                <AppIcon name="close" size={16} color={colors.outline} />
               </TouchableOpacity>
             ) : null}
           </View>

@@ -12,6 +12,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
+import AppIcon from './AppIcon';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -257,7 +258,7 @@ function DriveMapComponent({
     >
       <View style={styles.fallbackContent}>
         <View style={styles.fallbackIconBadge}>
-          <Text style={[styles.fallbackIcon, { color: colors.primary }]}>◈</Text>
+          <AppIcon name="map" size={28} color={colors.primary} />
         </View>
         <Text style={[styles.fallbackTitle, { color: colors.onSurface }]}>
           Live Navigation Map
@@ -444,7 +445,7 @@ function DriveMapComponent({
                     </Text>
                     {isSelected && (
                       <View style={styles.routePillCheck}>
-                        <Text style={styles.routePillCheckText}>✓</Text>
+                        <AppIcon name="confirm" size={12} color="#FFFFFF" />
                       </View>
                     )}
                   </View>
@@ -479,7 +480,7 @@ function DriveMapComponent({
           accessibilityLabel="Recenter map bounds"
           activeOpacity={0.8}
         >
-          <Text style={[styles.recenterIcon, { color: colors.onSurface }]}>⌖</Text>
+          <AppIcon name="recenter" size={20} color={colors.onSurface} />
         </TouchableOpacity>
 
         {/* Open in external navigation button */}
@@ -497,7 +498,7 @@ function DriveMapComponent({
           accessibilityLabel="Open turn-by-turn navigation in Google Maps"
           activeOpacity={0.8}
         >
-          <Text style={[styles.externalFloatingIcon, { color: colors.onSurface }]}>🗺️</Text>
+          <AppIcon name="external-link" size={20} color={colors.onSurface} />
         </TouchableOpacity>
 
         {/* Map Attribution */}
