@@ -31,6 +31,7 @@ import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
+import BrandLogo from '../components/BrandLogo';
 import PartnerCard from '../components/PartnerCard';
 import DestinationCard from '../components/DestinationCard';
 import DestinationModal from '../components/DestinationModal';
@@ -876,15 +877,18 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
         ]}
       >
         <View style={styles.headerLeft}>
-          <Text style={[styles.headerLabel, { color: colors.onSurfaceVariant }]}>
-            Drive Code
-          </Text>
-          <Text
-            style={[styles.headerCode, { color: colors.primary }]}
-            accessibilityLabel={`Session code: ${session?.code}`}
-          >
-            {session?.code ?? '------'}
-          </Text>
+          <BrandLogo size={28} showWordmark={false} animated={false} style={{ marginRight: 8 }} />
+          <View>
+            <Text style={[styles.headerLabel, { color: colors.onSurfaceVariant }]}>
+              Drive Code
+            </Text>
+            <Text
+              style={[styles.headerCode, { color: colors.primary }]}
+              accessibilityLabel={`Session code: ${session?.code}`}
+            >
+              {session?.code ?? '------'}
+            </Text>
+          </View>
         </View>
 
         <View style={styles.headerRight}>
@@ -1303,6 +1307,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'center',
   },
   headerLabel: {
