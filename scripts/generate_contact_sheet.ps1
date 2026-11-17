@@ -64,8 +64,11 @@ $whiteBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
 $mutedBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(148, 163, 184)) # Slate 400
 $cardBorderPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(51, 65, 85), [float]2)
 
-$graphics.DrawString("Parallel Drive — 2027 Visual Review Contact Sheet", $titleFont, $whiteBrush, [float]$padX, [float]30)
-$graphics.DrawString("30 Target Screens & Modals with Integrated SVG Icon Pack (Pixel_33 · Android 13 · Release Build)", $subFont, $mutedBrush, [float]$padX, [float]75)
+$headerTitle = "Parallel Drive - 2027 Visual Review Contact Sheet"
+$headerSub = "30 Target Screens and Modals with Integrated SVG Icon Pack (Pixel_33, Android 13, Release Build)"
+
+$graphics.DrawString($headerTitle, $titleFont, $whiteBrush, [float]$padX, [float]30)
+$graphics.DrawString($headerSub, $subFont, $mutedBrush, [float]$padX, [float]75)
 
 for ($i = 0; $i -lt $screens.Count; $i++) {
   $item = $screens[$i]

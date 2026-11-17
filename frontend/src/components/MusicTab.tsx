@@ -60,15 +60,27 @@ function cleanHtmlEntities(str: string): string {
     .replace(/&apos;/g, "'");
 }
 
-export default function MusicTab(): React.ReactElement {
+export interface MusicTabPreviewProps {
+  initialSource?: MusicSource;
+  previewCurrentSong?: Song | null;
+  previewIsPlaying?: boolean;
+  previewSyncStatus?: 'idle' | 'syncing' | 'synced' | 'degraded';
+  previewProgressMs?: number;
+  previewDurationMs?: number;
+  previewPartnerName?: string;
+  previewResults?: Song[];
+  previewIsPro?: boolean;
+}
+
+export default function MusicTab({ previewOverrides }: { previewOverrides?: MusicTabPreviewProps } = {}): React.ReactElement {
   const { colors, isDark } = useTheme();
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const channel = useChannel();
 
-  const [selectedSource, setSelectedSource] = useState<MusicSource>('audius');
+  const [selectedSource, setSelectedSource] = useState<MusicSource>(previewOverrides?.initialSource ?? 'audius');
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<Song[]>([]);
+  const [results, setResults] = useState<Song[]>(previewOverrides?.previewResults ?? []);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
@@ -76,13 +88,19 @@ export default function MusicTab(): React.ReactElement {
   const [seekValue, setSeekValue] = useState(0);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
 
-  const [isPro, setIsPro] = useState(false);
+  const [isPro, setIsPro] = useState(previewOverrides?.previewIsPro ?? false);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [spotifyLinked, setSpotifyLinked] = useState(false);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
 
   const { music, partner, user, alwaysAllowMusic, session } = appState;
-  const { currentSong, isPlaying, positionMs, durationMs, syncStatus, activeEventId, tickAuthorityUserId, eventSeq } = music;
+  const currentSong = previewOverrides?.previewCurrentSong !== undefined ? previewOverrides.previewCurrentSong : music.currentSong;
+  const isPlaying = previewOverrides?.previewIsPlaying !== undefined ? previewOverrides.previewIsPlaying : music.isPlaying;
+  const positionMs = previewOverrides?.previewProgressMs !== undefined ? previewOverrides.previewProgressMs : music.positionMs;
+  const durationMs = previewOverrides?.previewDurationMs !== undefined ? previewOverrides.previewDurationMs : music.durationMs;
+  const syncStatus = previewOverrides?.previewSyncStatus !== undefined ? previewOverrides.previewSyncStatus : music.syncStatus;
+  const effectivePartnerName = previewOverrides?.previewPartnerName ?? partner?.displayName ?? 'Riya';
+  const { activeEventId, tickAuthorityUserId, eventSeq } = music;
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -655,11 +673,11 @@ export default function MusicTab(): React.ReactElement {
             <View style={styles.syncRow}>
               <View style={styles.liveDot} />
               <Text style={styles.syncBadgeText}>
-                {partner?.isConnected
+                {previewOverrides?.previewPartnerName || partner?.isConnected
                   ? syncStatus === 'synced'
-                    ? `Playing in sync with ${partner.displayName}`
+                    ? `Playing in sync with ${effectivePartnerName}`
                     : syncStatus === 'syncing'
-                    ? `Syncing with ${partner.displayName}...`
+                    ? `Syncing with ${effectivePartnerName}...`
                     : 'Degraded sync'
                   : 'Playing solo'}
               </Text>
@@ -672,7 +690,7 @@ export default function MusicTab(): React.ReactElement {
             />
 
             {/* YouTube Embedded Host (if YouTube) */}
-            {currentSong.source === 'youtube' && (
+            {currentSong.source === 'youtube' && !previewOverrides && (
               <YouTubePlayerHost collapsed={isSearchFocused} />
             )}
 
@@ -683,7 +701,7 @@ export default function MusicTab(): React.ReactElement {
                   {currentSong.title}
                 </Text>
                 <Text style={styles.addedByText} numberOfLines={1}>
-                  Added by {partner?.isConnected ? partner.displayName : 'You'}
+                  Added by {previewOverrides?.previewPartnerName || partner?.isConnected ? effectivePartnerName : 'You'}
                 </Text>
               </View>
 

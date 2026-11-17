@@ -76,8 +76,8 @@ export default function TwoPointsThreadVisual({
   const ringColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(10, 18, 48, 0.07)';
   const cobalt = isDark ? '#4D74FF' : '#1B46F5';
   const mint = isDark ? '#5CE0A8' : '#0F4D38';
-  const mintGlow = isDark ? 'rgba(92, 224, 168, 0.18)' : 'rgba(15, 77, 56, 0.12)';
-  const cobaltGlow = isDark ? 'rgba(77, 116, 255, 0.18)' : 'rgba(27, 70, 245, 0.12)';
+  const mintGlow = isDark ? 'rgba(92, 224, 168, 0.08)' : 'rgba(15, 77, 56, 0.05)';
+  const cobaltGlow = isDark ? 'rgba(77, 116, 255, 0.08)' : 'rgba(27, 70, 245, 0.05)';
 
   const userAuraStyle = useAnimatedStyle(() => {
     const scale = interpolate(pulseAnim.value, [0, 1], [1, 1.35]);
@@ -104,19 +104,21 @@ export default function TwoPointsThreadVisual({
           },
         ]}
       />
-      <View
-        style={[
-          styles.softOrb,
-          {
-            top: partnerY - 50,
-            left: partnerX - 50,
-            width: 120,
-            height: 120,
-            backgroundColor: mintGlow,
-            borderRadius: 60,
-          },
-        ]}
-      />
+      {mode !== 'waiting' && (
+        <View
+          style={[
+            styles.softOrb,
+            {
+              top: partnerY - 50,
+              left: partnerX - 50,
+              width: 120,
+              height: 120,
+              backgroundColor: mintGlow,
+              borderRadius: 60,
+            },
+          ]}
+        />
+      )}
 
       {/* Concentric Distance Rings */}
       <View
@@ -217,7 +219,7 @@ export default function TwoPointsThreadVisual({
             {
               top: partnerY - 14,
               left: partnerX - 14,
-              borderColor: mint,
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.25)' : 'rgba(10, 18, 48, 0.25)',
             },
           ]}
         />
@@ -241,7 +243,7 @@ export default function TwoPointsThreadVisual({
               },
             ]}
           />
-          {partnerName && (
+          {mode === 'live' && partnerName && (
             <View
               style={[
                 styles.partnerLabelPill,

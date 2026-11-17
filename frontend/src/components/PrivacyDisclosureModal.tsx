@@ -198,7 +198,7 @@ const styles = StyleSheet.create({
     marginVertical: Spacing.sm,
   },
   scrollContent: {
-    paddingBottom: Spacing.sm,
+    paddingBottom: 36,
   },
   intro: {
     ...Typography.bodySmall,

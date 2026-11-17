@@ -37,6 +37,17 @@ import JoinScreen from './JoinScreen';
 import DestinationScreen from './DestinationScreen';
 import ActiveDriveScreen from './ActiveDriveScreen';
 import MusicTab from '../components/MusicTab';
+import {
+  FIXTURE_USER_ABHAY,
+  FIXTURE_PARTNER_RIYA,
+  FIXTURE_LONAVALA_RESULTS,
+  FIXTURE_LONAVALA_SELECTED,
+  FIXTURE_AUDIUS_SONGS,
+  FIXTURE_SPOTIFY_SONGS,
+  FIXTURE_YOUTUBE_SONGS,
+  FIXTURE_ACTIVE_SONG_GOLDEN_HOUR,
+  FIXTURE_NAV_ROUTE,
+} from './visualReviewFixtures';
 
 export interface VisualScreenItem {
   id: string;
@@ -142,7 +153,11 @@ export default function VisualReviewScreen(): React.ReactElement {
         return (
           <SetupScreen
             navigation={mockNavigation as any}
-            route={{ key: 'setup', name: 'Setup', params: { mode: 'start' } }}
+            route={{
+              key: 'setup',
+              name: 'Setup',
+              params: { mode: 'start', initialName: 'Abhay', autoFocus: false } as any,
+            }}
           />
         );
 
@@ -150,7 +165,11 @@ export default function VisualReviewScreen(): React.ReactElement {
         return (
           <JoinScreen
             navigation={mockNavigation as any}
-            route={{ key: 'join', name: 'Join', params: {} }}
+            route={{
+              key: 'join',
+              name: 'Join',
+              params: { initialCode: 'KE8V', initialClipboardCode: 'KE8VFN' } as any,
+            }}
           />
         );
 
@@ -173,12 +192,36 @@ export default function VisualReviewScreen(): React.ReactElement {
             route={{
               key: 'dest',
               name: 'Destination',
-              params: { displayName: 'Abhay', sessionId: 'sess-123', mode: 'start' },
+              params: {
+                displayName: 'Abhay',
+                sessionId: 'sess-123',
+                mode: 'start',
+                initialQuery: '',
+                initialResults: [],
+              } as any,
             }}
           />
         );
 
       case '06-destination-results-light':
+        return (
+          <DestinationScreen
+            navigation={mockNavigation as any}
+            route={{
+              key: 'dest',
+              name: 'Destination',
+              params: {
+                displayName: 'Abhay',
+                sessionId: 'sess-123',
+                mode: 'start',
+                initialQuery: 'Lonavala',
+                initialResults: FIXTURE_LONAVALA_RESULTS,
+                initialSelected: null,
+              } as any,
+            }}
+          />
+        );
+
       case '07-destination-selected-light':
         return (
           <DestinationScreen
@@ -186,25 +229,94 @@ export default function VisualReviewScreen(): React.ReactElement {
             route={{
               key: 'dest',
               name: 'Destination',
-              params: { displayName: 'Abhay', sessionId: 'sess-123', mode: 'start' },
+              params: {
+                displayName: 'Abhay',
+                sessionId: 'sess-123',
+                mode: 'start',
+                initialQuery: 'Lonavala',
+                initialResults: FIXTURE_LONAVALA_RESULTS,
+                initialSelected: FIXTURE_LONAVALA_SELECTED,
+              } as any,
             }}
           />
         );
 
       case '08-drive-waiting-light':
       case '30-drive-waiting-dark':
-        return <ActiveDriveScreen navigation={mockNavigation as any} />;
+        return (
+          <ActiveDriveScreen
+            navigation={mockNavigation as any}
+            previewOverrides={{ forceConnected: false }}
+          />
+        );
 
       case '09-drive-live-dark':
-        return <ActiveDriveScreen navigation={mockNavigation as any} />;
+        return (
+          <ActiveDriveScreen
+            navigation={mockNavigation as any}
+            previewOverrides={{
+              forceConnected: true,
+              partnerName: 'Riya',
+              distanceMeters: 1200,
+              bearingDegrees: 45,
+              elapsedSeconds: 18,
+              destinationName: 'Lonavala',
+              myEtaMinutes: 42,
+              partnerEtaMinutes: 38,
+            }}
+          />
+        );
 
       case '10-music-audius-light':
+        return (
+          <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
+            <MusicTab
+              previewOverrides={{
+                initialSource: 'audius',
+                previewResults: FIXTURE_AUDIUS_SONGS,
+              }}
+            />
+          </SafeAreaView>
+        );
+
       case '11-music-spotify-light':
+        return (
+          <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
+            <MusicTab
+              previewOverrides={{
+                initialSource: 'spotify',
+                previewResults: FIXTURE_SPOTIFY_SONGS,
+              }}
+            />
+          </SafeAreaView>
+        );
+
       case '12-music-youtube-light':
+        return (
+          <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
+            <MusicTab
+              previewOverrides={{
+                initialSource: 'youtube',
+                previewResults: FIXTURE_YOUTUBE_SONGS,
+              }}
+            />
+          </SafeAreaView>
+        );
+
       case '13-music-player-dark':
         return (
           <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
-            <MusicTab />
+            <MusicTab
+              previewOverrides={{
+                initialSource: 'youtube',
+                previewCurrentSong: FIXTURE_ACTIVE_SONG_GOLDEN_HOUR,
+                previewIsPlaying: true,
+                previewSyncStatus: 'synced',
+                previewProgressMs: 16000,
+                previewDurationMs: 209000,
+                previewPartnerName: 'Riya',
+              }}
+            />
           </SafeAreaView>
         );
 
@@ -212,37 +324,14 @@ export default function VisualReviewScreen(): React.ReactElement {
         return (
           <NavigationHUD
             visible={true}
+            isPreview={true}
             onClose={() => {}}
             destination={{
               name: 'Lonavala Viewpoint',
               latitude: 18.7557,
               longitude: 73.4091,
             }}
-            initialRoute={{
-              distanceMeters: 38400,
-              durationSeconds: 2520,
-              fetchedAt: Date.now(),
-              geometry: {
-                type: 'LineString',
-                coordinates: [
-                  [73.8567, 18.5204],
-                  [73.4091, 18.7557],
-                ],
-              },
-              steps: [
-                {
-                  maneuver: {
-                    type: 'turn-right',
-                    instruction: 'In 400 m, turn right onto Mumbai - Pune Expressway',
-                    icon: '↱',
-                    location: [73.8567, 18.5204],
-                  },
-                  distanceMeters: 400,
-                  durationSeconds: 45,
-                  name: 'Mumbai - Pune Expressway',
-                },
-              ],
-            }}
+            initialRoute={FIXTURE_NAV_ROUTE}
           />
         );
 
@@ -250,16 +339,41 @@ export default function VisualReviewScreen(): React.ReactElement {
       case '16-status-sheet-light':
         return (
           <View style={{ flex: 1, backgroundColor: colors.background }}>
-            <ActiveDriveScreen navigation={mockNavigation as any} />
-            <StatusSheet visible={true} onClose={() => {}} partnerName="Riya" />
+            <ActiveDriveScreen
+              navigation={mockNavigation as any}
+              previewOverrides={{
+                forceConnected: true,
+                partnerName: 'Riya',
+                distanceMeters: 1200,
+                bearingDegrees: 45,
+                elapsedSeconds: 18,
+                destinationName: 'Lonavala',
+                myEtaMinutes: 42,
+                partnerEtaMinutes: 38,
+              }}
+            />
+            <StatusSheet
+              visible={true}
+              onClose={() => {}}
+              partnerName="Riya"
+              initialSelectedId="jamming"
+            />
           </View>
         );
 
       case '17-vibe-options-dark':
         return (
           <View style={{ flex: 1, backgroundColor: colors.background, justifyContent: 'center' }}>
-            <ActiveDriveScreen navigation={mockNavigation as any} />
-            <VibeBar />
+            <ActiveDriveScreen
+              navigation={mockNavigation as any}
+              previewOverrides={{
+                forceConnected: true,
+                partnerName: 'Riya',
+                distanceMeters: 1200,
+                bearingDegrees: 45,
+              }}
+            />
+            <VibeBar initialExpanded={true} />
           </View>
         );
 
