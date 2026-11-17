@@ -401,7 +401,13 @@ export default function NotificationSettingsModal({
           {/* Bottom Done button */}
           <TouchableOpacity
             onPress={onClose}
-            style={[styles.doneBtn, { backgroundColor: colors.primary }]}
+            style={[
+              styles.doneBtn,
+              {
+                backgroundColor: colors.primary,
+                marginBottom: Math.max(insets.bottom, Spacing.md),
+              },
+            ]}
             activeOpacity={0.85}
             accessibilityRole="button"
             accessibilityLabel="Done saving notification preferences"

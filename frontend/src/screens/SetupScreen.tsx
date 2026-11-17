@@ -26,7 +26,9 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
   const { colors, isDark } = useTheme();
   const state = useAppState();
   const { mode } = route.params;
-  const [displayName, setDisplayName] = useState(state.user?.displayName || '');
+  const initialName = (route.params as any)?.initialName ?? state.user?.displayName ?? '';
+  const shouldAutoFocus = (route.params as any)?.autoFocus ?? false;
+  const [displayName, setDisplayName] = useState(initialName);
 
   const trimmed = displayName.trim();
   const isValid = trimmed.length >= 1 && trimmed.length <= 30;
@@ -92,7 +94,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
               onChangeText={setDisplayName}
               maxLength={30}
               autoCapitalize="words"
-              autoFocus
+              autoFocus={shouldAutoFocus}
               cursorColor={colors.cobalt}
               selectionColor={colors.cobalt}
               returnKeyType="done"

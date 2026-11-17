@@ -44,6 +44,7 @@ interface Props {
   onClose: () => void;
   destination: { name: string; latitude: number; longitude: number };
   initialRoute: RouteResult;
+  isPreview?: boolean;
 }
 
 export default function NavigationHUD({
@@ -51,6 +52,7 @@ export default function NavigationHUD({
   onClose,
   destination,
   initialRoute,
+  isPreview = false,
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const appState = useAppState();
@@ -58,7 +60,10 @@ export default function NavigationHUD({
 
   const [currentRoute, setCurrentRoute] = useState<RouteResult>(initialRoute);
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
-  const [distanceToTurnMeters, setDistanceToTurnMeters] = useState(0);
+  const initialTurnDist = initialRoute.steps?.[0]?.distanceMeters
+    ? Math.round(initialRoute.steps[0].distanceMeters)
+    : 400;
+  const [distanceToTurnMeters, setDistanceToTurnMeters] = useState(initialTurnDist);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isFollowing, setIsFollowing] = useState(true);
   const [isRerouting, setIsRerouting] = useState(false);
@@ -234,7 +239,7 @@ export default function NavigationHUD({
     <Modal visible={visible} animationType="fade" onRequestClose={handleEndNavigation}>
       <View style={[styles.container, { backgroundColor: colors.background }]}>
         {/* Full-Screen MapLibre Navigation Map */}
-        {MapLibre ? (
+        {MapLibre && !isPreview ? (
           <MapLibre.Map
             style={styles.map}
             mapStyle={styleUrl}
@@ -291,8 +296,24 @@ export default function NavigationHUD({
             </MapLibre.Marker>
           </MapLibre.Map>
         ) : (
-          <View style={styles.fallbackMap}>
-            <Text style={{ color: colors.onSurfaceVariant }}>Map preview unavailable</Text>
+          <View style={[styles.fallbackMap, { backgroundColor: '#070C20' }]}>
+            {/* Visual Vector Road Background */}
+            <View style={styles.previewRoadCanvas}>
+              {/* Perspective grid lines */}
+              <View style={[styles.previewGridLine, { top: '30%', transform: [{ rotate: '-25deg' }] }]} />
+              <View style={[styles.previewGridLine, { top: '55%', transform: [{ rotate: '15deg' }] }]} />
+              {/* Road ribbon */}
+              <View style={styles.previewRoadRibbon} />
+              <View style={[styles.previewRouteLine, { borderColor: colors.cobalt }]} />
+              {/* Destination flag pin */}
+              <View style={styles.previewDestMarker}>
+                <AppIcon name="finish-flag" size={24} color="#5CE0A8" />
+              </View>
+              {/* Current user marker */}
+              <View style={[styles.previewUserMarker, { backgroundColor: colors.cobalt }]}>
+                <View style={styles.userMarkerInner} />
+              </View>
+            </View>
           </View>
         )}
 
@@ -442,6 +463,64 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  previewRoadCanvas: {
+    ...StyleSheet.absoluteFillObject,
+    overflow: 'hidden',
+  },
+  previewGridLine: {
+    position: 'absolute',
+    left: '-20%',
+    width: '140%',
+    height: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+  },
+  previewRoadRibbon: {
+    position: 'absolute',
+    top: '20%',
+    bottom: '-10%',
+    left: '30%',
+    width: 140,
+    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+    transform: [{ rotate: '-12deg' }],
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  previewRouteLine: {
+    position: 'absolute',
+    top: '22%',
+    bottom: '2%',
+    left: '46%',
+    width: 6,
+    borderLeftWidth: 6,
+    transform: [{ rotate: '-12deg' }],
+  },
+  previewDestMarker: {
+    position: 'absolute',
+    top: '25%',
+    left: '52%',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#0A1230',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#5CE0A8',
+  },
+  previewUserMarker: {
+    position: 'absolute',
+    bottom: '22%',
+    left: '42%',
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 3,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 6,
   },
   userMarker: {
     width: 28,

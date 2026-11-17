@@ -11,7 +11,7 @@ import Animated, {
 
 interface Props {
   isPlaying: boolean;
-  syncStatus?: 'synced' | 'syncing' | 'error';
+  syncStatus?: 'synced' | 'syncing' | 'error' | 'degraded';
   color?: string;
 }
 

@@ -33,17 +33,19 @@ interface Props {
   visible: boolean;
   onClose: () => void;
   partnerName?: string;
+  initialSelectedId?: string;
 }
 
 export default function StatusSheet({
   visible,
   onClose,
   partnerName = 'Partner',
+  initialSelectedId,
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const channel = useChannel();
   const appState = useAppState();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? null);
   const [sentToast, setSentToast] = useState(false);
 
   const handleSelectStatus = useCallback(
@@ -189,39 +191,39 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
   header: {
-    marginTop: 6,
-    marginBottom: Spacing.lg,
+    marginTop: 4,
+    marginBottom: Spacing.md,
   },
   title: {
-    fontSize: 24,
+    fontSize: 20,
     fontWeight: '700',
-    letterSpacing: -0.5,
-    marginBottom: 4,
+    letterSpacing: -0.4,
+    marginBottom: 3,
   },
   subtitle: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '400',
     letterSpacing: -0.1,
   },
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 12,
+    gap: 10,
     justifyContent: 'space-between',
   },
   tile: {
     width: '48%',
-    height: 104,
-    borderRadius: BorderRadius.tile,
-    padding: 16,
+    height: 76,
+    borderRadius: 18,
+    padding: 12,
     justifyContent: 'space-between',
     borderWidth: 1,
   },
   tileIcon: {
-    fontSize: 26,
+    fontSize: 22,
   },
   tileLabel: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600',
     letterSpacing: -0.2,
   },

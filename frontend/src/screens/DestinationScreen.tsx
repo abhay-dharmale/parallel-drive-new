@@ -38,14 +38,17 @@ type Props = {
 export default function DestinationScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const { displayName, sessionId: routeSessionId, mode } = route.params;
+  const initialQuery = (route.params as any)?.initialQuery ?? '';
+  const initialResults = (route.params as any)?.initialResults ?? [];
+  const initialSelected = (route.params as any)?.initialSelected ?? null;
   const dispatch = useAppDispatch();
   const appState = useAppState();
   const setupChannel = useSetupChannel();
   const existingChannel = useChannel();
 
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<GeocodingResult[]>([]);
-  const [selected, setSelected] = useState<GeocodingResult | null>(null);
+  const [query, setQuery] = useState(initialQuery);
+  const [results, setResults] = useState<GeocodingResult[]>(initialResults);
+  const [selected, setSelected] = useState<GeocodingResult | null>(initialSelected);
   const [searching, setSearching] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,7 +87,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
         // Start mode: create session via backend if not already created
         if (mode === 'start' && !activeSessionId) {
-          const resp = await authFetch('/api/sessions', {
+          const resp = await authFetch('/api/sessions/create', {
             method: 'POST',
             body: JSON.stringify({ displayName }),
           });
@@ -95,16 +98,18 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           const data = await resp.json();
-          activeSessionId = data.id;
+          const finalSessionId = data.sessionId || data.id;
+          const finalUserId = data.userId || data.creatorId;
+          activeSessionId = finalSessionId;
 
           dispatch({
             type: 'SET_USER',
-            payload: { id: data.creatorId, displayName },
+            payload: { id: finalUserId, displayName },
           });
           dispatch({
             type: 'SET_SESSION',
             payload: {
-              id: data.id,
+              id: finalSessionId,
               code: data.code,
               status: 'waiting',
             },
@@ -112,13 +117,13 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
           await saveActiveSession({
             version: 1,
-            sessionId: data.id,
+            sessionId: finalSessionId,
             role: 'creator',
-            userId: data.creatorId,
+            userId: finalUserId,
             createdAt: data.createdAt || new Date().toISOString(),
           });
 
-          setupChannel(data.id, data.creatorId);
+          setupChannel(finalSessionId, finalUserId);
         }
 
         // Apply selected destination

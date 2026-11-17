@@ -34,14 +34,16 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
   const dispatch = useAppDispatch();
   const setupChannel = useSetupChannel();
 
+  const initialClip = (route.params as any)?.initialClipboardCode ?? null;
   const [code, setCode] = useState(initialCode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [clipboardCode, setClipboardCode] = useState<string | null>(null);
+  const [clipboardCode, setClipboardCode] = useState<string | null>(initialClip);
   const isJoiningRef = useRef(false);
 
-  // Check clipboard on mount
+  // Check clipboard on mount if not explicitly seeded
   useEffect(() => {
+    if (initialClip) return;
     (async () => {
       try {
         const text = await Clipboard.getStringAsync();
@@ -51,7 +53,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         }
       } catch {}
     })();
-  }, [initialCode]);
+  }, [initialCode, initialClip]);
 
   // If a deep link delivered a code, prefill it (DO NOT auto-submit)
   useEffect(() => {

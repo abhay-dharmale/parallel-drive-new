@@ -1883,7 +1883,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               locationService.startLocationTracking(
                 sessionId,
                 userId,
-                channelRef.current
+                channelRef.current,
+                (coords) => {
+                  dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+                }
               );
               if (myDestinationRef.current && isCreator) {
                 broadcastDestinationSet(

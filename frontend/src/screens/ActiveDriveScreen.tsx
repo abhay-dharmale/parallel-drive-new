@@ -49,13 +49,26 @@ import {
   RouteOption,
 } from '../services/routingService';
 
+export interface ActiveDriveScreenPreviewProps {
+  forceConnected?: boolean;
+  partnerName?: string;
+  distanceMeters?: number;
+  bearingDegrees?: number;
+  elapsedSeconds?: number;
+  destinationName?: string;
+  myEtaMinutes?: number;
+  partnerEtaMinutes?: number;
+  initialTab?: ActiveTab;
+}
+
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
+  previewOverrides?: ActiveDriveScreenPreviewProps;
 };
 
 type ActiveTab = 'drive' | 'music';
 
-export default function ActiveDriveScreen({ navigation }: Props): React.ReactElement {
+export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
   const { colors, isDark, setMode } = useTheme();
   const insets = useSafeAreaInsets();
 
@@ -64,7 +77,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
   const channel = useChannel();
   const { notify, registerNavigationHandler } = useNotification();
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('drive');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(previewOverrides?.initialTab ?? 'drive');
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [navHudOpen, setNavHudOpen] = useState(false);
@@ -182,7 +195,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
       if (appState.session?.id) {
         await authFetch(`/api/sessions/${appState.session.id}/end`, {
-          method: 'POST',
+          method: 'PATCH',
         }).catch(() => {});
       }
 
@@ -217,18 +230,27 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
     }
   }, [myLocation?.latitude, myLocation?.longitude, myDestination?.lat, myDestination?.lng]);
 
+  const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
+  const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
+  const effectiveDistance = previewOverrides?.distanceMeters ?? smoothedDistance;
+  const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
+  const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? elapsedSeconds;
+  const effectiveDestinationName = previewOverrides?.destinationName ?? myDestination?.name ?? null;
+  const effectiveMyEtaMinutes = previewOverrides?.myEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
+  const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
+
   // Format elapsed time: mm:ss
   const elapsedFormatted = useMemo(() => {
-    const mins = Math.floor(elapsedSeconds / 60);
-    const secs = elapsedSeconds % 60;
+    const mins = Math.floor(effectiveElapsedSeconds / 60);
+    const secs = effectiveElapsedSeconds % 60;
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }, [elapsedSeconds]);
+  }, [effectiveElapsedSeconds]);
 
   // Natural language direction sentence
   const directionSentence = useMemo(() => {
-    const partnerName = partner?.displayName || 'Partner';
-    const dist = smoothedDistance;
-    const bearing = partner?.proximity?.bearingDegrees ?? null;
+    const partnerName = activePartnerName;
+    const dist = effectiveDistance;
+    const bearing = effectiveBearing;
 
     if (dist !== null && dist < 150) {
       return `${partnerName} is right behind you`;
@@ -251,27 +273,26 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       return `${partnerName} is far, ${dir}. Messaging is still on.`;
     }
     return `${partnerName} is ${dir}`;
-  }, [partner?.displayName, smoothedDistance, partner?.proximity?.bearingDegrees]);
+  }, [activePartnerName, effectiveDistance, effectiveBearing]);
 
   // Formatted distance display (hero 112pt)
   const { distNumber, distUnit } = useMemo(() => {
-    if (smoothedDistance === null) return { distNumber: '--', distUnit: 'km' };
-    if (smoothedDistance >= 1000) {
+    if (effectiveDistance === null) return { distNumber: '--', distUnit: 'km' };
+    if (effectiveDistance >= 1000) {
       return {
-        distNumber: (smoothedDistance / 1000).toFixed(1),
+        distNumber: (effectiveDistance / 1000).toFixed(1),
         distUnit: 'km',
       };
     }
     return {
-      distNumber: String(Math.round(smoothedDistance)),
+      distNumber: String(Math.round(effectiveDistance)),
       distUnit: 'm',
     };
-  }, [smoothedDistance]);
+  }, [effectiveDistance]);
 
-  const isConnected = partner?.isConnected ?? false;
-  const isTogether = smoothedDistance !== null && smoothedDistance < 150;
-  const isFarApart = smoothedDistance !== null && smoothedDistance > 5000;
-  const isSignalLost = isConnected && !partner?.lastSeen;
+  const isTogether = effectiveDistance !== null && effectiveDistance < 150;
+  const isFarApart = effectiveDistance !== null && effectiveDistance > 5000;
+  const isSignalLost = isConnected && !partner?.lastSeen && !previewOverrides?.forceConnected;
 
   return (
     <SafeAreaView
@@ -301,7 +322,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             >
               <View style={styles.mintDot} />
               <Text style={[styles.partnerLiveText, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>
-                {partner?.displayName || 'Partner'} · live
+                {activePartnerName} · live
               </Text>
             </View>
 
@@ -394,9 +415,9 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                 <View style={styles.twoPointsVisualBox}>
                   <TwoPointsThreadVisual
                     mode="live"
-                    distanceMeters={smoothedDistance}
-                    bearingDegrees={partner?.proximity?.bearingDegrees ?? null}
-                    partnerName={partner?.displayName}
+                    distanceMeters={effectiveDistance}
+                    bearingDegrees={effectiveBearing}
+                    partnerName={activePartnerName}
                     isTogether={isTogether}
                     isFarApart={isFarApart}
                     isSignalLost={isSignalLost}
@@ -406,7 +427,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                 </View>
 
                 {/* Dual ETA Cards (when destination set) */}
-                {myDestination && myRoute && (
+                {effectiveDestinationName && effectiveMyEtaMinutes !== null && (
                   <TouchableOpacity
                     onPress={() => setNavHudOpen(true)}
                     activeOpacity={0.88}
@@ -422,10 +443,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
                   >
                     <View style={styles.etaCol}>
                       <Text style={[styles.etaLabel, { color: colors.muted }]}>
-                        You reach {myDestination.name}
+                        You reach {effectiveDestinationName}
                       </Text>
                       <Text style={[styles.etaTime, { color: colors.ink }]}>
-                        {Math.max(1, Math.round(myRoute.durationSeconds / 60))} min
+                        {effectiveMyEtaMinutes} min
                       </Text>
                     </View>
 
@@ -433,10 +454,10 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
 
                     <View style={styles.etaCol}>
                       <Text style={[styles.etaLabel, { color: colors.muted }]}>
-                        {partner?.displayName || 'Partner'} reaches
+                        {activePartnerName} reaches
                       </Text>
                       <Text style={[styles.etaTime, { color: colors.ink }]}>
-                        {Math.max(1, Math.round(myRoute.durationSeconds / 60))} min
+                        {effectivePartnerEtaMinutes} min
                       </Text>
                     </View>
                   </TouchableOpacity>
@@ -657,7 +678,7 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
       />
 
       {/* ── Turn-by-Turn In-App Navigation HUD ──────────────────── */}
-      {myDestination && myRoute && (
+      {myDestination && (
         <NavigationHUD
           visible={navHudOpen}
           onClose={() => setNavHudOpen(false)}
@@ -666,7 +687,28 @@ export default function ActiveDriveScreen({ navigation }: Props): React.ReactEle
             latitude: myDestination.lat,
             longitude: myDestination.lng,
           }}
-          initialRoute={myRoute}
+          initialRoute={
+            myRoute || {
+              distanceMeters: 64000,
+              durationSeconds: 2520,
+              geometry: { type: 'LineString', coordinates: [] },
+              fetchedAt: Date.now(),
+              steps: [
+                {
+                  name: myDestination.name || 'Lonavala',
+                  distanceMeters: 400,
+                  durationSeconds: 45,
+                  maneuver: {
+                    type: 'turn',
+                    modifier: 'straight',
+                    location: [73.8567, 18.5204],
+                    instruction: 'Head north toward ' + (myDestination.name || 'destination'),
+                    icon: 'go-straight',
+                  },
+                },
+              ],
+            }
+          }
         />
       )}
 

@@ -54,12 +54,16 @@ const MORE_DRIVE_VIBES: VibeAction[] = [
   { emoji: '✋', label: 'Slow down', icon: 'slow-down' },
 ];
 
-export default function VibeBar(): React.ReactElement {
+interface VibeBarProps {
+  initialExpanded?: boolean;
+}
+
+export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}): React.ReactElement {
   const appState = useAppState();
   const channel = useChannel();
   const { colors, isDark } = useTheme();
 
-  const [moreModalOpen, setMoreModalOpen] = useState(false);
+  const [moreModalOpen, setMoreModalOpen] = useState(initialExpanded);
   const [msgModalOpen, setMsgModalOpen] = useState(false);
   const [message, setMessage] = useState('');
   const [soundsEnabled, setSoundsEnabled] = useState(true);

@@ -53,13 +53,9 @@ export default function AppIcon({
   const processedSvg = useMemo(() => {
     let svg = rawSvg;
 
-    // Apply color tint to primary stroke if explicitly requested
+    // Apply color tint to strokes if explicitly requested
     if (color) {
-      if (activeTheme === 'dark') {
-        svg = svg.replace(/stroke="#EEF2FF"/g, `stroke="${color}"`);
-      } else {
-        svg = svg.replace(/stroke="#0A1230"/g, `stroke="${color}"`);
-      }
+      svg = svg.replace(/stroke="(?!none)[^"]+"/g, `stroke="${color}"`);
     }
 
     // Apply strokeWidth override if explicitly requested
