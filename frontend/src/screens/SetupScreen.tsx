@@ -27,7 +27,14 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
   const { colors, isDark } = useTheme();
   const state = useAppState();
   const { mode } = route.params;
-  const initialName = (route.params as any)?.initialName ?? state.user?.displayName ?? '';
+  const rawInitial = (route.params as any)?.initialName ?? state.user?.displayName ?? '';
+  // When starting a drive, ensure we never default to a stale or opposite role name (like 'Joiner')
+  const initialName =
+    mode === 'start' && (rawInitial === 'Joiner' || rawInitial === 'joiner' || !rawInitial)
+      ? 'Driver'
+      : mode === 'join' && (rawInitial === 'Driver' || rawInitial === 'driver' || !rawInitial)
+      ? 'Partner'
+      : rawInitial;
   const shouldAutoFocus = (route.params as any)?.autoFocus ?? false;
   const [displayName, setDisplayName] = useState(initialName);
 

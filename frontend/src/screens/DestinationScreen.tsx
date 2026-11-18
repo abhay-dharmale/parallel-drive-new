@@ -99,8 +99,15 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           const data = await resp.json();
-          activeSessionId = data.session.id;
+          const newSessionId = data.sessionId ?? data.session?.id;
+          const newCode = data.code ?? data.session?.code;
+          const newStatus = data.status ?? data.session?.status ?? 'waiting';
 
+          if (!newSessionId) {
+            throw new Error('Server did not return a valid session ID');
+          }
+
+          activeSessionId = newSessionId;
           const myUserId = appState.user?.id ?? data.userId ?? '';
 
           dispatch({
@@ -111,8 +118,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             type: 'SET_SESSION',
             payload: {
               id: activeSessionId,
-              code: data.session.code,
-              status: data.session.status,
+              code: newCode,
+              status: newStatus,
             },
           });
 
