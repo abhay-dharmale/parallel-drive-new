@@ -132,11 +132,11 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
             activeOpacity={0.7}
             style={[styles.privacyLink, { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
             accessibilityRole="button"
-            accessibilityLabel="GPS coordinates never leave your phone. View privacy terms."
+            accessibilityLabel="Your exact location is never shown to your partner. View privacy terms."
           >
             <AppIcon name="privacy" size={14} color={colors.onSurfaceVariant} style={{ marginRight: 6 }} />
             <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
-              GPS coordinates never leave your phone ·{' '}
+              Exact location is never shared with partner ·{' '}
               <Text style={styles.privacyUnderline}>Privacy</Text>
             </Text>
           </TouchableOpacity>

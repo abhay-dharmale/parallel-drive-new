@@ -32,7 +32,7 @@ export interface YouTubePlayerBridge {
   seekTo: (seconds: number) => Promise<void>;
   getCurrentTime: () => Promise<number>;
   getDuration: () => Promise<number>;
-  cueVideo: (videoId: string) => Promise<boolean>;
+  cueVideo: (videoId: string, generation?: number) => Promise<boolean>;
   isReady: () => boolean;
   getVideoId: () => string;
 }
@@ -152,8 +152,8 @@ export class YouTubeProvider implements IMusicProvider {
 
       if (this.bridge && this.bridge.isReady()) {
         try {
-          const cued = await this.bridge.cueVideo(videoId);
-          if (cued) {
+          const cued = await this.bridge.cueVideo(videoId, gen);
+          if (cued && this.currentGeneration === gen) {
             this.confirmedTrack = {
               songId: track.id,
               source: 'youtube',
@@ -170,18 +170,7 @@ export class YouTubeProvider implements IMusicProvider {
       await new Promise((r) => setTimeout(r, 200));
     }
 
-    // Fallback: if bridge is available, mark as ready so user action can trigger play
-    if (this.bridge) {
-      this.confirmedTrack = {
-        songId: track.id,
-        source: 'youtube',
-        youtubeVideoId: videoId,
-        generation: gen,
-        status: 'ready',
-      };
-      return true;
-    }
-
+    // Fail closed: never mark ready without genuine player confirmation
     return false;
   }
 
@@ -202,8 +191,9 @@ export class YouTubeProvider implements IMusicProvider {
           await this.bridge.seekTo(positionMs / 1000);
         }
         await this.bridge.play();
-        this.confirmedTrack.status = 'playing';
-        this.isPlayingState = true;
+        // Playback state is not optimistic. Set to loading until the player
+        // emits 'playing' in onPlayerStateChange
+        this.confirmedTrack.status = 'loading';
         this.lastPositionMs = positionMs;
         this.startPolling(trackId, gen);
         return true;
@@ -213,9 +203,7 @@ export class YouTubeProvider implements IMusicProvider {
       }
     }
 
-    this.confirmedTrack.status = 'playing';
-    this.isPlayingState = true;
-    return true;
+    return false;
   }
 
   async play(

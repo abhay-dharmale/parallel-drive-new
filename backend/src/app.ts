@@ -8,6 +8,7 @@ const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 // ─── CORS ───────────────────────────────────────────────────────────────────
+const isDev = process.env.NODE_ENV !== 'production';
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((o) => o.trim())
@@ -16,18 +17,24 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (mobile apps, Postman)
+      // Allow requests with no origin header (native mobile apps, curl, server-to-server)
       if (!origin) return callback(null, true);
-      if (
-        allowedOrigins.length === 0 ||
-        allowedOrigins.includes(origin) ||
-        origin.startsWith('exp://') ||
-        origin.startsWith('http://localhost')
-      ) {
-        callback(null, true);
-      } else {
-        callback(new Error(`CORS blocked: ${origin}`));
+
+      // Check against explicitly configured allowlist
+      if (allowedOrigins.length > 0 && allowedOrigins.includes(origin)) {
+        return callback(null, true);
       }
+
+      // Allow local development origins strictly in development mode
+      if (
+        isDev &&
+        (origin.startsWith('http://localhost') || origin.startsWith('exp://'))
+      ) {
+        return callback(null, true);
+      }
+
+      // Fail closed: an empty or non-matching allowlist rejects browser origin requests
+      return callback(new Error(`CORS blocked: ${origin}`));
     },
     credentials: true,
   })
@@ -61,12 +68,19 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
 // ─── APPLE UNIVERSAL LINKS APPLE-APP-SITE-ASSOCIATION ─────────────────────────
 app.get('/.well-known/apple-app-site-association', (_req, res) => {
   res.setHeader('Content-Type', 'application/json');
+  const teamId = process.env.APPLE_TEAM_ID;
+  if (!teamId) {
+    // Fail closed: Do not fabricate a placeholder Team ID
+    return res.status(503).json({
+      error: 'Apple Team ID not configured. Set APPLE_TEAM_ID in environment.',
+    });
+  }
   res.json({
     applinks: {
       apps: [],
       details: [
         {
-          appID: 'com.abhaydharmale.paralleldrive',
+          appID: `${teamId}.com.abhaydharmale.paralleldrive`,
           paths: ['/join', '/join/*'],
         },
       ],
@@ -77,9 +91,18 @@ app.get('/.well-known/apple-app-site-association', (_req, res) => {
 // ─── WEB JOIN REDIRECT & FALLBACK ─────────────────────────────────────────────
 app.get(['/join', '/join/:code'], (req, res) => {
   const rawCode = (req.params.code || req.query.code || '') as string;
-  const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  const deepLink = `paralleldrive://join?code=${encodeURIComponent(code)}`;
-  const intentUrl = `intent://join?code=${encodeURIComponent(code)}#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end`;
+  const trimmed = rawCode.trim().toUpperCase();
+
+  // Strict validation: exactly six alphanumeric characters.
+  // Never silently truncate or accept incomplete/malformed codes.
+  const isValidCode = /^[A-Z0-9]{6}$/.test(trimmed);
+  const isMalformed = Boolean(rawCode.trim()) && !isValidCode;
+  const code = isValidCode ? trimmed : null;
+
+  const deepLink = code ? `paralleldrive://join?code=${encodeURIComponent(code)}` : 'paralleldrive://join';
+  const intentUrl = code
+    ? `intent://join?code=${encodeURIComponent(code)}#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end`
+    : 'intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end';
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -120,6 +143,10 @@ app.get(['/join', '/join/:code'], (req, res) => {
       font-size: 13px;
       font-weight: 600;
       margin-bottom: 16px;
+    }
+    .badge-error {
+      background: rgba(239, 68, 68, 0.15);
+      color: #EF4444;
     }
     h1 {
       font-size: 26px;
@@ -185,6 +212,7 @@ app.get(['/join', '/join/:code'], (req, res) => {
       font-size: 12px;
       color: #6B7391;
       margin-top: 18px;
+      line-height: 1.4;
     }
     .copied {
       color: #5CE0A8;
@@ -196,11 +224,17 @@ app.get(['/join', '/join/:code'], (req, res) => {
 </head>
 <body>
   <div class="card">
-    <div class="badge">Parallel Drive</div>
-    <h1>Drive together. Stay private.</h1>
-    <p>You have been invited to a private drive session with real-time distance and synchronized music.</p>
+    <div class="badge ${isMalformed ? 'badge-error' : ''}">Parallel Drive</div>
+    <h1>${isMalformed ? 'Invalid Invite Code' : 'Drive together. Stay private.'}</h1>
+    <p>${
+      isMalformed
+        ? 'This invitation link has an invalid or incomplete code. Drive codes must be exactly 6 characters (e.g. KE8VFN).'
+        : 'You have been invited to a private drive session with real-time distance and synchronized music.'
+    }</p>
     
-    ${code ? `
+    ${
+      code
+        ? `
     <div class="code-box">
       <div class="code-label">Drive Invite Code</div>
       <div class="code-val" id="driveCode">${code}</div>
@@ -208,29 +242,29 @@ app.get(['/join', '/join/:code'], (req, res) => {
     <a href="${intentUrl}" class="btn" id="openAppBtn">Open in Parallel Drive</a>
     <button class="btn btn-secondary" onclick="copyCode()">Copy Code</button>
     <div class="copied" id="copySuccess">Drive code copied to clipboard!</div>
-    ` : `
+    `
+        : isMalformed
+        ? `
+    <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Launch Parallel Drive</a>
+    `
+        : `
     <p>Please launch the Parallel Drive app to get started.</p>
     <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Open Parallel Drive</a>
-    `}
-    <div class="privacy">GPS coordinates never leave your phone.</div>
+    `
+    }
+    <div class="privacy">Your exact location is never shown to your partner. Parallel Drive uses location data to calculate your relative distance and direction.</div>
   </div>
 
   <script>
-    ${code ? `
-    setTimeout(function() {
-      var isAndroid = /android/i.test(navigator.userAgent);
-      window.location.href = isAndroid ? "${intentUrl}" : "${deepLink}";
-    }, 350);
-
     function copyCode() {
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText("${code}").then(function() {
+      var code = "${code || ''}";
+      if (code && navigator.clipboard) {
+        navigator.clipboard.writeText(code).then(function() {
           var el = document.getElementById('copySuccess');
           if (el) el.style.display = 'block';
         });
       }
     }
-    ` : ''}
   </script>
 </body>
 </html>`;

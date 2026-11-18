@@ -17,6 +17,7 @@ import {
   RouteStep,
   getDistanceMeters,
   fetchDrivingRoute,
+  distanceToRoutePolylineMeters,
 } from '../services/routingService';
 import AppIcon, { IconName } from './AppIcon';
 
@@ -72,6 +73,7 @@ export default function NavigationHUD({
   const cameraRef = useRef<any>(null);
   const lastSpokenStepRef = useRef<number>(-1);
   const offRouteCountRef = useRef(0);
+  const rerouteGenerationRef = useRef(0);
 
   // Sync route if initialRoute changes
   useEffect(() => {
@@ -145,27 +147,49 @@ export default function NavigationHUD({
       });
     }
 
-    // Off-route check
-    if (distToStep > 120 && currentStepIndex > 0) {
+    // Genuine cross-track off-route check:
+    // Calculates perpendicular distance from user location to active route polyline.
+    const routeCoords = currentRoute?.geometry?.coordinates;
+    const distToRoute =
+      routeCoords && routeCoords.length > 0
+        ? distanceToRoutePolylineMeters([userLoc.longitude, userLoc.latitude], routeCoords)
+        : 0;
+
+    const gpsAccuracy = (userLoc as any)?.accuracy ?? 15;
+    // Disregard noisy GPS spikes when accuracy is degraded (> 40m)
+    const isReliableGPS = gpsAccuracy <= 40;
+    const OFF_ROUTE_THRESHOLD_METERS = 50;
+
+    if (isReliableGPS && distToRoute > OFF_ROUTE_THRESHOLD_METERS) {
       offRouteCountRef.current += 1;
+      // Require 3 consecutive reliable off-route samples
       if (offRouteCountRef.current >= 3 && !isRerouting) {
         offRouteCountRef.current = 0;
+        const rerouteGen = ++rerouteGenerationRef.current;
         setIsRerouting(true);
         fetchDrivingRoute(userLoc, destination, { purpose: 'reroute' })
           .then((newRoute) => {
+            if (rerouteGen !== rerouteGenerationRef.current) return;
             if (newRoute && newRoute.steps && newRoute.steps.length > 0) {
               setCurrentRoute(newRoute);
               setCurrentStepIndex(0);
               lastSpokenStepRef.current = -1;
+              offRouteCountRef.current = 0;
               if (voiceEnabled) {
                 Speech.speak('Rerouting', { language: 'en' });
               }
             }
           })
-          .catch(() => {})
-          .finally(() => setIsRerouting(false));
+          .catch((err) => {
+            console.warn('[NavigationHUD] Reroute failed:', err);
+          })
+          .finally(() => {
+            if (rerouteGen === rerouteGenerationRef.current) {
+              setIsRerouting(false);
+            }
+          });
       }
-    } else {
+    } else if (isReliableGPS && distToRoute <= OFF_ROUTE_THRESHOLD_METERS) {
       offRouteCountRef.current = 0;
     }
   }, [
