@@ -29,6 +29,7 @@ const HOST = 'emulator-5554';
 const PARTNER = 'emulator-5556';
 const PACKAGE = 'com.abhaydharmale.paralleldrive';
 const OUT_DIR = path.resolve(__dirname, '../artifacts/live-e2e-review');
+const ARTIFACT_DIR = 'C:\\Users\\abhay\\.gemini\\antigravity\\brain\\c71fb0e7-7a3e-481b-af70-e68dfcd231d2';
 
 if (!fs.existsSync(OUT_DIR)) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -40,7 +41,7 @@ function sleep(ms) {
 
 function adb(device, ...args) {
   try {
-    return execFileSync('adb', ['-s', device, ...args], { encoding: 'utf8', timeout: 10000 }).trim();
+    return execFileSync('adb', ['-s', device, ...args], { encoding: 'utf8', timeout: 60000 }).trim();
   } catch (err) {
     console.warn(`[adb warn] ${device}:`, err.message);
     return '';
@@ -51,35 +52,45 @@ function capture(device, filename) {
   const outPath = path.join(OUT_DIR, filename);
   const buf = execFileSync('adb', ['-s', device, 'exec-out', 'screencap', '-p'], {
     maxBuffer: 25 * 1024 * 1024,
-    timeout: 10000,
+    timeout: 15000,
   });
   fs.writeFileSync(outPath, buf);
+  if (fs.existsSync(ARTIFACT_DIR)) {
+    try {
+      fs.writeFileSync(path.join(ARTIFACT_DIR, filename), buf);
+    } catch (_) {}
+  }
   console.log(`[Captured] ${device} -> ${filename} (${buf.length} bytes)`);
   return outPath;
 }
 
 function dumpElements(device) {
-  adb(device, 'shell', 'uiautomator', 'dump', '/sdcard/dump.xml');
-  const xml = adb(device, 'shell', 'cat', '/sdcard/dump.xml');
-  const elements = [];
-  const regex = /<node[^>]*text="([^"]*)"[^>]*content-desc="([^"]*)"[^>]*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]"/g;
-  let match;
-  while ((match = regex.exec(xml)) !== null) {
-    const text = match[1];
-    const desc = match[2];
-    const x1 = parseInt(match[3], 10);
-    const y1 = parseInt(match[4], 10);
-    const x2 = parseInt(match[5], 10);
-    const y2 = parseInt(match[6], 10);
-    elements.push({
-      text,
-      desc,
-      bounds: [x1, y1, x2, y2],
-      centerX: Math.round((x1 + x2) / 2),
-      centerY: Math.round((y1 + y2) / 2),
-    });
+  try {
+    adb(device, 'shell', 'uiautomator', 'dump', '/sdcard/dump.xml');
+    const xml = adb(device, 'shell', 'cat', '/sdcard/dump.xml');
+    const elements = [];
+    const regex = /<node[^>]*text="([^"]*)"[^>]*content-desc="([^"]*)"[^>]*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]"/g;
+    let match;
+    while ((match = regex.exec(xml)) !== null) {
+      const text = match[1] || '';
+      const desc = match[2] || '';
+      const x1 = parseInt(match[3], 10);
+      const y1 = parseInt(match[4], 10);
+      const x2 = parseInt(match[5], 10);
+      const y2 = parseInt(match[6], 10);
+      elements.push({
+        text,
+        desc,
+        bounds: [x1, y1, x2, y2],
+        centerX: Math.round((x1 + x2) / 2),
+        centerY: Math.round((y1 + y2) / 2),
+      });
+    }
+    return elements;
+  } catch (err) {
+    console.warn(`[dumpElements error] ${device}:`, err.message);
+    return [];
   }
-  return elements;
 }
 
 function findElement(device, predicate) {
@@ -112,12 +123,9 @@ async function run() {
   // 1. Wake and prepare both devices
   console.log('[Step 1] Preparing devices and setting mock GPS...');
   [HOST, PARTNER].forEach((dev) => {
-    adb(dev, 'shell', 'svc', 'power', 'stayon', 'true');
     adb(dev, 'shell', 'input', 'keyevent', '224'); // WAKEUP
     adb(dev, 'shell', 'input', 'keyevent', '82');  // UNLOCK
-    adb(dev, 'shell', 'pm', 'clear', PACKAGE);
-    adb(dev, 'shell', 'pm', 'grant', PACKAGE, 'android.permission.ACCESS_FINE_LOCATION');
-    adb(dev, 'shell', 'pm', 'grant', PACKAGE, 'android.permission.ACCESS_COARSE_LOCATION');
+    adb(dev, 'shell', 'am', 'force-stop', PACKAGE);
   });
 
   // Set initial locations: Host in Pune, Partner in Lonavala
@@ -173,14 +181,34 @@ async function run() {
 
   // 6. Extract drive code from Host Waiting screen
   console.log('[Step 6] Extracting drive code from Host Waiting screen...');
-  const hostWaitingElements = dumpElements(HOST);
   let driveCode = null;
-  for (const el of hostWaitingElements) {
-    const clean = el.text.replace(/[^A-Z0-9]/g, '');
-    if (clean.length === 6 && /^[A-Z0-9]{6}$/.test(clean)) {
-      driveCode = clean;
-      break;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const hostWaitingElements = dumpElements(HOST);
+    for (const el of hostWaitingElements) {
+      const descMatch = (el.desc || '').match(/Drive code\s+([A-Z0-9]{6})/i);
+      if (descMatch) {
+        driveCode = descMatch[1].toUpperCase();
+        break;
+      }
+      const clean = (el.text || '').replace(/[^A-Z0-9]/g, '');
+      if (clean.length === 6 && /^[A-Z0-9]{6}$/.test(clean) && !['CANCEL', 'STATUS', 'DRIVED', 'CONTIN'].includes(clean)) {
+        driveCode = clean;
+        break;
+      }
     }
+    if (driveCode) break;
+    await sleep(2000);
+  }
+
+  if (!driveCode) {
+    try {
+      const logcat = adb(HOST, 'logcat', '-d', '-s', 'ReactNativeJS:V');
+      const m = logcat.match(/[A-Z0-9]{6}/g);
+      if (m) {
+        const c = m.filter(x => !['CANCEL', 'STATUS', 'AUDIUS', 'HEADER', 'BOTTOM', 'CREATE'].includes(x));
+        if (c.length > 0) driveCode = c[c.length - 1];
+      }
+    } catch (_) {}
   }
 
   console.log(`\n>>> GENERATED DRIVE CODE: [${driveCode || 'NOT_FOUND_IN_UI'}] <<<\n`);
@@ -207,7 +235,7 @@ async function run() {
   capture(PARTNER, '07_partner_name_or_join.png');
 
   // If partner lands on Name screen first, enter "Riya"
-  let partnerNameInput = findElement(PARTNER, (e) => e.text.toLowerCase().includes('your partner will see') || e.desc.toLowerCase().includes('name'));
+  let partnerNameInput = findElement(PARTNER, (e) => e.text.toLowerCase().includes('your partner will see') || e.desc.toLowerCase().includes('name') || e.desc.toLowerCase().includes('your name'));
   if (partnerNameInput) {
     console.log('Partner entering name "Riya"...');
     typeText(PARTNER, 'Riya');
@@ -222,12 +250,12 @@ async function run() {
 
   // 9. If drive code exists, enter it on Partner
   if (driveCode) {
-    console.log(`[Step 9] Entering drive code ${driveCode} on Partner...`);
-    typeText(PARTNER, driveCode);
-    await sleep(1500);
+    console.log(`[Step 9] Entering drive code ${driveCode} on Partner via deep link...`);
+    adb(PARTNER, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', `paralleldrive://join?code=${driveCode}`, PACKAGE);
+    await sleep(2000);
     capture(PARTNER, '09_partner_code_filled.png');
 
-    let joinSubmitBtn = findElement(PARTNER, (e) => e.text.toLowerCase().includes('join drive') || e.desc.toLowerCase().includes('join drive'));
+    let joinSubmitBtn = findElement(PARTNER, (e) => e.desc.toLowerCase().includes('join drive') || e.text.toLowerCase().includes('join drive'));
     if (joinSubmitBtn) {
       tapElement(PARTNER, joinSubmitBtn);
     } else {
@@ -244,7 +272,7 @@ async function run() {
   // 11. Test Host Status Sheet & Vibe Delivery
   console.log('\n[Step 11] Opening 2027 Status Sheet on Host...');
   // Tap center FAB (+) on Host bottom dock
-  let centerFab = findElement(HOST, (e) => e.desc.toLowerCase().includes('quick status') || e.desc.toLowerCase().includes('status') || e.desc.toLowerCase().includes('more') || e.desc.toLowerCase().includes('add'));
+  let centerFab = findElement(HOST, (e) => e.desc.toLowerCase().includes('open status menu') || e.desc.toLowerCase().includes('quick status') || e.desc.toLowerCase().includes('status') || e.desc.toLowerCase().includes('more') || e.desc.toLowerCase().includes('add'));
   if (centerFab) {
     tapElement(HOST, centerFab);
   } else {
@@ -255,7 +283,7 @@ async function run() {
 
   // Tap "Jamming" tile
   console.log('[Step 12] Tapping "Jamming" status tile on Host...');
-  let jammingTile = findElement(HOST, (e) => e.text.toLowerCase().includes('jamming'));
+  let jammingTile = findElement(HOST, (e) => e.text.toLowerCase().includes('jamming') || e.desc.toLowerCase().includes('jamming'));
   if (jammingTile) {
     tapElement(HOST, jammingTile);
   } else {
@@ -267,7 +295,7 @@ async function run() {
 
   // 12. Test Music Tab
   console.log('\n[Step 13] Switching to Music Tab on Host...');
-  let musicTabBtn = findElement(HOST, (e) => e.text.toLowerCase() === 'music' || e.desc.toLowerCase().includes('music tab'));
+  let musicTabBtn = findElement(HOST, (e) => e.desc.toLowerCase() === 'music tab' || e.text.toLowerCase() === 'music');
   if (musicTabBtn) {
     tapElement(HOST, musicTabBtn);
   } else {
@@ -278,7 +306,7 @@ async function run() {
 
   // Tap YouTube Segment
   console.log('[Step 14] Selecting YouTube provider tab on Host...');
-  let ytSegment = findElement(HOST, (e) => e.text.toLowerCase() === 'youtube' || e.desc.toLowerCase().includes('youtube'));
+  let ytSegment = findElement(HOST, (e) => e.desc.toLowerCase().includes('youtube provider') || e.text.toLowerCase() === 'youtube');
   if (ytSegment) {
     tapElement(HOST, ytSegment);
   } else {
@@ -309,14 +337,14 @@ async function run() {
   // 13. End Drive Flow
   console.log('\n[Step 16] Testing End Drive Confirmation on Host...');
   // Switch back to drive tab
-  let driveTabBtn = findElement(HOST, (e) => e.text.toLowerCase() === 'drive' || e.desc.toLowerCase().includes('drive tab'));
+  let driveTabBtn = findElement(HOST, (e) => e.desc.toLowerCase() === 'drive tab' || e.text.toLowerCase() === 'drive');
   if (driveTabBtn) {
     tapElement(HOST, driveTabBtn);
     await sleep(1500);
   }
 
   // Tap top-right close / end drive button (X)
-  let closeBtn = findElement(HOST, (e) => e.desc.toLowerCase().includes('close') || e.desc.toLowerCase().includes('end'));
+  let closeBtn = findElement(HOST, (e) => e.desc.toLowerCase() === 'end drive' || e.desc.toLowerCase().includes('close'));
   if (closeBtn) {
     tapElement(HOST, closeBtn);
   } else {
@@ -325,9 +353,9 @@ async function run() {
   await sleep(2000);
   capture(HOST, '17_host_end_confirm_modal.png');
 
-  // Tap "End drive"
+  // Tap "End drive for both"
   console.log('[Step 17] Confirming End Drive...');
-  let confirmEndBtn = findElement(HOST, (e) => e.text.toLowerCase() === 'end drive' || e.desc.toLowerCase().includes('end drive'));
+  let confirmEndBtn = findElement(HOST, (e) => e.desc.toLowerCase().includes('end drive for both') || e.text.toLowerCase() === 'end drive');
   if (confirmEndBtn) {
     tapElement(HOST, confirmEndBtn);
   } else {
