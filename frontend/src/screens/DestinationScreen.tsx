@@ -4,7 +4,7 @@ import {
   Text,
   StyleSheet,
   TextInput,
-  TouchableOpacity,
+  Pressable,
   FlatList,
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -29,6 +29,7 @@ import {
   DestinationData,
 } from '../context/AppContext';
 import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -98,32 +99,34 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           const data = await resp.json();
-          const finalSessionId = data.sessionId || data.id;
-          const finalUserId = data.userId || data.creatorId;
-          activeSessionId = finalSessionId;
+          activeSessionId = data.session.id;
+
+          const myUserId = appState.user?.id ?? data.userId ?? '';
 
           dispatch({
             type: 'SET_USER',
-            payload: { id: finalUserId, displayName },
+            payload: { id: myUserId, displayName },
           });
           dispatch({
             type: 'SET_SESSION',
             payload: {
-              id: finalSessionId,
-              code: data.code,
-              status: 'waiting',
+              id: activeSessionId,
+              code: data.session.code,
+              status: data.session.status,
             },
           });
 
+          // Persist session context for process-death recovery
           await saveActiveSession({
             version: 1,
-            sessionId: finalSessionId,
+            sessionId: activeSessionId,
             role: 'creator',
-            userId: finalUserId,
-            createdAt: data.createdAt || new Date().toISOString(),
+            userId: myUserId,
+            createdAt: new Date().toISOString(),
           });
 
-          setupChannel(finalSessionId, finalUserId);
+          // Join realtime channel immediately
+          setupChannel(activeSessionId, myUserId);
         }
 
         // Apply selected destination
@@ -159,8 +162,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         }
 
         navigation.navigate('ActiveDrive');
-      } catch (err) {
-        setError((err as Error).message || 'Failed to set up drive');
+      } catch (err: any) {
+        setError(err.message || 'Something went wrong. Please try again.');
+      } finally {
         setLoading(false);
         isSubmittingRef.current = false;
       }
@@ -189,23 +193,23 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         <View style={styles.content}>
           {/* Top Bar with Back Chevron */}
           <View style={styles.topBar}>
-            <TouchableOpacity
+            <Pressable
               onPress={() => navigation.goBack()}
-              style={styles.backButton}
-              hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
+              style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.7 : 1 }]}
+              hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="Back"
             >
-              <AppIcon name="back" size={24} color={colors.onBackground} />
-            </TouchableOpacity>
+              <AppIcon name="back" size={24} color={colors.textPrimary} />
+            </Pressable>
           </View>
 
           {/* Heading */}
           <View style={styles.header}>
-            <Text style={[styles.heading, { color: colors.onBackground }]}>
+            <Text style={[Typography.screenTitle, { color: colors.textPrimary, marginBottom: Spacing.xs }]}>
               Where to?
             </Text>
-            <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
+            <Text style={[Typography.secondary2027, { color: colors.textSecondary }]}>
               Optional. Gives you both an arrival time.
             </Text>
           </View>
@@ -215,19 +219,20 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             style={[
               styles.searchPill,
               {
-                backgroundColor: isDark ? colors.surface : colors.surface,
-                borderColor: colors.line,
+                backgroundColor: isDark ? colors.surfaceContainerLow : colors.surface,
+                borderColor: colors.borderDefault,
               },
             ]}
           >
-            <AppIcon name="search" size={20} color={colors.outline} style={{ marginRight: 8 }} />
+            <AppIcon name="search" size={20} color={colors.muted} style={{ marginRight: Spacing.sm }} />
             <TextInput
               style={[
                 styles.searchInput,
-                { color: colors.onBackground },
+                Typography.bodyMd,
+                { color: colors.textPrimary },
               ]}
               placeholder="Search destination"
-              placeholderTextColor={colors.outline}
+              placeholderTextColor={colors.muted}
               value={query}
               onChangeText={handleQueryChange}
               autoFocus={false}
@@ -235,14 +240,16 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               accessibilityLabel="Search destination"
             />
             {searching && (
-              <ActivityIndicator size="small" color={colors.cobalt} style={{ marginRight: 8 }} />
+              <ActivityIndicator size="small" color={colors.cobalt} style={{ marginRight: Spacing.xs }} />
             )}
           </View>
 
           {/* Results List */}
           <View style={styles.resultsContainer}>
             {error && (
-              <Text style={[styles.errorText, { color: colors.error }]}>{error}</Text>
+              <Text style={[Typography.bodySm, { color: colors.error, marginBottom: Spacing.sm }]}>
+                {error}
+              </Text>
             )}
 
             <FlatList
@@ -262,21 +269,23 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                 }
 
                 return (
-                  <TouchableOpacity
+                  <Pressable
                     onPress={() => {
                       setSelected(item);
                       setQuery(item.name);
                     }}
-                    activeOpacity={0.7}
-                    style={[
+                    style={({ pressed }) => [
                       styles.resultRow,
                       {
                         backgroundColor: isSelected
                           ? isDark
                             ? 'rgba(77, 116, 255, 0.15)'
                             : 'rgba(27, 70, 245, 0.08)'
-                          : 'transparent',
-                        borderColor: isSelected ? colors.cobalt : colors.line,
+                          : isDark
+                          ? colors.surfaceContainerLow
+                          : colors.surface,
+                        borderColor: isSelected ? colors.cobalt : colors.borderSubtle,
+                        opacity: pressed ? 0.85 : 1,
                       },
                     ]}
                   >
@@ -293,15 +302,15 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                       <AppIcon
                         name="destination"
                         size={20}
-                        color={isSelected ? colors.cobalt : colors.outline}
+                        color={isSelected ? colors.cobalt : colors.muted}
                       />
                     </View>
 
                     <View style={styles.resultTextContainer}>
                       <Text
                         style={[
-                          styles.placeName,
-                          { color: colors.onBackground },
+                          Typography.titleMd,
+                          { color: colors.textPrimary },
                         ]}
                         numberOfLines={1}
                       >
@@ -310,8 +319,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                       {item.displayName ? (
                         <Text
                           style={[
-                            styles.subLabel,
-                            { color: colors.onSurfaceVariant },
+                            Typography.bodySm,
+                            { color: colors.textSecondary, marginTop: 2 },
                           ]}
                           numberOfLines={1}
                         >
@@ -321,11 +330,11 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     </View>
 
                     {distText ? (
-                      <Text style={[styles.distText, { color: colors.onSurfaceVariant }]}>
+                      <Text style={[Typography.labelSm, { color: colors.textSecondary }]}>
                         {distText}
                       </Text>
                     ) : null}
-                  </TouchableOpacity>
+                  </Pressable>
                 );
               }}
             />
@@ -333,39 +342,27 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
           {/* Bottom Actions */}
           <View style={styles.bottomArea}>
-            <TouchableOpacity
+            <AppButton
+              title="Skip for now"
+              size="md"
+              variant="ghost"
+              fullWidth
+              disabled={loading}
               onPress={() => proceedToDrive(null)}
-              disabled={loading}
-              activeOpacity={0.7}
-              style={styles.skipButton}
-              accessibilityRole="button"
               accessibilityLabel="Skip for now"
-            >
-              <Text style={[styles.skipText, { color: colors.onSurfaceVariant }]}>
-                Skip for now
-              </Text>
-            </TouchableOpacity>
+              style={{ marginBottom: Spacing.xs }}
+            />
 
-            <TouchableOpacity
-              onPress={() => proceedToDrive(selected)}
+            <AppButton
+              title="Start driving"
+              size="lg"
+              variant="primary"
+              fullWidth
+              loading={loading}
               disabled={loading}
-              activeOpacity={0.88}
-              style={[
-                styles.primaryButton,
-                {
-                  backgroundColor: colors.cobalt,
-                  shadowColor: colors.cobalt,
-                },
-              ]}
-              accessibilityRole="button"
+              onPress={() => proceedToDrive(selected)}
               accessibilityLabel="Start driving"
-            >
-              {loading ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <Text style={styles.primaryButtonText}>Start driving</Text>
-              )}
-            </TouchableOpacity>
+            />
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -393,40 +390,27 @@ const styles = StyleSheet.create({
   backButton: {
     width: 44,
     height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
     justifyContent: 'center',
-  },
-  backChevron: {
-    fontSize: 34,
-    fontWeight: '300',
-    lineHeight: 36,
+    marginLeft: -Spacing.xs,
   },
   header: {
     marginBottom: Spacing.lg,
   },
-  heading: {
-    ...Typography.screenTitle,
-    marginBottom: Spacing.xs,
-  },
-  subtitle: {
-    ...Typography.secondary2027,
-  },
   searchPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 56,
+    height: 52,
     borderRadius: BorderRadius.pill,
-    paddingHorizontal: 16,
+    paddingHorizontal: Spacing.lg,
     borderWidth: 1,
     marginBottom: Spacing.md,
   },
-  searchIcon: {
-    fontSize: 16,
-    marginRight: 10,
-  },
   searchInput: {
     flex: 1,
-    fontSize: 16,
-    fontWeight: '500',
+    height: '100%',
+    padding: 0,
   },
   resultsContainer: {
     flex: 1,
@@ -435,11 +419,11 @@ const styles = StyleSheet.create({
   resultRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    borderRadius: BorderRadius.tile,
+    paddingVertical: Spacing.md,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg,
     borderWidth: 1,
-    marginBottom: 8,
+    marginBottom: Spacing.sm,
   },
   iconTile: {
     width: 38,
@@ -447,62 +431,14 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
-  },
-  pinIcon: {
-    fontSize: 18,
+    marginRight: Spacing.md,
   },
   resultTextContainer: {
     flex: 1,
-    marginRight: 8,
-  },
-  placeName: {
-    fontSize: 16,
-    fontWeight: '600',
-    letterSpacing: -0.2,
-    marginBottom: 2,
-  },
-  subLabel: {
-    fontSize: 13,
-    letterSpacing: -0.1,
-  },
-  distText: {
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  errorText: {
-    fontSize: 14,
-    marginBottom: Spacing.sm,
-    textAlign: 'center',
+    marginRight: Spacing.sm,
   },
   bottomArea: {
-    paddingTop: Spacing.sm,
+    paddingTop: Spacing.xs,
     paddingBottom: Spacing.sm,
-  },
-  skipButton: {
-    alignItems: 'center',
-    paddingVertical: Spacing.sm,
-    marginBottom: Spacing.xs,
-  },
-  skipText: {
-    fontSize: 15,
-    fontWeight: '500',
-    letterSpacing: -0.1,
-  },
-  primaryButton: {
-    height: 58,
-    borderRadius: BorderRadius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 18,
-    elevation: 4,
-  },
-  primaryButtonText: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-    letterSpacing: -0.3,
   },
 });

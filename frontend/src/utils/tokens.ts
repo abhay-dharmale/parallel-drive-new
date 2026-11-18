@@ -86,12 +86,15 @@ export const Spacing = {
   sm: 8,
   md: 12,
   lg: 16,
+  base: 20,
   xl: 24,
   xxl: 32,
+  xl3: 40,
   xxxl: 48,
 } as const;
 
 export const BorderRadius = {
+  xs: 4,
   sm: 8,
   md: 12,
   codeCell: 18,
@@ -103,51 +106,79 @@ export const BorderRadius = {
   full: 999,
 } as const;
 
-/**
- * Typography tokens — typed as TextStyle so spreads into StyleSheet work correctly.
- * Never use these on ViewStyle-only properties.
- */
-export const Typography: Record<string, TextStyle> = {
+export type TypographyVariant =
+  | 'liveDistance'
+  | 'nameInput'
+  | 'welcomeHeadline'
+  | 'screenTitle'
+  | 'secondaryHeading'
+  | 'sectionTitle'
+  | 'body2027'
+  | 'secondary2027'
+  | 'meta2027'
+  | 'displayLg'
+  | 'headlineLg'
+  | 'headlineMd'
+  | 'titleLg'
+  | 'titleMd'
+  | 'bodyLg'
+  | 'bodyMd'
+  | 'bodySm'
+  | 'labelLg'
+  | 'labelMd'
+  | 'labelSm'
+  | 'labelSmall'
+  | 'labelMedium'
+  | 'labelLarge'
+  | 'bodySmall'
+  | 'bodyMedium'
+  | 'titleMedium'
+  | 'titleLarge'
+  | 'headlineMedium'
+  | 'headlineLarge'
+  | 'displayLarge';
+
+const rawTypography = {
   liveDistance: {
     fontFamily: FontFamilies.headline,
     fontSize: 112,
     lineHeight: 112,
-    fontWeight: '700',
+    fontWeight: '700' as const,
     letterSpacing: -4,
   },
   nameInput: {
     fontFamily: FontFamilies.headline,
     fontSize: 64,
     lineHeight: 70,
-    fontWeight: '700',
+    fontWeight: '700' as const,
     letterSpacing: -2,
   },
   welcomeHeadline: {
     fontFamily: FontFamilies.headline,
     fontSize: 50,
     lineHeight: 52,
-    fontWeight: '700',
+    fontWeight: '700' as const,
     letterSpacing: -2,
   },
   screenTitle: {
     fontFamily: FontFamilies.headline,
     fontSize: 40,
     lineHeight: 44,
-    fontWeight: '700',
+    fontWeight: '700' as const,
     letterSpacing: -1.5,
   },
   secondaryHeading: {
     fontFamily: FontFamilies.headline,
     fontSize: 34,
     lineHeight: 40,
-    fontWeight: '600',
+    fontWeight: '600' as const,
     letterSpacing: -1,
   },
   sectionTitle: {
     fontFamily: FontFamilies.headline,
     fontSize: 26,
     lineHeight: 32,
-    fontWeight: '600',
+    fontWeight: '600' as const,
     letterSpacing: -0.5,
   },
   body2027: {
@@ -218,6 +249,30 @@ export const Typography: Record<string, TextStyle> = {
     fontSize: 12,
     lineHeight: 16,
   },
+  labelSm: {
+    fontFamily: FontFamilies.bodyMedium,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+};
+
+/**
+ * Strict, closed typography tokens.
+ * Spreads into StyleSheet safely with compile-time verification.
+ */
+export const Typography: Record<TypographyVariant, TextStyle> = {
+  ...rawTypography,
+  // Material / Legacy aliases mapped directly to 2027 canonical tokens
+  labelSmall: rawTypography.labelSm,
+  labelMedium: rawTypography.labelMd,
+  labelLarge: rawTypography.labelLg,
+  bodySmall: rawTypography.bodySm,
+  bodyMedium: rawTypography.bodyMd,
+  titleMedium: rawTypography.titleMd,
+  titleLarge: rawTypography.titleLg,
+  headlineMedium: rawTypography.headlineMd,
+  headlineLarge: rawTypography.headlineLg,
+  displayLarge: rawTypography.displayLg,
 };
 
 // Gradient for CTAs — 135° deep blue

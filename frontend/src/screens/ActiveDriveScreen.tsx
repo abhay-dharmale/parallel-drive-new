@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Modal,
   Platform,
+  Keyboard,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
@@ -40,6 +41,7 @@ import SessionContinuationModal from '../components/SessionContinuationModal';
 import RouteProposalModal from '../components/RouteProposalModal';
 import NotificationSettingsModal from '../components/NotificationSettingsModal';
 import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
 import {
   fetchDrivingRoute,
@@ -97,6 +99,25 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // Temporary partner status display (20s dissolve)
   const [partnerStatus, setPartnerStatus] = useState<{ emoji: string; text?: string } | null>(null);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Keyboard visibility tracking to prevent bottom dock from obscuring search / inputs
+  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      () => setIsKeyboardVisible(true)
+    );
+    const hideSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setIsKeyboardVisible(false)
+    );
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   // Register interactive notification tap handler
   useEffect(() => {
@@ -465,15 +486,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
                 {/* Navigation trigger button if destination is set */}
                 {myDestination && (
-                  <TouchableOpacity
+                  <AppButton
+                    title="Start Navigation"
+                    size="md"
+                    variant="primary"
+                    icon="navigate"
                     onPress={() => setNavHudOpen(true)}
-                    style={[styles.startNavButton, { backgroundColor: colors.cobalt }]}
-                    accessibilityRole="button"
                     accessibilityLabel="Start in-app road navigation"
-                  >
-                    <AppIcon name="navigate" size={18} color="#FFFFFF" style={{ marginRight: 6 }} />
-                    <Text style={styles.startNavButtonText}>Start Navigation</Text>
-                  </TouchableOpacity>
+                    style={{ marginTop: Spacing.md }}
+                  />
                 )}
               </View>
             ) : (
@@ -498,43 +519,24 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
                 {/* Actions */}
                 <View style={styles.waitingActions}>
-                  <TouchableOpacity
+                  <AppButton
+                    title="Share code"
+                    size="lg"
+                    variant="primary"
+                    icon="share"
+                    fullWidth
                     onPress={handleShareInvite}
-                    activeOpacity={0.88}
-                    style={[
-                      styles.shareCodeButton,
-                      { backgroundColor: isDark ? colors.surfaceContainerHighest : '#0A1230' },
-                    ]}
-                    accessibilityRole="button"
                     accessibilityLabel="Share drive code"
-                  >
-                    <AppIcon name="share" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
-                    <Text style={styles.shareCodeButtonText}>Share code</Text>
-                  </TouchableOpacity>
+                  />
 
-                  <TouchableOpacity
+                  <AppButton
+                    title={myDestination ? myDestination.name : 'Add destination'}
+                    size="md"
+                    variant="outline"
+                    icon={myDestination ? 'destination' : 'add'}
                     onPress={() => setDestModalOpen(true)}
-                    activeOpacity={0.7}
-                    style={[
-                      styles.addDestChip,
-                      {
-                        backgroundColor: isDark ? colors.surface : colors.surface,
-                        borderColor: colors.line,
-                      },
-                    ]}
-                    accessibilityRole="button"
                     accessibilityLabel="Add destination"
-                  >
-                    <AppIcon
-                      name={myDestination ? 'destination' : 'add'}
-                      size={16}
-                      color={colors.cobalt}
-                      style={{ marginRight: 6 }}
-                    />
-                    <Text style={[styles.addDestChipText, { color: colors.cobalt }]}>
-                      {myDestination ? myDestination.name : 'Add destination'}
-                    </Text>
-                  </TouchableOpacity>
+                  />
                 </View>
               </View>
             )}
@@ -546,129 +548,131 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         )}
       </View>
 
-      {/* ── 2027 Floating Bottom Dock ───────────────────────────── */}
-      <View style={[styles.dockContainer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
-        <View
-          style={[
-            styles.dockPill,
-            {
-              backgroundColor: isDark ? 'rgba(15, 22, 49, 0.92)' : 'rgba(255, 255, 255, 0.92)',
-              borderColor: colors.line,
-            },
-          ]}
-        >
-          {/* Drive Tab Pill */}
-          <TouchableOpacity
-            onPress={() => setActiveTab('drive')}
-            activeOpacity={0.8}
+      {/* ── 2027 Floating Bottom Dock (hidden when keyboard is open to avoid obscuring search/content) ── */}
+      {!isKeyboardVisible && (
+        <View style={[styles.dockContainer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+          <View
             style={[
-              styles.dockTabBtn,
-              activeTab === 'drive' && {
-                backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
+              styles.dockPill,
+              {
+                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.92)' : 'rgba(255, 255, 255, 0.92)',
+                borderColor: colors.line,
               },
             ]}
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === 'drive' }}
-            accessibilityLabel="Drive tab"
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <AppIcon
-                name="drive"
-                size={18}
-                color={
-                  activeTab === 'drive'
-                    ? isDark
-                      ? '#0A1230'
-                      : '#FFFFFF'
-                    : colors.onSurfaceVariant
-                }
-                style={{ marginRight: 6 }}
-              />
-              <Text
-                style={[
-                  styles.dockTabText,
-                  {
-                    color:
-                      activeTab === 'drive'
-                        ? isDark
-                          ? '#0A1230'
-                          : '#FFFFFF'
-                        : colors.onSurfaceVariant,
-                  },
-                ]}
-              >
-                Drive
-              </Text>
-            </View>
-          </TouchableOpacity>
+            {/* Drive Tab Pill */}
+            <TouchableOpacity
+              onPress={() => setActiveTab('drive')}
+              activeOpacity={0.8}
+              style={[
+                styles.dockTabBtn,
+                activeTab === 'drive' && {
+                  backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
+                },
+              ]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === 'drive' }}
+              accessibilityLabel="Drive tab"
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <AppIcon
+                  name="drive"
+                  size={18}
+                  color={
+                    activeTab === 'drive'
+                      ? isDark
+                        ? '#0A1230'
+                        : '#FFFFFF'
+                      : colors.onSurfaceVariant
+                  }
+                  style={{ marginRight: 6 }}
+                />
+                <Text
+                  style={[
+                    styles.dockTabText,
+                    {
+                      color:
+                        activeTab === 'drive'
+                          ? isDark
+                            ? '#0A1230'
+                            : '#FFFFFF'
+                          : colors.onSurfaceVariant,
+                    },
+                  ]}
+                >
+                  Drive
+                </Text>
+              </View>
+            </TouchableOpacity>
 
-          {/* Center Action (FAB) */}
-          <TouchableOpacity
-            onPress={() => {
-              if (isConnected) {
-                setStatusSheetOpen(true);
-              } else {
-                setDestModalOpen(true);
-              }
-            }}
-            activeOpacity={0.85}
-            style={[styles.dockCenterFab, { backgroundColor: colors.cobalt }]}
-            accessibilityRole="button"
-            accessibilityLabel={isConnected ? 'Open status menu' : 'Add destination'}
-          >
-            <AppIcon
-              name={isConnected ? 'more' : 'add'}
-              size={20}
-              color="#FFFFFF"
-            />
-          </TouchableOpacity>
-
-          {/* Music Tab Pill */}
-          <TouchableOpacity
-            onPress={() => setActiveTab('music')}
-            activeOpacity={0.8}
-            style={[
-              styles.dockTabBtn,
-              activeTab === 'music' && {
-                backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
-              },
-            ]}
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === 'music' }}
-            accessibilityLabel="Music tab"
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <AppIcon
-                name="music"
-                size={18}
-                color={
-                  activeTab === 'music'
-                    ? isDark
-                      ? '#0A1230'
-                      : '#FFFFFF'
-                    : colors.onSurfaceVariant
+            {/* Center Action (FAB) */}
+            <TouchableOpacity
+              onPress={() => {
+                if (isConnected) {
+                  setStatusSheetOpen(true);
+                } else {
+                  setDestModalOpen(true);
                 }
-                style={{ marginRight: 6 }}
+              }}
+              activeOpacity={0.85}
+              style={[styles.dockCenterFab, { backgroundColor: colors.cobalt }]}
+              accessibilityRole="button"
+              accessibilityLabel={isConnected ? 'Open status menu' : 'Add destination'}
+            >
+              <AppIcon
+                name={isConnected ? 'more' : 'add'}
+                size={20}
+                color="#FFFFFF"
               />
-              <Text
-                style={[
-                  styles.dockTabText,
-                  {
-                    color:
-                      activeTab === 'music'
-                        ? isDark
-                          ? '#0A1230'
-                          : '#FFFFFF'
-                        : colors.onSurfaceVariant,
-                  },
-                ]}
-              >
-                Music
-              </Text>
-            </View>
-          </TouchableOpacity>
+            </TouchableOpacity>
+
+            {/* Music Tab Pill */}
+            <TouchableOpacity
+              onPress={() => setActiveTab('music')}
+              activeOpacity={0.8}
+              style={[
+                styles.dockTabBtn,
+                activeTab === 'music' && {
+                  backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
+                },
+              ]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === 'music' }}
+              accessibilityLabel="Music tab"
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <AppIcon
+                  name="music"
+                  size={18}
+                  color={
+                    activeTab === 'music'
+                      ? isDark
+                        ? '#0A1230'
+                        : '#FFFFFF'
+                      : colors.onSurfaceVariant
+                  }
+                  style={{ marginRight: 6 }}
+                />
+                <Text
+                  style={[
+                    styles.dockTabText,
+                    {
+                      color:
+                        activeTab === 'music'
+                          ? isDark
+                            ? '#0A1230'
+                            : '#FFFFFF'
+                          : colors.onSurfaceVariant,
+                    },
+                  ]}
+                >
+                  Music
+                </Text>
+              </View>
+            </TouchableOpacity>
+          </View>
         </View>
-      </View>
+      )}
 
       {/* ── Status Bottom Sheet ─────────────────────────────────── */}
       <StatusSheet
@@ -782,37 +786,27 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             </Text>
 
             <View style={styles.confirmActions}>
-              <TouchableOpacity
-                onPress={handleConfirmEndDrive}
+              <AppButton
+                title="End drive"
+                size="md"
+                variant="destructive"
+                fullWidth
+                loading={ending}
                 disabled={ending}
-                style={styles.endConfirmDestructiveBtn}
-                accessibilityRole="button"
+                onPress={handleConfirmEndDrive}
                 accessibilityLabel="End drive for both"
-              >
-                {ending ? (
-                  <ActivityIndicator color="#FFFFFF" size="small" />
-                ) : (
-                  <Text style={styles.endConfirmDestructiveText}>End drive</Text>
-                )}
-              </TouchableOpacity>
+                style={{ marginBottom: Spacing.sm }}
+              />
 
-              <TouchableOpacity
+              <AppButton
+                title="Keep driving"
+                size="md"
+                variant="secondary"
+                fullWidth
+                disabled={ending}
                 onPress={() => setEndConfirmOpen(false)}
-                style={[
-                  styles.keepDrivingBtn,
-                  {
-                    backgroundColor: isDark
-                      ? colors.surfaceContainerHigh
-                      : colors.surfaceContainer,
-                  },
-                ]}
-                accessibilityRole="button"
                 accessibilityLabel="Keep driving"
-              >
-                <Text style={[styles.keepDrivingText, { color: colors.onBackground }]}>
-                  Keep driving
-                </Text>
-              </TouchableOpacity>
+              />
             </View>
           </View>
         </View>

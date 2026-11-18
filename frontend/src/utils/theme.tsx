@@ -15,6 +15,21 @@ export interface ThemeColors {
   mint: string;
   line: string;
 
+  // Semantic & Unified Token Architecture
+  background: string;
+  backgroundElevated: string;
+  surfaceElevated: string;
+  surfacePressed: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  textDisabled: string;
+  borderDefault: string;
+  borderSubtle: string;
+  borderFocused: string;
+  accentPrimary: string;
+  accentSecondary: string;
+
   // Semantic & Backward-compatible mappings
   primary: string;
   primaryContainer: string;
@@ -22,7 +37,6 @@ export interface ThemeColors {
   secondaryContainer: string;
   tertiary: string;
 
-  background: string;
   surfaceContainerLowest: string;
   surfaceContainerLow: string;
   surfaceContainer: string;
@@ -42,6 +56,8 @@ export interface ThemeColors {
   errorContainer: string;
   onError: string;
   success: string;
+  warning: string;
+  info: string;
 
   cardBg: string;
   tabBarBg: string;
@@ -62,6 +78,21 @@ export const LightColors: ThemeColors = {
   mint: '#BDEFD8',
   line: 'rgba(10, 18, 48, 0.08)',
 
+  // Semantic & Unified Tokens
+  background: '#F4F6FC',
+  backgroundElevated: '#FFFFFF',
+  surfaceElevated: '#FFFFFF',
+  surfacePressed: '#EDF1FA',
+  textPrimary: '#0A1230',
+  textSecondary: '#6B7391',
+  textMuted: '#94A3B8',
+  textDisabled: '#CBD5E1',
+  borderDefault: 'rgba(10, 18, 48, 0.12)',
+  borderSubtle: 'rgba(10, 18, 48, 0.06)',
+  borderFocused: '#1B46F5',
+  accentPrimary: '#1B46F5',
+  accentSecondary: '#0F4D38',
+
   // Semantic mappings
   primary: '#1B46F5',
   primaryContainer: '#0A1230',
@@ -69,7 +100,6 @@ export const LightColors: ThemeColors = {
   secondaryContainer: '#BDEFD8',
   tertiary: '#0F4D38',
 
-  background: '#F4F6FC',
   surfaceContainerLowest: '#FFFFFF',
   surfaceContainerLow: '#FFFFFF',
   surfaceContainer: '#EDF1FA',
@@ -89,6 +119,8 @@ export const LightColors: ThemeColors = {
   errorContainer: '#FFDAD6',
   onError: '#FFFFFF',
   success: '#10B981',
+  warning: '#F59E0B',
+  info: '#3B82F6',
 
   cardBg: '#FFFFFF',
   tabBarBg: '#FFFFFF',
@@ -109,6 +141,21 @@ export const DarkColors: ThemeColors = {
   mint: '#5CE0A8',
   line: 'rgba(255, 255, 255, 0.09)',
 
+  // Semantic & Unified Tokens
+  background: '#060A1C',
+  backgroundElevated: '#0F1631',
+  surfaceElevated: '#141D3D',
+  surfacePressed: '#1A254C',
+  textPrimary: '#EEF2FF',
+  textSecondary: '#8D96BD',
+  textMuted: '#64748B',
+  textDisabled: '#475569',
+  borderDefault: 'rgba(255, 255, 255, 0.12)',
+  borderSubtle: 'rgba(255, 255, 255, 0.06)',
+  borderFocused: '#4D74FF',
+  accentPrimary: '#4D74FF',
+  accentSecondary: '#5CE0A8',
+
   // Semantic mappings
   primary: '#4D74FF',
   primaryContainer: '#1B46F5',
@@ -116,7 +163,6 @@ export const DarkColors: ThemeColors = {
   secondaryContainer: '#10205E',
   tertiary: '#5CE0A8',
 
-  background: '#060A1C',
   surfaceContainerLowest: '#0A1026',
   surfaceContainerLow: '#0F1631',
   surfaceContainer: '#141D3D',
@@ -136,6 +182,8 @@ export const DarkColors: ThemeColors = {
   errorContainer: '#4D1414',
   onError: '#FFFFFF',
   success: '#5CE0A8',
+  warning: '#FBBF24',
+  info: '#60A5FA',
 
   cardBg: '#0F1631',
   tabBarBg: '#0F1631',

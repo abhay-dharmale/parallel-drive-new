@@ -49,6 +49,7 @@ export class YouTubeProvider implements IMusicProvider {
   private lastPositionMs = 0;
   private isPlayingState = false;
   private lastKnownPlayerState: YouTubePlayerState = 'unstarted';
+  private currentTrackDurationSec?: number;
 
   registerBridge(bridge: YouTubePlayerBridge | null): void {
     this.bridge = bridge;
@@ -154,6 +155,7 @@ export class YouTubeProvider implements IMusicProvider {
         try {
           const cued = await this.bridge.cueVideo(videoId, gen);
           if (cued && this.currentGeneration === gen) {
+            this.currentTrackDurationSec = track.duration;
             this.confirmedTrack = {
               songId: track.id,
               source: 'youtube',
@@ -245,6 +247,24 @@ export class YouTubeProvider implements IMusicProvider {
   async seek(positionMs: number): Promise<void> {
     if (this.bridge) {
       try {
+        const durSec = await this.bridge.getDuration();
+        // If ad is playing (player reported duration is significantly shorter than full track duration),
+        // skip seeking into an active ad to avoid interrupting ad playback or throwing iframe errors
+        if (
+          durSec > 0 &&
+          durSec < 60 &&
+          this.currentTrackDurationSec &&
+          this.currentTrackDurationSec > 120
+        ) {
+          console.warn(
+            '[YouTubeProvider] Ad playback detected (player duration:',
+            durSec,
+            's vs track duration:',
+            this.currentTrackDurationSec,
+            's). Skipping seek.'
+          );
+          return;
+        }
         await this.bridge.seekTo(positionMs / 1000);
         this.lastPositionMs = positionMs;
       } catch (err) {
@@ -281,6 +301,7 @@ export class YouTubeProvider implements IMusicProvider {
     this.stopPolling();
     await this.pause().catch(() => {});
     this.confirmedTrack = null;
+    this.currentTrackDurationSec = undefined;
     this.currentGeneration++;
     this.currentStatusCallback = null;
   }

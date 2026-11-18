@@ -11,7 +11,7 @@ import Slider from '@react-native-community/slider';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import {
   useAppState,
@@ -471,7 +471,6 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: Colors.surfaceContainerLowest,
     borderRadius: BorderRadius.lg,
     overflow: 'hidden',
     ...Shadows.card,
@@ -494,14 +493,13 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.sm,
   },
   thumbnailPlaceholder: {
-    backgroundColor: Colors.surfaceContainer,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  musicNote: { fontSize: 18, color: Colors.onSurfaceVariant },
+  musicNote: { fontSize: 18 },
   collapsedText: { flex: 1 },
-  collapsedTitle: { ...Typography.labelLg, color: Colors.onSurface },
-  collapsedArtist: { ...Typography.bodySm, color: Colors.onSurfaceVariant },
+  collapsedTitle: { ...Typography.labelLg },
+  collapsedArtist: { ...Typography.bodySm },
   collapsedRight: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -509,19 +507,17 @@ const styles = StyleSheet.create({
   },
   playPauseSm: { padding: Spacing.xs },
   playPauseIcon: { fontSize: 20 },
-  chevron: { ...Typography.bodySm, color: Colors.onSurfaceVariant, marginLeft: Spacing.xs },
+  chevron: { ...Typography.bodySm, marginLeft: Spacing.xs },
   expandedContent: {
     paddingHorizontal: Spacing.lg,
     paddingBottom: Spacing.lg,
     gap: Spacing.md,
     borderTopWidth: 1,
-    borderTopColor: Colors.surfaceContainer,
   },
   syncBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: Colors.primaryFixed,
     borderRadius: BorderRadius.md,
     padding: Spacing.md,
     marginTop: Spacing.md,
@@ -534,21 +530,19 @@ const styles = StyleSheet.create({
   },
   syncTextBlock: { flex: 1 },
   syncEmoji: { fontSize: 20 },
-  syncTitle: { ...Typography.labelMd, color: Colors.onSurfaceVariant },
+  syncTitle: { ...Typography.labelMd },
   syncSong: {
     ...Typography.labelLg,
-    color: Colors.primary,
     fontFamily: 'PlusJakartaSans_600SemiBold',
   },
   syncButton: {
-    backgroundColor: Colors.primaryContainer,
     borderRadius: BorderRadius.full,
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm,
     minWidth: 100,
     alignItems: 'center',
   },
-  syncButtonText: { ...Typography.labelLg, color: Colors.onPrimary },
+  syncButtonText: { ...Typography.labelLg },
   albumRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -561,8 +555,8 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
   },
   songInfo: { flex: 1 },
-  songTitle: { ...Typography.titleMd, color: Colors.onSurface },
-  songArtist: { ...Typography.bodyMd, color: Colors.onSurfaceVariant, marginTop: 2 },
+  songTitle: { ...Typography.titleMd },
+  songArtist: { ...Typography.bodyMd, marginTop: 2 },
   progressArea: { gap: 4 },
   slider: { width: '100%', height: 40 },
   timeRow: {
@@ -570,17 +564,16 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginTop: -8,
   },
-  timeText: { ...Typography.labelMd, color: Colors.onSurfaceVariant },
+  timeText: { ...Typography.labelMd },
   playPauseBig: {
     alignSelf: 'center',
     width: 56,
     height: 56,
     borderRadius: 28,
-    backgroundColor: Colors.primaryContainer,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  playPauseBigIcon: { fontSize: 24, color: Colors.onPrimary },
+  playPauseBigIcon: { fontSize: 24 },
   controlsRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -596,17 +589,15 @@ const styles = StyleSheet.create({
     width: 8,
     height: 8,
     borderRadius: 4,
-    backgroundColor: Colors.outline,
   },
-  syncDotActive: { backgroundColor: Colors.primary },
-  syncLabel: { ...Typography.labelMd, color: Colors.onSurfaceVariant },
-  syncOn: { color: Colors.primary },
-  syncOff: { color: Colors.outline },
+  syncDotActive: {},
+  syncLabel: { ...Typography.labelMd },
+  syncOn: {},
+  syncOff: {},
   findMusicButton: {
-    backgroundColor: Colors.surfaceContainer,
     borderRadius: BorderRadius.full,
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm,
   },
-  findMusicText: { ...Typography.labelLg, color: Colors.primary },
+  findMusicText: { ...Typography.labelLg },
 });
