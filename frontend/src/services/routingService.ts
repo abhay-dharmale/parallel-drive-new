@@ -58,6 +58,69 @@ export interface RouteResult {
   steps?: RouteStep[];
 }
 
+/**
+ * Computes the minimum cross-track distance in meters from a GPS coordinate [lng, lat]
+ * to a route polyline [[lng, lat], ...].
+ * Uses equirectangular projection centered on local latitude for high accuracy and performance.
+ */
+export function distanceToRoutePolylineMeters(
+  point: [number, number],
+  polyline: [number, number][]
+): number {
+  if (!polyline || polyline.length === 0) return Infinity;
+  if (polyline.length === 1) {
+    const [pLng, pLat] = point;
+    const [rLng, rLat] = polyline[0];
+    const R = 6371000;
+    const rad = Math.PI / 180;
+    const dLat = (rLat - pLat) * rad;
+    const dLng = (rLng - pLng) * rad * Math.cos(((pLat + rLat) / 2) * rad);
+    return Math.sqrt(dLat * dLat + dLng * dLng) * R;
+  }
+
+  const [pLng, pLat] = point;
+  const R = 6371000;
+  const rad = Math.PI / 180;
+  let minDistance = Infinity;
+
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const [aLng, aLat] = polyline[i];
+    const [bLng, bLat] = polyline[i + 1];
+
+    const midLat = ((aLat + bLat) / 2) * rad;
+    const cosLat = Math.cos(midLat);
+
+    // Vector AB in meters
+    const abX = (bLng - aLng) * rad * R * cosLat;
+    const abY = (bLat - aLat) * rad * R;
+
+    // Vector AP in meters
+    const apX = (pLng - aLng) * rad * R * cosLat;
+    const apY = (pLat - aLat) * rad * R;
+
+    const abLenSq = abX * abX + abY * abY;
+    let t = 0;
+    if (abLenSq > 0) {
+      t = (apX * abX + apY * abY) / abLenSq;
+      t = Math.max(0, Math.min(1, t));
+    }
+
+    // Nearest point on segment
+    const nearestX = t * abX;
+    const nearestY = t * abY;
+
+    const distX = apX - nearestX;
+    const distY = apY - nearestY;
+    const dist = Math.sqrt(distX * distX + distY * distY);
+
+    if (dist < minDistance) {
+      minDistance = dist;
+    }
+  }
+
+  return minDistance;
+}
+
 export function buildManeuverInstruction(
   type: string,
   modifier?: string,

@@ -87,8 +87,9 @@ export default function PrivacyDisclosureModal({
                 1. Live Location & Proximity
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • During an active drive session, your location is shared exclusively with your paired driving partner in real time to calculate distance and bearing.
+                • Your exact location is never shown to your partner. Parallel Drive uses location data during an active session exclusively to calculate your relative distance and direction.
                 {'\n'}• Your location is never made public or accessible to third parties.
+                {'\n'}• Raw coordinates are never displayed on your partner's map or interface, and all location records are permanently deleted immediately upon session termination.
               </Text>
             </View>
 

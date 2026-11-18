@@ -34,6 +34,27 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
   const [activeVideoId, setActiveVideoId] = useState(targetVideoId);
   const [playerPlayState, setPlayerPlayState] = useState(isPlaying);
 
+  interface PendingCue {
+    videoId: string;
+    generation: number;
+    resolve: (val: boolean) => void;
+    reject: (err: any) => void;
+    timeoutId: ReturnType<typeof setTimeout>;
+  }
+
+  const pendingCueRef = useRef<PendingCue | null>(null);
+
+  // Clean up any pending cue on unmount
+  useEffect(() => {
+    return () => {
+      if (pendingCueRef.current) {
+        clearTimeout(pendingCueRef.current.timeoutId);
+        pendingCueRef.current.resolve(false);
+        pendingCueRef.current = null;
+      }
+    };
+  }, []);
+
   // Sync videoId when track changes
   useEffect(() => {
     if (targetVideoId && targetVideoId !== activeVideoId) {
@@ -72,9 +93,39 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
         }
         return 0;
       },
-      cueVideo: async (vid: string) => {
-        setActiveVideoId(vid);
-        return true;
+      cueVideo: async (vid: string, gen = 0) => {
+        if (!vid) return false;
+
+        // If player already has this exact video loaded and iframe is ready
+        if (activeVideoId === vid && isIframeReady) {
+          return true;
+        }
+
+        // Return a promise that resolves only when the iframe confirms cued/ready
+        return new Promise<boolean>((resolve, reject) => {
+          if (pendingCueRef.current) {
+            clearTimeout(pendingCueRef.current.timeoutId);
+            pendingCueRef.current.resolve(false);
+          }
+
+          const timeoutId = setTimeout(() => {
+            if (pendingCueRef.current?.generation === gen) {
+              console.warn('[YouTubePlayerHost] cueVideo timed out waiting for player callback');
+              pendingCueRef.current = null;
+              resolve(false);
+            }
+          }, 12000);
+
+          pendingCueRef.current = {
+            videoId: vid,
+            generation: gen,
+            resolve,
+            reject,
+            timeoutId,
+          };
+
+          setActiveVideoId(vid);
+        });
       },
       isReady: () => isIframeReady,
       getVideoId: () => activeVideoId,
@@ -88,12 +139,28 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
 
   const onReady = useCallback(() => {
     setIsIframeReady(true);
+    if (pendingCueRef.current) {
+      clearTimeout(pendingCueRef.current.timeoutId);
+      pendingCueRef.current.resolve(true);
+      pendingCueRef.current = null;
+    }
   }, []);
 
   const onChangeState = useCallback((state: string) => {
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
-    if (state === 'playing') {
+    if (state === 'cued' || state === 'unstarted') {
+      if (pendingCueRef.current) {
+        clearTimeout(pendingCueRef.current.timeoutId);
+        pendingCueRef.current.resolve(true);
+        pendingCueRef.current = null;
+      }
+    } else if (state === 'playing') {
       setPlayerPlayState(true);
+      if (pendingCueRef.current) {
+        clearTimeout(pendingCueRef.current.timeoutId);
+        pendingCueRef.current.resolve(true);
+        pendingCueRef.current = null;
+      }
     } else if (state === 'paused') {
       setPlayerPlayState(false);
     }
@@ -102,6 +169,11 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
   const onError = useCallback((error: string) => {
     console.warn('[YouTubePlayerHost] Player error:', error);
     youtubeProvider.onPlayerError(error);
+    if (pendingCueRef.current) {
+      clearTimeout(pendingCueRef.current.timeoutId);
+      pendingCueRef.current.resolve(false);
+      pendingCueRef.current = null;
+    }
   }, []);
 
   if (!isYouTubeActive || !activeVideoId) {
