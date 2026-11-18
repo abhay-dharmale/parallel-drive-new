@@ -8,6 +8,7 @@ import {
 } from 'react-native';
 import { Colors, Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { IncomingEvent, Song } from '../context/AppContext';
+import AppIcon, { IconName } from './AppIcon';
 
 interface IncomingBannerProps {
   event: IncomingEvent;
@@ -56,7 +57,7 @@ export default function IncomingBanner({ event, onDismiss }: IncomingBannerProps
     return () => clearTimeout(timer);
   }, [event.id, dismiss, translateY, opacity]);
 
-  const { icon, text } = getBannerContent(event);
+  const { iconName, text } = getBannerContent(event);
 
   return (
     <Animated.View
@@ -69,46 +70,46 @@ export default function IncomingBanner({ event, onDismiss }: IncomingBannerProps
         accessibilityRole="button"
         accessibilityLabel="Dismiss notification"
       >
-        <Text style={styles.icon}>{icon}</Text>
+        <AppIcon name={iconName} size={20} color="#FFFFFF" style={{ marginRight: Spacing.sm }} />
         <Text style={styles.text} numberOfLines={2}>
           {text}
         </Text>
-        <Text style={styles.dismissIcon}>✕</Text>
+        <AppIcon name="close" size={16} color="#FFFFFF" style={{ marginLeft: Spacing.sm }} />
       </TouchableOpacity>
     </Animated.View>
   );
 }
 
-function getBannerContent(event: IncomingEvent): { icon: string; text: string } {
+function getBannerContent(event: IncomingEvent): { iconName: IconName; text: string } {
   switch (event.type) {
     case 'music_play': {
       const d = event.data as { fromName: string; song: Song };
       return {
-        icon: '♫',
+        iconName: 'music',
         text: `${d.fromName} is playing "${d.song.title}" — Play Together?`,
       };
     }
     case 'music_pause': {
       const d = event.data as { userName: string };
-      return { icon: '❚❚', text: `${d.userName} paused the music` };
+      return { iconName: 'pause', text: `${d.userName} paused the music` };
     }
     case 'music_seek': {
-      return { icon: '▶▶', text: 'Partner seeked the track' };
+      return { iconName: 'next', text: 'Partner seeked the track' };
     }
     case 'vibe_sent': {
       const d = event.data as { vibeEmoji: string; userName: string };
-      return { icon: d.vibeEmoji, text: `${d.userName} sent ${d.vibeEmoji}` };
+      return { iconName: 'sparkles', text: `${d.userName} sent a vibe` };
     }
     case 'quick_message': {
       const d = event.data as { message: string; userName: string };
-      return { icon: '●', text: `${d.userName}: ${d.message}` };
+      return { iconName: 'sparkles', text: `${d.userName}: ${d.message}` };
     }
     case 'destination_changed': {
       const d = event.data as { destination: string; userName: string };
-      return { icon: '◆', text: `${d.userName} updated destination to ${d.destination}` };
+      return { iconName: 'destination', text: `${d.userName} updated destination to ${d.destination}` };
     }
     default:
-      return { icon: '✦', text: 'New activity from your partner' };
+      return { iconName: 'notifications', text: 'New activity from your partner' };
   }
 }
 

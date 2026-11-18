@@ -986,6 +986,40 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
             if (unifiedTrack.source === 'spotify' || unifiedTrack.source === 'youtube') {
               loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+              if (!loaded) {
+                console.warn(`[music] ${unifiedTrack.source} track preparation failed for song:`, song.id);
+                if (pendingInviteRef.current !== eventId) return;
+                pendingInviteRef.current = null;
+                dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
+                dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+                notify({
+                  id: `sync-err-${Date.now()}`,
+                  type: 'music',
+                  priority: 'high',
+                  title: `${unifiedTrack.source === 'youtube' ? 'YouTube' : 'Spotify'} Error`,
+                  message:
+                    unifiedTrack.source === 'youtube'
+                      ? `Could not cue YouTube video for "${song.title}". Please retry.`
+                      : `Could not connect to Spotify player for "${song.title}". Please ensure Spotify is active.`,
+                  duration: 6000,
+                  actions: [
+                    {
+                      label: 'RETRY',
+                      style: 'primary',
+                      onPress: () => {
+                        pendingInviteRef.current = eventId;
+                        executeAccept();
+                      },
+                    },
+                    {
+                      label: 'CANCEL',
+                      style: 'cancel',
+                      onPress: () => {},
+                    },
+                  ],
+                });
+                return; // CRITICAL: Stop immediately. Never fall through to Audius generic audio resolution!
+              }
             } else if (resolvedAudioUrl) {
               // STAGE 1: Try supplied stream URL first for Audius
               loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
@@ -995,8 +1029,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               }
             }
 
-            // STAGE 2: If stage 1 failed or empty, request 1 fresh URL from backend
-            if (!loaded) {
+            // STAGE 2: If stage 1 failed or empty, request 1 fresh URL from backend (STRICTLY AUDIUS ONLY)
+            if (!loaded && unifiedTrack.source === 'audius') {
               if (pendingInviteRef.current !== eventId) return;
               try {
                 const res = await authFetch(
@@ -1883,7 +1917,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               locationService.startLocationTracking(
                 sessionId,
                 userId,
-                channelRef.current
+                channelRef.current,
+                (coords) => {
+                  dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+                }
               );
               if (myDestinationRef.current && isCreator) {
                 broadcastDestinationSet(

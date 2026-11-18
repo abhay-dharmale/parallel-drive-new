@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import AppIcon from './AppIcon';
 
 export const PRIVACY_TERMS_VERSION = 'v1';
 export const PRIVACY_STORAGE_KEY = `@parallel_drive_privacy_acknowledged_${PRIVACY_TERMS_VERSION}`;
@@ -47,6 +48,7 @@ export default function PrivacyDisclosureModal({
         >
           {/* Header */}
           <View style={styles.header}>
+            <AppIcon name="privacy" size={32} color={colors.primary} style={{ marginBottom: Spacing.sm }} />
             <View
               style={[
                 styles.badgePill,
@@ -85,8 +87,9 @@ export default function PrivacyDisclosureModal({
                 1. Live Location & Proximity
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • During an active drive session, your location is shared exclusively with your paired driving partner in real time to calculate distance and bearing.
+                • Your exact location is never shown to your partner. Parallel Drive uses location data during an active session exclusively to calculate your relative distance and direction.
                 {'\n'}• Your location is never made public or accessible to third parties.
+                {'\n'}• Raw coordinates are never displayed on your partner's map or interface, and all location records are permanently deleted immediately upon session termination.
               </Text>
             </View>
 
@@ -135,12 +138,13 @@ export default function PrivacyDisclosureModal({
 
           {/* Acknowledge Button */}
           <TouchableOpacity
-            style={[styles.acknowledgeBtn, { backgroundColor: colors.primary }]}
+            style={[styles.acknowledgeBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
             onPress={onAcknowledge}
             activeOpacity={0.85}
             accessibilityRole="button"
             accessibilityLabel="I Understand and Agree"
           >
+            <AppIcon name="confirm" size={18} color={colors.onPrimary} style={{ marginRight: 8 }} />
             <Text style={[styles.acknowledgeText, { color: colors.onPrimary }]}>
               I Understand & Agree
             </Text>
@@ -195,7 +199,7 @@ const styles = StyleSheet.create({
     marginVertical: Spacing.sm,
   },
   scrollContent: {
-    paddingBottom: Spacing.sm,
+    paddingBottom: 36,
   },
   intro: {
     ...Typography.bodySmall,

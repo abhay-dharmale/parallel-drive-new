@@ -13,9 +13,11 @@ import BottomSheet, {
   BottomSheetFlatList,
 } from '@gorhom/bottom-sheet';
 import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
-import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
+import AppIcon from './AppIcon';
 
 interface DestinationSheetProps {
   isOpen: boolean;
@@ -30,6 +32,7 @@ export default function DestinationSheet({
   onSelect,
   onClear,
 }: DestinationSheetProps): React.ReactElement {
+  const { colors, isDark } = useTheme();
   const sheetRef = useRef<BottomSheet>(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
@@ -62,10 +65,14 @@ export default function DestinationSheet({
   const handleSelect = useCallback(
     (place: GeocodingResult) => {
       setQuery('');
-      setResults([]);
-      onSelect({ name: place.name, lat: place.lat, lng: place.lng });
+      onSelect({
+        name: place.name,
+        lat: place.lat,
+        lng: place.lng,
+      });
+      onClose();
     },
-    [onSelect]
+    [onSelect, onClose]
   );
 
   const renderBackdrop = useCallback(
@@ -74,7 +81,8 @@ export default function DestinationSheet({
         {...props}
         disappearsOnIndex={-1}
         appearsOnIndex={0}
-        opacity={0.4}
+        opacity={0.5}
+        pressBehavior="close"
       />
     ),
     []
@@ -85,15 +93,19 @@ export default function DestinationSheet({
       <TouchableOpacity
         style={styles.resultItem}
         onPress={() => handleSelect(item)}
-        activeOpacity={0.75}
+        activeOpacity={0.7}
+        accessibilityRole="button"
+        accessibilityLabel={`Select ${item.name}`}
       >
-        <Text style={styles.resultName}>{item.name}</Text>
-        <Text style={styles.resultFull} numberOfLines={1}>
-          {item.displayName}
-        </Text>
+        <Text style={[styles.resultName, { color: colors.ink }]}>{item.name}</Text>
+        {item.displayName ? (
+          <Text style={[styles.resultFull, { color: colors.muted }]} numberOfLines={1}>
+            {item.displayName}
+          </Text>
+        ) : null}
       </TouchableOpacity>
     ),
-    [handleSelect]
+    [handleSelect, colors]
   );
 
   return (
@@ -103,19 +115,25 @@ export default function DestinationSheet({
       snapPoints={['55%', '85%']}
       enablePanDownToClose
       backdropComponent={renderBackdrop}
-      backgroundStyle={styles.sheetBg}
-      handleIndicatorStyle={styles.handle}
+      backgroundStyle={{ backgroundColor: isDark ? colors.surface : colors.background }}
+      handleIndicatorStyle={{ backgroundColor: colors.outlineVariant }}
       onClose={onClose}
     >
       <BottomSheetView style={styles.header}>
-        <Text style={styles.title}>Change Destination</Text>
+        <Text style={[styles.title, { color: colors.ink }]}>Change Destination</Text>
 
         {/* Search input */}
         <View style={styles.searchBox}>
           <TextInput
-            style={styles.input}
+            style={[
+              styles.input,
+              {
+                color: colors.ink,
+                backgroundColor: isDark ? colors.surfaceContainer : colors.surfaceContainerLow,
+              },
+            ]}
             placeholder="Search a new destination..."
-            placeholderTextColor={Colors.outline}
+            placeholderTextColor={colors.muted}
             value={query}
             onChangeText={handleQueryChange}
             autoCapitalize="words"
@@ -126,7 +144,7 @@ export default function DestinationSheet({
           {searching && (
             <ActivityIndicator
               style={styles.spinner}
-              color={Colors.primary}
+              color={colors.cobalt}
               size="small"
             />
           )}
@@ -146,8 +164,12 @@ export default function DestinationSheet({
         />
       ) : (
         <BottomSheetView style={styles.footer}>
-          <TouchableOpacity onPress={onClear} style={styles.clearBtn}>
-            <Text style={styles.clearText}>✕ Remove destination</Text>
+          <TouchableOpacity
+            onPress={onClear}
+            style={[styles.clearBtn, { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+          >
+            <AppIcon name="close" size={16} color={colors.error} style={{ marginRight: 6 }} />
+            <Text style={[styles.clearText, { color: colors.error }]}>Remove destination</Text>
           </TouchableOpacity>
         </BottomSheetView>
       )}
@@ -156,20 +178,16 @@ export default function DestinationSheet({
 }
 
 const styles = StyleSheet.create({
-  sheetBg: { backgroundColor: Colors.background },
-  handle: { backgroundColor: Colors.outlineVariant },
   header: {
     paddingHorizontal: Spacing.xl,
     paddingTop: Spacing.lg,
     paddingBottom: Spacing.md,
     gap: Spacing.md,
   },
-  title: { ...Typography.titleLg, color: Colors.onSurface },
+  title: { ...Typography.titleLg },
   searchBox: { position: 'relative' },
   input: {
     ...Typography.bodyLg,
-    color: Colors.onSurface,
-    backgroundColor: Colors.surfaceContainerLow,
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md,
@@ -190,10 +208,9 @@ const styles = StyleSheet.create({
   },
   resultName: {
     ...Typography.bodyMd,
-    color: Colors.onSurface,
     fontFamily: 'PlusJakartaSans_600SemiBold',
   },
-  resultFull: { ...Typography.bodySm, color: Colors.onSurfaceVariant, marginTop: 2 },
+  resultFull: { ...Typography.bodySm, marginTop: 2 },
   footer: {
     paddingHorizontal: Spacing.xl,
     paddingTop: Spacing.md,
@@ -202,5 +219,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: Spacing.md,
   },
-  clearText: { ...Typography.labelLg, color: Colors.error },
+  clearText: { ...Typography.labelLg },
 });

@@ -5,14 +5,38 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 export type ThemeMode = 'light' | 'dark' | 'system';
 
 export interface ThemeColors {
+  // 2027 Core Tokens
+  bg: string;
+  surface: string;
+  ink: string;
+  muted: string;
+  cobalt: string;
+  moss: string;
+  mint: string;
+  line: string;
+
+  // Semantic & Unified Token Architecture
+  background: string;
+  backgroundElevated: string;
+  surfaceElevated: string;
+  surfacePressed: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  textDisabled: string;
+  borderDefault: string;
+  borderSubtle: string;
+  borderFocused: string;
+  accentPrimary: string;
+  accentSecondary: string;
+
+  // Semantic & Backward-compatible mappings
   primary: string;
   primaryContainer: string;
   secondary: string;
   secondaryContainer: string;
   tertiary: string;
 
-  background: string;
-  surface: string;
   surfaceContainerLowest: string;
   surfaceContainerLow: string;
   surfaceContainer: string;
@@ -31,6 +55,9 @@ export interface ThemeColors {
   error: string;
   errorContainer: string;
   onError: string;
+  success: string;
+  warning: string;
+  info: string;
 
   cardBg: string;
   tabBarBg: string;
@@ -41,74 +68,128 @@ export interface ThemeColors {
 }
 
 export const LightColors: ThemeColors = {
-  primary: '#00288E',
-  primaryContainer: '#1E40AF',
-  secondary: '#0058BE',
-  secondaryContainer: '#2170E4',
-  tertiary: '#00563A',
+  // 2027 Core Tokens
+  bg: '#F4F6FC',
+  surface: '#FFFFFF',
+  ink: '#0A1230',
+  muted: '#6B7391',
+  cobalt: '#1B46F5',
+  moss: '#0F4D38',
+  mint: '#BDEFD8',
+  line: 'rgba(10, 18, 48, 0.08)',
 
-  background: '#FAF8FF',
-  surface: '#FAF8FF',
+  // Semantic & Unified Tokens
+  background: '#F4F6FC',
+  backgroundElevated: '#FFFFFF',
+  surfaceElevated: '#FFFFFF',
+  surfacePressed: '#EDF1FA',
+  textPrimary: '#0A1230',
+  textSecondary: '#6B7391',
+  textMuted: '#94A3B8',
+  textDisabled: '#CBD5E1',
+  borderDefault: 'rgba(10, 18, 48, 0.12)',
+  borderSubtle: 'rgba(10, 18, 48, 0.06)',
+  borderFocused: '#1B46F5',
+  accentPrimary: '#1B46F5',
+  accentSecondary: '#0F4D38',
+
+  // Semantic mappings
+  primary: '#1B46F5',
+  primaryContainer: '#0A1230',
+  secondary: '#0F4D38',
+  secondaryContainer: '#BDEFD8',
+  tertiary: '#0F4D38',
+
   surfaceContainerLowest: '#FFFFFF',
-  surfaceContainerLow: '#F2F3FF',
-  surfaceContainer: '#EAEDFF',
-  surfaceContainerHigh: '#E2E7FF',
-  surfaceContainerHighest: '#DAE2FD',
+  surfaceContainerLow: '#FFFFFF',
+  surfaceContainer: '#EDF1FA',
+  surfaceContainerHigh: '#E5EBF8',
+  surfaceContainerHighest: '#DCE4F5',
 
-  onBackground: '#131B2E',
-  onSurface: '#131B2E',
-  onSurfaceVariant: '#444653',
+  onBackground: '#0A1230',
+  onSurface: '#0A1230',
+  onSurfaceVariant: '#6B7391',
   onPrimary: '#FFFFFF',
   onSecondary: '#FFFFFF',
 
-  outline: '#757684',
-  outlineVariant: '#C4C5D5',
+  outline: '#6B7391',
+  outlineVariant: 'rgba(10, 18, 48, 0.08)',
 
   error: '#BA1A1A',
   errorContainer: '#FFDAD6',
   onError: '#FFFFFF',
+  success: '#10B981',
+  warning: '#F59E0B',
+  info: '#3B82F6',
 
   cardBg: '#FFFFFF',
   tabBarBg: '#FFFFFF',
-  inputBg: '#F2F3FF',
-  divider: '#EAEDFF',
-  badgeBg: '#DDE1FF',
+  inputBg: '#FFFFFF',
+  divider: 'rgba(10, 18, 48, 0.08)',
+  badgeBg: '#EDF1FA',
   isDark: false,
 };
 
 export const DarkColors: ThemeColors = {
-  primary: '#4B88FF',
-  primaryContainer: '#1E40AF',
-  secondary: '#73A8FF',
-  secondaryContainer: '#0F2C69',
-  tertiary: '#4EDEA3',
+  // 2027 Core Tokens (Midnight)
+  bg: '#060A1C',
+  surface: '#0F1631',
+  ink: '#EEF2FF',
+  muted: '#8D96BD',
+  cobalt: '#4D74FF',
+  moss: '#0F4D38',
+  mint: '#5CE0A8',
+  line: 'rgba(255, 255, 255, 0.09)',
 
-  background: '#0B0F19',
-  surface: '#111726',
-  surfaceContainerLowest: '#161E31',
-  surfaceContainerLow: '#1A2338',
-  surfaceContainer: '#212C45',
-  surfaceContainerHigh: '#2B3754',
-  surfaceContainerHighest: '#364364',
+  // Semantic & Unified Tokens
+  background: '#060A1C',
+  backgroundElevated: '#0F1631',
+  surfaceElevated: '#141D3D',
+  surfacePressed: '#1A254C',
+  textPrimary: '#EEF2FF',
+  textSecondary: '#8D96BD',
+  textMuted: '#64748B',
+  textDisabled: '#475569',
+  borderDefault: 'rgba(255, 255, 255, 0.12)',
+  borderSubtle: 'rgba(255, 255, 255, 0.06)',
+  borderFocused: '#4D74FF',
+  accentPrimary: '#4D74FF',
+  accentSecondary: '#5CE0A8',
 
-  onBackground: '#F0F3FC',
-  onSurface: '#F0F3FC',
-  onSurfaceVariant: '#A4B0C9',
+  // Semantic mappings
+  primary: '#4D74FF',
+  primaryContainer: '#1B46F5',
+  secondary: '#5CE0A8',
+  secondaryContainer: '#10205E',
+  tertiary: '#5CE0A8',
+
+  surfaceContainerLowest: '#0A1026',
+  surfaceContainerLow: '#0F1631',
+  surfaceContainer: '#141D3D',
+  surfaceContainerHigh: '#1A254C',
+  surfaceContainerHighest: '#222F5F',
+
+  onBackground: '#EEF2FF',
+  onSurface: '#EEF2FF',
+  onSurfaceVariant: '#8D96BD',
   onPrimary: '#FFFFFF',
-  onSecondary: '#FFFFFF',
+  onSecondary: '#060A1C',
 
-  outline: '#5E6B87',
-  outlineVariant: '#353F57',
+  outline: '#8D96BD',
+  outlineVariant: 'rgba(255, 255, 255, 0.09)',
 
   error: '#FF6B6B',
   errorContainer: '#4D1414',
   onError: '#FFFFFF',
+  success: '#5CE0A8',
+  warning: '#FBBF24',
+  info: '#60A5FA',
 
-  cardBg: '#161E31',
-  tabBarBg: '#111726',
-  inputBg: '#1A2338',
-  divider: '#212C45',
-  badgeBg: '#1E40AF',
+  cardBg: '#0F1631',
+  tabBarBg: '#0F1631',
+  inputBg: '#0F1631',
+  divider: 'rgba(255, 255, 255, 0.09)',
+  badgeBg: '#141D3D',
   isDark: true,
 };
 

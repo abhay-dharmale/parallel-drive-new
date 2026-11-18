@@ -26,6 +26,7 @@ import {
   restorePurchases,
   ProPackageOption,
 } from '../services/purchaseService';
+import AppIcon from './AppIcon';
 
 interface Props {
   visible: boolean;
@@ -106,6 +107,14 @@ export default function ProPaywallModal({
         <View style={[styles.container, { backgroundColor: isDark ? '#111827' : '#FFFFFF' }]}>
           {/* Header */}
           <View style={styles.header}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={{ position: 'absolute', top: 0, right: 0, padding: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="Close Pro paywall"
+            >
+              <AppIcon name="close" size={20} color={colors.onSurface} />
+            </TouchableOpacity>
             <View style={styles.proBadge}>
               <Text style={styles.proBadgeText}>PRO</Text>
             </View>
@@ -121,7 +130,7 @@ export default function ProPaywallModal({
             {/* Feature Highlights */}
             <View style={styles.features}>
               <View style={styles.featureRow}>
-                <Text style={styles.featureIcon}>🟢</Text>
+                <AppIcon name="music" size={22} color="#1DB954" style={{ marginRight: 12 }} />
                 <View style={styles.featureTextContainer}>
                   <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
                     Spotify Connect Sync
@@ -133,7 +142,7 @@ export default function ProPaywallModal({
               </View>
 
               <View style={styles.featureRow}>
-                <Text style={styles.featureIcon}>▶️</Text>
+                <AppIcon name="play" size={22} color="#FF0000" style={{ marginRight: 12 }} />
                 <View style={styles.featureTextContainer}>
                   <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
                     YouTube Music Sync
@@ -145,7 +154,7 @@ export default function ProPaywallModal({
               </View>
 
               <View style={styles.featureRow}>
-                <Text style={styles.featureIcon}>👑</Text>
+                <AppIcon name="sparkles" size={22} color="#F59E0B" style={{ marginRight: 12 }} />
                 <View style={styles.featureTextContainer}>
                   <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
                     Driver Gold Accents & Badges
