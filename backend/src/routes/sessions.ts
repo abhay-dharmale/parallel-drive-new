@@ -109,6 +109,11 @@ router.post(
         sessionId: session.id,
         code: session.code,
         userId,
+        session: {
+          id: session.id,
+          code: session.code,
+          status: 'waiting',
+        },
       });
     } catch (err) {
       console.error(`[sessions/create][${reqId}] unexpected error:`, (err as Error).message);
