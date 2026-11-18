@@ -20,6 +20,7 @@ import {
   distanceToRoutePolylineMeters,
 } from '../services/routingService';
 import AppIcon, { IconName } from './AppIcon';
+import AppButton from './AppButton';
 
 // Safely import MapLibre
 let MapLibre: any = null;
@@ -130,8 +131,11 @@ export default function NavigationHUD({
       Speech.speak(currentStep.maneuver.instruction, { language: 'en', rate: 1.0 });
     }
 
-    // Advance to next step if user is close to the maneuver point
-    if (distToStep < 35 && currentStepIndex < steps.length - 1) {
+    // Advance to next step when vehicle reaches maneuver threshold
+    // Speed-adaptive threshold: 35m in city traffic, up to 75m at highway speeds
+    const userSpeed = (userLoc as any)?.speed ?? 0;
+    const maneuverThreshold = Math.max(35, Math.min(75, userSpeed * 2.5));
+    if (distToStep < maneuverThreshold && currentStepIndex < steps.length - 1) {
       setCurrentStepIndex((prev) => prev + 1);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     }
@@ -459,15 +463,14 @@ export default function NavigationHUD({
                 </Text>
               </View>
 
-              <TouchableOpacity
+              <AppButton
+                title="Exit"
+                size="sm"
+                variant="destructive"
+                icon="close"
                 onPress={handleEndNavigation}
-                style={[styles.endDriveBtn, { flexDirection: 'row', alignItems: 'center' }]}
-                accessibilityRole="button"
                 accessibilityLabel="End navigation"
-              >
-                <AppIcon name="close" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
-                <Text style={styles.endDriveText}>Exit</Text>
-              </TouchableOpacity>
+              />
             </View>
           </View>
         </View>

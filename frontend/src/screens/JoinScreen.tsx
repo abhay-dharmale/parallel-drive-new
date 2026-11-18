@@ -3,10 +3,9 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
+  Pressable,
   KeyboardAvoidingView,
   Platform,
-  ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
@@ -20,6 +19,7 @@ import { saveActiveSession } from '../services/sessionStorage';
 import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
 import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Join'>;
@@ -162,20 +162,20 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         <View style={styles.content}>
           {/* Top Bar with Back Chevron */}
           <View style={styles.topBar}>
-            <TouchableOpacity
+            <Pressable
               onPress={() => navigation.goBack()}
-              style={styles.backButton}
-              hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
+              style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.7 : 1 }]}
+              hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="Back"
             >
-              <AppIcon name="back" size={24} color={colors.onBackground} />
-            </TouchableOpacity>
+              <AppIcon name="back" size={24} color={colors.textPrimary} />
+            </Pressable>
           </View>
 
           {/* Main Content */}
           <View style={styles.main}>
-            <Text style={[styles.heading, { color: colors.onBackground }]}>
+            <Text style={[Typography.screenTitle, { color: colors.textPrimary, marginBottom: Spacing.xl }]}>
               {'Enter the\ndrive code'}
             </Text>
 
@@ -192,10 +192,9 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
             {/* Clipboard Chip (Paste KE8VFN) */}
             {clipboardCode && code !== clipboardCode && (
-              <TouchableOpacity
+              <Pressable
                 onPress={handlePasteClipboard}
-                activeOpacity={0.8}
-                style={[
+                style={({ pressed }) => [
                   styles.clipboardChip,
                   {
                     backgroundColor: isDark
@@ -204,22 +203,23 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
                     borderColor: isDark
                       ? 'rgba(77, 116, 255, 0.3)'
                       : 'rgba(27, 70, 245, 0.2)',
+                    opacity: pressed ? 0.8 : 1,
                   },
                 ]}
                 accessibilityRole="button"
                 accessibilityLabel={`Paste code ${clipboardCode}`}
               >
-                <AppIcon name="copy" size={16} color={colors.cobalt} style={{ marginRight: 6 }} />
-                <Text style={[styles.clipboardText, { color: colors.cobalt }]}>
+                <AppIcon name="copy" size={16} color={colors.cobalt} style={{ marginRight: Spacing.xs }} />
+                <Text style={[Typography.labelMd, { color: colors.cobalt, fontWeight: '600' }]}>
                   Paste {clipboardCode}
                 </Text>
-              </TouchableOpacity>
+              </Pressable>
             )}
 
             {/* Error Message */}
             {error && (
               <View style={styles.errorContainer}>
-                <Text style={[styles.errorText, { color: colors.error }]}>
+                <Text style={[Typography.bodySm, { color: colors.error, textAlign: 'center' }]}>
                   {error}
                 </Text>
               </View>
@@ -228,43 +228,16 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
           {/* Bottom Action: Join Drive */}
           <View style={styles.bottomArea}>
-            <TouchableOpacity
-              onPress={handleJoin}
+            <AppButton
+              title="Join drive"
+              size="lg"
+              variant="primary"
+              fullWidth
               disabled={!isValidCode || loading}
-              activeOpacity={0.88}
-              style={[
-                styles.primaryButton,
-                {
-                  backgroundColor: isValidCode
-                    ? colors.cobalt
-                    : isDark
-                    ? colors.surfaceContainerHigh
-                    : 'rgba(27, 70, 245, 0.25)',
-                  shadowColor: colors.cobalt,
-                },
-              ]}
-              accessibilityRole="button"
+              loading={loading}
+              onPress={handleJoin}
               accessibilityLabel="Join drive"
-            >
-              {loading ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <Text
-                  style={[
-                    styles.primaryButtonText,
-                    {
-                      color: isValidCode
-                        ? '#FFFFFF'
-                        : isDark
-                        ? colors.outline
-                        : '#A0AEC0',
-                    },
-                  ]}
-                >
-                  Join drive
-                </Text>
-              )}
-            </TouchableOpacity>
+            />
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -293,68 +266,31 @@ const styles = StyleSheet.create({
   backButton: {
     width: 44,
     height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
     justifyContent: 'center',
-  },
-  backChevron: {
-    fontSize: 34,
-    fontWeight: '300',
-    lineHeight: 36,
+    marginLeft: -Spacing.xs,
   },
   main: {
     flex: 1,
     justifyContent: 'center',
-    paddingBottom: 40,
-  },
-  heading: {
-    ...Typography.screenTitle,
-    marginBottom: Spacing.xl,
+    paddingBottom: 60,
   },
   clipboardChip: {
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.pill,
     borderWidth: 1,
-    marginTop: Spacing.sm,
-    gap: 8,
-  },
-  clipboardIcon: {
-    fontSize: 14,
-  },
-  clipboardText: {
-    fontSize: 15,
-    fontWeight: '600',
-    letterSpacing: -0.2,
+    marginTop: Spacing.xl,
   },
   errorContainer: {
-    marginTop: Spacing.lg,
-    paddingHorizontal: Spacing.md,
+    marginTop: Spacing.md,
     alignItems: 'center',
-  },
-  errorText: {
-    fontSize: 14,
-    fontWeight: '500',
-    textAlign: 'center',
-    lineHeight: 20,
   },
   bottomArea: {
     paddingBottom: Spacing.sm,
-  },
-  primaryButton: {
-    height: 58,
-    borderRadius: BorderRadius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 18,
-    elevation: 4,
-  },
-  primaryButtonText: {
-    fontSize: 18,
-    fontWeight: '600',
-    letterSpacing: -0.3,
   },
 });

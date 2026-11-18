@@ -17,7 +17,7 @@ import Slider from '@react-native-community/slider';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../utils/theme';
-import { Typography, Spacing, BorderRadius, Colors } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import {
   useAppState,
   useAppDispatch,

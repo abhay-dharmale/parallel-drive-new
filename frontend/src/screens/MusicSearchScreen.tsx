@@ -13,7 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius, Colors } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import {
   useAppState,
@@ -508,7 +508,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               { flexDirection: 'row', alignItems: 'center' },
               selectedSource === 'audius' && [
                 styles.tabBtnActive,
-                { backgroundColor: Colors.primary },
+                { backgroundColor: colors.primary },
               ],
             ]}
             onPress={() => handleSelectSourceTab('audius')}

@@ -3,20 +3,21 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
+  Pressable,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useIsFocused } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { Typography, Spacing } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
 import PrivacyDisclosureModal, {
   PRIVACY_STORAGE_KEY,
 } from '../components/PrivacyDisclosureModal';
 import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -68,78 +69,62 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
         <View style={styles.heroCopy}>
           <Text
             style={[
-              styles.headline,
-              { color: colors.onBackground },
+              Typography.welcomeHeadline,
+              { color: colors.textPrimary, marginBottom: Spacing.md },
             ]}
           >
             {'Drive together.\nStay private.'}
           </Text>
           <Text
             style={[
-              styles.subtitle,
-              { color: colors.onSurfaceVariant },
+              Typography.body2027,
+              { color: colors.textSecondary, maxWidth: 320, lineHeight: 26 },
             ]}
           >
             See how far and which way. Never exactly where.
           </Text>
         </View>
 
-        {/* Bottom Actions (Bottom 40% reachability) */}
+        {/* Bottom Actions */}
         <View style={styles.actions}>
-          <TouchableOpacity
+          <AppButton
+            title="Start a drive"
+            size="lg"
+            variant="primary"
+            fullWidth
             onPress={() => navigation.navigate('Setup', { mode: 'start' })}
-            activeOpacity={0.88}
-            style={[
-              styles.primaryButton,
-              {
-                backgroundColor: isDark ? colors.surfaceContainerHighest : '#0A1230',
-                shadowColor: isDark ? '#4D74FF' : '#0A1230',
-              },
-            ]}
-            accessibilityRole="button"
+            style={styles.primaryActionButton}
             accessibilityLabel="Start a drive"
-          >
-            <Text
-              style={[
-                styles.primaryText,
-                { color: isDark ? '#EEF2FF' : '#FFFFFF' },
-              ]}
-            >
-              Start a drive
-            </Text>
-          </TouchableOpacity>
+          />
 
-          <TouchableOpacity
+          <AppButton
+            title="Join with a code"
+            size="md"
+            variant="ghost"
+            fullWidth
             onPress={() => navigation.navigate('Setup', { mode: 'join' })}
-            activeOpacity={0.7}
-            style={styles.secondaryButton}
-            accessibilityRole="button"
             accessibilityLabel="Join with a code"
-          >
-            <Text
-              style={[
-                styles.secondaryText,
-                { color: isDark ? colors.primary : colors.primary },
-              ]}
-            >
-              Join with a code
-            </Text>
-          </TouchableOpacity>
+          />
 
           {/* Privacy Footnote */}
-          <TouchableOpacity
+          <Pressable
             onPress={() => setPrivacyModalVisible(true)}
-            activeOpacity={0.7}
-            style={[styles.privacyLink, { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+            hitSlop={8}
+            style={styles.privacyLink}
             accessibilityRole="button"
             accessibilityLabel="Your exact location is never shown to your partner. View privacy terms."
           >
-            <AppIcon name="privacy" size={14} color={colors.onSurfaceVariant} style={{ marginRight: 6 }} />
-            <Text style={[styles.privacyNote, { color: colors.onSurfaceVariant }]}>
+            <AppIcon
+              name="privacy"
+              size={14}
+              color={colors.textSecondary}
+              style={{ marginRight: Spacing.xs }}
+            />
+            <Text style={[Typography.bodySm, { color: colors.textSecondary }]}>
               Exact location is never shared with partner ·{' '}
               <Text style={styles.privacyUnderline}>Privacy</Text>
             </Text>
-          </TouchableOpacity>
+          </Pressable>
         </View>
       </View>
 
@@ -173,52 +158,21 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingBottom: Spacing.md,
   },
-  headline: {
-    ...Typography.welcomeHeadline,
-    marginBottom: Spacing.md,
-  },
-  subtitle: {
-    ...Typography.body2027,
-    maxWidth: 320,
-    lineHeight: 26,
-  },
   actions: {
     gap: Spacing.sm,
     paddingBottom: Spacing.sm,
   },
-  primaryButton: {
-    height: 58,
-    borderRadius: BorderRadius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
+  primaryActionButton: {
     shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.15,
     shadowRadius: 16,
     elevation: 3,
   },
-  primaryText: {
-    fontSize: 18,
-    fontWeight: '600',
-    letterSpacing: -0.3,
-  },
-  secondaryButton: {
-    height: 48,
+  privacyLink: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  secondaryText: {
-    fontSize: 16,
-    fontWeight: '600',
-    letterSpacing: -0.2,
-  },
-  privacyLink: {
-    alignItems: 'center',
     paddingVertical: Spacing.xs,
-  },
-  privacyNote: {
-    fontSize: 13,
-    letterSpacing: -0.1,
-    textAlign: 'center',
   },
   privacyUnderline: {
     textDecorationLine: 'underline',

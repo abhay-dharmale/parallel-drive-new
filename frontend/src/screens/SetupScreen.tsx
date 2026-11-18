@@ -4,7 +4,7 @@ import {
   Text,
   StyleSheet,
   TextInput,
-  TouchableOpacity,
+  Pressable,
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
@@ -12,9 +12,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { Typography, Spacing, FontFamilies } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 import { useAppState } from '../context/AppContext';
 
 type Props = {
@@ -63,20 +64,20 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
         <View style={styles.content}>
           {/* Top Back Chevron */}
           <View style={styles.topBar}>
-            <TouchableOpacity
+            <Pressable
               onPress={() => navigation.goBack()}
-              style={styles.backButton}
-              hitSlop={{ top: 12, left: 12, right: 12, bottom: 12 }}
+              style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.7 : 1 }]}
+              hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="Back"
             >
-              <AppIcon name="back" size={24} color={colors.onBackground} />
-            </TouchableOpacity>
+              <AppIcon name="back" size={24} color={colors.textPrimary} />
+            </Pressable>
           </View>
 
           {/* Center: "Your partner will see" + Dominant Name Input */}
           <View style={styles.inputArea}>
-            <Text style={[styles.promptText, { color: colors.onSurfaceVariant }]}>
+            <Text style={[Typography.secondary2027, { color: colors.textSecondary, marginBottom: Spacing.sm }]}>
               Your partner will see
             </Text>
 
@@ -85,7 +86,8 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
                 styles.dominantInput,
                 {
                   fontSize: nameFontSize,
-                  color: colors.onBackground,
+                  color: colors.textPrimary,
+                  fontFamily: FontFamilies.headline,
                 },
               ]}
               placeholder="Your name"
@@ -103,11 +105,11 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
             />
 
             {/* Subtle Hairline Underline */}
-            <View style={[styles.underline, { backgroundColor: colors.divider }]} />
+            <View style={[styles.underline, { backgroundColor: colors.borderSubtle }]} />
 
             {/* Right-aligned Counter Under Hairline */}
             <View style={styles.counterRow}>
-              <Text style={[styles.counterText, { color: colors.onSurfaceVariant }]}>
+              <Text style={[Typography.labelSm, { color: colors.textSecondary }]}>
                 {displayName.length} / 30
               </Text>
             </View>
@@ -115,33 +117,15 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
 
           {/* Bottom Primary Button Pinned Above Keyboard */}
           <View style={styles.bottomArea}>
-            <TouchableOpacity
-              onPress={handleContinue}
+            <AppButton
+              title={mode === 'start' ? 'Create drive' : 'Continue'}
+              size="lg"
+              variant="primary"
+              fullWidth
               disabled={!isValid}
-              activeOpacity={0.88}
-              style={[
-                styles.primaryButton,
-                {
-                  backgroundColor: isValid
-                    ? colors.cobalt
-                    : isDark
-                    ? colors.surfaceContainerHigh
-                    : 'rgba(27, 70, 245, 0.25)',
-                  shadowColor: colors.cobalt,
-                },
-              ]}
-              accessibilityRole="button"
+              onPress={handleContinue}
               accessibilityLabel={mode === 'start' ? 'Create drive' : 'Continue'}
-            >
-              <Text
-                style={[
-                  styles.primaryButtonText,
-                  { color: isValid ? '#FFFFFF' : isDark ? colors.outline : '#A0AEC0' },
-                ]}
-              >
-                {mode === 'start' ? 'Create drive' : 'Continue'}
-              </Text>
-            </TouchableOpacity>
+            />
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -170,23 +154,15 @@ const styles = StyleSheet.create({
   backButton: {
     width: 44,
     height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
     justifyContent: 'center',
-  },
-  backChevron: {
-    fontSize: 34,
-    fontWeight: '300',
-    lineHeight: 36,
+    marginLeft: -Spacing.xs,
   },
   inputArea: {
     flex: 1,
     justifyContent: 'center',
     paddingBottom: 60,
-  },
-  promptText: {
-    fontSize: 16,
-    fontWeight: '500',
-    letterSpacing: -0.2,
-    marginBottom: Spacing.sm,
   },
   dominantInput: {
     fontWeight: '700',
@@ -204,27 +180,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     marginTop: Spacing.xs,
   },
-  counterText: {
-    fontSize: 13,
-    fontWeight: '500',
-    letterSpacing: 0,
-  },
   bottomArea: {
     paddingBottom: Spacing.sm,
-  },
-  primaryButton: {
-    height: 58,
-    borderRadius: BorderRadius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 18,
-    elevation: 4,
-  },
-  primaryButtonText: {
-    fontSize: 18,
-    fontWeight: '600',
-    letterSpacing: -0.3,
   },
 });
