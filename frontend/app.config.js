@@ -19,6 +19,7 @@ module.exports = {
   ios: {
     supportsTablet: false,
     bundleIdentifier: 'com.abhaydharmale.paralleldrive',
+    associatedDomains: ['applinks:parallel-drive-new.vercel.app'],
     infoPlist: {
       NSLocationWhenInUseUsageDescription:
         'Parallel Drive uses your location to show your partner how far apart you are, without revealing exact coordinates.',
@@ -35,6 +36,20 @@ module.exports = {
     },
     package: 'com.abhaydharmale.paralleldrive',
     googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? './google-services.json',
+    intentFilters: [
+      {
+        action: 'VIEW',
+        autoVerify: true,
+        data: [
+          {
+            scheme: 'https',
+            host: 'parallel-drive-new.vercel.app',
+            pathPrefix: '/join',
+          },
+        ],
+        category: ['BROWSABLE', 'DEFAULT'],
+      },
+    ],
     permissions: [
       'ACCESS_FINE_LOCATION',
       'ACCESS_COARSE_LOCATION',

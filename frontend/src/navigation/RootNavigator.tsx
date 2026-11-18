@@ -12,6 +12,7 @@ import JoinScreen from '../screens/JoinScreen';
 import DestinationScreen from '../screens/DestinationScreen';
 import ActiveDriveScreen from '../screens/ActiveDriveScreen';
 import MusicSearchScreen from '../screens/MusicSearchScreen';
+import VisualReviewScreen from '../screens/VisualReviewScreen';
 
 import { useTheme } from '../utils/theme';
 import LoadingScreen from '../components/LoadingScreen';
@@ -31,6 +32,7 @@ export type RootStackParamList = {
   Destination: { displayName: string; sessionId: string; mode: 'start' | 'join'; partnerName?: string };
   ActiveDrive: undefined;
   MusicSearch: undefined;
+  VisualReview?: { screenId?: string; screen?: string; themeMode?: 'light' | 'dark' };
 };
 
 export const navigationRef = createNavigationContainerRef<RootStackParamList>();
@@ -53,12 +55,14 @@ export function extractSessionCodeFromUrl(url: string | null): string | null {
       }
     }
 
-    // 2. Check path format: paralleldrive://join/ABC123
+    // 2. Check path format: paralleldrive://join/ABC123 or https://parallel-drive-new.vercel.app/join/ABC123
     const cleanUrl = url.replace(/^[a-zA-Z0-9]+:\/\//, '');
-    const segments = cleanUrl.split('/');
-    if (segments.length >= 2 && segments[0] === 'join') {
-      const candidate = segments[1].split('?')[0].trim().toUpperCase();
-      if (candidate.length === 6) {
+    const pathPart = cleanUrl.includes('?') ? cleanUrl.split('?')[0] : cleanUrl;
+    const segments = pathPart.split('/').filter(Boolean);
+    const joinIdx = segments.findIndex((s) => s.toLowerCase() === 'join');
+    if (joinIdx !== -1 && segments.length > joinIdx + 1) {
+      const candidate = segments[joinIdx + 1].trim().toUpperCase();
+      if (candidate.length === 6 && /^[A-Z0-9]{6}$/.test(candidate)) {
         return candidate;
       }
     }
@@ -85,6 +89,30 @@ export default function RootNavigator(): React.ReactElement {
       lastProcessedUrlRef.current = url;
 
       const code = extractSessionCodeFromUrl(url);
+      if (url.includes('preview')) {
+        let screenId: string | undefined;
+        let themeMode: 'light' | 'dark' | undefined;
+        const queryIdx = url.indexOf('?');
+        if (queryIdx !== -1) {
+          const params = new URLSearchParams(url.slice(queryIdx + 1));
+          screenId = params.get('screen') || params.get('screenId') || undefined;
+          const t = params.get('theme') || params.get('themeMode');
+          if (t === 'light' || t === 'dark') themeMode = t as any;
+        }
+        const navigateToReview = () => {
+          if (navigationRef.isReady()) {
+            navigationRef.navigate('VisualReview', { screenId, themeMode });
+          } else {
+            setTimeout(() => {
+              if (navigationRef.isReady()) {
+                navigationRef.navigate('VisualReview', { screenId, themeMode });
+              }
+            }, 300);
+          }
+        };
+        navigateToReview();
+        return;
+      }
       if (!code) return;
 
       // Active session guard: do not overwrite active session
@@ -192,8 +220,23 @@ export default function RootNavigator(): React.ReactElement {
       ? 'ActiveDrive'
       : 'Home';
 
+  const linking = {
+    prefixes: ['paralleldrive://', 'https://parallel-drive-new.vercel.app'],
+    config: {
+      screens: {
+        Home: '',
+        Setup: 'setup',
+        Join: 'join',
+        Destination: 'destination',
+        ActiveDrive: 'drive',
+        MusicSearch: 'music-search',
+        VisualReview: 'preview',
+      },
+    },
+  };
+
   return (
-    <NavigationContainer ref={navigationRef}>
+    <NavigationContainer ref={navigationRef} linking={linking}>
       <Stack.Navigator
         initialRouteName={initialRoute}
         screenOptions={{
@@ -216,6 +259,7 @@ export default function RootNavigator(): React.ReactElement {
             animation: 'slide_from_bottom',
           }}
         />
+        <Stack.Screen name="VisualReview" component={VisualReviewScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );

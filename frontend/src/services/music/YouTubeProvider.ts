@@ -1,11 +1,12 @@
 /**
  * YouTubeProvider.ts
  *
- * Imperative audio provider for YouTube Music via react-native-youtube-iframe.
+ * Imperative audio/video provider for YouTube Music via react-native-youtube-iframe.
  * Implements IMusicProvider.
  *
  * Connects the imperative UnifiedMusicService to the declarative
- * React Native YouTube embedded iframe player component.
+ * React Native YouTube embedded iframe player component with genuine readiness,
+ * state reporting, and resource management.
  */
 
 import {
@@ -16,14 +17,24 @@ import {
   ActiveTrackInfo,
 } from './types';
 
+export type YouTubePlayerState =
+  | 'unstarted'
+  | 'ended'
+  | 'playing'
+  | 'paused'
+  | 'buffering'
+  | 'cued'
+  | 'error';
+
 export interface YouTubePlayerBridge {
   play: () => Promise<void>;
   pause: () => Promise<void>;
   seekTo: (seconds: number) => Promise<void>;
   getCurrentTime: () => Promise<number>;
   getDuration: () => Promise<number>;
-  cueVideo: (videoId: string) => Promise<void>;
+  cueVideo: (videoId: string, generation?: number) => Promise<boolean>;
   isReady: () => boolean;
+  getVideoId: () => string;
 }
 
 export class YouTubeProvider implements IMusicProvider {
@@ -37,9 +48,42 @@ export class YouTubeProvider implements IMusicProvider {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private lastPositionMs = 0;
   private isPlayingState = false;
+  private lastKnownPlayerState: YouTubePlayerState = 'unstarted';
+  private currentTrackDurationSec?: number;
 
   registerBridge(bridge: YouTubePlayerBridge | null): void {
     this.bridge = bridge;
+  }
+
+  onPlayerStateChange(state: YouTubePlayerState): void {
+    this.lastKnownPlayerState = state;
+    if (state === 'playing') {
+      this.isPlayingState = true;
+      if (this.confirmedTrack) this.confirmedTrack.status = 'playing';
+    } else if (state === 'paused') {
+      this.isPlayingState = false;
+      if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
+    } else if (state === 'ended') {
+      this.isPlayingState = false;
+      if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
+      if (this.currentStatusCallback) {
+        this.currentStatusCallback({
+          isLoaded: true,
+          playing: false,
+          positionMillis: this.lastPositionMs,
+          durationMillis: this.lastPositionMs,
+          didJustFinish: true,
+        });
+      }
+    }
+  }
+
+  onPlayerError(error: string): void {
+    console.warn('[YouTubeProvider] Player error reported:', error);
+    if (this.confirmedTrack) {
+      this.confirmedTrack.status = 'error';
+    }
+    this.isPlayingState = false;
   }
 
   private stopPolling() {
@@ -76,7 +120,7 @@ export class YouTubeProvider implements IMusicProvider {
             isLoaded: true,
             playing: this.isPlayingState,
             positionMillis: this.lastPositionMs,
-            durationMillis: durationMs,
+            durationMillis: durationMs > 0 ? durationMs : 0,
             didJustFinish: false,
           });
         }
@@ -91,7 +135,7 @@ export class YouTubeProvider implements IMusicProvider {
   async prepare(
     track: UnifiedTrack,
     onStatusUpdate?: StatusCallback,
-    _timeoutMs = 25000
+    timeoutMs = 15000
   ): Promise<boolean> {
     const videoId = track.youtubeVideoId || track.id;
     if (!videoId) return false;
@@ -102,23 +146,34 @@ export class YouTubeProvider implements IMusicProvider {
 
     const gen = ++this.currentGeneration;
 
-    if (this.bridge) {
-      try {
-        await this.bridge.cueVideo(videoId);
-      } catch (err) {
-        console.warn('[YouTubeProvider] bridge.cueVideo error:', err);
+    // Wait for bridge and genuinely cue the requested video
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeoutMs) {
+      if (this.currentGeneration !== gen) return false;
+
+      if (this.bridge && this.bridge.isReady()) {
+        try {
+          const cued = await this.bridge.cueVideo(videoId, gen);
+          if (cued && this.currentGeneration === gen) {
+            this.currentTrackDurationSec = track.duration;
+            this.confirmedTrack = {
+              songId: track.id,
+              source: 'youtube',
+              youtubeVideoId: videoId,
+              generation: gen,
+              status: 'ready',
+            };
+            return true;
+          }
+        } catch (err) {
+          console.warn('[YouTubeProvider] bridge.cueVideo error:', err);
+        }
       }
+      await new Promise((r) => setTimeout(r, 200));
     }
 
-    this.confirmedTrack = {
-      songId: track.id,
-      source: 'youtube',
-      youtubeVideoId: videoId,
-      generation: gen,
-      status: 'ready',
-    };
-
-    return true;
+    // Fail closed: never mark ready without genuine player confirmation
+    return false;
   }
 
   async playPrepared(trackId: string, positionMs = 0): Promise<boolean> {
@@ -138,8 +193,9 @@ export class YouTubeProvider implements IMusicProvider {
           await this.bridge.seekTo(positionMs / 1000);
         }
         await this.bridge.play();
-        this.confirmedTrack.status = 'playing';
-        this.isPlayingState = true;
+        // Playback state is not optimistic. Set to loading until the player
+        // emits 'playing' in onPlayerStateChange
+        this.confirmedTrack.status = 'loading';
         this.lastPositionMs = positionMs;
         this.startPolling(trackId, gen);
         return true;
@@ -149,10 +205,7 @@ export class YouTubeProvider implements IMusicProvider {
       }
     }
 
-    // Bridge not yet mounted, mark as playing so it autoplays on mount
-    this.confirmedTrack.status = 'playing';
-    this.isPlayingState = true;
-    return true;
+    return false;
   }
 
   async play(
@@ -194,6 +247,24 @@ export class YouTubeProvider implements IMusicProvider {
   async seek(positionMs: number): Promise<void> {
     if (this.bridge) {
       try {
+        const durSec = await this.bridge.getDuration();
+        // If ad is playing (player reported duration is significantly shorter than full track duration),
+        // skip seeking into an active ad to avoid interrupting ad playback or throwing iframe errors
+        if (
+          durSec > 0 &&
+          durSec < 60 &&
+          this.currentTrackDurationSec &&
+          this.currentTrackDurationSec > 120
+        ) {
+          console.warn(
+            '[YouTubeProvider] Ad playback detected (player duration:',
+            durSec,
+            's vs track duration:',
+            this.currentTrackDurationSec,
+            's). Skipping seek.'
+          );
+          return;
+        }
         await this.bridge.seekTo(positionMs / 1000);
         this.lastPositionMs = positionMs;
       } catch (err) {
@@ -230,6 +301,7 @@ export class YouTubeProvider implements IMusicProvider {
     this.stopPolling();
     await this.pause().catch(() => {});
     this.confirmedTrack = null;
+    this.currentTrackDurationSec = undefined;
     this.currentGeneration++;
     this.currentStatusCallback = null;
   }

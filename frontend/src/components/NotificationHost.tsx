@@ -15,6 +15,7 @@ import {
   triggerNotificationFeedback,
   getNotificationPreferences,
 } from '../services/notificationSettingsService';
+import AppIcon, { IconName } from './AppIcon';
 
 export default function NotificationHost(): React.ReactElement | null {
   const { activeNotification, dismiss, navigateToTarget } = useNotification();
@@ -88,7 +89,6 @@ export default function NotificationHost(): React.ReactElement | null {
   const notification = activeNotification;
   if (!notification) return null;
 
-  const icon = notification.icon ?? getDefaultIcon(notification.type);
   const isCritical = notification.priority === 'critical';
 
   return (
@@ -135,7 +135,13 @@ export default function NotificationHost(): React.ReactElement | null {
           accessibilityLabel={notification.title ? `${notification.title}: ${notification.message}` : notification.message}
         >
           <View style={styles.topRow}>
-            <Text style={styles.icon}>{icon}</Text>
+            <View style={{ marginRight: Spacing.sm, marginTop: 2 }}>
+              <AppIcon
+                name={getDefaultIconName(notification.type)}
+                size={20}
+                color={isCritical ? colors.error : colors.primary}
+              />
+            </View>
             <View style={styles.textContainer}>
               {notification.title ? (
                 <Text
@@ -173,16 +179,11 @@ export default function NotificationHost(): React.ReactElement | null {
               accessibilityRole="button"
               accessibilityLabel="Dismiss notification"
             >
-              <Text
-                style={[
-                  styles.closeText,
-                  {
-                    color: isCritical ? colors.error : colors.outlineVariant,
-                  },
-                ]}
-              >
-                ✕
-              </Text>
+              <AppIcon
+                name="close"
+                size={16}
+                color={isCritical ? colors.error : colors.outlineVariant}
+              />
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
@@ -241,22 +242,22 @@ export default function NotificationHost(): React.ReactElement | null {
   );
 }
 
-function getDefaultIcon(type?: string): string {
+function getDefaultIconName(type?: string): IconName {
   switch (type) {
     case 'session':
-      return '◈';
+      return 'connected';
     case 'location':
-      return '⌖';
+      return 'location';
     case 'network':
-      return '⚡';
+      return 'signal';
     case 'destination':
-      return '◆';
+      return 'destination';
     case 'music':
-      return '♫';
+      return 'music';
     case 'app':
-      return '✦';
+      return 'sparkles';
     default:
-      return '●';
+      return 'notifications';
   }
 }
 

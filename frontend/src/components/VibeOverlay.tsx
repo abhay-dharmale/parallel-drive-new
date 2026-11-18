@@ -8,6 +8,7 @@ import {
 } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import AppIcon from './AppIcon';
 
 export interface VibeItem {
   id: string;
@@ -142,7 +143,7 @@ export default function VibeOverlay({
             accessibilityRole="button"
             accessibilityLabel="Dismiss vibe overlay"
           >
-            <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+            <AppIcon name="close" size={18} color={colors.outline} />
           </TouchableOpacity>
 
           {vibe.type === 'vibe' ? (

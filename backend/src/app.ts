@@ -8,6 +8,7 @@ const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 // ─── CORS ───────────────────────────────────────────────────────────────────
+const isDev = process.env.NODE_ENV !== 'production';
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((o) => o.trim())
@@ -16,18 +17,24 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (mobile apps, Postman)
+      // Allow requests with no origin header (native mobile apps, curl, server-to-server)
       if (!origin) return callback(null, true);
-      if (
-        allowedOrigins.length === 0 ||
-        allowedOrigins.includes(origin) ||
-        origin.startsWith('exp://') ||
-        origin.startsWith('http://localhost')
-      ) {
-        callback(null, true);
-      } else {
-        callback(new Error(`CORS blocked: ${origin}`));
+
+      // Check against explicitly configured allowlist
+      if (allowedOrigins.length > 0 && allowedOrigins.includes(origin)) {
+        return callback(null, true);
       }
+
+      // Allow local development origins strictly in development mode
+      if (
+        isDev &&
+        (origin.startsWith('http://localhost') || origin.startsWith('exp://'))
+      ) {
+        return callback(null, true);
+      }
+
+      // Fail closed: an empty or non-matching allowlist rejects browser origin requests
+      return callback(new Error(`CORS blocked: ${origin}`));
     },
     credentials: true,
   })
@@ -58,25 +65,57 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
   ]);
 });
 
-// ─── WEB JOIN REDIRECT ────────────────────────────────────────────────────────
-app.get('/join', (req, res) => {
-  const rawCode = (req.query.code as string) || '';
-  const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  const deepLink = `paralleldrive://join?code=${encodeURIComponent(code)}`;
-  const intentUrl = `intent://join?code=${encodeURIComponent(code)}#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end`;
+// ─── APPLE UNIVERSAL LINKS APPLE-APP-SITE-ASSOCIATION ─────────────────────────
+app.get('/.well-known/apple-app-site-association', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const teamId = process.env.APPLE_TEAM_ID;
+  if (!teamId) {
+    // Fail closed: Do not fabricate a placeholder Team ID
+    return res.status(503).json({
+      error: 'Apple Team ID not configured. Set APPLE_TEAM_ID in environment.',
+    });
+  }
+  res.json({
+    applinks: {
+      apps: [],
+      details: [
+        {
+          appID: `${teamId}.com.abhaydharmale.paralleldrive`,
+          paths: ['/join', '/join/*'],
+        },
+      ],
+    },
+  });
+});
+
+// ─── WEB JOIN REDIRECT & FALLBACK ─────────────────────────────────────────────
+app.get(['/join', '/join/:code'], (req, res) => {
+  const rawCode = (req.params.code || req.query.code || '') as string;
+  const trimmed = rawCode.trim().toUpperCase();
+
+  // Strict validation: exactly six alphanumeric characters.
+  // Never silently truncate or accept incomplete/malformed codes.
+  const isValidCode = /^[A-Z0-9]{6}$/.test(trimmed);
+  const isMalformed = Boolean(rawCode.trim()) && !isValidCode;
+  const code = isValidCode ? trimmed : null;
+
+  const deepLink = code ? `paralleldrive://join?code=${encodeURIComponent(code)}` : 'paralleldrive://join';
+  const intentUrl = code
+    ? `intent://join?code=${encodeURIComponent(code)}#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end`
+    : 'intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end';
 
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Join Parallel Drive</title>
+  <title>Parallel Drive — Join Drive</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: #0B0F19;
-      color: #F0F3FC;
+      background: #060A1C;
+      color: #EEF2FF;
       min-height: 100vh;
       display: flex;
       flex-direction: column;
@@ -86,62 +125,74 @@ app.get('/join', (req, res) => {
       text-align: center;
     }
     .card {
-      background: #161E31;
-      border: 1px solid #2B3754;
-      border-radius: 20px;
-      padding: 32px 24px;
+      background: #0F1631;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 28px;
+      padding: 36px 26px;
       max-width: 420px;
       width: 100%;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
     }
-    .icon {
-      font-size: 48px;
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(77, 116, 255, 0.15);
+      color: #4D74FF;
+      font-size: 13px;
+      font-weight: 600;
       margin-bottom: 16px;
     }
+    .badge-error {
+      background: rgba(239, 68, 68, 0.15);
+      color: #EF4444;
+    }
     h1 {
-      font-size: 24px;
+      font-size: 26px;
       font-weight: 700;
-      color: #FFFFFF;
+      color: #EEF2FF;
       margin-bottom: 8px;
+      letter-spacing: -0.5px;
     }
     p {
-      font-size: 14px;
-      color: #A4B0C9;
+      font-size: 15px;
+      color: #8D96BD;
       line-height: 1.5;
       margin-bottom: 24px;
     }
     .code-box {
-      background: #212C45;
-      border: 1px dashed #4B88FF;
-      border-radius: 12px;
-      padding: 16px;
+      background: #141D3D;
+      border: 1px dashed rgba(77, 116, 255, 0.4);
+      border-radius: 18px;
+      padding: 18px;
       margin-bottom: 24px;
     }
     .code-label {
-      font-size: 11px;
+      font-size: 12px;
       text-transform: uppercase;
       letter-spacing: 1px;
-      color: #73A8FF;
+      color: #8D96BD;
       margin-bottom: 6px;
       font-weight: 600;
     }
     .code-val {
-      font-size: 32px;
+      font-size: 36px;
       font-weight: 800;
       letter-spacing: 6px;
-      color: #FFFFFF;
+      color: #EEF2FF;
       font-family: monospace;
     }
     .btn {
       display: block;
       width: 100%;
-      background: #1E40AF;
+      background: #1B46F5;
       color: #FFFFFF;
       text-decoration: none;
-      font-size: 16px;
+      font-size: 17px;
       font-weight: 600;
-      padding: 14px 20px;
-      border-radius: 12px;
+      padding: 16px 20px;
+      border-radius: 30px;
       margin-bottom: 12px;
       border: none;
       cursor: pointer;
@@ -152,26 +203,38 @@ app.get('/join', (req, res) => {
     }
     .btn-secondary {
       background: transparent;
-      border: 1px solid #353F57;
-      color: #A4B0C9;
-      font-size: 14px;
-      padding: 10px 16px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: #EEF2FF;
+      font-size: 15px;
+      padding: 12px 16px;
+    }
+    .privacy {
+      font-size: 12px;
+      color: #6B7391;
+      margin-top: 18px;
+      line-height: 1.4;
     }
     .copied {
-      color: #4EDEA3;
-      font-size: 12px;
-      margin-top: 8px;
+      color: #5CE0A8;
+      font-size: 13px;
+      margin-top: 10px;
       display: none;
     }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="icon">🚗💨</div>
-    <h1>Parallel Drive</h1>
-    <p>You have been invited to a private drive session with proximity distance & synchronized music.</p>
+    <div class="badge ${isMalformed ? 'badge-error' : ''}">Parallel Drive</div>
+    <h1>${isMalformed ? 'Invalid Invite Code' : 'Drive together. Stay private.'}</h1>
+    <p>${
+      isMalformed
+        ? 'This invitation link has an invalid or incomplete code. Drive codes must be exactly 6 characters (e.g. KE8VFN).'
+        : 'You have been invited to a private drive session with real-time distance and synchronized music.'
+    }</p>
     
-    ${code ? `
+    ${
+      code
+        ? `
     <div class="code-box">
       <div class="code-label">Drive Invite Code</div>
       <div class="code-val" id="driveCode">${code}</div>
@@ -179,29 +242,29 @@ app.get('/join', (req, res) => {
     <a href="${intentUrl}" class="btn" id="openAppBtn">Open in Parallel Drive</a>
     <button class="btn btn-secondary" onclick="copyCode()">Copy Code</button>
     <div class="copied" id="copySuccess">Drive code copied to clipboard!</div>
-    ` : `
+    `
+        : isMalformed
+        ? `
+    <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Launch Parallel Drive</a>
+    `
+        : `
     <p>Please launch the Parallel Drive app to get started.</p>
     <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Open Parallel Drive</a>
-    `}
+    `
+    }
+    <div class="privacy">Your exact location is never shown to your partner. Parallel Drive uses location data to calculate your relative distance and direction.</div>
   </div>
 
   <script>
-    ${code ? `
-    setTimeout(function() {
-      // Try Android Intent URL first, falls back to deepLink
-      var isAndroid = /android/i.test(navigator.userAgent);
-      window.location.href = isAndroid ? "${intentUrl}" : "${deepLink}";
-    }, 350);
-
     function copyCode() {
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText("${code}").then(function() {
+      var code = "${code || ''}";
+      if (code && navigator.clipboard) {
+        navigator.clipboard.writeText(code).then(function() {
           var el = document.getElementById('copySuccess');
           if (el) el.style.display = 'block';
         });
       }
     }
-    ` : ''}
   </script>
 </body>
 </html>`;

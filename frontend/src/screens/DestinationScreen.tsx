@@ -4,29 +4,32 @@ import {
   Text,
   StyleSheet,
   TextInput,
-  TouchableOpacity,
+  Pressable,
   FlatList,
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { LinearGradient } from 'expo-linear-gradient';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
-import { Typography, Spacing, BorderRadius, GradientCTA } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { authFetch, supabase } from '../services/supabaseClient';
 import { saveActiveSession } from '../services/sessionStorage';
+import { getDistanceMeters } from '../services/routingService';
 import {
   useAppDispatch,
   useAppState,
   useSetupChannel,
   useChannel,
   broadcastDestinationSet,
+  DestinationData,
 } from '../context/AppContext';
+import AppIcon from '../components/AppIcon';
+import AppButton from '../components/AppButton';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -36,20 +39,25 @@ type Props = {
 export default function DestinationScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const { displayName, sessionId: routeSessionId, mode } = route.params;
+  const initialQuery = (route.params as any)?.initialQuery ?? '';
+  const initialResults = (route.params as any)?.initialResults ?? [];
+  const initialSelected = (route.params as any)?.initialSelected ?? null;
   const dispatch = useAppDispatch();
   const appState = useAppState();
   const setupChannel = useSetupChannel();
   const existingChannel = useChannel();
 
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<GeocodingResult[]>([]);
-  const [selected, setSelected] = useState<GeocodingResult | null>(null);
+  const [query, setQuery] = useState(initialQuery);
+  const [results, setResults] = useState<GeocodingResult[]>(initialResults);
+  const [selected, setSelected] = useState<GeocodingResult | null>(initialSelected);
   const [searching, setSearching] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isSubmittingRef = useRef(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const userLocation = appState.myLocation;
 
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
@@ -68,154 +76,94 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     }, 250);
   }, []);
 
-  const handleSelectPlace = useCallback((place: GeocodingResult) => {
-    setSelected(place);
-    setQuery(place.name);
-    setResults([]);
-  }, []);
-
-  const handleStart = useCallback(
-    async (skipDestination = false) => {
+  const proceedToDrive = useCallback(
+    async (destinationResult: GeocodingResult | null) => {
       if (isSubmittingRef.current) return;
       isSubmittingRef.current = true;
       setLoading(true);
       setError(null);
 
       try {
-        let finalSessionId = routeSessionId;
-        let finalUserId = appState.user?.id ?? '';
-        let activeChannel = existingChannel;
+        let activeSessionId = routeSessionId;
 
-        // ── Session creation (creator path only) ────────────────
-        if (mode === 'start' && !finalSessionId) {
-          const response = await authFetch('/api/sessions/create', {
+        // Start mode: create session via backend if not already created
+        if (mode === 'start' && !activeSessionId) {
+          const resp = await authFetch('/api/sessions/create', {
             method: 'POST',
             body: JSON.stringify({ displayName }),
           });
-          const data = (await response.json()) as {
-            sessionId?: string;
-            code?: string;
-            userId?: string;
-            error?: string;
-          };
 
-          if (!response.ok) {
-            const errMsg = data.error ?? `Server error (${response.status})`;
-            console.error('[destination] session create failed:', response.status, errMsg);
-            setError(errMsg);
-            return;
+          if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            throw new Error((errData as any).error || 'Failed to create drive');
           }
 
-          finalSessionId = data.sessionId ?? '';
-          finalUserId = data.userId || finalUserId;
+          const data = await resp.json();
+          activeSessionId = data.session.id;
 
-          // State Machine Invariant Validation:
-          if (!finalSessionId || !data.code || !finalUserId) {
-            console.error('[destination] invalid session creation response:', data);
-            setError('Server returned incomplete session data. Please try again.');
-            return;
-          }
+          const myUserId = appState.user?.id ?? data.userId ?? '';
 
           dispatch({
             type: 'SET_USER',
-            payload: { id: finalUserId, displayName },
+            payload: { id: myUserId, displayName },
           });
           dispatch({
             type: 'SET_SESSION',
             payload: {
-              id: finalSessionId,
-              code: data.code,
-              status: 'waiting',
+              id: activeSessionId,
+              code: data.session.code,
+              status: data.session.status,
             },
           });
 
-          // Setup channel with verified session & user
-          const channel = setupChannel(finalSessionId, finalUserId);
-          if (!channel) {
-            console.error('[destination] setupChannel returned null');
-            setError('Failed to establish live session connection. Please try again.');
-            return;
-          }
-          activeChannel = channel;
-
-          // Persist active session context for process-death recovery
+          // Persist session context for process-death recovery
           await saveActiveSession({
             version: 1,
-            sessionId: finalSessionId,
+            sessionId: activeSessionId,
             role: 'creator',
-            userId: finalUserId,
+            userId: myUserId,
             createdAt: new Date().toISOString(),
           });
+
+          // Join realtime channel immediately
+          setupChannel(activeSessionId, myUserId);
         }
 
-        // ── Fire-and-forget background profile sync (non-critical) ────
-        if (finalUserId) {
-          void Promise.resolve(
-            supabase
-              .from('users')
-              .upsert(
-                { id: finalUserId, display_name: displayName },
-                { onConflict: 'id' }
-              )
-          )
-            .then((res) => {
-              if (res?.error) console.warn('[destination] background profile sync skipped:', res.error.message);
-            })
-            .catch((err: unknown) => {
-              console.warn('[destination] profile sync error:', err);
-            });
-        }
-
-        // ── Set destination if provided ──────────────────────────
-        if (!skipDestination && selected) {
-          const destPayload = {
-            name: selected.name,
-            lat: selected.lat,
-            lng: selected.lng,
+        // Apply selected destination
+        if (destinationResult) {
+          const destPayload: DestinationData = {
+            name: destinationResult.name,
+            lat: destinationResult.lat,
+            lng: destinationResult.lng,
           };
+
           dispatch({
             type: 'SET_MY_DESTINATION',
             payload: destPayload,
           });
 
-          // 1. Authoritatively update destination in database
-          if (finalSessionId) {
-            authFetch(`/api/sessions/${finalSessionId}/destination`, {
-              method: 'POST',
-              body: JSON.stringify({
-                destinationName: selected.name,
-                lat: selected.lat,
-                lng: selected.lng,
-              }),
-            }).catch((err) => {
-              console.warn('[destination] background destination update failed:', err);
-            });
+          const channel = existingChannel || (activeSessionId ? setupChannel(activeSessionId, appState.user?.id || '') : null);
+          if (channel) {
+            broadcastDestinationSet(channel, destPayload, displayName, appState.user?.id || '');
           }
 
-          // 2. Broadcast to Realtime channel
-          const ch = activeChannel || existingChannel;
-          if (ch) {
-            broadcastDestinationSet(
-              ch,
-              destPayload,
-              displayName || 'Driver',
-              finalUserId
-            );
+          if (activeSessionId) {
+            try {
+              await supabase
+                .from('sessions')
+                .update({
+                  destination_name: destinationResult.name,
+                  destination_lat: destinationResult.lat,
+                  destination_lng: destinationResult.lng,
+                })
+                .eq('id', activeSessionId);
+            } catch {}
           }
         }
 
-        // ── Navigate to ActiveDrive ──────────────────────────────
-        navigation.replace('ActiveDrive');
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error('[destination] handleStart error:', msg);
-        if (msg.includes('AbortError') || msg.includes('timeout') || msg.includes('aborted')) {
-          setError('Request timed out. Check your connection and try again.');
-        } else if (msg.includes('Network request failed') || msg.includes('fetch')) {
-          setError('Network error. Check your internet connection and try again.');
-        } else {
-          setError('Something went wrong. Please try again.');
-        }
+        navigation.navigate('ActiveDrive');
+      } catch (err: any) {
+        setError(err.message || 'Something went wrong. Please try again.');
       } finally {
         setLoading(false);
         isSubmittingRef.current = false;
@@ -225,14 +173,13 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       routeSessionId,
       mode,
       displayName,
-      selected,
       dispatch,
-      navigation,
-      appState.user,
       setupChannel,
+      existingChannel,
+      appState.user?.id,
+      navigation,
     ]
   );
-
 
   return (
     <SafeAreaView
@@ -240,189 +187,182 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       edges={['top', 'bottom']}
     >
       <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.keyboardContainer}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <View style={styles.content}>
-          <TouchableOpacity
-            onPress={() => navigation.goBack()}
-            style={styles.backButton}
-            hitSlop={{ top: 10, left: 10, right: 10, bottom: 10 }}
+          {/* Top Bar with Back Chevron */}
+          <View style={styles.topBar}>
+            <Pressable
+              onPress={() => navigation.goBack()}
+              style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.7 : 1 }]}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Back"
+            >
+              <AppIcon name="back" size={24} color={colors.textPrimary} />
+            </Pressable>
+          </View>
+
+          {/* Heading */}
+          <View style={styles.header}>
+            <Text style={[Typography.screenTitle, { color: colors.textPrimary, marginBottom: Spacing.xs }]}>
+              Where to?
+            </Text>
+            <Text style={[Typography.secondary2027, { color: colors.textSecondary }]}>
+              Optional. Gives you both an arrival time.
+            </Text>
+          </View>
+
+          {/* Pill Search Field */}
+          <View
+            style={[
+              styles.searchPill,
+              {
+                backgroundColor: isDark ? colors.surfaceContainerLow : colors.surface,
+                borderColor: colors.borderDefault,
+              },
+            ]}
           >
-            <Text style={[styles.backText, { color: colors.primary }]}>← Back</Text>
-          </TouchableOpacity>
-
-          <Text style={[styles.heading, { color: colors.onBackground }]}>
-            Where are you headed?
-          </Text>
-          <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-            Optional — helps estimate arrival time for your partner.
-          </Text>
-
-          {/* Search input */}
-          <View style={styles.searchBox}>
+            <AppIcon name="search" size={20} color={colors.muted} style={{ marginRight: Spacing.sm }} />
             <TextInput
               style={[
-                styles.input,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainer
-                    : colors.surfaceContainerLow,
-                  color: colors.onSurface,
-                  borderColor: colors.divider,
-                },
+                styles.searchInput,
+                Typography.bodyMd,
+                { color: colors.textPrimary },
               ]}
-              placeholder="Search a destination..."
-              placeholderTextColor={colors.outline}
+              placeholder="Search destination"
+              placeholderTextColor={colors.muted}
               value={query}
               onChangeText={handleQueryChange}
-              autoCapitalize="words"
-              returnKeyType="search"
-              accessibilityLabel="Search for a destination"
+              autoFocus={false}
+              clearButtonMode="while-editing"
+              accessibilityLabel="Search destination"
             />
             {searching && (
-              <ActivityIndicator
-                style={styles.searchIndicator}
-                color={colors.primary}
-                size="small"
-              />
+              <ActivityIndicator size="small" color={colors.cobalt} style={{ marginRight: Spacing.xs }} />
             )}
           </View>
 
-          {/* Autocomplete results */}
-          {results.length > 0 && (
-            <FlatList
-              data={results}
-              keyExtractor={(item) => `${item.lat}-${item.lng}`}
-              style={[
-                styles.resultsList,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainerLow
-                    : colors.surfaceContainerLowest,
-                  borderColor: colors.divider,
-                },
-              ]}
-              keyboardShouldPersistTaps="handled"
-              removeClippedSubviews
-              maxToRenderPerBatch={5}
-              renderItem={({ item }) => (
-                <TouchableOpacity
-                  style={[
-                    styles.resultItem,
-                    { borderBottomColor: colors.divider },
-                  ]}
-                  onPress={() => handleSelectPlace(item)}
-                  activeOpacity={0.75}
-                >
-                  <Text style={[styles.resultName, { color: colors.onSurface }]}>
-                    {item.name}
-                  </Text>
-                  <Text
-                    style={[styles.resultFull, { color: colors.onSurfaceVariant }]}
-                    numberOfLines={1}
-                  >
-                    {item.displayName}
-                  </Text>
-                </TouchableOpacity>
-              )}
-            />
-          )}
-
-          {/* Selected destination chip */}
-          {selected && (
-            <View
-              style={[
-                styles.selectedChip,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainerHigh
-                    : colors.surfaceContainer,
-                },
-              ]}
-            >
-              <View style={[styles.pinDot, { backgroundColor: colors.primary }]} />
-              <Text
-                style={[styles.selectedName, { color: colors.primary }]}
-                numberOfLines={1}
-              >
-                {selected.name}
-              </Text>
-              <TouchableOpacity
-                onPress={() => {
-                  setSelected(null);
-                  setQuery('');
-                }}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Text style={[styles.clearChip, { color: colors.outline }]}>
-                  ✕
-                </Text>
-              </TouchableOpacity>
-            </View>
-          )}
-
-          {error && (
-            <View
-              style={[
-                styles.errorBox,
-                { backgroundColor: colors.errorContainer },
-              ]}
-            >
-              <Text style={[styles.errorText, { color: colors.error }]}>
+          {/* Results List */}
+          <View style={styles.resultsContainer}>
+            {error && (
+              <Text style={[Typography.bodySm, { color: colors.error, marginBottom: Spacing.sm }]}>
                 {error}
               </Text>
-            </View>
-          )}
+            )}
 
-          {/* Actions */}
-          <View style={styles.ctaArea}>
-            <TouchableOpacity
-              onPress={() => handleStart(true)}
-              style={styles.skipButton}
-              disabled={loading}
-            >
-              <Text
-                style={[styles.skipText, { color: colors.onSurfaceVariant }]}
-              >
-                Skip — no destination
-              </Text>
-            </TouchableOpacity>
+            <FlatList
+              data={results}
+              keyExtractor={(item) => `${item.lat}_${item.lng}_${item.name}`}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              renderItem={({ item }) => {
+                const isSelected = selected?.name === item.name;
+                let distText = '';
+                if (userLocation) {
+                  const dMeters = getDistanceMeters(userLocation, {
+                    latitude: item.lat,
+                    longitude: item.lng,
+                  });
+                  distText = dMeters >= 1000 ? `${Math.round(dMeters / 1000)} km` : `${Math.round(dMeters)} m`;
+                }
 
-            <TouchableOpacity
-              onPress={() => handleStart(false)}
-              activeOpacity={0.85}
+                return (
+                  <Pressable
+                    onPress={() => {
+                      setSelected(item);
+                      setQuery(item.name);
+                    }}
+                    style={({ pressed }) => [
+                      styles.resultRow,
+                      {
+                        backgroundColor: isSelected
+                          ? isDark
+                            ? 'rgba(77, 116, 255, 0.15)'
+                            : 'rgba(27, 70, 245, 0.08)'
+                          : isDark
+                          ? colors.surfaceContainerLow
+                          : colors.surface,
+                        borderColor: isSelected ? colors.cobalt : colors.borderSubtle,
+                        opacity: pressed ? 0.85 : 1,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.iconTile,
+                        {
+                          backgroundColor: isDark
+                            ? colors.surfaceContainerHigh
+                            : colors.surfaceContainer,
+                        },
+                      ]}
+                    >
+                      <AppIcon
+                        name="destination"
+                        size={20}
+                        color={isSelected ? colors.cobalt : colors.muted}
+                      />
+                    </View>
+
+                    <View style={styles.resultTextContainer}>
+                      <Text
+                        style={[
+                          Typography.titleMd,
+                          { color: colors.textPrimary },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {item.name}
+                      </Text>
+                      {item.displayName ? (
+                        <Text
+                          style={[
+                            Typography.bodySm,
+                            { color: colors.textSecondary, marginTop: 2 },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {item.displayName}
+                        </Text>
+                      ) : null}
+                    </View>
+
+                    {distText ? (
+                      <Text style={[Typography.labelSm, { color: colors.textSecondary }]}>
+                        {distText}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              }}
+            />
+          </View>
+
+          {/* Bottom Actions */}
+          <View style={styles.bottomArea}>
+            <AppButton
+              title="Skip for now"
+              size="md"
+              variant="ghost"
+              fullWidth
               disabled={loading}
-              style={[styles.ctaWrapper, loading && styles.ctaDisabled]}
-              accessibilityRole="button"
-            >
-              {!loading ? (
-                <LinearGradient
-                  colors={GradientCTA.colors}
-                  start={GradientCTA.start}
-                  end={GradientCTA.end}
-                  style={styles.ctaButton}
-                  pointerEvents="none"
-                >
-                  <Text style={styles.ctaText}>
-                    {mode === 'start' ? 'Start Driving' : 'Begin Drive'}
-                  </Text>
-                </LinearGradient>
-              ) : (
-                <View
-                  style={[
-                    styles.ctaButton,
-                    {
-                      backgroundColor: isDark
-                        ? colors.surfaceContainerHigh
-                        : colors.surfaceContainer,
-                    },
-                  ]}
-                >
-                  <ActivityIndicator color={colors.primary} size="small" />
-                </View>
-              )}
-            </TouchableOpacity>
+              onPress={() => proceedToDrive(null)}
+              accessibilityLabel="Skip for now"
+              style={{ marginBottom: Spacing.xs }}
+            />
+
+            <AppButton
+              title="Start driving"
+              size="lg"
+              variant="primary"
+              fullWidth
+              loading={loading}
+              disabled={loading}
+              onPress={() => proceedToDrive(selected)}
+              accessibilityLabel="Start driving"
+            />
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -431,92 +371,74 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  container: { flex: 1 },
+  container: {
+    flex: 1,
+  },
+  keyboardContainer: {
+    flex: 1,
+  },
   content: {
     flex: 1,
-    paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.lg,
-    paddingBottom: Spacing.xl,
+    paddingHorizontal: 26,
+    paddingTop: Spacing.md,
+    paddingBottom: Spacing.lg,
   },
-  backButton: { marginBottom: Spacing.xl },
-  backText: { ...Typography.bodyMd, fontWeight: '600' },
-  heading: {
-    ...Typography.headlineLg,
-    fontSize: 28,
-    fontWeight: '800',
-    marginBottom: Spacing.sm,
+  topBar: {
+    height: 48,
+    justifyContent: 'center',
   },
-  subtitle: { ...Typography.bodyMd, marginBottom: Spacing.lg },
-  searchBox: { position: 'relative', marginBottom: Spacing.md },
-  input: {
-    ...Typography.bodyLg,
-    borderRadius: BorderRadius.lg,
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md + 2,
-    paddingRight: 48,
-    borderWidth: 1,
+  backButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: -Spacing.xs,
   },
-  searchIndicator: {
-    position: 'absolute',
-    right: Spacing.md,
-    top: '50%',
-    transform: [{ translateY: -10 }],
+  header: {
+    marginBottom: Spacing.lg,
   },
-  resultsList: {
-    borderRadius: BorderRadius.lg,
-    maxHeight: 220,
-    marginBottom: Spacing.md,
-    borderWidth: 1,
-  },
-  resultItem: {
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
-    borderBottomWidth: 1,
-  },
-  resultName: {
-    ...Typography.bodyMd,
-    fontWeight: '600',
-  },
-  resultFull: { ...Typography.bodySm, marginTop: 2 },
-  selectedChip: {
+  searchPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: BorderRadius.full,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
-    gap: Spacing.sm,
-    alignSelf: 'flex-start',
-    marginBottom: Spacing.lg,
-    maxWidth: '90%',
+    height: 52,
+    borderRadius: BorderRadius.pill,
+    paddingHorizontal: Spacing.lg,
+    borderWidth: 1,
+    marginBottom: Spacing.md,
   },
-  pinDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+  searchInput: {
+    flex: 1,
+    height: '100%',
+    padding: 0,
   },
-  selectedName: { ...Typography.labelLg, flex: 1, fontWeight: '600' },
-  clearChip: { ...Typography.labelMd, fontSize: 13 },
-  errorBox: {
-    borderRadius: BorderRadius.md,
-    padding: Spacing.md,
-    marginBottom: Spacing.lg,
+  resultsContainer: {
+    flex: 1,
+    marginVertical: Spacing.xs,
   },
-  errorText: { ...Typography.bodySm, fontWeight: '600' },
-  ctaArea: { marginTop: 'auto', gap: Spacing.md },
-  skipButton: { alignItems: 'center', paddingVertical: Spacing.sm },
-  skipText: { ...Typography.bodyMd, fontWeight: '600' },
-  ctaWrapper: { borderRadius: BorderRadius.xl, overflow: 'hidden' },
-  ctaDisabled: { opacity: 0.6 },
-  ctaButton: {
-    paddingVertical: Spacing.lg,
+  resultRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: BorderRadius.xl,
+    paddingVertical: Spacing.md,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    marginBottom: Spacing.sm,
   },
-  ctaText: {
-    ...Typography.titleMd,
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '700',
+  iconTile: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: Spacing.md,
+  },
+  resultTextContainer: {
+    flex: 1,
+    marginRight: Spacing.sm,
+  },
+  bottomArea: {
+    paddingTop: Spacing.xs,
+    paddingBottom: Spacing.sm,
   },
 });

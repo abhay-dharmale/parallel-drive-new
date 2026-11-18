@@ -27,37 +27,43 @@ import {
   setVibeSoundsEnabled,
 } from '../services/soundService';
 import { triggerHaptic } from '../services/notificationSettingsService';
+import AppIcon, { IconName } from './AppIcon';
 
 interface VibeAction {
   emoji: string;
   label: string;
+  icon: IconName;
 }
 
 const DEFAULT_DRIVE_VIBES: VibeAction[] = [
-  { emoji: '🎶', label: 'Jamming' },
-  { emoji: '⛽', label: 'Low fuel' },
-  { emoji: '🛑', label: 'Pit stop' },
-  { emoji: '☕', label: 'Coffee' },
-  { emoji: '🍔', label: 'Food stop' },
+  { emoji: '🎶', label: 'Jamming', icon: 'jamming' },
+  { emoji: '⛽', label: 'Low fuel', icon: 'low-fuel' },
+  { emoji: '🛑', label: 'Pit stop', icon: 'pit-stop' },
+  { emoji: '☕', label: 'Coffee', icon: 'coffee' },
+  { emoji: '🍔', label: 'Food stop', icon: 'food-stop' },
 ];
 
 const MORE_DRIVE_VIBES: VibeAction[] = [
-  { emoji: '👋', label: 'Hello' },
-  { emoji: '❤️', label: 'Love it' },
-  { emoji: '😂', label: 'Laugh' },
-  { emoji: '🚻', label: 'Break' },
-  { emoji: '🏁', label: 'Almost there' },
-  { emoji: '📍', label: 'Meet here' },
-  { emoji: '⚠️', label: 'Heads up' },
-  { emoji: '✋', label: 'Slow down' },
+  { emoji: '👋', label: 'Hello', icon: 'hello' },
+  { emoji: '❤️', label: 'Love it', icon: 'heart' },
+  { emoji: '😂', label: 'Laugh', icon: 'laugh' },
+  { emoji: '🚻', label: 'Break', icon: 'restroom' },
+  { emoji: '🏁', label: 'Almost there', icon: 'finish-flag' },
+  { emoji: '📍', label: 'Meet here', icon: 'meet-here' },
+  { emoji: '⚠️', label: 'Heads up', icon: 'heads-up' },
+  { emoji: '✋', label: 'Slow down', icon: 'slow-down' },
 ];
 
-export default function VibeBar(): React.ReactElement {
+interface VibeBarProps {
+  initialExpanded?: boolean;
+}
+
+export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}): React.ReactElement {
   const appState = useAppState();
   const channel = useChannel();
   const { colors, isDark } = useTheme();
 
-  const [moreModalOpen, setMoreModalOpen] = useState(false);
+  const [moreModalOpen, setMoreModalOpen] = useState(initialExpanded);
   const [msgModalOpen, setMsgModalOpen] = useState(false);
   const [message, setMessage] = useState('');
   const [soundsEnabled, setSoundsEnabled] = useState(true);
@@ -131,7 +137,7 @@ export default function VibeBar(): React.ReactElement {
               accessibilityLabel={`Send ${vibe.label} vibe`}
               activeOpacity={0.7}
             >
-              <Text style={styles.vibeEmoji}>{vibe.emoji}</Text>
+              <AppIcon name={vibe.icon} size={24} color={partnerConnected ? colors.cobalt : colors.outline} style={{ marginBottom: 4 }} />
               <Text
                 style={[
                   styles.vibeLabel,
@@ -161,7 +167,7 @@ export default function VibeBar(): React.ReactElement {
             accessibilityLabel="More vibes and options"
             activeOpacity={0.75}
           >
-            <Text style={styles.moreIcon}>✨</Text>
+            <AppIcon name="more" size={20} color={colors.primary} style={{ marginBottom: 4 }} />
             <Text style={[styles.moreText, { color: colors.primary }]}>More</Text>
           </TouchableOpacity>
         </ScrollView>
@@ -201,7 +207,7 @@ export default function VibeBar(): React.ReactElement {
                   accessibilityRole="button"
                   accessibilityLabel="Close vibe menu"
                 >
-                  <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+                  <AppIcon name="close" size={18} color={colors.outline} />
                 </TouchableOpacity>
               </View>
 
@@ -241,7 +247,7 @@ export default function VibeBar(): React.ReactElement {
                     accessibilityRole="button"
                     accessibilityLabel={`Send ${item.label}`}
                   >
-                    <Text style={styles.gridEmoji}>{item.emoji}</Text>
+                    <AppIcon name={item.icon} size={26} color={colors.cobalt} style={{ marginBottom: 4 }} />
                     <Text
                       style={[styles.gridLabel, { color: colors.onSurface }]}
                       numberOfLines={1}
@@ -309,7 +315,7 @@ export default function VibeBar(): React.ReactElement {
                     accessibilityRole="button"
                     accessibilityLabel="Cancel message"
                   >
-                    <Text style={[styles.closeIcon, { color: colors.outline }]}>✕</Text>
+                    <AppIcon name="close" size={18} color={colors.outline} />
                   </TouchableOpacity>
                 </View>
 

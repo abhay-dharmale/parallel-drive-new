@@ -1,9 +1,10 @@
 import React, { memo } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
-import { Colors, Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { Song } from '../context/AppContext';
 import { formatDuration } from '../utils/proximity';
+import AppIcon from './AppIcon';
 
 interface SongRowProps {
   song: Song;
@@ -54,9 +55,7 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
               },
             ]}
           >
-            <Text style={[styles.noImageText, { color: colors.onSurfaceVariant }]}>
-              ♪
-            </Text>
+            <AppIcon name="music" size={18} color={colors.onSurfaceVariant} />
           </View>
         )}
       </View>
@@ -106,9 +105,7 @@ const styles = StyleSheet.create({
     height: SONG_ROW_HEIGHT,
     gap: Spacing.md,
   },
-  rowActive: {
-    backgroundColor: Colors.surfaceContainerLow,
-  },
+  rowActive: {},
   imageWrapper: {
     width: 44,
     height: 44,
@@ -123,25 +120,22 @@ const styles = StyleSheet.create({
   noImageBox: {
     width: 44,
     height: 44,
-    backgroundColor: Colors.surfaceContainerHigh,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  noImageText: { fontSize: 18, color: Colors.onSurfaceVariant },
+  noImageText: { fontSize: 18 },
   info: { flex: 1 },
   title: {
     ...Typography.labelLg,
-    color: Colors.onSurface,
     fontFamily: 'PlusJakartaSans_600SemiBold',
   },
-  titleActive: { color: Colors.primary },
-  artist: { ...Typography.bodySm, color: Colors.onSurfaceVariant, marginTop: 2 },
+  titleActive: {},
+  artist: { ...Typography.bodySm, marginTop: 2 },
   right: { alignItems: 'flex-end', gap: 4 },
   playingDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: Colors.primary,
   },
-  duration: { ...Typography.labelMd, color: Colors.onSurfaceVariant },
+  duration: { ...Typography.labelMd },
 });

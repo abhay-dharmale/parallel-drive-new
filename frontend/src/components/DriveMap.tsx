@@ -12,6 +12,8 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
+import AppIcon from './AppIcon';
+import AppButton from './AppButton';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -74,10 +76,11 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
 export type MapFocusTarget = 'destination' | 'partner' | 'user';
 
 export interface DriveMapProps {
-  myLocation: { latitude: number; longitude: number } | null;
+  myLocation: { latitude: number; longitude: number; heading?: number | null } | null;
   partnerLocation?: { latitude: number; longitude: number } | null;
   partnerProximity?: ProximityData | null;
   destination: DestinationData | null;
+  heading?: number | null;
   routeGeometry: RouteGeometry | null;
   alternativeRoutes?: RouteOption[];
   selectedRouteId?: string;
@@ -92,6 +95,7 @@ function DriveMapComponent({
   partnerLocation,
   partnerProximity,
   destination,
+  heading,
   routeGeometry,
   alternativeRoutes,
   selectedRouteId,
@@ -106,6 +110,9 @@ function DriveMapComponent({
   const cameraRef = useRef<any>(null);
   const hasFittedInitialRef = useRef<boolean>(false);
   const lastTargetRef = useRef<MapFocusTarget>(focusedTarget);
+
+  const effectiveHeading = heading ?? (myLocation as any)?.heading ?? null;
+  const hasHeading = typeof effectiveHeading === 'number' && !isNaN(effectiveHeading);
 
   const styleUrl = isDark
     ? 'https://tiles.openfreemap.org/styles/dark'
@@ -257,7 +264,7 @@ function DriveMapComponent({
     >
       <View style={styles.fallbackContent}>
         <View style={styles.fallbackIconBadge}>
-          <Text style={[styles.fallbackIcon, { color: colors.primary }]}>◈</Text>
+          <AppIcon name="map" size={28} color={colors.primary} />
         </View>
         <Text style={[styles.fallbackTitle, { color: colors.onSurface }]}>
           Live Navigation Map
@@ -268,18 +275,16 @@ function DriveMapComponent({
             : 'Acquiring GPS fix for live map...'}
         </Text>
 
-        <TouchableOpacity
-          onPress={openExternalMaps}
-          style={[styles.externalBtn, { backgroundColor: colors.primary }]}
+        <AppButton
+          title="Open in Google Maps"
+          size="md"
+          variant="primary"
+          icon="navigate"
           disabled={!destination && !partnerLocation}
-          accessibilityRole="button"
+          onPress={openExternalMaps}
           accessibilityLabel="Open in Google Maps"
-          activeOpacity={0.8}
-        >
-          <Text style={[styles.externalBtnText, { color: colors.onPrimary }]}>
-            Open in Google Maps
-          </Text>
-        </TouchableOpacity>
+          style={{ marginTop: Spacing.md }}
+        />
       </View>
     </View>
   );
@@ -318,14 +323,40 @@ function DriveMapComponent({
             }}
           />
 
-          {/* User Location Marker */}
+          {/* User Directional Navigation Marker */}
           {myLocation && (
             <Marker
               id="user-location-marker"
               lngLat={[myLocation.longitude, myLocation.latitude]}
             >
-              <View style={[styles.myMarker, { borderColor: colors.primary }]}>
-                <View style={[styles.myMarkerDot, { backgroundColor: colors.primary }]} />
+              <View style={styles.navPuckContainer}>
+                <View
+                  style={[
+                    styles.navPuckHalo,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(77, 116, 255, 0.2)'
+                        : 'rgba(27, 70, 245, 0.15)',
+                    },
+                  ]}
+                />
+                {hasHeading ? (
+                  <View
+                    style={[
+                      styles.navPuckHeading,
+                      {
+                        backgroundColor: colors.cobalt,
+                        transform: [{ rotate: `${effectiveHeading}deg` }],
+                      },
+                    ]}
+                  >
+                    <View style={styles.navPuckTip} />
+                  </View>
+                ) : (
+                  <View style={[styles.navPuckDot, { backgroundColor: colors.cobalt }]}>
+                    <View style={styles.navPuckInner} />
+                  </View>
+                )}
               </View>
             </Marker>
           )}
@@ -336,8 +367,8 @@ function DriveMapComponent({
               id="partner-location-marker"
               lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
             >
-              <View style={[styles.partnerMarker, { borderColor: colors.tertiary }]}>
-                <View style={[styles.partnerMarkerDot, { backgroundColor: colors.tertiary }]} />
+              <View style={[styles.partnerMarkerPill, { backgroundColor: isDark ? '#5CE0A8' : '#0F4D38' }]}>
+                <View style={styles.partnerMarkerInner} />
               </View>
             </Marker>
           )}
@@ -348,8 +379,8 @@ function DriveMapComponent({
               id="destination-location-marker"
               lngLat={[destination.lng, destination.lat]}
             >
-              <View style={[styles.destMarker, { borderColor: colors.primary }]}>
-                <View style={[styles.destMarkerDot, { backgroundColor: colors.primary }]} />
+              <View style={[styles.destMarkerPill, { backgroundColor: colors.cobalt }]}>
+                <AppIcon name="finish-flag" size={16} color="#FFFFFF" />
               </View>
             </Marker>
           )}
@@ -444,7 +475,7 @@ function DriveMapComponent({
                     </Text>
                     {isSelected && (
                       <View style={styles.routePillCheck}>
-                        <Text style={styles.routePillCheckText}>✓</Text>
+                        <AppIcon name="confirm" size={12} color="#FFFFFF" />
                       </View>
                     )}
                   </View>
@@ -479,7 +510,7 @@ function DriveMapComponent({
           accessibilityLabel="Recenter map bounds"
           activeOpacity={0.8}
         >
-          <Text style={[styles.recenterIcon, { color: colors.onSurface }]}>⌖</Text>
+          <AppIcon name="recenter" size={20} color={colors.onSurface} />
         </TouchableOpacity>
 
         {/* Open in external navigation button */}
@@ -497,7 +528,7 @@ function DriveMapComponent({
           accessibilityLabel="Open turn-by-turn navigation in Google Maps"
           activeOpacity={0.8}
         >
-          <Text style={[styles.externalFloatingIcon, { color: colors.onSurface }]}>🗺️</Text>
+          <AppIcon name="external-link" size={20} color={colors.onSurface} />
         </TouchableOpacity>
 
         {/* Map Attribution */}
@@ -633,6 +664,81 @@ const styles = StyleSheet.create({
     width: 12,
     height: 12,
     borderRadius: 6,
+  },
+  navPuckContainer: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navPuckHalo: {
+    position: 'absolute',
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+  },
+  navPuckHeading: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    ...Shadows.card,
+  },
+  navPuckTip: {
+    width: 0,
+    height: 0,
+    borderLeftWidth: 5,
+    borderRightWidth: 5,
+    borderBottomWidth: 10,
+    borderLeftColor: 'transparent',
+    borderRightColor: 'transparent',
+    borderBottomColor: '#FFFFFF',
+    marginTop: -4,
+  },
+  navPuckDot: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    ...Shadows.card,
+  },
+  navPuckInner: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#FFFFFF',
+  },
+  partnerMarkerPill: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    ...Shadows.card,
+  },
+  partnerMarkerInner: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#FFFFFF',
+  },
+  destMarkerPill: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    ...Shadows.card,
   },
   partnerMarker: {
     width: 28,
