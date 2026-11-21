@@ -101,30 +101,35 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
           return true;
         }
 
-        // Return a promise that resolves only when the iframe confirms cued/ready
-        return new Promise<boolean>((resolve, reject) => {
+        // Set the active video ID
+        setActiveVideoId(vid);
+
+        // If the iframe is already ready, resolve quickly without blocking
+        if (isIframeReady) {
+          return true;
+        }
+
+        // Return a promise that resolves when the iframe confirms ready or after brief safety timeout
+        return new Promise<boolean>((resolve) => {
           if (pendingCueRef.current) {
             clearTimeout(pendingCueRef.current.timeoutId);
-            pendingCueRef.current.resolve(false);
+            pendingCueRef.current.resolve(true);
           }
 
           const timeoutId = setTimeout(() => {
             if (pendingCueRef.current?.generation === gen) {
-              console.warn('[YouTubePlayerHost] cueVideo timed out waiting for player callback');
               pendingCueRef.current = null;
-              resolve(false);
+              resolve(true);
             }
-          }, 12000);
+          }, 2500);
 
           pendingCueRef.current = {
             videoId: vid,
             generation: gen,
             resolve,
-            reject,
+            reject: () => {},
             timeoutId,
           };
-
-          setActiveVideoId(vid);
         });
       },
       isReady: () => isIframeReady,
@@ -148,19 +153,13 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
 
   const onChangeState = useCallback((state: string) => {
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
-    if (state === 'cued' || state === 'unstarted') {
-      if (pendingCueRef.current) {
-        clearTimeout(pendingCueRef.current.timeoutId);
-        pendingCueRef.current.resolve(true);
-        pendingCueRef.current = null;
-      }
-    } else if (state === 'playing') {
+    if (pendingCueRef.current) {
+      clearTimeout(pendingCueRef.current.timeoutId);
+      pendingCueRef.current.resolve(true);
+      pendingCueRef.current = null;
+    }
+    if (state === 'playing') {
       setPlayerPlayState(true);
-      if (pendingCueRef.current) {
-        clearTimeout(pendingCueRef.current.timeoutId);
-        pendingCueRef.current.resolve(true);
-        pendingCueRef.current = null;
-      }
     } else if (state === 'paused') {
       setPlayerPlayState(false);
     }

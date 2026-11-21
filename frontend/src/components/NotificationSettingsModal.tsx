@@ -28,6 +28,7 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
 } from '../services/notificationSettingsService';
 import { playVibeSound } from '../services/soundService';
+import { useNotification } from '../context/NotificationContext';
 import AppIcon from './AppIcon';
 
 interface Props {
@@ -41,6 +42,7 @@ export default function NotificationSettingsModal({
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  const { notify } = useNotification();
 
   const [prefs, setPrefs] = useState<NotificationPreferences>(
     DEFAULT_NOTIFICATION_PREFERENCES
@@ -57,30 +59,63 @@ export default function NotificationSettingsModal({
     }
   }, [visible]);
 
+  // Optimistic preference update with background persistence and automatic rollback
   const updatePreference = useCallback(
-    <K extends keyof NotificationPreferences>(key: K, value: NotificationPreferences[K]) => {
-      setPrefs((prev) => {
-        const next = { ...prev, [key]: value };
-        saveNotificationPreferences(next).catch(() => {});
-        return next;
-      });
+    async <K extends keyof NotificationPreferences>(key: K, value: NotificationPreferences[K]) => {
+      const snapshot = prefs;
+      setPrefs((prev) => ({ ...prev, [key]: value }));
+
+      try {
+        await saveNotificationPreferences({ ...snapshot, [key]: value });
+      } catch (err) {
+        setPrefs(snapshot);
+        notify({
+          id: `pref-err-${Date.now()}`,
+          type: 'network',
+          priority: 'high',
+          title: 'Setting Not Saved',
+          message: 'Failed to update preferences. Reverted to previous state.',
+          duration: 3500,
+        });
+      }
     },
-    []
+    [prefs, notify]
   );
 
-  const toggleCategory = useCallback((cat: NotificationCategory, val: boolean) => {
-    setPrefs((prev) => {
-      const next = {
+  // Optimistic category toggle with background persistence and automatic rollback
+  const toggleCategory = useCallback(
+    async (cat: NotificationCategory, val: boolean) => {
+      const snapshot = prefs;
+      setPrefs((prev) => ({
         ...prev,
         categories: {
           ...prev.categories,
           [cat]: val,
         },
-      };
-      saveNotificationPreferences(next).catch(() => {});
-      return next;
-    });
-  }, []);
+      }));
+
+      try {
+        await saveNotificationPreferences({
+          ...snapshot,
+          categories: {
+            ...snapshot.categories,
+            [cat]: val,
+          },
+        });
+      } catch (err) {
+        setPrefs(snapshot);
+        notify({
+          id: `pref-cat-err-${Date.now()}`,
+          type: 'network',
+          priority: 'high',
+          title: 'Setting Not Saved',
+          message: 'Failed to update category alert. Reverted to previous state.',
+          duration: 3500,
+        });
+      }
+    },
+    [prefs, notify]
+  );
 
   const handleTestHaptic = useCallback(
     (strength: VibrationStrength) => {

@@ -4,9 +4,10 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Modal,
   Platform,
+  BackHandler,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Speech from 'expo-speech';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../utils/theme';
@@ -22,11 +23,69 @@ import {
 import AppIcon, { IconName } from './AppIcon';
 import AppButton from './AppButton';
 
-// Safely import MapLibre
-let MapLibre: any = null;
+// Safely load MapLibre v11 components with fallback isolation
+let MapLibreComponents: {
+  Map: any;
+  Camera: any;
+  Marker: any;
+  GeoJSONSource: any;
+  Layer: any;
+} | null = null;
+
 try {
-  MapLibre = require('@maplibre/maplibre-react-native');
-} catch {}
+  const _ml = require('@maplibre/maplibre-react-native');
+  if (typeof _ml?.setAccessToken === 'function') {
+    _ml.setAccessToken(null);
+  }
+  if (typeof _ml?.default?.setAccessToken === 'function') {
+    _ml.default.setAccessToken(null);
+  }
+  const MapComp = _ml.Map || _ml.default?.Map;
+  const CameraComp = _ml.Camera || _ml.default?.Camera;
+  const MarkerComp = _ml.Marker || _ml.default?.Marker;
+  const GeoJSONSourceComp = _ml.GeoJSONSource || _ml.default?.GeoJSONSource;
+  const LayerComp = _ml.Layer || _ml.default?.Layer;
+
+  if (MapComp && CameraComp && MarkerComp && GeoJSONSourceComp && LayerComp) {
+    MapLibreComponents = {
+      Map: MapComp,
+      Camera: CameraComp,
+      Marker: MarkerComp,
+      GeoJSONSource: GeoJSONSourceComp,
+      Layer: LayerComp,
+    };
+  }
+} catch {
+  MapLibreComponents = null;
+}
+
+interface MapErrorBoundaryProps {
+  fallback: React.ReactNode;
+  children: React.ReactNode;
+}
+
+interface MapErrorBoundaryState {
+  hasError: boolean;
+}
+
+class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBoundaryState> {
+  state: MapErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): MapErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.warn('[NavigationHUD] Native map failed to render, using fallback:', error?.message);
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
 
 function getManeuverIconName(type?: string, modifier?: string): IconName {
   const t = (type || '').toLowerCase();
@@ -55,8 +114,9 @@ export default function NavigationHUD({
   destination,
   initialRoute,
   isPreview = false,
-}: Props): React.ReactElement {
+}: Props): React.ReactElement | null {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const appState = useAppState();
   const userLoc = appState.myLocation;
 
@@ -142,13 +202,24 @@ export default function NavigationHUD({
 
     // Camera follow mode
     if (isFollowing && cameraRef.current) {
-      cameraRef.current.setCamera({
-        centerCoordinate: [userLoc.longitude, userLoc.latitude],
-        zoomLevel: 16.5,
-        heading: (userLoc as any)?.heading ?? 0,
-        pitch: 45,
-        animationDuration: 800,
-      });
+      const cam = cameraRef.current;
+      if (typeof cam.flyTo === 'function') {
+        cam.flyTo({
+          center: [userLoc.longitude, userLoc.latitude],
+          zoom: 16.5,
+          pitch: 45,
+          bearing: (userLoc as any)?.heading ?? 0,
+          duration: 600,
+        });
+      } else if (typeof cam.setCamera === 'function') {
+        cam.setCamera({
+          centerCoordinate: [userLoc.longitude, userLoc.latitude],
+          zoomLevel: 16.5,
+          heading: (userLoc as any)?.heading ?? 0,
+          pitch: 45,
+          animationDuration: 600,
+        });
+      }
     }
 
     // Genuine cross-track off-route check:
@@ -207,7 +278,19 @@ export default function NavigationHUD({
     voiceEnabled,
     isFollowing,
     isRerouting,
+    currentRoute,
   ]);
+
+  // Hardware back press listener to close HUD safely without leaving orphaned state
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      Speech.stop();
+      onClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible, onClose]);
 
   const handleToggleVoice = useCallback(() => {
     setVoiceEnabled((prev) => {
@@ -222,13 +305,24 @@ export default function NavigationHUD({
   const handleRecenter = useCallback(() => {
     setIsFollowing(true);
     if (userLoc && cameraRef.current) {
-      cameraRef.current.setCamera({
-        centerCoordinate: [userLoc.longitude, userLoc.latitude],
-        zoomLevel: 16.5,
-        heading: (userLoc as any)?.heading ?? 0,
-        pitch: 45,
-        animationDuration: 600,
-      });
+      const cam = cameraRef.current;
+      if (typeof cam.flyTo === 'function') {
+        cam.flyTo({
+          center: [userLoc.longitude, userLoc.latitude],
+          zoom: 16.5,
+          pitch: 45,
+          bearing: (userLoc as any)?.heading ?? 0,
+          duration: 600,
+        });
+      } else if (typeof cam.setCamera === 'function') {
+        cam.setCamera({
+          centerCoordinate: [userLoc.longitude, userLoc.latitude],
+          zoomLevel: 16.5,
+          heading: (userLoc as any)?.heading ?? 0,
+          pitch: 45,
+          animationDuration: 600,
+        });
+      }
     }
   }, [userLoc]);
 
@@ -237,7 +331,7 @@ export default function NavigationHUD({
     onClose();
   }, [onClose]);
 
-  if (!visible) return <></>;
+  if (!visible) return null;
 
   const styleUrl = isDark
     ? 'https://tiles.openfreemap.org/styles/dark'
@@ -263,33 +357,56 @@ export default function NavigationHUD({
   const etaDate = new Date(Date.now() + currentRoute.durationSeconds * 1000);
   const etaFormatted = etaDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+  const renderFallbackMap = () => (
+    <View style={[styles.fallbackMap, { backgroundColor: '#070C20' }]}>
+      {/* Visual Vector Road Background */}
+      <View style={styles.previewRoadCanvas}>
+        {/* Perspective grid lines */}
+        <View style={[styles.previewGridLine, { top: '30%', transform: [{ rotate: '-25deg' }] }]} />
+        <View style={[styles.previewGridLine, { top: '55%', transform: [{ rotate: '15deg' }] }]} />
+        {/* Road ribbon */}
+        <View style={styles.previewRoadRibbon} />
+        <View style={[styles.previewRouteLine, { borderColor: colors.cobalt }]} />
+        {/* Destination flag pin */}
+        <View style={styles.previewDestMarker}>
+          <AppIcon name="finish-flag" size={24} color="#5CE0A8" />
+        </View>
+        {/* Current user marker */}
+        <View style={[styles.previewUserMarker, { backgroundColor: colors.cobalt }]}>
+          <View style={styles.userMarkerInner} />
+        </View>
+      </View>
+    </View>
+  );
+
   return (
-    <Modal visible={visible} animationType="fade" onRequestClose={handleEndNavigation}>
-      <View style={[styles.container, { backgroundColor: colors.background }]}>
-        {/* Full-Screen MapLibre Navigation Map */}
-        {MapLibre && !isPreview ? (
-          <MapLibre.Map
+    <View style={[styles.container, { backgroundColor: colors.background }]}>
+      {/* Full-Screen MapLibre Navigation Map wrapped in MapErrorBoundary */}
+      {MapLibreComponents && !isPreview ? (
+        <MapErrorBoundary fallback={renderFallbackMap()}>
+          <MapLibreComponents.Map
             style={styles.map}
             mapStyle={styleUrl}
+            androidView="texture"
             logo={false}
             attribution={false}
             compassEnabled={false}
             onRegionDidChange={() => setIsFollowing(false)}
           >
-            <MapLibre.Camera
+            <MapLibreComponents.Camera
               ref={cameraRef}
-              defaultSettings={{
-                centerCoordinate: userLoc
+              initialViewState={{
+                center: userLoc
                   ? [userLoc.longitude, userLoc.latitude]
                   : [destination.longitude, destination.latitude],
-                zoomLevel: 16,
+                zoom: 16.5,
                 pitch: 45,
               }}
             />
 
             {/* Route Polyline */}
-            <MapLibre.GeoJSONSource id="navRouteSource" shape={routeGeoJSON}>
-              <MapLibre.Layer
+            <MapLibreComponents.GeoJSONSource id="navRouteSource" shape={routeGeoJSON}>
+              <MapLibreComponents.Layer
                 id="navRouteLayer"
                 type="line"
                 style={{
@@ -299,189 +416,188 @@ export default function NavigationHUD({
                   lineJoin: 'round',
                 }}
               />
-            </MapLibre.GeoJSONSource>
+            </MapLibreComponents.GeoJSONSource>
 
             {/* User Location Marker */}
             {userLoc && (
-              <MapLibre.Marker
+              <MapLibreComponents.Marker
                 id="navUserMarker"
-                coordinate={[userLoc.longitude, userLoc.latitude]}
+                lngLat={[userLoc.longitude, userLoc.latitude]}
               >
                 <View style={[styles.userMarker, { backgroundColor: colors.cobalt }]}>
                   <View style={styles.userMarkerInner} />
                 </View>
-              </MapLibre.Marker>
+              </MapLibreComponents.Marker>
             )}
 
             {/* Destination Marker */}
-            <MapLibre.Marker
+            <MapLibreComponents.Marker
               id="navDestMarker"
-              coordinate={[destination.longitude, destination.latitude]}
+              lngLat={[destination.longitude, destination.latitude]}
             >
               <View style={styles.destMarker}>
                 <AppIcon name="finish-flag" size={24} color={colors.cobalt} />
               </View>
-            </MapLibre.Marker>
-          </MapLibre.Map>
-        ) : (
-          <View style={[styles.fallbackMap, { backgroundColor: '#070C20' }]}>
-            {/* Visual Vector Road Background */}
-            <View style={styles.previewRoadCanvas}>
-              {/* Perspective grid lines */}
-              <View style={[styles.previewGridLine, { top: '30%', transform: [{ rotate: '-25deg' }] }]} />
-              <View style={[styles.previewGridLine, { top: '55%', transform: [{ rotate: '15deg' }] }]} />
-              {/* Road ribbon */}
-              <View style={styles.previewRoadRibbon} />
-              <View style={[styles.previewRouteLine, { borderColor: colors.cobalt }]} />
-              {/* Destination flag pin */}
-              <View style={styles.previewDestMarker}>
-                <AppIcon name="finish-flag" size={24} color="#5CE0A8" />
-              </View>
-              {/* Current user marker */}
-              <View style={[styles.previewUserMarker, { backgroundColor: colors.cobalt }]}>
-                <View style={styles.userMarkerInner} />
-              </View>
-            </View>
-          </View>
-        )}
+            </MapLibreComponents.Marker>
+          </MapLibreComponents.Map>
+        </MapErrorBoundary>
+      ) : (
+        renderFallbackMap()
+      )}
 
-        {/* ── Top Turn-by-Turn Instruction Banner ───────────────── */}
-        <View style={styles.topBannerContainer}>
-          <View
-            style={[
-              styles.turnCard,
-              {
-                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)',
-                borderColor: colors.line,
-              },
-            ]}
-          >
-            {hasArrived ? (
-              <View style={styles.arrivedBox}>
-                <AppIcon name="sparkles" size={28} color={colors.success} style={{ marginRight: 12 }} />
-                <View>
-                  <Text style={[styles.turnTitle, { color: colors.onBackground }]}>
-                    Arrived!
-                  </Text>
-                  <Text style={[styles.turnSubtitle, { color: colors.onSurfaceVariant }]}>
-                    You have reached {destination.name}
-                  </Text>
-                </View>
-              </View>
-            ) : (
-              <View style={styles.turnContentRow}>
-                {/* Maneuver Icon Tile */}
-                <View style={[styles.maneuverTile, { backgroundColor: colors.cobalt }]}>
-                  <AppIcon
-                    name={getManeuverIconName(currentStep?.maneuver.type, currentStep?.maneuver.modifier)}
-                    size={28}
-                    color="#FFFFFF"
-                  />
-                </View>
-
-                {/* Distance and Instruction */}
-                <View style={styles.instructionTextBox}>
-                  <Text style={[styles.distanceToTurnText, { color: colors.onBackground }]}>
-                    {isRerouting ? 'Rerouting...' : distToTurnFormatted}
-                  </Text>
-                  <Text
-                    style={[styles.instructionText, { color: colors.onSurfaceVariant }]}
-                    numberOfLines={2}
-                  >
-                    {isRerouting
-                      ? 'Finding best path...'
-                      : currentStep?.maneuver.instruction || 'Continue on route'}
-                  </Text>
-                </View>
-              </View>
-            )}
-
-            {/* Next Step Preview */}
-            {!hasArrived && nextStep && (
-              <View style={[styles.nextStepRow, { borderTopColor: colors.line }]}>
-                <Text style={[styles.nextStepLabel, { color: colors.onSurfaceVariant }]}>
-                  Then: {nextStep.maneuver.instruction}
+      {/* ── Top Turn-by-Turn Instruction Banner ───────────────── */}
+      <View
+        style={[
+          styles.topBannerContainer,
+          { top: Platform.OS === 'ios' ? insets.top + 12 : Math.max(insets.top, 24) + 8 },
+        ]}
+      >
+        <View
+          style={[
+            styles.turnCard,
+            {
+              backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)',
+              borderColor: colors.line,
+            },
+          ]}
+        >
+          {hasArrived ? (
+            <View style={styles.arrivedBox}>
+              <AppIcon name="sparkles" size={28} color={colors.success} style={{ marginRight: 12 }} />
+              <View>
+                <Text style={[styles.turnTitle, { color: colors.onBackground }]}>
+                  Arrived!
+                </Text>
+                <Text style={[styles.turnSubtitle, { color: colors.onSurfaceVariant }]}>
+                  You have reached {destination.name}
                 </Text>
               </View>
-            )}
-          </View>
-        </View>
+            </View>
+          ) : (
+            <View style={styles.turnContentRow}>
+              {/* Maneuver Icon Tile */}
+              <View style={[styles.maneuverTile, { backgroundColor: colors.cobalt }]}>
+                <AppIcon
+                  name={getManeuverIconName(currentStep?.maneuver.type, currentStep?.maneuver.modifier)}
+                  size={28}
+                  color="#FFFFFF"
+                />
+              </View>
 
-        {/* ── Floating Controls (Recenter, Voice, Close) ──────────── */}
-        <View style={styles.floatingControls}>
+              {/* Distance and Instruction */}
+              <View style={styles.instructionTextBox}>
+                <Text style={[styles.distanceToTurnText, { color: colors.onBackground }]}>
+                  {isRerouting ? 'Rerouting...' : distToTurnFormatted}
+                </Text>
+                <Text
+                  style={[styles.instructionText, { color: colors.onSurfaceVariant }]}
+                  numberOfLines={2}
+                >
+                  {isRerouting
+                    ? 'Finding best path...'
+                    : currentStep?.maneuver.instruction || 'Continue on route'}
+                </Text>
+              </View>
+            </View>
+          )}
+
+          {/* Next Step Preview */}
+          {!hasArrived && nextStep && (
+            <View style={[styles.nextStepRow, { borderTopColor: colors.line }]}>
+              <Text style={[styles.nextStepLabel, { color: colors.onSurfaceVariant }]}>
+                Then: {nextStep.maneuver.instruction}
+              </Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      {/* ── Floating Controls (Recenter, Voice, Close) ──────────── */}
+      <View
+        style={[
+          styles.floatingControls,
+          { bottom: Math.max(insets.bottom, 16) + 115 },
+        ]}
+      >
+        <TouchableOpacity
+          onPress={handleToggleVoice}
+          style={[
+            styles.floatingButton,
+            {
+              backgroundColor: isDark ? 'rgba(15, 22, 49, 0.9)' : 'rgba(255, 255, 255, 0.9)',
+              borderColor: colors.line,
+            },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={voiceEnabled ? 'Mute voice' : 'Enable voice'}
+        >
+          <AppIcon name={voiceEnabled ? 'volume' : 'mute'} size={22} color={colors.onBackground} />
+        </TouchableOpacity>
+
+        {!isFollowing && (
           <TouchableOpacity
-            onPress={handleToggleVoice}
+            onPress={handleRecenter}
             style={[
               styles.floatingButton,
               {
-                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.9)' : 'rgba(255, 255, 255, 0.9)',
-                borderColor: colors.line,
+                backgroundColor: colors.cobalt,
+                borderColor: colors.cobalt,
               },
             ]}
             accessibilityRole="button"
-            accessibilityLabel={voiceEnabled ? 'Mute voice' : 'Enable voice'}
+            accessibilityLabel="Recenter camera"
           >
-            <AppIcon name={voiceEnabled ? 'volume' : 'mute'} size={22} color={colors.onBackground} />
+            <AppIcon name="recenter" size={22} color="#FFFFFF" />
           </TouchableOpacity>
+        )}
+      </View>
 
-          {!isFollowing && (
-            <TouchableOpacity
-              onPress={handleRecenter}
-              style={[
-                styles.floatingButton,
-                {
-                  backgroundColor: colors.cobalt,
-                  borderColor: colors.cobalt,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel="Recenter camera"
-            >
-              <AppIcon name="recenter" size={22} color="#FFFFFF" />
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* ── Bottom Navigation HUD Summary ──────────────────────── */}
-        <View style={styles.bottomHudContainer}>
-          <View
-            style={[
-              styles.bottomCard,
-              {
-                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)',
-                borderColor: colors.line,
-              },
-            ]}
-          >
-            <View style={styles.hudMetaRow}>
-              <View>
-                <Text style={[styles.timeEtaHeading, { color: colors.onBackground }]}>
-                  {remainingMinutes} min
-                </Text>
-                <Text style={[styles.metaSublabel, { color: colors.onSurfaceVariant }]}>
-                  {remainingDistFormatted} · ETA {etaFormatted}
-                </Text>
-              </View>
-
-              <AppButton
-                title="Exit"
-                size="sm"
-                variant="destructive"
-                icon="close"
-                onPress={handleEndNavigation}
-                accessibilityLabel="End navigation"
-              />
+      {/* ── Bottom Navigation HUD Summary ──────────────────────── */}
+      <View
+        style={[
+          styles.bottomHudContainer,
+          { bottom: Math.max(insets.bottom, 16) + 8 },
+        ]}
+      >
+        <View
+          style={[
+            styles.bottomCard,
+            {
+              backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)',
+              borderColor: colors.line,
+            },
+          ]}
+        >
+          <View style={styles.hudMetaRow}>
+            <View>
+              <Text style={[styles.timeEtaHeading, { color: colors.onBackground }]}>
+                {remainingMinutes} min
+              </Text>
+              <Text style={[styles.metaSublabel, { color: colors.onSurfaceVariant }]}>
+                {remainingDistFormatted} · ETA {etaFormatted}
+              </Text>
             </View>
+
+            <AppButton
+              title="Exit"
+              size="sm"
+              variant="destructive"
+              icon="close"
+              onPress={handleEndNavigation}
+              accessibilityLabel="End navigation"
+            />
           </View>
         </View>
       </View>
-    </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flex: 1,
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 99999,
+    elevation: 99999,
   },
   map: {
     ...StyleSheet.absoluteFillObject,

@@ -27,7 +27,7 @@ type Props = {
 };
 
 export default function JoinScreen({ navigation, route }: Props): React.ReactElement {
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, toggleTheme } = useTheme();
   const appState = useAppState();
   const initialCode = (route.params?.initialCode || route.params?.code || '').trim().toUpperCase();
   const displayName = route.params?.displayName || appState.user?.displayName || 'Driver';
@@ -160,7 +160,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <View style={styles.content}>
-          {/* Top Bar with Back Chevron */}
+          {/* Top Bar with Back Chevron & Theme Toggle */}
           <View style={styles.topBar}>
             <Pressable
               onPress={() => navigation.goBack()}
@@ -170,6 +170,27 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
               accessibilityLabel="Back"
             >
               <AppIcon name="back" size={24} color={colors.textPrimary} />
+            </Pressable>
+            <View style={{ flex: 1 }} />
+            <Pressable
+              onPress={toggleTheme}
+              style={({ pressed }) => [
+                styles.themeToggleBtn,
+                {
+                  backgroundColor: isDark ? colors.surfaceContainer : colors.surface,
+                  borderColor: colors.borderDefault,
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`Switch to ${isDark ? 'light' : 'dark'} mode`}
+            >
+              <AppIcon
+                name="theme"
+                size={20}
+                color={colors.textPrimary}
+              />
             </Pressable>
           </View>
 
@@ -261,6 +282,15 @@ const styles = StyleSheet.create({
   },
   topBar: {
     height: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  themeToggleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: 1,
+    alignItems: 'center',
     justifyContent: 'center',
   },
   backButton: {

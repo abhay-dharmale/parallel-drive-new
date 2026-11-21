@@ -9,10 +9,14 @@ import {
   Modal,
   Platform,
   Keyboard,
+  Animated,
+  LayoutAnimation,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
+import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
@@ -27,22 +31,39 @@ import {
   broadcastSessionDecision,
   broadcastRouteProposal,
   broadcastRouteDecision,
+  broadcastVibe,
+  broadcastMessage,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
+import { playVibeSound, categorizeVibe } from '../services/soundService';
 import DestinationModal from '../components/DestinationModal';
 import MusicTab from '../components/MusicTab';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
+import DriveMap from '../components/DriveMap';
+import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
 import StatusSheet from '../components/StatusSheet';
-import NavigationHUD from '../components/NavigationHUD';
 import SessionContinuationModal from '../components/SessionContinuationModal';
 import RouteProposalModal from '../components/RouteProposalModal';
 import NotificationSettingsModal from '../components/NotificationSettingsModal';
-import AppIcon from '../components/AppIcon';
+import AppIcon, { IconName } from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
+
+function getManeuverIconName(type?: string, modifier?: string): IconName {
+  const t = (type || '').toLowerCase();
+  const m = (modifier || '').toLowerCase();
+  if (t.includes('roundabout')) return 'roundabout';
+  if (t.includes('uturn') || m.includes('uturn') || m === 'u turn') return 'u-turn';
+  if (m.includes('sharp left') || m.includes('left') || t.includes('left')) return 'turn-left';
+  if (m.includes('sharp right') || m.includes('right') || t.includes('right')) return 'turn-right';
+  if (m.includes('slight left') || m.includes('keep left')) return 'keep-left';
+  if (m.includes('slight right') || m.includes('keep right')) return 'keep-right';
+  if (t.includes('arrive') || t.includes('destination')) return 'finish-flag';
+  return 'go-straight';
+}
 import {
   fetchDrivingRoute,
   hasMovedMaterially,
@@ -71,7 +92,7 @@ type Props = {
 type ActiveTab = 'drive' | 'music';
 
 export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
-  const { colors, isDark, setMode } = useTheme();
+  const { colors, isDark, setMode, toggleTheme } = useTheme();
   const insets = useSafeAreaInsets();
 
   const appState = useAppState();
@@ -80,14 +101,82 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const { notify, registerNavigationHandler } = useNotification();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(previewOverrides?.initialTab ?? 'drive');
+  const tabAnim = useRef(new Animated.Value(previewOverrides?.initialTab === 'music' ? 1 : 0)).current;
+
+  useEffect(() => {
+    Animated.spring(tabAnim, {
+      toValue: activeTab === 'drive' ? 0 : 1,
+      damping: 22,
+      stiffness: 260,
+      mass: 0.8,
+      useNativeDriver: true,
+    }).start();
+  }, [activeTab]);
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
-  const [navHudOpen, setNavHudOpen] = useState(false);
+  const [isNavigating, setIsNavigating] = useState(false);
+  const [navMinimized, setNavMinimized] = useState(false);
   const [endConfirmOpen, setEndConfirmOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [copiedCodeToast, setCopiedCodeToast] = useState(false);
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [activeVibe, setActiveVibe] = useState<VibeItem | null>(null);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
+
+  // Auto-acquire current location if not yet populated so map renders instantly
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const hasPermission = await locationService.requestLocationPermission();
+        if (hasPermission && mounted) {
+          // 1. Fast path: check last known position for instant rendering
+          const lastLoc = await Location.getLastKnownPositionAsync().catch(() => null);
+          if (mounted && lastLoc?.coords) {
+            dispatch({
+              type: 'SET_MY_LOCATION',
+              payload: {
+                latitude: lastLoc.coords.latitude,
+                longitude: lastLoc.coords.longitude,
+              },
+            });
+          }
+
+          // 2. High accuracy fresh location (GPS provider)
+          const loc = await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.High,
+          }).catch(() => null);
+          if (mounted && loc?.coords) {
+            dispatch({
+              type: 'SET_MY_LOCATION',
+              payload: {
+                latitude: loc.coords.latitude,
+                longitude: loc.coords.longitude,
+              },
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[ActiveDrive] location init error:', err);
+      }
+    })();
+
+    // Fallback: if no GPS fix resolved within 2.5s, default to Pune region so map and OSRM routes render smoothly
+    const fallbackTimer = setTimeout(() => {
+      if (mounted && !appState.myLocation) {
+        dispatch({
+          type: 'SET_MY_LOCATION',
+          payload: { latitude: 18.5204, longitude: 73.8567 },
+        });
+      }
+    }, 2500);
+
+    return () => {
+      mounted = false;
+      clearTimeout(fallbackTimer);
+    };
+  }, [dispatch, appState.myLocation]);
 
   // Proximity smoothing (3-sample moving average)
   const [smoothedDistance, setSmoothedDistance] = useState<number | null>(null);
@@ -156,16 +245,28 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [rawDistance]);
 
-  // Auto-switch to midnight dark theme when partner connects (Spec 3.6)
+  // Auto-switch to midnight dark theme ONCE when partner connects (Spec 3.6)
+  const hasAutoSwitchedDarkRef = useRef(false);
   useEffect(() => {
-    if (appState.partner?.isConnected && !isDark) {
-      setMode('dark');
+    if (appState.partner?.isConnected && !hasAutoSwitchedDarkRef.current) {
+      hasAutoSwitchedDarkRef.current = true;
+      if (!isDark) {
+        setMode('dark');
+      }
     }
-  }, [appState.partner?.isConnected, isDark, setMode]);
+  }, [appState.partner?.isConnected]);
 
-  // Watch for incoming partner vibes/status and show temporary pill for 20s
+  // Watch for incoming partner vibes/status and show prominent reaction overlay & header pill
   useEffect(() => {
     if (appState.lastVibe) {
+      setActiveVibe({
+        id: appState.lastVibe.id || String(Date.now()),
+        type: appState.lastVibe.type || (appState.lastVibe.message ? 'message' : 'vibe'),
+        emoji: appState.lastVibe.emoji,
+        message: appState.lastVibe.message,
+        fromName: appState.lastVibe.fromName || (previewOverrides?.partnerName ?? appState.partner?.displayName ?? 'Partner'),
+      });
+
       setPartnerStatus({
         emoji: appState.lastVibe.emoji || '✨',
       });
@@ -176,7 +277,44 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         setPartnerStatus(null);
       }, 20000);
     }
-  }, [appState.lastVibe]);
+  }, [appState.lastVibe, previewOverrides?.partnerName, appState.partner?.displayName]);
+
+  // Ergonomic driver quick-vibe send handler
+  const handleSendDriverVibe = useCallback(
+    (emoji: string, label: string) => {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      playVibeSound(categorizeVibe(emoji)).catch(() => {});
+      if (channel) {
+        broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver');
+      }
+      setActiveVibe({
+        id: String(Date.now()),
+        type: 'vibe',
+        emoji,
+        fromName: 'You',
+      });
+    },
+    [channel, appState.user?.displayName]
+  );
+
+  // Custom text message send handler
+  const handleSendCustomMessage = useCallback(
+    (message: string, emoji?: string) => {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      playVibeSound(categorizeVibe(emoji, message)).catch(() => {});
+      if (channel) {
+        broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji);
+      }
+      setActiveVibe({
+        id: String(Date.now()),
+        type: 'message',
+        emoji: emoji || '💬',
+        message,
+        fromName: 'You',
+      });
+    },
+    [channel, appState.user?.displayName]
+  );
 
   // Copy drive code handler
   const handleCopyCode = useCallback(async () => {
@@ -237,6 +375,33 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const { myLocation, myDestination, partner } = appState;
   const [myRoute, setMyRoute] = useState<RouteResult | null>(null);
 
+  const selectedRouteOption = useMemo(() => {
+    if (!myRoute?.alternatives || myRoute.alternatives.length === 0) return null;
+    return (
+      myRoute.alternatives.find((r) => r.id === selectedRouteId) ||
+      myRoute.alternatives.find((r) => r.isPrimary) ||
+      myRoute.alternatives[0]
+    );
+  }, [myRoute?.alternatives, selectedRouteId]);
+
+  const activeRouteGeometry = selectedRouteOption?.geometry ?? myRoute?.geometry ?? null;
+  const activeDistanceMeters = selectedRouteOption?.distanceMeters ?? myRoute?.distanceMeters ?? 0;
+  const activeDurationSeconds = selectedRouteOption?.durationSeconds ?? myRoute?.durationSeconds ?? 0;
+  const activeSteps = selectedRouteOption?.steps ?? myRoute?.steps ?? [];
+  const activeDurationMins = Math.max(1, Math.round(activeDurationSeconds / 60));
+  const activeDistanceKm = (activeDistanceMeters / 1000).toFixed(1);
+
+  const calculatedEtaTime = useMemo(() => {
+    const arrivalDate = new Date(Date.now() + activeDurationSeconds * 1000);
+    let hours = arrivalDate.getHours();
+    const minutes = arrivalDate.getMinutes();
+    const ampm = hours >= 12 ? 'PM' : 'AM';
+    hours = hours % 12;
+    hours = hours ? hours : 12;
+    const minutesStr = minutes < 10 ? `0${minutes}` : minutes;
+    return `${hours}:${minutesStr} ${ampm}`;
+  }, [activeDurationSeconds]);
+
   useEffect(() => {
     if (myLocation && myDestination) {
       fetchDrivingRoute(
@@ -259,6 +424,97 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const effectiveDestinationName = previewOverrides?.destinationName ?? myDestination?.name ?? null;
   const effectiveMyEtaMinutes = previewOverrides?.myEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
   const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
+
+  const handleSelectRoute = useCallback((route: RouteOption) => {
+    setSelectedRouteId(route.id);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+
+    // If connected to a partner, broadcast this route change proposal so partner gets the prompt
+    if (channel && partner?.isConnected) {
+      const primaryRoute = myRoute?.alternatives?.find((r) => r.isPrimary) || myRoute?.alternatives?.[0];
+      const deltaSec = primaryRoute ? route.durationSeconds - primaryRoute.durationSeconds : 0;
+      const deltaMeters = primaryRoute ? route.distanceMeters - primaryRoute.distanceMeters : 0;
+
+      broadcastRouteProposal(
+        channel,
+        {
+          proposalId: `prop-${Date.now()}`,
+          proposerUserId: appState.user?.id,
+          proposerName: appState.user?.displayName || 'Driver',
+          destinationName: myDestination?.name || 'Destination',
+          routeId: route.id,
+          routeTitle: route.title || route.summary,
+          alternativeRouteSummary: route.title || route.summary,
+          distanceMeters: route.distanceMeters,
+          durationSeconds: route.durationSeconds,
+          deltaDistanceMeters: deltaMeters,
+          deltaDurationSeconds: deltaSec,
+        },
+        appState.session?.id
+      );
+
+      notify({
+        id: `prop-sent-${Date.now()}`,
+        type: 'route',
+        priority: 'low',
+        title: 'Route Selected',
+        message: `Switched to ${route.title || route.summary}. Proposed to ${partner.displayName || 'partner'}.`,
+        duration: 3000,
+      });
+    }
+  }, [channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+
+  const handleAcceptRouteProposal = useCallback(async () => {
+    const proposal = appState.routeProposal;
+    if (!proposal) return;
+
+    // Switch our own route if matching route found in our alternatives
+    if (proposal.routeId) {
+      const matchingRoute = myRoute?.alternatives?.find(
+        (r) => r.id === proposal.routeId || r.title === proposal.routeTitle || r.summary === proposal.alternativeRouteSummary
+      );
+      if (matchingRoute) {
+        setSelectedRouteId(matchingRoute.id);
+      } else {
+        setSelectedRouteId(proposal.routeId);
+      }
+    }
+
+    if (channel) {
+      await broadcastRouteDecision(
+        channel,
+        proposal.id,
+        'accepted',
+        appState.user?.displayName || 'Partner',
+        appState.user?.id || '',
+        appState.session?.id,
+        proposal.alternativeRouteSummary
+      );
+    }
+
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives]);
+
+  const handleRejectRouteProposal = useCallback(async () => {
+    const proposal = appState.routeProposal;
+    if (!proposal) return;
+
+    if (channel) {
+      await broadcastRouteDecision(
+        channel,
+        proposal.id,
+        'rejected',
+        appState.user?.displayName || 'Partner',
+        appState.user?.id || '',
+        appState.session?.id,
+        proposal.alternativeRouteSummary
+      );
+    }
+
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
 
   // Format elapsed time: mm:ss
   const elapsedFormatted = useMemo(() => {
@@ -321,260 +577,630 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         styles.container,
         { backgroundColor: isDark ? colors.bg : colors.background },
       ]}
-      edges={['top']}
+      edges={isNavigating && !navMinimized ? [] : ['top']}
     >
-      {/* ── Top Bar ─────────────────────────────────────────────── */}
-      <View style={styles.topBar}>
-        {isConnected ? (
-          // Live partner status chip
-          <View style={styles.livePartnerRow}>
-            <View
+      {/* ── Top Bar (Hidden when navigating full-screen for clean Google Maps-style driving HUD) ── */}
+      {(!isNavigating || navMinimized) && (
+        <View style={styles.topBar}>
+          {isConnected ? (
+            // Live partner status chip
+            <View style={styles.livePartnerRow}>
+              <TouchableOpacity
+                onPress={() => setStatusSheetOpen(true)}
+                activeOpacity={0.8}
+                style={[
+                  styles.partnerLiveChip,
+                  {
+                    backgroundColor: isDark
+                      ? 'rgba(92, 224, 168, 0.12)'
+                      : 'rgba(15, 77, 56, 0.1)',
+                    borderColor: isDark
+                      ? 'rgba(92, 224, 168, 0.3)'
+                      : 'rgba(15, 77, 56, 0.2)',
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={`${activePartnerName} is live. Tap to open status and vibe menu.`}
+              >
+                <View style={styles.mintDot} />
+                <Text style={[styles.partnerLiveText, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>
+                  {activePartnerName} · live
+                </Text>
+              </TouchableOpacity>
+
+              {/* Temporary Status Pill (Coffee, Jamming, etc.) */}
+              {partnerStatus && (
+                <View style={[styles.statusBubble, { backgroundColor: colors.cobalt }]}>
+                  <Text style={styles.statusBubbleText}>{partnerStatus.emoji}</Text>
+                </View>
+              )}
+            </View>
+          ) : (
+            // Waiting drive code chip
+            <TouchableOpacity
+              onPress={handleCopyCode}
+              activeOpacity={0.8}
               style={[
-                styles.partnerLiveChip,
+                styles.driveCodeChip,
                 {
-                  backgroundColor: isDark
-                    ? 'rgba(92, 224, 168, 0.12)'
-                    : 'rgba(15, 77, 56, 0.1)',
-                  borderColor: isDark
-                    ? 'rgba(92, 224, 168, 0.3)'
-                    : 'rgba(15, 77, 56, 0.2)',
+                  backgroundColor: isDark ? colors.surface : colors.surface,
+                  borderColor: colors.line,
                 },
               ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Drive code ${appState.session?.code}. Tap to copy.`}
             >
-              <View style={styles.mintDot} />
-              <Text style={[styles.partnerLiveText, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>
-                {activePartnerName} · live
+              <Text style={[styles.driveCodeText, { color: colors.onBackground }]}>
+                {appState.session?.code || '------'}
               </Text>
-            </View>
-
-            {/* Temporary Status Pill (Coffee, Jamming, etc.) */}
-            {partnerStatus && (
-              <View style={[styles.statusBubble, { backgroundColor: colors.cobalt }]}>
-                <Text style={styles.statusBubbleText}>{partnerStatus.emoji}</Text>
-              </View>
-            )}
-          </View>
-        ) : (
-          // Waiting drive code chip
-          <TouchableOpacity
-            onPress={handleCopyCode}
-            activeOpacity={0.8}
-            style={[
-              styles.driveCodeChip,
-              {
-                backgroundColor: isDark ? colors.surface : colors.surface,
-                borderColor: colors.line,
-              },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel={`Drive code ${appState.session?.code}. Tap to copy.`}
-          >
-            <Text style={[styles.driveCodeText, { color: colors.onBackground }]}>
-              {appState.session?.code || '------'}
-            </Text>
-            <AppIcon
-              name={copiedCodeToast ? 'confirm' : 'copy'}
-              size={14}
-              color={copiedCodeToast ? colors.success : colors.cobalt}
-            />
-          </TouchableOpacity>
-        )}
-
-        {/* Top Right: Timer & Close Action */}
-        <View style={styles.topRightActions}>
-          {isConnected && (
-            <Text style={[styles.elapsedTimerText, { color: colors.onSurfaceVariant }]}>
-              {elapsedFormatted}
-            </Text>
+              <AppIcon
+                name={copiedCodeToast ? 'confirm' : 'copy'}
+                size={14}
+                color={copiedCodeToast ? colors.success : colors.cobalt}
+              />
+            </TouchableOpacity>
           )}
 
-          <TouchableOpacity
-            onPress={() => setEndConfirmOpen(true)}
-            style={[
-              styles.closeBtn,
-              {
-                backgroundColor: isDark ? colors.surface : colors.surface,
-                borderColor: colors.line,
-              },
-            ]}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            accessibilityRole="button"
-            accessibilityLabel="End drive"
-          >
-            <AppIcon name="close" size={20} color={colors.onBackground} />
-          </TouchableOpacity>
+          {/* Top Right: Theme Toggle, Timer & Close Action */}
+          <View style={styles.topRightActions}>
+            {isConnected && (
+              <Text style={[styles.elapsedTimerText, { color: colors.onSurfaceVariant }]}>
+                {elapsedFormatted}
+              </Text>
+            )}
+
+            <TouchableOpacity
+              onPress={toggleTheme}
+              style={[
+                styles.closeBtn,
+                {
+                  backgroundColor: isDark ? colors.surface : colors.surface,
+                  borderColor: colors.line,
+                  marginRight: 6,
+                },
+              ]}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel={`Switch to ${isDark ? 'light' : 'dark'} mode`}
+            >
+              <AppIcon name="theme" size={18} color={colors.onBackground} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={() => setEndConfirmOpen(true)}
+              style={[
+                styles.closeBtn,
+                {
+                  backgroundColor: isDark ? colors.surface : colors.surface,
+                  borderColor: colors.line,
+                },
+              ]}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="End drive"
+            >
+              <AppIcon name="close" size={20} color={colors.onBackground} />
+            </TouchableOpacity>
+          </View>
         </View>
-      </View>
+      )}
 
       {/* ── Main Tab Content ────────────────────────────────────── */}
       <View style={styles.content}>
-        {activeTab === 'drive' ? (
-          <ScrollView
-            style={styles.driveScroll}
-            contentContainerStyle={styles.driveScrollContent}
-            showsVerticalScrollIndicator={false}
+        {/* Drive Tab Wrapper */}
+        <View
+          pointerEvents={activeTab === 'drive' ? 'auto' : 'none'}
+          style={[
+            styles.tabContentWrap,
+            { flex: 1 },
+            activeTab !== 'drive' && { display: 'none' },
+          ]}
+        >
+          {/* Shared Single DriveMap (Expands in-place to full screen when navigating and not minimized) */}
+          <View
+            style={[
+              isNavigating && !navMinimized
+                ? styles.fullscreenMapContainer
+                : styles.embeddedMapContainer,
+            ]}
           >
-            {isConnected ? (
-              /* ── 2027 Live Connected State ─────────────────────── */
-              <View style={styles.liveStateContainer}>
-                {/* Hero Distance (112pt) */}
-                <View style={styles.heroDistanceRow}>
-                  <Text style={[styles.heroDistanceNumber, { color: colors.ink }]}>
-                    {distNumber}
-                  </Text>
-                  <Text style={[styles.heroDistanceUnit, { color: colors.ink }]}>
-                    {distUnit}
-                  </Text>
-                </View>
-
-                {/* Natural Language Direction Sentence */}
-                <Text style={[styles.directionSentence, { color: colors.muted }]}>
-                  {directionSentence}
-                </Text>
-
-                {/* Visual Two-Point Concentric Rings & Connecting Thread */}
-                <View style={styles.twoPointsVisualBox}>
-                  <TwoPointsThreadVisual
-                    mode="live"
-                    distanceMeters={effectiveDistance}
-                    bearingDegrees={effectiveBearing}
-                    partnerName={activePartnerName}
-                    isTogether={isTogether}
-                    isFarApart={isFarApart}
-                    isSignalLost={isSignalLost}
-                    isDark={isDark}
-                    size={300}
-                  />
-                </View>
-
-                {/* Dual ETA Cards (when destination set) */}
-                {effectiveDestinationName && effectiveMyEtaMinutes !== null && (
-                  <TouchableOpacity
-                    onPress={() => setNavHudOpen(true)}
-                    activeOpacity={0.88}
-                    style={[
-                      styles.dualEtaContainer,
-                      {
-                        backgroundColor: isDark ? colors.surface : colors.surface,
-                        borderColor: colors.line,
-                      },
-                    ]}
-                    accessibilityRole="button"
-                    accessibilityLabel="Open in-app turn-by-turn navigation"
-                  >
-                    <View style={styles.etaCol}>
-                      <Text style={[styles.etaLabel, { color: colors.muted }]}>
-                        You reach {effectiveDestinationName}
-                      </Text>
-                      <Text style={[styles.etaTime, { color: colors.ink }]}>
-                        {effectiveMyEtaMinutes} min
-                      </Text>
-                    </View>
-
-                    <View style={[styles.etaDivider, { backgroundColor: colors.line }]} />
-
-                    <View style={styles.etaCol}>
-                      <Text style={[styles.etaLabel, { color: colors.muted }]}>
-                        {activePartnerName} reaches
-                      </Text>
-                      <Text style={[styles.etaTime, { color: colors.ink }]}>
-                        {effectivePartnerEtaMinutes} min
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                )}
-
-                {/* Navigation trigger button if destination is set */}
-                {myDestination && (
-                  <AppButton
-                    title="Start Navigation"
-                    size="md"
-                    variant="primary"
-                    icon="navigate"
-                    onPress={() => setNavHudOpen(true)}
-                    accessibilityLabel="Start in-app road navigation"
-                    style={{ marginTop: Spacing.md }}
-                  />
-                )}
-              </View>
+            {myLocation ? (
+              <DriveMap
+                myLocation={myLocation}
+                partnerLocation={partner?.location ?? null}
+                partnerProximity={partner?.proximity}
+                destination={myDestination}
+                routeGeometry={activeRouteGeometry}
+                alternativeRoutes={myRoute?.alternatives}
+                selectedRouteId={selectedRouteOption?.id}
+                onSelectRoute={handleSelectRoute}
+                isNavigating={isNavigating && !navMinimized}
+                focusedTarget={myDestination ? 'destination' : isConnected ? 'partner' : 'user'}
+                style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
+              />
             ) : (
-              /* ── 2027 Waiting State ────────────────────────────── */
-              <View style={styles.waitingStateContainer}>
-                {/* Visual Two-Point in Waiting Mode (dashed empty partner ring) */}
-                <View style={styles.waitingVisualBox}>
-                  <TwoPointsThreadVisual
-                    mode="waiting"
-                    isDark={isDark}
-                    size={280}
-                  />
-                </View>
-
-                {/* Waiting Copy */}
-                <Text style={[styles.waitingTitle, { color: colors.onBackground }]}>
-                  Waiting for your partner
+              <View style={[styles.locPendingCard, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
+                <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: Spacing.xs }} />
+                <Text style={[styles.locPendingTitle, { color: colors.onBackground }]}>
+                  Acquiring live GPS location...
                 </Text>
-                <Text style={[styles.waitingSubtitle, { color: colors.onSurfaceVariant }]}>
-                  The thread connects when they join.
+                <Text style={[styles.locPendingSub, { color: colors.onSurfaceVariant }]}>
+                  Map will appear as soon as location is granted
                 </Text>
+              </View>
+            )}
 
-                {/* Actions */}
-                <View style={styles.waitingActions}>
-                  <AppButton
-                    title="Share code"
-                    size="lg"
-                    variant="primary"
-                    icon="share"
-                    fullWidth
-                    onPress={handleShareInvite}
-                    accessibilityLabel="Share drive code"
-                  />
-
-                  <AppButton
-                    title={myDestination ? myDestination.name : 'Add destination'}
-                    size="md"
-                    variant="outline"
-                    icon={myDestination ? 'destination' : 'add'}
-                    onPress={() => setDestModalOpen(true)}
-                    accessibilityLabel="Add destination"
-                  />
+            {/* When navigation is expanded, overhead maneuver HUD card (Matching Image 1) */}
+            {isNavigating && !navMinimized && (
+              <View
+                style={[
+                  styles.navOverheadCardGreen,
+                  {
+                    top: Math.max(insets.top, 24) + 10,
+                  },
+                ]}
+              >
+                <View style={styles.navManeuverRow}>
+                  <View style={styles.navManeuverIconBadgeGreen}>
+                    <AppIcon
+                      name={getManeuverIconName(activeSteps[0]?.maneuver?.type, activeSteps[0]?.maneuver?.modifier)}
+                      size={28}
+                      color="#FFFFFF"
+                    />
+                  </View>
+                  <View style={{ flex: 1, marginLeft: 14 }}>
+                    <Text style={styles.navInstructionTextGreen} numberOfLines={2}>
+                      {activeSteps[0]?.maneuver?.instruction || activeSteps[0]?.name || 'Proceed along route'}
+                    </Text>
+                    {activeSteps.length > 1 ? (
+                      <View style={styles.navNextStepSubRow}>
+                        <Text style={styles.navNextStepSubLabel}>Then</Text>
+                        <AppIcon
+                          name={getManeuverIconName(activeSteps[1]?.maneuver?.type, activeSteps[1]?.maneuver?.modifier)}
+                          size={14}
+                          color="#A7F3D0"
+                          style={{ marginHorizontal: 4 }}
+                        />
+                        <Text style={styles.navNextStepSubText} numberOfLines={1}>
+                          {activeSteps[1]?.maneuver?.instruction || activeSteps[1]?.name || ''}
+                        </Text>
+                      </View>
+                    ) : (
+                      <Text style={styles.navNextStepSubText}>
+                        {activeDistanceKm} km remaining
+                      </Text>
+                    )}
+                  </View>
                 </View>
               </View>
             )}
-          </ScrollView>
-        ) : (
-          <View style={styles.musicContainer}>
-            <MusicTab />
+
+            {/* When navigation is expanded, Bottom Navigation HUD Strip (Matching Image 1) */}
+            {isNavigating && !navMinimized && (
+              <View
+                style={[
+                  styles.navBottomBarGoogle,
+                  {
+                    bottom: Math.max(insets.bottom, 16),
+                    backgroundColor: isDark ? 'rgba(15, 23, 42, 0.98)' : 'rgba(255, 255, 255, 0.98)',
+                    borderColor: colors.line,
+                  },
+                ]}
+              >
+                {/* ✕ Button on Left: Immediately exits navigation and restores map overview */}
+                <TouchableOpacity
+                  onPress={() => {
+                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                    setIsNavigating(false);
+                  }}
+                  style={[
+                    styles.navExitCircleBtn,
+                    {
+                      backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+                      borderColor: colors.line,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Exit navigation"
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <AppIcon name="close" size={22} color={colors.onBackground} />
+                </TouchableOpacity>
+
+                {/* Center: Bold Green Remaining Time & Subtitle ETA (Matching Image 1) */}
+                <View style={styles.navEtaCenterWrap}>
+                  <View style={styles.navEtaRow}>
+                    <Text style={styles.navDurationGreen}>
+                      {`${activeDurationMins} min`}
+                    </Text>
+                    <Text style={styles.navEcoIcon}> 🍃</Text>
+                  </View>
+                  <Text style={[styles.navDistanceEtaSub, { color: colors.onSurfaceVariant }]}>
+                    {`${activeDistanceKm} km · ${calculatedEtaTime}`}
+                  </Text>
+                </View>
+
+                {/* Right: Go back to map overview */}
+                <TouchableOpacity
+                  onPress={() => {
+                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                    setNavMinimized(true);
+                  }}
+                  style={[
+                    styles.navExitCircleBtn,
+                    {
+                      backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+                      borderColor: colors.line,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Go back to map overview"
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <AppIcon name="back" size={20} color={colors.onBackground} />
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
-        )}
+
+          {/* When NOT navigating full-screen, show standard scrollable overview */}
+          {(!isNavigating || navMinimized) && (
+            <ScrollView
+              style={styles.driveScroll}
+              contentContainerStyle={[styles.driveScrollContent, { paddingBottom: 160 }]}
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Top Partner / Drive Status Strip */}
+              {isConnected ? (
+                <View style={styles.liveMetricsHero}>
+                  <View style={styles.heroDistanceRow}>
+                    <Text style={[styles.heroDistanceNumber, { color: colors.ink }]}>
+                      {distNumber}
+                    </Text>
+                    <Text style={[styles.heroDistanceUnit, { color: colors.ink }]}>
+                      {distUnit}
+                    </Text>
+                  </View>
+                  <Text style={[styles.directionSentence, { color: colors.muted }]}>
+                    {directionSentence}
+                  </Text>
+                </View>
+              ) : (
+                <View style={[styles.waitingHeroBanner, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
+                  <View style={styles.waitingHeroLeft}>
+                    <View style={[styles.waitingPulseDot, { backgroundColor: colors.cobalt }]} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.waitingHeroTitle, { color: colors.onBackground }]}>
+                        Waiting for partner to join
+                      </Text>
+                      <Text style={[styles.waitingHeroSubtitle, { color: colors.onSurfaceVariant }]}>
+                        Drive code: {appState.session?.code || '------'}
+                      </Text>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    onPress={handleShareInvite}
+                    style={[styles.sharePillBtn, { backgroundColor: colors.cobalt }]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Share code"
+                  >
+                    <AppIcon name="share" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                    <Text style={styles.sharePillText}>Share</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {/* If navigation is active but minimized, show Tap-to-Expand banner */}
+              {isNavigating && navMinimized && (
+                <TouchableOpacity
+                  onPress={() => {
+                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                    setNavMinimized(false);
+                  }}
+                  style={[styles.navMinimizedBanner, { backgroundColor: colors.cobalt }]}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tap to expand full-screen navigation"
+                >
+                  <AppIcon name="navigate" size={18} color="#FFFFFF" style={{ marginRight: 10 }} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.navMinimizedBannerTitle}>Navigation in progress</Text>
+                    <Text style={styles.navMinimizedBannerSub} numberOfLines={1}>
+                      {myRoute?.steps?.[0]?.maneuver?.instruction || 'Follow route'} · Tap to expand ↗
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
+
+              {/* Destination & Directions Card */}
+              {myDestination ? (
+                <View style={[styles.routeCard, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
+                  <View style={styles.routeCardHeader}>
+                    <View style={styles.routeDestInfo}>
+                      <View style={[styles.destBadge, { backgroundColor: colors.cobalt }]}>
+                        <AppIcon name="destination" size={18} color="#FFFFFF" />
+                      </View>
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <Text style={[styles.routeDestTitle, { color: colors.onBackground }]} numberOfLines={1}>
+                          {myDestination.name}
+                        </Text>
+                        {myRoute && (
+                          <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]}>
+                            {activeDistanceKm} km · {activeDurationMins} min
+                          </Text>
+                        )}
+                      </View>
+                    </View>
+
+                    <TouchableOpacity
+                      onPress={() => setDestModalOpen(true)}
+                      style={[styles.changeDestBtn, { borderColor: colors.line }]}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={[styles.changeDestBtnText, { color: colors.cobalt }]}>Change</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* Multi-Route Alternatives Horizontal Selector (Matching Image 2) */}
+                  {myRoute?.alternatives && myRoute.alternatives.length > 1 && (
+                    <View style={styles.multiRouteSection}>
+                      <Text style={[styles.multiRouteHeader, { color: colors.onSurfaceVariant }]}>
+                        SELECT ROUTE
+                      </Text>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={styles.multiRouteScroll}
+                      >
+                        {myRoute.alternatives.map((route, idx) => {
+                          const isSelected = selectedRouteOption?.id === route.id;
+                          const mins = Math.round(route.durationSeconds / 60);
+                          const km = (route.distanceMeters / 1000).toFixed(1);
+                          const fastestMins = Math.round((myRoute.alternatives?.[0]?.durationSeconds || 0) / 60);
+                          const diff = mins - fastestMins;
+                          const subtitle = idx === 0 ? 'Fastest' : diff > 0 ? `+${diff} min` : 'Alt';
+
+                          return (
+                            <TouchableOpacity
+                              key={route.id}
+                              onPress={() => handleSelectRoute(route)}
+                              style={[
+                                styles.multiRoutePill,
+                                isSelected
+                                  ? [styles.multiRoutePillActive, { backgroundColor: colors.cobalt, borderColor: colors.cobalt }]
+                                  : [styles.multiRoutePillInactive, { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)', borderColor: colors.line }],
+                              ]}
+                              activeOpacity={0.8}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Route ${idx + 1}: ${mins} min`}
+                            >
+                              <Text style={[styles.multiRouteTime, { color: isSelected ? '#FFFFFF' : colors.onBackground }]}>
+                                {isSelected ? `✓ ${mins} min` : `${mins} min`}
+                              </Text>
+                              <Text style={[styles.multiRouteSub, { color: isSelected ? 'rgba(255,255,255,0.85)' : colors.onSurfaceVariant }]}>
+                                {`${subtitle} · ${km} km`}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  )}
+
+                  {/* Upcoming Turn Preview */}
+                  {activeSteps && activeSteps.length > 0 && (
+                    <View style={[styles.nextTurnPreview, { backgroundColor: isDark ? 'rgba(77, 116, 255, 0.08)' : 'rgba(27, 70, 245, 0.05)' }]}>
+                      <AppIcon name="navigate" size={18} color={colors.cobalt} style={{ marginRight: 8 }} />
+                      <Text style={[styles.nextTurnText, { color: colors.onBackground }]} numberOfLines={2}>
+                        {activeSteps[0].maneuver?.instruction || activeSteps[0].name || 'Proceed along route'}
+                      </Text>
+                    </View>
+                  )}
+
+                  {/* Turn List */}
+                  {stepsExpanded && activeSteps && (
+                    <View style={styles.expandedStepsContainer}>
+                      <Text style={[styles.allDirectionsTitle, { color: colors.onSurfaceVariant }]}>
+                        TURN-BY-TURN DIRECTIONS
+                      </Text>
+                      {activeSteps.map((step, idx) => (
+                        <View key={idx} style={styles.stepItemRow}>
+                          <View style={[styles.stepDot, { backgroundColor: idx === 0 ? colors.cobalt : colors.outline }]} />
+                          <View style={{ flex: 1, marginLeft: 10 }}>
+                            <Text style={[styles.stepInstruction, { color: colors.onBackground }]}>
+                              {step.maneuver?.instruction || step.name || 'Proceed along route'}
+                            </Text>
+                            <Text style={[styles.stepDistance, { color: colors.onSurfaceVariant }]}>
+                              {step.distanceMeters >= 1000
+                                ? `${(step.distanceMeters / 1000).toFixed(1)} km`
+                                : `${Math.round(step.distanceMeters)} m`}
+                            </Text>
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+
+                  {/* Start / Expand Navigation Button */}
+                  <View style={styles.routeActionRow}>
+                    {activeSteps && activeSteps.length > 1 && (
+                      <TouchableOpacity
+                        onPress={() => setStepsExpanded((prev) => !prev)}
+                        style={[styles.stepsToggleBtn, { borderColor: colors.line }]}
+                        accessibilityRole="button"
+                      >
+                        <AppIcon name="route" size={16} color={colors.onSurface} style={{ marginRight: 6 }} />
+                        <Text style={[styles.stepsToggleText, { color: colors.onSurface }]}>
+                          {stepsExpanded ? 'Hide turns' : 'View turns'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+
+                    <AppButton
+                      title={isNavigating ? 'Expand Navigation' : 'Start Navigation'}
+                      size="md"
+                      variant="primary"
+                      icon="navigate"
+                      onPress={() => {
+                        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                        setIsNavigating(true);
+                        setNavMinimized(false);
+                      }}
+                      accessibilityLabel="Start in-app road navigation"
+                      style={{ flex: 1, marginLeft: activeSteps && activeSteps.length > 1 ? 8 : 0 }}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  onPress={() => setDestModalOpen(true)}
+                  style={[styles.addDestPrompt, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}
+                  activeOpacity={0.88}
+                  accessibilityRole="button"
+                  accessibilityLabel="Set destination"
+                >
+                  <View style={[styles.addDestIconCircle, { backgroundColor: isDark ? 'rgba(77, 116, 255, 0.15)' : 'rgba(27, 70, 245, 0.1)' }]}>
+                    <AppIcon name="destination" size={20} color={colors.cobalt} />
+                  </View>
+                  <View style={{ flex: 1, marginLeft: 12 }}>
+                    <Text style={[styles.addDestTitle, { color: colors.onBackground }]}>
+                      Where are you heading?
+                    </Text>
+                    <Text style={[styles.addDestSubtitle, { color: colors.onSurfaceVariant }]}>
+                      Set a destination to view live route, turns, and ETA
+                    </Text>
+                  </View>
+                  <AppIcon name="navigate" size={18} color={colors.muted} />
+                </TouchableOpacity>
+              )}
+
+              {/* Standard Quick Vibes Bar */}
+              <View style={[styles.driverVibeBar, { backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)', borderColor: colors.line }]}>
+                <TouchableOpacity
+                  onPress={() => handleSendDriverVibe('🎶', 'Jamming')}
+                  style={styles.quickVibeBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send jamming vibe"
+                >
+                  <Text style={styles.quickVibeEmoji}>🎶</Text>
+                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Jam</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => handleSendDriverVibe('⛽', 'Low fuel')}
+                  style={styles.quickVibeBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send fuel vibe"
+                >
+                  <Text style={styles.quickVibeEmoji}>⛽</Text>
+                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Fuel</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => handleSendDriverVibe('🛑', 'Pit stop')}
+                  style={styles.quickVibeBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send pit stop vibe"
+                >
+                  <Text style={styles.quickVibeEmoji}>🛑</Text>
+                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Stop</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => handleSendDriverVibe('☕', 'Coffee')}
+                  style={styles.quickVibeBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send coffee vibe"
+                >
+                  <Text style={styles.quickVibeEmoji}>☕</Text>
+                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Coffee</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => setStatusSheetOpen(true)}
+                  style={[styles.quickVibeBtn, styles.quickVibeMoreBtn]}
+                  accessibilityRole="button"
+                  accessibilityLabel="More vibes"
+                >
+                  <AppIcon name="more" size={18} color={colors.cobalt} />
+                  <Text style={[styles.quickVibeLabel, { color: colors.cobalt }]}>More</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          )}
+        </View>
+
+        {/* Music Tab (Persistent offscreen when on Drive tab, zero background audio interruption) */}
+        <View
+          pointerEvents={activeTab === 'music' ? 'auto' : 'none'}
+          style={[
+            styles.tabContentWrap,
+            styles.musicContainer,
+            activeTab !== 'music' && styles.hiddenTabContent,
+          ]}
+        >
+          <MusicTab />
+        </View>
       </View>
 
-      {/* ── 2027 Floating Bottom Dock (hidden when keyboard is open to avoid obscuring search/content) ── */}
-      {!isKeyboardVisible && (
-        <View style={[styles.dockContainer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+      {/* ── 2027 Floating Bottom Dock (hidden when keyboard is open or navigating full-screen) ── */}
+      {!isKeyboardVisible && (!isNavigating || navMinimized) && (
+        <View
+          pointerEvents="box-none"
+          style={[styles.dockContainer, { paddingBottom: Math.max(insets.bottom, 12) }]}
+        >
+          {/* Subtle gradient scrim to smoothly fade out scrolling items behind dock */}
+          <LinearGradient
+            colors={[
+              'rgba(0,0,0,0)',
+              isDark ? 'rgba(7, 11, 26, 0.75)' : 'rgba(248, 250, 252, 0.75)',
+              isDark ? 'rgba(7, 11, 26, 0.98)' : 'rgba(248, 250, 252, 0.98)',
+            ]}
+            style={styles.dockScrim}
+            pointerEvents="none"
+          />
           <View
             style={[
               styles.dockPill,
               {
-                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.92)' : 'rgba(255, 255, 255, 0.92)',
+                backgroundColor: isDark ? 'rgba(15, 22, 49, 0.94)' : 'rgba(255, 255, 255, 0.94)',
                 borderColor: colors.line,
               },
             ]}
           >
-            {/* Drive Tab Pill */}
-            <TouchableOpacity
-              onPress={() => setActiveTab('drive')}
-              activeOpacity={0.8}
+            {/* Sliding Active Pill Background Indicator */}
+            <Animated.View
               style={[
-                styles.dockTabBtn,
-                activeTab === 'drive' && {
+                styles.dockActiveIndicator,
+                {
                   backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
+                  transform: [
+                    {
+                      translateX: tabAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0, 121],
+                      }),
+                    },
+                  ],
                 },
               ]}
+            />
+
+            {/* Drive Tab Pill */}
+            <TouchableOpacity
+              onPress={() => {
+                if (activeTab !== 'drive') {
+                  setActiveTab('drive');
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                }
+              }}
+              activeOpacity={0.85}
+              style={styles.dockTabBtn}
               accessibilityRole="tab"
               accessibilityState={{ selected: activeTab === 'drive' }}
               accessibilityLabel="Drive tab"
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={styles.dockTabContent}>
                 <AppIcon
                   name="drive"
                   size={18}
@@ -583,7 +1209,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       ? isDark
                         ? '#0A1230'
                         : '#FFFFFF'
-                      : colors.onSurfaceVariant
+                      : isDark
+                      ? 'rgba(255, 255, 255, 0.65)'
+                      : 'rgba(10, 18, 48, 0.6)'
                   }
                   style={{ marginRight: 6 }}
                 />
@@ -596,7 +1224,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           ? isDark
                             ? '#0A1230'
                             : '#FFFFFF'
-                          : colors.onSurfaceVariant,
+                          : isDark
+                          ? 'rgba(255, 255, 255, 0.65)'
+                          : 'rgba(10, 18, 48, 0.6)',
                     },
                   ]}
                 >
@@ -605,42 +1235,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               </View>
             </TouchableOpacity>
 
-            {/* Center Action (FAB) */}
+            {/* Music Tab Pill */}
             <TouchableOpacity
               onPress={() => {
-                if (isConnected) {
-                  setStatusSheetOpen(true);
-                } else {
-                  setDestModalOpen(true);
+                if (activeTab !== 'music') {
+                  setActiveTab('music');
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                 }
               }}
               activeOpacity={0.85}
-              style={[styles.dockCenterFab, { backgroundColor: colors.cobalt }]}
-              accessibilityRole="button"
-              accessibilityLabel={isConnected ? 'Open status menu' : 'Add destination'}
-            >
-              <AppIcon
-                name={isConnected ? 'more' : 'add'}
-                size={20}
-                color="#FFFFFF"
-              />
-            </TouchableOpacity>
-
-            {/* Music Tab Pill */}
-            <TouchableOpacity
-              onPress={() => setActiveTab('music')}
-              activeOpacity={0.8}
-              style={[
-                styles.dockTabBtn,
-                activeTab === 'music' && {
-                  backgroundColor: isDark ? '#EEF2FF' : '#0A1230',
-                },
-              ]}
+              style={styles.dockTabBtn}
               accessibilityRole="tab"
               accessibilityState={{ selected: activeTab === 'music' }}
               accessibilityLabel="Music tab"
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={styles.dockTabContent}>
                 <AppIcon
                   name="music"
                   size={18}
@@ -649,7 +1258,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       ? isDark
                         ? '#0A1230'
                         : '#FFFFFF'
-                      : colors.onSurfaceVariant
+                      : isDark
+                      ? 'rgba(255, 255, 255, 0.65)'
+                      : 'rgba(10, 18, 48, 0.6)'
                   }
                   style={{ marginRight: 6 }}
                 />
@@ -662,7 +1273,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           ? isDark
                             ? '#0A1230'
                             : '#FFFFFF'
-                          : colors.onSurfaceVariant,
+                          : isDark
+                          ? 'rgba(255, 255, 255, 0.65)'
+                          : 'rgba(10, 18, 48, 0.6)',
                     },
                   ]}
                 >
@@ -679,42 +1292,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         visible={statusSheetOpen}
         onClose={() => setStatusSheetOpen(false)}
         partnerName={partner?.displayName || 'Partner'}
+        onSendVibe={handleSendDriverVibe}
+        onSendMessage={handleSendCustomMessage}
       />
-
-      {/* ── Turn-by-Turn In-App Navigation HUD ──────────────────── */}
-      {myDestination && (
-        <NavigationHUD
-          visible={navHudOpen}
-          onClose={() => setNavHudOpen(false)}
-          destination={{
-            name: myDestination.name,
-            latitude: myDestination.lat,
-            longitude: myDestination.lng,
-          }}
-          initialRoute={
-            myRoute || {
-              distanceMeters: 64000,
-              durationSeconds: 2520,
-              geometry: { type: 'LineString', coordinates: [] },
-              fetchedAt: Date.now(),
-              steps: [
-                {
-                  name: myDestination.name || 'Lonavala',
-                  distanceMeters: 400,
-                  durationSeconds: 45,
-                  maneuver: {
-                    type: 'turn',
-                    modifier: 'straight',
-                    location: [73.8567, 18.5204],
-                    instruction: 'Head north toward ' + (myDestination.name || 'destination'),
-                    icon: 'go-straight',
-                  },
-                },
-              ],
-            }
-          }
-        />
-      )}
 
       {/* ── Destination Modal ───────────────────────────────────── */}
       <DestinationModal
@@ -722,13 +1302,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setDestModalOpen(false)}
         currentDestination={myDestination}
         onClear={async () => {
+          const prevDest = myDestination;
           dispatch({ type: 'SET_MY_DESTINATION', payload: null });
-          if (channel) {
-            broadcastDestinationClear(channel, appState.user?.displayName || 'Driver', appState.user?.id || '');
-          }
-          if (appState.session?.id) {
-            try {
-              await supabase
+          setDestModalOpen(false);
+          try {
+            if (channel) {
+              broadcastDestinationClear(channel, appState.user?.displayName || 'Driver', appState.user?.id || '');
+            }
+            if (appState.session?.id) {
+              const { error } = await supabase
                 .from('sessions')
                 .update({
                   destination_name: null,
@@ -736,28 +1318,50 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   destination_lng: null,
                 })
                 .eq('id', appState.session.id);
-            } catch {}
+              if (error) throw error;
+            }
+          } catch (err) {
+            dispatch({ type: 'SET_MY_DESTINATION', payload: prevDest });
+            notify({
+              id: `dest-clear-err-${Date.now()}`,
+              type: 'destination',
+              priority: 'high',
+              title: 'Destination Clear Failed',
+              message: 'Could not remove destination. Restored previous destination.',
+              duration: 3500,
+            });
           }
-          setDestModalOpen(false);
         }}
         onSelect={async (dest: any) => {
+          const prevDest = myDestination;
           dispatch({ type: 'SET_MY_DESTINATION', payload: dest });
-          if (channel) {
-            broadcastDestinationSet(channel, dest, appState.user?.displayName || 'Driver', appState.user?.id || '');
-          }
-          if (appState.session?.id) {
-            try {
-              await supabase
+          setDestModalOpen(false);
+          try {
+            if (channel) {
+              broadcastDestinationSet(channel, dest, appState.user?.displayName || 'Driver', appState.user?.id || '');
+            }
+            if (appState.session?.id) {
+              const { error } = await supabase
                 .from('sessions')
                 .update({
                   destination_name: dest.name,
-                  destination_lat: dest.latitude,
-                  destination_lng: dest.longitude,
+                  destination_lat: dest.lat ?? dest.latitude,
+                  destination_lng: dest.lng ?? dest.longitude,
                 })
                 .eq('id', appState.session.id);
-            } catch {}
+              if (error) throw error;
+            }
+          } catch (err) {
+            dispatch({ type: 'SET_MY_DESTINATION', payload: prevDest });
+            notify({
+              id: `dest-set-err-${Date.now()}`,
+              type: 'destination',
+              priority: 'high',
+              title: 'Destination Update Failed',
+              message: 'Failed to update destination. Reverted.',
+              duration: 3500,
+            });
           }
-          setDestModalOpen(false);
         }}
       />
 
@@ -816,6 +1420,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       <NotificationSettingsModal
         visible={notificationSettingsVisible}
         onClose={() => setNotificationSettingsVisible(false)}
+      />
+
+      {/* Route Proposal Modal (Partner suggested an alternative route preference) */}
+      <RouteProposalModal
+        visible={!!appState.routeProposal}
+        proposal={appState.routeProposal}
+        onAccept={handleAcceptRouteProposal}
+        onReject={handleRejectRouteProposal}
+      />
+
+      {/* ── Prominent Attention-Grabbing Vibe Reaction Overlay ──── */}
+      <VibeOverlay
+        vibe={activeVibe}
+        onFinished={() => setActiveVibe(null)}
+        isNavigating={isNavigating && !navMinimized}
       />
     </SafeAreaView>
   );
@@ -918,6 +1537,248 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingTop: Spacing.md,
     paddingHorizontal: 26,
+  },
+  liveMetricsHero: {
+    alignItems: 'center',
+    paddingTop: Spacing.sm,
+    paddingHorizontal: 20,
+    marginBottom: Spacing.xs,
+  },
+  waitingHeroBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 14,
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    marginHorizontal: 20,
+    marginBottom: Spacing.xs,
+  },
+  waitingHeroLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+  },
+  waitingPulseDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginRight: 10,
+  },
+  waitingHeroTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  waitingHeroSubtitle: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+  sharePillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: BorderRadius.pill,
+    marginLeft: 8,
+  },
+  sharePillText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  middleMapSection: {
+    marginHorizontal: 20,
+    marginTop: Spacing.xs,
+    marginBottom: Spacing.sm,
+  },
+  driveMapBox: {
+    width: '100%',
+    height: 320,
+    borderRadius: BorderRadius.xl,
+    overflow: 'hidden',
+  },
+  locPendingCard: {
+    height: 220,
+    borderRadius: BorderRadius.xl,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  locPendingTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    marginTop: 8,
+  },
+  locPendingSub: {
+    fontSize: 13,
+    textAlign: 'center',
+    marginTop: 4,
+  },
+  routeCard: {
+    marginHorizontal: 20,
+    borderRadius: BorderRadius.xl,
+    borderWidth: 1,
+    padding: 16,
+    marginBottom: Spacing.sm,
+  },
+  routeCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  routeDestInfo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+  },
+  destBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  routeDestTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  routeMetricsText: {
+    fontSize: 14,
+    marginTop: 2,
+  },
+  changeDestBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: BorderRadius.pill,
+    borderWidth: 1,
+  },
+  changeDestBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  nextTurnPreview: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 10,
+    borderRadius: BorderRadius.md,
+    marginTop: 12,
+  },
+  nextTurnText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  expandedStepsContainer: {
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#94A3B8',
+  },
+  allDirectionsTitle: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    marginBottom: 8,
+  },
+  stepItemRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    paddingVertical: 6,
+  },
+  stepDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginTop: 5,
+  },
+  stepInstruction: {
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  stepDistance: {
+    fontSize: 12,
+    marginTop: 1,
+  },
+  routeActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 14,
+  },
+  stepsToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+  },
+  stepsToggleText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  addDestPrompt: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 20,
+    padding: 16,
+    borderRadius: BorderRadius.xl,
+    borderWidth: 1,
+    marginBottom: Spacing.sm,
+  },
+  addDestIconCircle: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  addDestTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  addDestSubtitle: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+  driverVibeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    marginHorizontal: 20,
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    marginTop: 4,
+    marginBottom: 12,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.08,
+    shadowRadius: 10,
+    elevation: 3,
+  },
+  quickVibeBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  quickVibeEmoji: {
+    fontSize: 22,
+    lineHeight: 26,
+  },
+  quickVibeLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  quickVibeMoreBtn: {
+    paddingHorizontal: 8,
   },
   heroDistanceRow: {
     flexDirection: 'row',
@@ -1056,45 +1917,59 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     zIndex: 100,
   },
+  dockScrim: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 120,
+  },
   dockPill: {
     flexDirection: 'row',
     alignItems: 'center',
+    position: 'relative',
+    width: 250,
+    height: 52,
     borderRadius: BorderRadius.full,
-    padding: 6,
+    padding: 4,
     borderWidth: 1,
     shadowColor: '#000000',
     shadowOffset: { width: 0, height: 8 },
     shadowOpacity: 0.15,
     shadowRadius: 16,
     elevation: 6,
-    gap: 6,
+  },
+  dockActiveIndicator: {
+    position: 'absolute',
+    top: 4,
+    bottom: 4,
+    left: 4,
+    width: 121,
+    borderRadius: BorderRadius.full,
+    zIndex: 1,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.12,
+    shadowRadius: 4,
+    elevation: 2,
   },
   dockTabBtn: {
-    paddingHorizontal: 20,
-    paddingVertical: 10,
+    flex: 1,
+    height: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
     borderRadius: BorderRadius.full,
+  },
+  dockTabContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   dockTabText: {
     fontSize: 15,
     fontWeight: '600',
     letterSpacing: -0.2,
-  },
-  dockCenterFab: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#1B46F5',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  dockFabIcon: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '700',
   },
   confirmBackdrop: {
     flex: 1,
@@ -1143,5 +2018,237 @@ const styles = StyleSheet.create({
   keepDrivingText: {
     fontSize: 15,
     fontWeight: '600',
+  },
+  tabContentWrap: {
+    flex: 1,
+  },
+  hiddenTabContent: {
+    position: 'absolute',
+    top: -99999,
+    left: -99999,
+    opacity: 0,
+    zIndex: -1,
+  },
+  fullscreenMapContainer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 40,
+    borderRadius: 0,
+  },
+  embeddedMapContainer: {
+    height: 260,
+    borderRadius: 20,
+    overflow: 'hidden',
+    marginHorizontal: 26,
+    marginBottom: Spacing.md,
+  },
+  fullscreenDriveMap: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 0,
+  },
+  navOverheadCard: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    zIndex: 45,
+    borderRadius: 20,
+    padding: 14,
+    borderWidth: 1,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.16,
+    shadowRadius: 12,
+    elevation: 8,
+  },
+  navManeuverRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  navManeuverIconBadge: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navInstructionText: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  navDistanceSub: {
+    fontSize: 13,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  navActionCircleBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 8,
+  },
+  navFloatingVibeBar: {
+    position: 'absolute',
+    left: 26,
+    right: 26,
+    zIndex: 50,
+    elevation: 8,
+    marginBottom: 0,
+  },
+  navMinimizedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    borderRadius: 14,
+    marginHorizontal: 26,
+    marginBottom: 10,
+  },
+  navMinimizedBannerTitle: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  navMinimizedBannerSub: {
+    color: 'rgba(255,255,255,0.85)',
+    fontSize: 12,
+    marginTop: 1,
+  },
+  navOverheadCardGreen: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    zIndex: 45,
+    borderRadius: 20,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    backgroundColor: '#064E3B',
+    borderWidth: 1,
+    borderColor: '#047857',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 12,
+    elevation: 8,
+  },
+  navManeuverIconBadgeGreen: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navInstructionTextGreen: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: -0.2,
+  },
+  navNextStepSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 3,
+  },
+  navNextStepSubLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#A7F3D0',
+  },
+  navNextStepSubText: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: '#D1FAE5',
+    flexShrink: 1,
+  },
+  navBottomBarGoogle: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    zIndex: 60,
+    borderRadius: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderWidth: 1.5,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 12,
+    elevation: 12,
+  },
+  navExitCircleBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navEtaCenterWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navEtaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  navDurationGreen: {
+    fontSize: 22,
+    fontWeight: '900',
+    color: '#10B981',
+    letterSpacing: -0.5,
+  },
+  navEcoIcon: {
+    fontSize: 14,
+    marginLeft: 3,
+  },
+  navDistanceEtaSub: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  multiRouteSection: {
+    marginTop: 8,
+    marginBottom: 10,
+  },
+  multiRouteHeader: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1,
+    marginBottom: 6,
+  },
+  multiRouteScroll: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingBottom: 2,
+  },
+  multiRoutePill: {
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderWidth: 1.5,
+    minWidth: 90,
+  },
+  multiRoutePillActive: {},
+  multiRoutePillInactive: {},
+  multiRouteTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  multiRouteTime: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  multiRouteSub: {
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
   },
 });

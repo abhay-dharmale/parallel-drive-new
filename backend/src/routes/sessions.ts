@@ -145,10 +145,13 @@ router.post(
     }
 
     try {
-      // Find the session
+      // Find the session with eager-loaded creator profile (eliminates N+1 user roundtrip)
       const { data: session, error: findError } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, created_at')
+        .select(`
+          id, creator_id, partner_id, status, created_at,
+          creator:users!sessions_creator_id_fkey(display_name)
+        `)
         .eq('code', code.trim().toUpperCase())
         .eq('status', 'waiting')
         .maybeSingle();
@@ -219,12 +222,9 @@ router.post(
         return;
       }
 
-      // Fetch creator display name
-      const { data: creator } = await supabase
-        .from('users')
-        .select('display_name')
-        .eq('id', session.creator_id)
-        .single();
+      // Extract eager-loaded creator display name (no extra query)
+      const creatorRecord = (session.creator as unknown as { display_name: string }[] | null)?.[0] ?? (session.creator as any) ?? null;
+      const creatorDisplayName = creatorRecord?.display_name ?? 'Driver';
 
       console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (${code})`);
 
@@ -232,7 +232,7 @@ router.post(
         sessionId: session.id,
         userId,
         creatorId: session.creator_id,
-        partnerName: creator?.display_name ?? 'Driver',
+        partnerName: creatorDisplayName,
         activatedAt,
         leaseExpiresAt,
         maxExpiresAt,
