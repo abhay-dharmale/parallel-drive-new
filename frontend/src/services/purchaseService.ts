@@ -96,7 +96,7 @@ export async function isProUser(): Promise<boolean> {
     }
   }
 
-  // 2. Fallback to cached device keychain status
+  // 2. In demo/development or offline mode, honor cached device keychain status
   return getCachedProStatus();
 }
 

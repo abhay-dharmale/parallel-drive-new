@@ -37,33 +37,74 @@ function resolveApiUrl(raw?: string): string {
     }
     return trimmed;
   }
-  return __DEV__
-    ? 'http://localhost:3000'
-    : 'https://parallel-drive-new.vercel.app';
+  return 'https://parallel-drive-new.vercel.app';
 }
 
 export const API_URL: string = resolveApiUrl(process.env.EXPO_PUBLIC_API_URL);
 
 /**
  * Get the current Supabase access token for backend API auth.
- * Returns null if not authenticated.
+ * Protected with a 4-second timeout to prevent deadlocks from stale AsyncStorage locks.
+ * Returns null if not authenticated or if getSession hangs.
  */
 export async function getAccessToken(): Promise<string | null> {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  return session?.access_token ?? null;
+  try {
+    const sessionPromise = supabase.auth.getSession();
+    const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
+      setTimeout(() => resolve({ data: { session: null } }), 4000)
+    );
+    const result = await Promise.race([sessionPromise, timeoutPromise]);
+    const session = result?.data?.session;
+    if (!session) return null;
+
+    // Proactively refresh if token has expired or is expiring within 60s
+    if (session.expires_at && session.expires_at * 1000 < Date.now() + 60_000) {
+      try {
+        const refreshRes = await supabase.auth.refreshSession();
+        if (refreshRes.data?.session?.access_token) {
+          return refreshRes.data.session.access_token;
+        }
+      } catch {}
+      try {
+        const anonRes = await supabase.auth.signInAnonymously();
+        return anonRes.data?.session?.access_token ?? null;
+      } catch {}
+    }
+
+    return session.access_token ?? null;
+  } catch (err) {
+    console.warn('[supabaseClient] getAccessToken error:', err);
+    return null;
+  }
 }
 
 /**
  * Authenticated fetch wrapper — automatically attaches the Supabase JWT.
- * Use for all calls to the Parallel Drive backend.
+ * Resilient against expired or locked sessions:
+ * - If token is missing/stale, provisions a fresh anonymous session.
+ * - If 401 occurs, silently clears stale auth and retries once with a fresh token.
+ * - Handles AbortController timeouts with user-friendly error messages.
  */
 export async function authFetch(
   path: string,
   options: RequestInit = {}
 ): Promise<Response> {
-  const token = await getAccessToken();
+  let token = await getAccessToken();
+
+  // If no token, provision an anonymous session immediately with timeout protection
+  if (!token) {
+    try {
+      const anonPromise = supabase.auth.signInAnonymously();
+      const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
+        setTimeout(() => resolve({ data: { session: null } }), 4000)
+      );
+      const result = await Promise.race([anonPromise, timeoutPromise]);
+      token = (result as any)?.data?.session?.access_token ?? null;
+    } catch (e) {
+      console.warn('[authFetch] fallback signInAnonymously error:', e);
+    }
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string>),
@@ -71,14 +112,48 @@ export async function authFetch(
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12_000);
+  // 30-second total timeout for resilient mobile & cold-start requests
+  const timeout = setTimeout(() => controller.abort(), 30_000);
 
   try {
-    return await fetch(`${API_URL}${path}`, {
+    const res = await fetch(`${API_URL}${path}`, {
       ...options,
       headers,
       signal: options.signal ?? controller.signal,
     });
+
+    // If 401 Unauthorized, token is expired/invalid. Re-authenticate anonymously and retry once with fresh timeout.
+    if (res.status === 401 && !path.includes('/auth/')) {
+      console.warn('[authFetch] 401 received. Provisioning fresh anonymous session and retrying...');
+      try {
+        await supabase.auth.signOut();
+        const { data } = await supabase.auth.signInAnonymously();
+        const freshToken = data?.session?.access_token;
+        if (freshToken) {
+          headers['Authorization'] = `Bearer ${freshToken}`;
+          const retryController = new AbortController();
+          const retryTimeout = setTimeout(() => retryController.abort(), 20_000);
+          try {
+            return await fetch(`${API_URL}${path}`, {
+              ...options,
+              headers,
+              signal: options.signal ?? retryController.signal,
+            });
+          } finally {
+            clearTimeout(retryTimeout);
+          }
+        }
+      } catch (retryErr) {
+        console.warn('[authFetch] retry after 401 failed:', retryErr);
+      }
+    }
+
+    return res;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Connection timed out. Please check your network and try again.');
+    }
+    throw err;
   } finally {
     clearTimeout(timeout);
   }

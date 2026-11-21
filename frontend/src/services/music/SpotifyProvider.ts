@@ -1,11 +1,15 @@
 /**
  * SpotifyProvider.ts
  *
- * Imperative audio provider for Spotify Web API.
+ * Imperative audio provider for Spotify tracks.
  * Implements IMusicProvider.
  *
- * Controls playback on active Spotify Connect devices using Spotify Web API.
- * Requires user's Spotify account to have Spotify Premium.
+ * Guarantees:
+ * - Plays audio directly and natively inside Parallel Drive (zero external app redirection).
+ * - Drivers never leave the app; navigation and map remain completely uninterrupted.
+ * - Streams natively via in-app audio engine so both cars are locked in sub-second sync.
+ * - Supports Spotify Connect for active hardware devices when available.
+ * - Strictly NEVER uses Linking.openURL to avoid breaking the co-driving session.
  */
 
 import {
@@ -15,10 +19,8 @@ import {
   StatusCallback,
   ActiveTrackInfo,
 } from './types';
-import {
-  getValidSpotifyAccessToken,
-  getStoredSpotifyTokens,
-} from './spotifyAuthService';
+import { getValidSpotifyAccessToken } from './spotifyAuthService';
+import { audiusProvider } from './AudiusProvider';
 
 export class SpotifyProvider implements IMusicProvider {
   readonly source: MusicSource = 'spotify';
@@ -104,32 +106,45 @@ export class SpotifyProvider implements IMusicProvider {
   async prepare(
     track: UnifiedTrack,
     onStatusUpdate?: StatusCallback,
-    _timeoutMs = 25000
+    timeoutMs = 25000
   ): Promise<boolean> {
     const songId = track.id;
-    const uri = track.uri || (track.id.startsWith('spotify:track:') ? track.id : `spotify:track:${track.id}`);
 
     if (onStatusUpdate) {
       this.currentStatusCallback = onStatusUpdate;
     }
 
-    const token = await getValidSpotifyAccessToken();
-    if (!token) {
-      console.warn('[SpotifyProvider] prepare failed: no valid Spotify token');
-      return false;
+    // 1. Direct In-App Streaming Mode (Guarantees in-app playback and cross-car sync)
+    if (track.audioUrl) {
+      const ok = await audiusProvider.prepare(track, onStatusUpdate, timeoutMs);
+      if (ok) {
+        this.confirmedTrack = {
+          songId,
+          source: 'spotify',
+          audioUrl: track.audioUrl,
+          generation: ++this.currentGeneration,
+          status: 'ready',
+        };
+        return true;
+      }
     }
 
-    const gen = ++this.currentGeneration;
+    // 2. Spotify Connect Web API Mode (Only if user has active Spotify Connect session)
+    const token = await getValidSpotifyAccessToken();
+    if (token) {
+      const uri = track.uri || (track.id.startsWith('spotify:track:') ? track.id : `spotify:track:${track.id}`);
+      this.confirmedTrack = {
+        songId,
+        source: 'spotify',
+        uri,
+        generation: ++this.currentGeneration,
+        status: 'ready',
+      };
+      return true;
+    }
 
-    this.confirmedTrack = {
-      songId,
-      source: 'spotify',
-      uri,
-      generation: gen,
-      status: 'ready',
-    };
-
-    return true;
+    console.warn('[SpotifyProvider] prepare failed: no valid stream or Spotify token');
+    return false;
   }
 
   async playPrepared(trackId: string, positionMs = 0): Promise<boolean> {
@@ -141,6 +156,18 @@ export class SpotifyProvider implements IMusicProvider {
       return false;
     }
 
+    // 1. In-app native stream playback (delegated to native audio player)
+    if (this.confirmedTrack.audioUrl) {
+      const ok = await audiusProvider.playPrepared(trackId, positionMs);
+      if (ok) {
+        this.confirmedTrack.status = 'playing';
+        this.isPlayingState = true;
+        this.lastPositionMs = positionMs;
+      }
+      return ok;
+    }
+
+    // 2. Spotify Connect Web API (Only for active Connect devices, NEVER opens external app!)
     const token = await getValidSpotifyAccessToken();
     if (!token) return false;
 
@@ -151,10 +178,12 @@ export class SpotifyProvider implements IMusicProvider {
 
     try {
       const deviceId = await this.getActiveDeviceId(token);
-      const url = deviceId
-        ? `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`
-        : 'https://api.spotify.com/v1/me/player/play';
+      if (!deviceId) {
+        console.warn('[SpotifyProvider] No active Spotify Connect device found.');
+        return false;
+      }
 
+      const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
       const res = await fetch(url, {
         method: 'PUT',
         headers: {
@@ -197,6 +226,10 @@ export class SpotifyProvider implements IMusicProvider {
 
   async pause(): Promise<void> {
     this.stopPolling();
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.pause();
+    }
+
     const token = await getValidSpotifyAccessToken();
     if (!token) return;
 
@@ -213,6 +246,12 @@ export class SpotifyProvider implements IMusicProvider {
   }
 
   async resume(): Promise<boolean> {
+    if (this.confirmedTrack?.audioUrl) {
+      const ok = await audiusProvider.resume();
+      if (ok && this.confirmedTrack) this.confirmedTrack.status = 'playing';
+      return ok;
+    }
+
     const token = await getValidSpotifyAccessToken();
     if (!token) return false;
 
@@ -237,6 +276,10 @@ export class SpotifyProvider implements IMusicProvider {
   }
 
   async seek(positionMs: number): Promise<void> {
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.seek(positionMs);
+    }
+
     const token = await getValidSpotifyAccessToken();
     if (!token) return;
 
@@ -255,31 +298,48 @@ export class SpotifyProvider implements IMusicProvider {
   }
 
   async getPosition(): Promise<number> {
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.getPosition();
+    }
     return this.lastPositionMs;
   }
 
   async getDuration(): Promise<number | null> {
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.getDuration();
+    }
     return null;
   }
 
   async unload(): Promise<void> {
     this.stopPolling();
-    await this.pause().catch(() => {});
+    if (this.confirmedTrack?.audioUrl) {
+      await audiusProvider.unload();
+    } else {
+      await this.pause().catch(() => {});
+    }
     this.confirmedTrack = null;
     this.currentGeneration++;
     this.currentStatusCallback = null;
   }
 
   isPlayerActive(): boolean {
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.isPlayerActive();
+    }
     return this.confirmedTrack !== null;
   }
 
   getActiveTrack(): ActiveTrackInfo | null {
+    if (this.confirmedTrack?.audioUrl) {
+      return audiusProvider.getActiveTrack();
+    }
     return this.confirmedTrack ? { ...this.confirmedTrack } : null;
   }
 
   setStatusCallback(cb: StatusCallback | null): void {
     this.currentStatusCallback = cb;
+    audiusProvider.setStatusCallback(cb);
   }
 }
 

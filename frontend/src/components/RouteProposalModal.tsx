@@ -114,10 +114,10 @@ export default function RouteProposalModal({
 
           {/* Heading */}
           <Text style={[styles.title, { color: colors.onSurface }]}>
-            {proposerName} proposed an alternative route
+            {proposerName} suggested a route change
           </Text>
           <Text style={[styles.destinationLabel, { color: colors.onSurfaceVariant }]}>
-            Shared Destination: <Text style={{ color: colors.primary, fontWeight: '700' }}>{destinationName}</Text>
+            Destination: <Text style={{ color: colors.primary, fontWeight: '700' }}>{destinationName}</Text>
           </Text>
 
           {/* Partner Metrics Summary */}
@@ -132,9 +132,14 @@ export default function RouteProposalModal({
               },
             ]}
           >
-            <Text style={[styles.cardSectionTag, { color: colors.onSurfaceVariant }]}>
-              PROPOSED ROUTE DETAILS
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <Text style={[styles.cardSectionTag, { color: colors.onSurfaceVariant, marginBottom: 0 }]}>
+                PROPOSED ROUTE
+              </Text>
+              <Text style={{ fontSize: 13, fontWeight: '700', color: colors.cobalt }}>
+                {proposal.routeTitle || proposal.alternativeRouteSummary || 'Alternative Route'}
+              </Text>
+            </View>
 
             <View style={styles.statsRow}>
               <View style={styles.statCol}>
@@ -171,8 +176,8 @@ export default function RouteProposalModal({
           <View style={styles.privacyNotice}>
             <AppIcon name="privacy" size={18} color={colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
             <Text style={[styles.privacyText, { color: colors.onSurfaceVariant }]}>
-              Exact GPS coordinates and raw routes are never exchanged. If accepted, your navigation will recalculate locally from your own current location to{' '}
-              <Text style={{ fontWeight: '700' }}>{destinationName}</Text>. Individual turn-by-turn directions may differ based on your position and traffic; identical road geometry is not guaranteed.
+              Exact GPS coordinates are never exchanged. If accepted, your navigation will recalculate locally from your location to{' '}
+              <Text style={{ fontWeight: '700' }}>{destinationName}</Text>.
             </Text>
           </View>
 
@@ -180,14 +185,14 @@ export default function RouteProposalModal({
           <View style={styles.actions}>
             <TouchableOpacity
               onPress={onAccept}
-              style={[styles.acceptBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+              style={[styles.acceptBtn, { backgroundColor: colors.cobalt, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
               activeOpacity={0.85}
               accessibilityRole="button"
-              accessibilityLabel="Switch to new route"
+              accessibilityLabel="Keep new route"
             >
-              <AppIcon name="route" size={18} color={colors.onPrimary} style={{ marginRight: 8 }} />
-              <Text style={[styles.acceptText, { color: colors.onPrimary }]}>
-                Switch to New Route
+              <AppIcon name="route" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
+              <Text style={[styles.acceptText, { color: '#FFFFFF' }]}>
+                Keep New Route
               </Text>
             </TouchableOpacity>
 
@@ -199,14 +204,16 @@ export default function RouteProposalModal({
                   backgroundColor: isDark
                     ? colors.surfaceContainerHigh
                     : colors.surfaceContainer,
+                  borderColor: colors.divider,
+                  borderWidth: 1,
                 },
               ]}
               activeOpacity={0.85}
               accessibilityRole="button"
-              accessibilityLabel="Keep current route"
+              accessibilityLabel="Keep existing route"
             >
               <Text style={[styles.rejectText, { color: colors.onSurface }]}>
-                Keep Current Route
+                Keep Existing Route
               </Text>
             </TouchableOpacity>
           </View>

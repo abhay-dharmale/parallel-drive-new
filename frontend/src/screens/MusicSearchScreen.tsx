@@ -174,33 +174,91 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
         if (source === 'spotify') {
           const token = await getValidSpotifyAccessToken();
-          if (!token) {
-            setSpotifyLinked(false);
-            setLoading(false);
-            return;
+          let spotifyTracks: Song[] = [];
+
+          if (token) {
+            try {
+              const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
+                trimmed
+              )}&type=track&limit=25&market=IN`;
+              const res = await fetch(url, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal,
+              });
+
+              if (reqId !== searchRequestIdRef.current) return;
+              if (res.ok) {
+                const data = await res.json();
+                spotifyTracks = (data.tracks?.items || []).map((item: any) => ({
+                  id: item.id,
+                  title: item.name,
+                  artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
+                  thumbnail: item.album?.images?.[0]?.url || '',
+                  duration: Math.round((item.duration_ms || 0) / 1000),
+                  source: 'spotify' as const,
+                  uri: item.uri,
+                  audioUrl: item.preview_url || undefined,
+                }));
+              }
+            } catch (e) {
+              console.warn('[Spotify search error]:', e);
+            }
           }
 
-          const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
-            trimmed
-          )}&type=track&limit=20`;
-          const res = await fetch(url, {
-            headers: { Authorization: `Bearer ${token}` },
-            signal,
-          });
-
           if (reqId !== searchRequestIdRef.current) return;
-          if (!res.ok) throw new Error('Spotify search error');
 
-          const data = await res.json();
-          songs = (data.tracks?.items || []).map((item: any) => ({
-            id: item.id,
-            title: item.name,
-            artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
-            thumbnail: item.album?.images?.[0]?.url || '',
-            duration: Math.round((item.duration_ms || 0) / 1000),
-            source: 'spotify' as const,
-            uri: item.uri,
-          }));
+          if (spotifyTracks.length > 0) {
+            songs = spotifyTracks;
+          } else {
+            // High-fidelity fallback: query regional and global music catalog (iTunes & YouTube)
+            try {
+              const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
+                trimmed
+              )}&entity=song&limit=25&country=IN`;
+              const itunesRes = await fetch(itunesUrl, { signal });
+              if (reqId !== searchRequestIdRef.current) return;
+              if (itunesRes.ok) {
+                const itunesData = await itunesRes.json();
+                if (Array.isArray(itunesData.results) && itunesData.results.length > 0) {
+                  songs = itunesData.results.map((item: any) => ({
+                    id: String(item.trackId || item.collectionId),
+                    title: item.trackName || item.collectionName || 'Track',
+                    artist: item.artistName || 'Artist',
+                    thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
+                    duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+                    source: 'spotify' as const,
+                    uri: `spotify:track:${item.trackId}`,
+                    audioUrl: item.previewUrl || undefined,
+                  }));
+                }
+              }
+            } catch (itunesErr) {
+              console.warn('[iTunes search fallback error]:', itunesErr);
+            }
+
+            // Second fallback if iTunes had no results: YouTube backend catalog
+            if (songs.length === 0) {
+              try {
+                const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
+                const ytRes = await authFetch(ytEndpoint, { signal });
+                if (reqId !== searchRequestIdRef.current) return;
+                if (ytRes.ok) {
+                  const ytData = await ytRes.json();
+                  if (Array.isArray(ytData) && ytData.length > 0) {
+                    songs = ytData.map((item: any) => ({
+                      id: item.id || item.youtubeVideoId,
+                      youtubeVideoId: item.youtubeVideoId || item.id,
+                      title: cleanHtmlEntities(item.title || 'Unknown Track'),
+                      artist: cleanHtmlEntities(item.artist || 'Artist'),
+                      thumbnail: item.thumbnail || '',
+                      duration: item.duration || 0,
+                      source: 'spotify' as const,
+                    }));
+                  }
+                }
+              } catch {}
+            }
+          }
         } else if (source === 'youtube') {
           // Route through backend cached search service (server-side key + Redis cache)
           const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;

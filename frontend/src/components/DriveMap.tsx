@@ -8,6 +8,7 @@ import {
   Platform,
   ActivityIndicator,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
@@ -26,6 +27,12 @@ let MapLibreComponents: {
 
 try {
   const _ml = require('@maplibre/maplibre-react-native');
+  if (typeof _ml?.setAccessToken === 'function') {
+    _ml.setAccessToken(null);
+  }
+  if (typeof _ml?.default?.setAccessToken === 'function') {
+    _ml.default.setAccessToken(null);
+  }
   const MapComp = _ml.Map || _ml.default?.Map;
   const CameraComp = _ml.Camera || _ml.default?.Camera;
   const MarkerComp = _ml.Marker || _ml.default?.Marker;
@@ -86,6 +93,7 @@ export interface DriveMapProps {
   selectedRouteId?: string;
   onSelectRoute?: (route: RouteOption) => void;
   focusedTarget?: MapFocusTarget;
+  isNavigating?: boolean;
   onRecenterPress?: () => void;
   style?: object;
 }
@@ -101,9 +109,11 @@ function DriveMapComponent({
   selectedRouteId,
   onSelectRoute,
   focusedTarget = 'destination',
+  isNavigating = false,
   style,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
 
   const [mapError, setMapError] = useState<boolean>(!MapLibreComponents);
   const [mapLoaded, setMapLoaded] = useState<boolean>(false);
@@ -145,6 +155,27 @@ function DriveMapComponent({
   const handleRecenter = useCallback(() => {
     const cam = cameraRef.current;
     if (!cam) return;
+
+    if (isNavigating && myLocation) {
+      if (typeof cam.flyTo === 'function') {
+        cam.flyTo({
+          center: [myLocation.longitude, myLocation.latitude],
+          zoom: 17.5,
+          pitch: 50,
+          bearing: effectiveHeading ?? 0,
+          duration: 700,
+        });
+      } else if (typeof cam.setCamera === 'function') {
+        cam.setCamera({
+          centerCoordinate: [myLocation.longitude, myLocation.latitude],
+          zoomLevel: 17.5,
+          pitch: 50,
+          heading: effectiveHeading ?? 0,
+          animationDuration: 700,
+        });
+      }
+      return;
+    }
 
     // Collect active coordinates
     const points: [number, number][] = [];
@@ -202,7 +233,36 @@ function DriveMapComponent({
         duration: 800,
       });
     }
-  }, [myLocation, partnerLocation, destination, focusedTarget]);
+  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading]);
+
+  // Handle mode switch between 3D Turn Navigation and standard 2D overview
+  useEffect(() => {
+    if (!mapLoaded || !myLocation) return;
+    const cam = cameraRef.current;
+    if (!cam) return;
+
+    if (isNavigating) {
+      if (typeof cam.flyTo === 'function') {
+        cam.flyTo({
+          center: [myLocation.longitude, myLocation.latitude],
+          zoom: 17.5,
+          pitch: 50,
+          bearing: effectiveHeading ?? 0,
+          duration: 800,
+        });
+      } else if (typeof cam.setCamera === 'function') {
+        cam.setCamera({
+          centerCoordinate: [myLocation.longitude, myLocation.latitude],
+          zoomLevel: 17.5,
+          pitch: 50,
+          heading: effectiveHeading ?? 0,
+          animationDuration: 800,
+        });
+      }
+    } else {
+      handleRecenter();
+    }
+  }, [isNavigating, mapLoaded, myLocation, effectiveHeading, handleRecenter]);
 
   // Initial fit when map first finishes loading
   useEffect(() => {
@@ -305,8 +365,11 @@ function DriveMapComponent({
         <Map
           style={styles.map}
           mapStyle={styleUrl}
+          androidView="texture"
           logo={false}
           attribution={false}
+          compass={false}
+          compassEnabled={false}
           onDidFinishLoadingMap={() => {
             setMapLoaded(true);
             setMapError(false);
@@ -340,7 +403,19 @@ function DriveMapComponent({
                     },
                   ]}
                 />
-                {hasHeading ? (
+                {isNavigating ? (
+                  <View
+                    style={[
+                      styles.nav3DPuck,
+                      {
+                        backgroundColor: colors.cobalt,
+                        transform: [{ rotate: `${effectiveHeading || 0}deg` }],
+                      },
+                    ]}
+                  >
+                    <AppIcon name="navigate" size={20} color="#FFFFFF" />
+                  </View>
+                ) : hasHeading ? (
                   <View
                     style={[
                       styles.navPuckHeading,
@@ -385,25 +460,56 @@ function DriveMapComponent({
             </Marker>
           )}
 
-          {/* Alternative Routes Lines (Subtle/Dashed) */}
-          {alternativeGeoJSONs.map((alt) => (
-            <GeoJSONSource key={alt.id} id={`alt-route-source-${alt.id}`} data={alt.feature}>
-              <Layer
-                id={`alt-route-line-${alt.id}`}
-                type="line"
-                paint={{
-                  'line-color': isDark ? '#7C8BA1' : '#94A3B8',
-                  'line-width': 3.5,
-                  'line-opacity': 0.7,
-                  'line-dasharray': [2, 2],
-                  'line-cap': 'round',
-                  'line-join': 'round',
+          {/* Alternative Routes Lines (Solid Slate Gray, matching Google Maps) */}
+          {alternativeGeoJSONs.map((alt) => {
+            const matchingRoute = alternativeRoutes?.find((r) => r.id === alt.id);
+            return (
+              <GeoJSONSource
+                key={alt.id}
+                id={`alt-route-source-${alt.id}`}
+                data={alt.feature}
+                onPress={() => {
+                  if (matchingRoute && onSelectRoute) {
+                    onSelectRoute(matchingRoute);
+                  }
                 }}
-              />
-            </GeoJSONSource>
-          ))}
+              >
+                {/* Wide invisible line casing for finger tap hit-testing on the route */}
+                <Layer
+                  id={`alt-route-hit-${alt.id}`}
+                  type="line"
+                  paint={{
+                    'line-color': '#000000',
+                    'line-width': 28,
+                    'line-opacity': 0.001,
+                  }}
+                  onPress={() => {
+                    if (matchingRoute && onSelectRoute) {
+                      onSelectRoute(matchingRoute);
+                    }
+                  }}
+                />
+                <Layer
+                  id={`alt-route-line-${alt.id}`}
+                  type="line"
+                  paint={{
+                    'line-color': isDark ? '#64748B' : '#94A3B8',
+                    'line-width': 5,
+                    'line-opacity': 0.75,
+                    'line-cap': 'round',
+                    'line-join': 'round',
+                  }}
+                  onPress={() => {
+                    if (matchingRoute && onSelectRoute) {
+                      onSelectRoute(matchingRoute);
+                    }
+                  }}
+                />
+              </GeoJSONSource>
+            );
+          })}
 
-          {/* Road-Following Route Line */}
+          {/* Road-Following Route Line (Vibrant Blue, Selected Route) */}
           {routeGeoJSON && (
             <GeoJSONSource id="road-route-source" data={routeGeoJSON}>
               <Layer
@@ -411,8 +517,8 @@ function DriveMapComponent({
                 type="line"
                 paint={{
                   'line-color': isDark ? '#0A1E4A' : '#FFFFFF',
-                  'line-width': 7,
-                  'line-opacity': 0.8,
+                  'line-width': 7.5,
+                  'line-opacity': 0.85,
                   'line-cap': 'round',
                   'line-join': 'round',
                 }}
@@ -422,121 +528,122 @@ function DriveMapComponent({
                 type="line"
                 paint={{
                   'line-color': colors.primary,
-                  'line-width': 4.5,
-                  'line-opacity': 0.95,
+                  'line-width': 5.5,
+                  'line-opacity': 1.0,
                   'line-cap': 'round',
                   'line-join': 'round',
                 }}
               />
             </GeoJSONSource>
           )}
-        </Map>
 
-        {/* Floating Route Options Bar */}
-        {alternativeRoutes && alternativeRoutes.length > 1 && (
-          <View style={styles.routePillsContainer} pointerEvents="box-none">
-            {alternativeRoutes.map((route, idx) => {
-              const isSelected = selectedRouteId
-                ? route.id === selectedRouteId
-                : route.isPrimary ?? idx === 0;
-              const mins = Math.round(route.durationSeconds / 60);
-              const km = (route.distanceMeters / 1000).toFixed(1);
+          {/* Interactive Badges on Map for Routes (Image 2) */}
+          {alternativeRoutes && alternativeRoutes.length > 1 && alternativeRoutes.map((route) => {
+            const isSelected = selectedRouteId
+              ? route.id === selectedRouteId
+              : route.isPrimary;
+            const coords = route.geometry?.coordinates;
+            if (!coords || coords.length < 2) return null;
+            const midCoord = coords[Math.floor(coords.length / 2)];
+            const mins = Math.round(route.durationSeconds / 60);
 
-              return (
+            return (
+              <Marker key={`route-badge-${route.id}`} id={`route-badge-${route.id}`} lngLat={midCoord}>
                 <TouchableOpacity
-                  key={route.id}
-                  style={[
-                    styles.routePill,
-                    isSelected
-                      ? [styles.routePillSelected, { backgroundColor: colors.primary }]
-                      : [
-                          styles.routePillUnselected,
-                          {
-                            backgroundColor: isDark
-                              ? 'rgba(15, 23, 42, 0.88)'
-                              : 'rgba(255, 255, 255, 0.94)',
-                            borderColor: colors.divider,
-                          },
-                        ],
-                  ]}
                   onPress={() => onSelectRoute?.(route)}
                   activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Select Route ${idx + 1}: ${mins} min`}
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  style={[
+                    styles.mapRouteBadge,
+                    isSelected ? styles.mapRouteBadgeActive : styles.mapRouteBadgeInactive,
+                    {
+                      backgroundColor: isSelected
+                        ? colors.cobalt
+                        : isDark
+                        ? 'rgba(30, 41, 59, 0.94)'
+                        : 'rgba(255, 255, 255, 0.96)',
+                      borderColor: isSelected ? '#FFFFFF' : colors.line,
+                    },
+                  ]}
                 >
-                  <View style={styles.routePillHeader}>
-                    <Text
-                      style={[
-                        styles.routePillTitle,
-                        { color: isSelected ? '#FFFFFF' : colors.onSurface },
-                      ]}
-                    >
-                      {`Route ${idx + 1}`}
-                    </Text>
-                    {isSelected && (
-                      <View style={styles.routePillCheck}>
-                        <AppIcon name="confirm" size={12} color="#FFFFFF" />
-                      </View>
-                    )}
-                  </View>
                   <Text
                     style={[
-                      styles.routePillSubtitle,
-                      {
-                        color: isSelected ? 'rgba(255,255,255,0.92)' : colors.onSurfaceVariant,
-                      },
+                      styles.mapRouteBadgeText,
+                      { color: isSelected ? '#FFFFFF' : colors.onSurface },
                     ]}
                   >
-                    {`${mins} min (${km} km)`}
+                    {`${mins} min`}
                   </Text>
                 </TouchableOpacity>
-              );
-            })}
+              </Marker>
+            );
+          })}
+        </Map>
+
+        {/* Floating Controls Toolbar */}
+        {isNavigating ? (
+          // In Navigation mode: Single Recenter / Compass button cleanly placed below the green banner
+          <TouchableOpacity
+            style={[
+              styles.navRecenterFloatingBtn,
+              {
+                top: Math.max(insets?.top || 0, 24) + 120,
+                backgroundColor: isDark
+                  ? 'rgba(15, 23, 42, 0.92)'
+                  : 'rgba(255, 255, 255, 0.94)',
+                borderColor: colors.line,
+              },
+            ]}
+            onPress={handleRecenter}
+            accessibilityRole="button"
+            accessibilityLabel="Recenter navigation heading"
+            activeOpacity={0.8}
+          >
+            <AppIcon name="recenter" size={20} color={colors.onSurface} />
+          </TouchableOpacity>
+        ) : (
+          // In Overview mode: Dual Toolbar (External maps + Recenter)
+          <View
+            style={[
+              styles.mapFloatingToolbar,
+              {
+                backgroundColor: isDark
+                  ? 'rgba(15, 23, 42, 0.90)'
+                  : 'rgba(255, 255, 255, 0.92)',
+                borderColor: colors.line,
+              },
+            ]}
+          >
+            <TouchableOpacity
+              style={styles.mapToolBtn}
+              onPress={openExternalMaps}
+              accessibilityRole="button"
+              accessibilityLabel="Open turn-by-turn navigation in Google Maps"
+              activeOpacity={0.75}
+            >
+              <AppIcon name="external-link" size={18} color={colors.onSurface} />
+            </TouchableOpacity>
+            <View style={[styles.mapToolDivider, { backgroundColor: colors.line }]} />
+            <TouchableOpacity
+              style={styles.mapToolBtn}
+              onPress={handleRecenter}
+              accessibilityRole="button"
+              accessibilityLabel="Recenter map bounds"
+              activeOpacity={0.75}
+            >
+              <AppIcon name="recenter" size={18} color={colors.onSurface} />
+            </TouchableOpacity>
           </View>
         )}
 
-        {/* Recenter Button */}
-        <TouchableOpacity
-          style={[
-            styles.recenterBtn,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainerHighest
-                : colors.surfaceContainerLowest,
-            },
-          ]}
-          onPress={handleRecenter}
-          accessibilityRole="button"
-          accessibilityLabel="Recenter map bounds"
-          activeOpacity={0.8}
-        >
-          <AppIcon name="recenter" size={20} color={colors.onSurface} />
-        </TouchableOpacity>
-
-        {/* Open in external navigation button */}
-        <TouchableOpacity
-          style={[
-            styles.externalFloatingBtn,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainerHighest
-                : colors.surfaceContainerLowest,
-            },
-          ]}
-          onPress={openExternalMaps}
-          accessibilityRole="button"
-          accessibilityLabel="Open turn-by-turn navigation in Google Maps"
-          activeOpacity={0.8}
-        >
-          <AppIcon name="external-link" size={20} color={colors.onSurface} />
-        </TouchableOpacity>
-
-        {/* Map Attribution */}
-        <View style={styles.attributionContainer} pointerEvents="none">
-          <Text style={[styles.attributionText, { color: colors.outline }]}>
-            © OpenFreeMap • © OpenStreetMap
-          </Text>
-        </View>
+        {/* Map Attribution (Only in overview mode) */}
+        {!isNavigating && (
+          <View style={styles.attributionContainer} pointerEvents="none">
+            <Text style={[styles.attributionText, { color: colors.outline }]}>
+              © OpenFreeMap • © OpenStreetMap
+            </Text>
+          </View>
+        )}
       </MapErrorBoundary>
     </View>
   );
@@ -607,35 +714,71 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 1,
   },
-  recenterBtn: {
+  mapFloatingToolbar: {
     position: 'absolute',
-    right: Spacing.md,
-    bottom: Spacing.lg + 16,
+    top: 14,
+    right: 14,
     width: 42,
-    height: 42,
     borderRadius: 21,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 4,
+    ...Shadows.card,
+    zIndex: 25,
+    elevation: 8,
+  },
+  navRecenterFloatingBtn: {
+    position: 'absolute',
+    right: 14,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Shadows.elevated,
+    zIndex: 50,
+    elevation: 10,
+  },
+  mapToolBtn: {
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mapToolDivider: {
+    width: 20,
+    height: 1,
+    opacity: 0.6,
+    marginVertical: 2,
+  },
+  mapRouteBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 14,
+    borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
     ...Shadows.card,
-    zIndex: 10,
+    elevation: 5,
   },
-  recenterIcon: {
-    fontSize: 18,
+  mapRouteBadgeActive: {},
+  mapRouteBadgeInactive: {},
+  mapRouteBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
   },
-  externalFloatingBtn: {
-    position: 'absolute',
-    right: Spacing.md,
-    bottom: Spacing.lg + 64,
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+  nav3DPuck: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
-    ...Shadows.card,
-    zIndex: 10,
-  },
-  externalFloatingIcon: {
-    fontSize: 18,
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    ...Shadows.ambient,
+    elevation: 6,
   },
   attributionContainer: {
     position: 'absolute',

@@ -17,6 +17,16 @@ export const SONG_ROW_HEIGHT = 68;
 
 import { useTheme } from '../utils/theme';
 
+function cleanHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
+
 function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement {
   const { colors, isDark } = useTheme();
 
@@ -24,10 +34,15 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
     <TouchableOpacity
       style={[
         styles.row,
-        isPlaying && {
-          backgroundColor: isDark
-            ? colors.surfaceContainerHigh
-            : colors.surfaceContainerLow,
+        {
+          backgroundColor: isPlaying
+            ? isDark
+              ? 'rgba(77, 116, 255, 0.18)'
+              : 'rgba(27, 70, 245, 0.1)'
+            : isDark
+            ? 'rgba(15, 23, 42, 0.6)'
+            : 'rgba(255, 255, 255, 0.85)',
+          borderColor: isPlaying ? colors.cobalt : colors.line,
         },
       ]}
       onPress={() => onPress(song)}
@@ -36,13 +51,16 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
       accessibilityLabel={`Play ${song.title} by ${song.artist}`}
     >
       {/* Thumbnail */}
-      <View style={styles.imageWrapper}>
+      <View style={[styles.imageWrapper, { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.05)' }]}>
         {song.thumbnail ? (
           <Image
             source={{ uri: song.thumbnail }}
             style={styles.thumbnail as ImageStyle}
             contentFit="cover"
             cachePolicy="memory-disk"
+            priority="low"
+            recyclingKey={song.id}
+            transition={150}
           />
         ) : (
           <View
@@ -69,13 +87,13 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
           ]}
           numberOfLines={1}
         >
-          {song.title}
+          {cleanHtmlEntities(song.title)}
         </Text>
         <Text
           style={[styles.artist, { color: colors.onSurfaceVariant }]}
           numberOfLines={1}
         >
-          {song.artist}
+          {cleanHtmlEntities(song.artist || '')}
         </Text>
       </View>
 
@@ -86,9 +104,11 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
             style={[styles.playingDot, { backgroundColor: colors.primary }]}
           />
         )}
-        <Text style={[styles.duration, { color: colors.onSurfaceVariant }]}>
-          {formatDuration(song.duration)}
-        </Text>
+        {song.duration > 0 && (
+          <Text style={[styles.duration, { color: colors.onSurfaceVariant }]}>
+            {formatDuration(song.duration)}
+          </Text>
+        )}
       </View>
     </TouchableOpacity>
   );
@@ -100,10 +120,13 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
     height: SONG_ROW_HEIGHT,
     gap: Spacing.md,
+    borderRadius: 14,
+    marginBottom: 8,
+    borderWidth: 1,
   },
   rowActive: {},
   imageWrapper: {

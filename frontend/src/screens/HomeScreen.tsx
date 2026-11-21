@@ -24,7 +24,7 @@ type Props = {
 };
 
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, toggleTheme } = useTheme();
   const isFocused = useIsFocused();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
 
@@ -55,6 +55,31 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
       style={[styles.container, { backgroundColor: colors.background }]}
       edges={['top', 'bottom']}
     >
+      {/* Top Bar with Consistent Theme Toggle */}
+      <View style={styles.topBar}>
+        <View style={{ flex: 1 }} />
+        <Pressable
+          onPress={toggleTheme}
+          style={({ pressed }) => [
+            styles.themeToggleBtn,
+            {
+              backgroundColor: isDark ? colors.surfaceContainer : colors.surface,
+              borderColor: colors.borderDefault,
+              opacity: pressed ? 0.75 : 1,
+            },
+          ]}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={`Switch to ${isDark ? 'light' : 'dark'} mode`}
+        >
+          <AppIcon
+            name="theme"
+            size={20}
+            color={colors.textPrimary}
+          />
+        </Pressable>
+      </View>
+
       <View style={styles.content}>
         {/* Top 2027 Hero Diagram: Two points, one thread */}
         <View style={styles.heroVisualContainer}>
@@ -144,8 +169,23 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: 26,
     justifyContent: 'space-between',
-    paddingTop: Spacing.xl,
+    paddingTop: Spacing.sm,
     paddingBottom: Spacing.lg,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 26,
+    paddingTop: Spacing.xs,
+    paddingBottom: Spacing.xs,
+  },
+  themeToggleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   heroVisualContainer: {
     flex: 1.2,

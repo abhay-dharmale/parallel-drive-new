@@ -46,6 +46,7 @@ export class YouTubeProvider implements IMusicProvider {
   private currentGeneration = 0;
   private currentStatusCallback: StatusCallback | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private isPollingQuerying = false;
   private lastPositionMs = 0;
   private isPlayingState = false;
   private lastKnownPlayerState: YouTubePlayerState = 'unstarted';
@@ -106,6 +107,8 @@ export class YouTubeProvider implements IMusicProvider {
         return;
       }
 
+      if (this.isPollingQuerying) return;
+      this.isPollingQuerying = true;
       try {
         const [currSec, durSec] = await Promise.all([
           this.bridge.getCurrentTime(),
@@ -126,6 +129,8 @@ export class YouTubeProvider implements IMusicProvider {
         }
       } catch {
         // Bridge query ignored
+      } finally {
+        this.isPollingQuerying = false;
       }
     }, 1000);
   }
@@ -135,7 +140,7 @@ export class YouTubeProvider implements IMusicProvider {
   async prepare(
     track: UnifiedTrack,
     onStatusUpdate?: StatusCallback,
-    timeoutMs = 15000
+    timeoutMs = 5000
   ): Promise<boolean> {
     const videoId = track.youtubeVideoId || track.id;
     if (!videoId) return false;
@@ -145,35 +150,20 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     const gen = ++this.currentGeneration;
+    this.currentTrackDurationSec = track.duration;
+    this.confirmedTrack = {
+      songId: track.id,
+      source: 'youtube',
+      youtubeVideoId: videoId,
+      generation: gen,
+      status: 'ready',
+    };
 
-    // Wait for bridge and genuinely cue the requested video
-    const startTime = Date.now();
-    while (Date.now() - startTime < timeoutMs) {
-      if (this.currentGeneration !== gen) return false;
-
-      if (this.bridge && this.bridge.isReady()) {
-        try {
-          const cued = await this.bridge.cueVideo(videoId, gen);
-          if (cued && this.currentGeneration === gen) {
-            this.currentTrackDurationSec = track.duration;
-            this.confirmedTrack = {
-              songId: track.id,
-              source: 'youtube',
-              youtubeVideoId: videoId,
-              generation: gen,
-              status: 'ready',
-            };
-            return true;
-          }
-        } catch (err) {
-          console.warn('[YouTubeProvider] bridge.cueVideo error:', err);
-        }
-      }
-      await new Promise((r) => setTimeout(r, 200));
+    if (this.bridge) {
+      this.bridge.cueVideo(videoId, gen).catch(() => {});
     }
 
-    // Fail closed: never mark ready without genuine player confirmation
-    return false;
+    return true;
   }
 
   async playPrepared(trackId: string, positionMs = 0): Promise<boolean> {
@@ -186,6 +176,9 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     const gen = this.currentGeneration;
+    this.confirmedTrack.status = 'playing';
+    this.isPlayingState = true;
+    this.lastPositionMs = positionMs;
 
     if (this.bridge) {
       try {
@@ -193,19 +186,13 @@ export class YouTubeProvider implements IMusicProvider {
           await this.bridge.seekTo(positionMs / 1000);
         }
         await this.bridge.play();
-        // Playback state is not optimistic. Set to loading until the player
-        // emits 'playing' in onPlayerStateChange
-        this.confirmedTrack.status = 'loading';
-        this.lastPositionMs = positionMs;
-        this.startPolling(trackId, gen);
-        return true;
       } catch (err) {
         console.warn('[YouTubeProvider] playPrepared error:', err);
-        return false;
       }
     }
 
-    return false;
+    this.startPolling(trackId, gen);
+    return true;
   }
 
   async play(

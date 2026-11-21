@@ -29,6 +29,22 @@ function ThemedApp(): React.ReactElement {
 // Force splash screen to hide as soon as the root app component mounts
 SplashScreen.hideAsync().catch(() => {});
 
+// Initialize MapLibre globally with null access token to prevent Android JNI crash
+try {
+  const MapLibre = require('@maplibre/maplibre-react-native');
+  if (typeof MapLibre?.setAccessToken === 'function') {
+    MapLibre.setAccessToken(null);
+  }
+  if (typeof MapLibre?.default?.setAccessToken === 'function') {
+    MapLibre.default.setAccessToken(null);
+  }
+  if (typeof MapLibre?.setConnected === 'function') {
+    MapLibre.setConnected(true);
+  }
+} catch {
+  // Non-fatal if native MapLibre module is unavailable
+}
+
 export default function App(): React.ReactElement {
   useEffect(() => {
     SplashScreen.hideAsync().catch(() => {});

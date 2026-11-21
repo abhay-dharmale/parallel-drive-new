@@ -51,6 +51,8 @@ export interface RouteProposalItem {
   proposerName: string;
   destinationVersion?: number;
   destinationName: string;
+  routeId?: string;
+  routeTitle?: string;
   alternativeRouteSummary?: string;
   routeSummary?: {
     summary?: string;
@@ -357,7 +359,7 @@ function reducer(state: AppState, action: AppAction): AppState {
           // DO NOT auto-set isPlaying to true here!
           isPlaying: false,
           positionMs: 0,
-          durationMs: 0,
+          durationMs: action.payload?.duration ? action.payload.duration * 1000 : 0,
           partnerSyncRequest: null,
           playbackState: action.payload ? 'loading' : 'idle',
         },
@@ -947,6 +949,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           const executeAccept = async () => {
             if (pendingInviteRef.current !== eventId) return;
 
+            // Immediately set current song so player hosts (YouTubePlayerHost, etc.) mount and register their bridge
+            dispatch({ type: 'SET_CURRENT_SONG', payload: song });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
             dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'loading' });
 
@@ -969,6 +973,33 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             };
 
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
+            if (!resolvedAudioUrl && song.source !== 'youtube') {
+              try {
+                const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`).catch(() => null);
+                if (resp && resp.ok) {
+                  const data = await resp.json();
+                  if (data.audioUrl) resolvedAudioUrl = data.audioUrl;
+                }
+              } catch {}
+
+              if (!resolvedAudioUrl && song.title) {
+                try {
+                  const q = `${song.title} ${song.artist || ''}`.trim();
+                  const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(q)}&source=audius`).catch(() => null);
+                  if (searchResp && searchResp.ok) {
+                    const songs = await searchResp.json();
+                    if (Array.isArray(songs) && songs.length > 0) {
+                      const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`).catch(() => null);
+                      if (playResp && playResp.ok) {
+                        const playData = await playResp.json();
+                        if (playData.audioUrl) resolvedAudioUrl = playData.audioUrl;
+                      }
+                    }
+                  }
+                } catch {}
+              }
+            }
+
             let loaded = false;
 
             const unifiedTrack: audioService.UnifiedTrack = {
@@ -1664,7 +1695,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           proposerUserId,
           proposerName,
           destination,
+          destinationName,
+          routeId,
+          routeTitle,
           alternativeRouteSummary,
+          routeSummary,
+          distanceMeters,
+          durationSeconds,
           deltaDistanceMeters,
           deltaDurationSeconds,
         } = payload;
@@ -1684,8 +1721,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           proposerId: proposerUserId || '',
           proposerUserId,
           proposerName: proposerName || 'Partner',
-          destinationName: destination?.name || myDestinationRef.current?.name || 'Destination',
-          alternativeRouteSummary: alternativeRouteSummary || 'Alternative Route',
+          destinationName: destinationName || destination?.name || myDestinationRef.current?.name || 'Destination',
+          routeId: routeId || payload.routeId,
+          routeTitle: routeTitle || payload.routeTitle || alternativeRouteSummary || 'Alternative Route',
+          alternativeRouteSummary: alternativeRouteSummary || routeTitle || 'Alternative Route',
+          routeSummary: routeSummary || {
+            summary: alternativeRouteSummary || routeTitle || 'Alternative Route',
+            distanceMeters: distanceMeters ?? (payload.distanceMeters || 0),
+            durationSeconds: durationSeconds ?? (payload.durationSeconds || 0),
+            deltaDistanceMeters,
+            deltaDurationSeconds,
+          },
           deltaDistanceMeters,
           deltaDurationSeconds,
           createdAt: Date.now(),
@@ -1747,17 +1793,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        const { vibeEmoji, userName } = payload as {
+        const { vibeEmoji, userName, message } = payload as {
           vibeEmoji: string;
           userName: string;
+          message?: string;
         };
-        playVibeSound(categorizeVibe(vibeEmoji));
+        playVibeSound(categorizeVibe(vibeEmoji, message));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `vibe-${Date.now()}`,
-            type: 'vibe',
+            type: message ? 'message' : 'vibe',
             emoji: vibeEmoji,
+            message,
             fromName: userName,
           },
         });
@@ -1765,16 +1813,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        const { message, userName } = payload as {
+        const { message, userName, emoji } = payload as {
           message: string;
           userName: string;
+          emoji?: string;
         };
-        playVibeSound(categorizeVibe(undefined, message));
+        playVibeSound(categorizeVibe(emoji, message));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `msg-${Date.now()}`,
             type: 'message',
+            emoji: emoji || '💬',
             message,
             fromName: userName,
           },
@@ -2536,24 +2586,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 export function broadcastVibe(
   channel: RealtimeChannel,
   emoji: string,
-  userName: string
+  userName: string,
+  message?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'vibe_sent',
-    payload: { vibeEmoji: emoji, userName },
+    payload: { vibeEmoji: emoji, userName, message },
   });
 }
 
 export function broadcastMessage(
   channel: RealtimeChannel,
   message: string,
-  userName: string
+  userName: string,
+  emoji?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'quick_message',
-    payload: { message, userName },
+    payload: { message, userName, emoji },
   });
 }
 
@@ -2793,7 +2845,11 @@ export async function broadcastRouteProposal(
     proposerName?: string;
     destination?: { name: string };
     destinationName?: string;
+    routeId?: string;
+    routeTitle?: string;
     alternativeRouteSummary: string;
+    distanceMeters?: number;
+    durationSeconds?: number;
     deltaDistanceMeters?: number;
     deltaDurationSeconds?: number;
     destinationVersion?: number;
@@ -2836,7 +2892,18 @@ export async function broadcastRouteProposal(
     proposerUserId: proposal.proposerUserId,
     proposerName: proposal.proposerName || 'Driver',
     destinationName: destName,
+    routeId: proposal.routeId,
+    routeTitle: proposal.routeTitle || proposal.alternativeRouteSummary,
     alternativeRouteSummary: proposal.alternativeRouteSummary,
+    distanceMeters: proposal.distanceMeters ?? 0,
+    durationSeconds: proposal.durationSeconds ?? 0,
+    routeSummary: {
+      summary: proposal.routeTitle || proposal.alternativeRouteSummary,
+      distanceMeters: proposal.distanceMeters ?? 0,
+      durationSeconds: proposal.durationSeconds ?? 0,
+      deltaDistanceMeters: proposal.deltaDistanceMeters ?? 0,
+      deltaDurationSeconds: proposal.deltaDurationSeconds ?? 0,
+    },
     deltaDistanceMeters: proposal.deltaDistanceMeters ?? 0,
     deltaDurationSeconds: proposal.deltaDurationSeconds ?? 0,
     status: 'pending',
