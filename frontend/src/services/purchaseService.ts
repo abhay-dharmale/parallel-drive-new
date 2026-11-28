@@ -79,6 +79,10 @@ export async function initPurchases(userId?: string): Promise<void> {
   }
 }
 
+export async function resetProStatus(): Promise<void> {
+  await setCachedProStatus(false);
+}
+
 export async function isProUser(): Promise<boolean> {
   const apiKey =
     Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;

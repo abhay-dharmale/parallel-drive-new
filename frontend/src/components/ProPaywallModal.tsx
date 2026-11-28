@@ -24,6 +24,7 @@ import {
   getProPackages,
   purchasePro,
   restorePurchases,
+  resetProStatus,
   ProPackageOption,
 } from '../services/purchaseService';
 import AppIcon from './AppIcon';
@@ -32,12 +33,14 @@ interface Props {
   visible: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  onResetFree?: () => void;
 }
 
 export default function ProPaywallModal({
   visible,
   onClose,
   onSuccess,
+  onResetFree,
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const [packages, setPackages] = useState<ProPackageOption[]>([]);
@@ -94,6 +97,15 @@ export default function ProPaywallModal({
     } finally {
       setRestoring(false);
     }
+  };
+
+  const handleResetDemo = async () => {
+    await resetProStatus();
+    setStatusMsg('Reset to Free tier. Pro features locked for demo.');
+    onResetFree?.();
+    setTimeout(() => {
+      onClose();
+    }, 900);
   };
 
   return (
@@ -269,6 +281,14 @@ export default function ProPaywallModal({
               <TouchableOpacity onPress={onClose}>
                 <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
                   Keep Free Version
+                </Text>
+              </TouchableOpacity>
+
+              <Text style={{ color: colors.onSurfaceVariant }}>•</Text>
+
+              <TouchableOpacity onPress={handleResetDemo}>
+                <Text style={[styles.linkText, { color: colors.cobalt }]}>
+                  Reset Demo (Free)
                 </Text>
               </TouchableOpacity>
             </View>

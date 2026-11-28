@@ -197,7 +197,6 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                   duration: Math.round((item.duration_ms || 0) / 1000),
                   source: 'spotify' as const,
                   uri: item.uri,
-                  audioUrl: item.preview_url || undefined,
                 }));
               }
             } catch (e) {
@@ -210,53 +209,52 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           if (spotifyTracks.length > 0) {
             songs = spotifyTracks;
           } else {
-            // High-fidelity fallback: query regional and global music catalog (iTunes & YouTube)
+            // High-fidelity fallback: query YouTube backend catalog first for latest releases & movie soundtracks
             try {
-              const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
-                trimmed
-              )}&entity=song&limit=25&country=IN`;
-              const itunesRes = await fetch(itunesUrl, { signal });
+              const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
+              const ytRes = await authFetch(ytEndpoint, { signal });
               if (reqId !== searchRequestIdRef.current) return;
-              if (itunesRes.ok) {
-                const itunesData = await itunesRes.json();
-                if (Array.isArray(itunesData.results) && itunesData.results.length > 0) {
-                  songs = itunesData.results.map((item: any) => ({
-                    id: String(item.trackId || item.collectionId),
-                    title: item.trackName || item.collectionName || 'Track',
-                    artist: item.artistName || 'Artist',
-                    thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
-                    duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+              if (ytRes.ok) {
+                const ytData = await ytRes.json();
+                if (Array.isArray(ytData) && ytData.length > 0) {
+                  songs = ytData.map((item: any) => ({
+                    id: item.id || item.youtubeVideoId,
+                    youtubeVideoId: item.youtubeVideoId || item.id,
+                    title: cleanHtmlEntities(item.title || 'Unknown Track'),
+                    artist: cleanHtmlEntities(item.artist || 'Artist'),
+                    thumbnail: item.thumbnail || '',
+                    duration: item.duration || 0,
                     source: 'spotify' as const,
-                    uri: `spotify:track:${item.trackId}`,
-                    audioUrl: item.previewUrl || undefined,
                   }));
                 }
               }
-            } catch (itunesErr) {
-              console.warn('[iTunes search fallback error]:', itunesErr);
-            }
+            } catch {}
 
-            // Second fallback if iTunes had no results: YouTube backend catalog
+            // Additional regional music catalog fallback if YouTube had no results
             if (songs.length === 0) {
               try {
-                const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
-                const ytRes = await authFetch(ytEndpoint, { signal });
+                const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
+                  trimmed
+                )}&entity=song&limit=25&country=IN`;
+                const itunesRes = await fetch(itunesUrl, { signal });
                 if (reqId !== searchRequestIdRef.current) return;
-                if (ytRes.ok) {
-                  const ytData = await ytRes.json();
-                  if (Array.isArray(ytData) && ytData.length > 0) {
-                    songs = ytData.map((item: any) => ({
-                      id: item.id || item.youtubeVideoId,
-                      youtubeVideoId: item.youtubeVideoId || item.id,
-                      title: cleanHtmlEntities(item.title || 'Unknown Track'),
-                      artist: cleanHtmlEntities(item.artist || 'Artist'),
-                      thumbnail: item.thumbnail || '',
-                      duration: item.duration || 0,
+                if (itunesRes.ok) {
+                  const itunesData = await itunesRes.json();
+                  if (Array.isArray(itunesData.results) && itunesData.results.length > 0) {
+                    songs = itunesData.results.map((item: any) => ({
+                      id: String(item.trackId || item.collectionId),
+                      title: item.trackName || item.collectionName || 'Track',
+                      artist: item.artistName || 'Artist',
+                      thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
+                      duration: Math.round((item.trackTimeMillis || 180000) / 1000),
                       source: 'spotify' as const,
+                      uri: `spotify:track:${item.trackId}`,
                     }));
                   }
                 }
-              } catch {}
+              } catch (itunesErr) {
+                console.warn('[iTunes search fallback error]:', itunesErr);
+              }
             }
           }
         } else if (source === 'youtube') {
@@ -371,7 +369,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 type: 'UPDATE_POSITION',
                 payload: {
                   positionMs: status.positionMillis,
-                  durationMs: status.durationMillis ?? 0,
+                  durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
                 },
               });
               if (status.didJustFinish) {
@@ -397,7 +395,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 type: 'UPDATE_POSITION',
                 payload: {
                   positionMs: status.positionMillis,
-                  durationMs: status.durationMillis ?? 0,
+                  durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
                 },
               });
               if (status.didJustFinish) {
@@ -431,7 +429,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               type: 'UPDATE_POSITION',
               payload: {
                 positionMs: status.positionMillis,
-                durationMs: status.durationMillis ?? 0,
+                durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
               },
             });
             if (status.didJustFinish) {

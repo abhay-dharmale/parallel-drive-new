@@ -90,13 +90,14 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
 function getManeuverIconName(type?: string, modifier?: string): IconName {
   const t = (type || '').toLowerCase();
   const m = (modifier || '').toLowerCase();
-  if (t.includes('roundabout')) return 'roundabout';
-  if (t.includes('uturn') || m.includes('uturn') || m === 'u turn') return 'u-turn';
-  if (m.includes('sharp left') || m.includes('left') || t.includes('left')) return 'turn-left';
-  if (m.includes('sharp right') || m.includes('right') || t.includes('right')) return 'turn-right';
+  if (t.includes('arrive') || t.includes('destination')) return 'finish-flag';
+  if (t === 'depart') return 'navigate';
+  if (t.includes('roundabout') || t.includes('rotary')) return 'roundabout';
+  if (t.includes('uturn') || m.includes('uturn') || m === 'u turn' || m === 'u-turn') return 'u-turn';
   if (m.includes('slight left') || m.includes('keep left')) return 'keep-left';
   if (m.includes('slight right') || m.includes('keep right')) return 'keep-right';
-  if (t.includes('arrive') || t.includes('destination')) return 'finish-flag';
+  if (m.includes('sharp left') || m.includes('left') || t.includes('left')) return 'turn-left';
+  if (m.includes('sharp right') || m.includes('right') || t.includes('right')) return 'turn-right';
   return 'go-straight';
 }
 

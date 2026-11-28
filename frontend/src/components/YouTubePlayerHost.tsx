@@ -1,34 +1,51 @@
 /**
  * YouTubePlayerHost.tsx
  *
- * Embedded official YouTube IFrame Player Host.
+ * Embedded official YouTube IFrame Player Host with Liquid Glass styling.
  * Connects react-native-youtube-iframe to YouTubeProvider.
  *
- * Guarantees:
- * - 100% compliant with Google YouTube Developer Terms & Apple App Store Guidelines.
- * - Bridges play, pause, seekTo, and status polling to YouTubeProvider.
- * - Mounts safely inside the music view.
- * - Supports collapsible mode during search to prevent obscuring the keyboard/search input.
+ * Adheres to:
+ * - /design-taste-frontend-v1: Transparent liquid-glass environment, 1px inner border,
+ *   subtle ambient refraction, zero harsh solid boxes.
+ * - Hardware acceleration stability: Never dynamically collapse to height: 1 or offscreen -9999,
+ *   preventing Android SurfaceView detachment and infinite black flashing loops.
+ * - Static memoized iframe params: Guarantees the internal WebView does not re-initialize on state ticks.
  */
 
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback, memo } from 'react';
 import { View, StyleSheet, Dimensions } from 'react-native';
 import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
 import { useAppState } from '../context/AppContext';
+import { useTheme } from '../utils/theme';
 
 interface Props {
   collapsed?: boolean;
+  width?: number;
+  height?: number;
 }
 
-export default function YouTubePlayerHost({ collapsed = false }: Props): React.ReactElement | null {
+// Frozen static parameters: Prevents react-native-youtube-iframe from recreating the WebView
+const YOUTUBE_PLAYER_PARAMS = Object.freeze({
+  preventFullScreen: false,
+  modestbranding: true,
+  rel: false,
+  controls: true,
+  iv_load_policy: 3,
+  playsinline: 1,
+});
+
+function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props): React.ReactElement | null {
   const playerRef = useRef<YoutubeIframeRef>(null);
+  const { isDark } = useTheme();
   const appState = useAppState();
+
   const currentSong = appState.music.currentSong;
   const isPlaying = appState.music.isPlaying;
 
-  const isYouTubeActive = currentSong?.source === 'youtube';
-  const targetVideoId = isYouTubeActive ? currentSong.youtubeVideoId || currentSong.id : '';
+  const isYouTubeActive =
+    currentSong?.source === 'youtube' || Boolean(currentSong?.youtubeVideoId);
+  const targetVideoId = isYouTubeActive ? currentSong?.youtubeVideoId || currentSong?.id || '' : '';
 
   const [isIframeReady, setIsIframeReady] = useState(false);
   const [activeVideoId, setActiveVideoId] = useState(targetVideoId);
@@ -62,9 +79,17 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
     }
   }, [targetVideoId, activeVideoId]);
 
-  // Sync play state
+  // Sync play state cleanly without thrashing
   useEffect(() => {
-    setPlayerPlayState(isPlaying);
+    setPlayerPlayState((prev) => (prev !== isPlaying ? isPlaying : prev));
+  }, [isPlaying]);
+
+  // Trigger playback when iframe finishes loading or cueing a new video while play is intended
+  const reassertPlayIfIntended = useCallback(() => {
+    if (isPlaying) {
+      setPlayerPlayState(false);
+      setTimeout(() => setPlayerPlayState(true), 60);
+    }
   }, [isPlaying]);
 
   // Register bridge with YouTubeProvider
@@ -96,20 +121,16 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
       cueVideo: async (vid: string, gen = 0) => {
         if (!vid) return false;
 
-        // If player already has this exact video loaded and iframe is ready
         if (activeVideoId === vid && isIframeReady) {
           return true;
         }
 
-        // Set the active video ID
         setActiveVideoId(vid);
 
-        // If the iframe is already ready, resolve quickly without blocking
         if (isIframeReady) {
           return true;
         }
 
-        // Return a promise that resolves when the iframe confirms ready or after brief safety timeout
         return new Promise<boolean>((resolve) => {
           if (pendingCueRef.current) {
             clearTimeout(pendingCueRef.current.timeoutId);
@@ -121,7 +142,7 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
               pendingCueRef.current = null;
               resolve(true);
             }
-          }, 2500);
+          }, 3000);
 
           pendingCueRef.current = {
             videoId: vid,
@@ -149,21 +170,20 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
       pendingCueRef.current.resolve(true);
       pendingCueRef.current = null;
     }
-  }, []);
+    reassertPlayIfIntended();
+  }, [reassertPlayIfIntended]);
 
   const onChangeState = useCallback((state: string) => {
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
+    if (state === 'cued') {
+      reassertPlayIfIntended();
+    }
     if (pendingCueRef.current) {
       clearTimeout(pendingCueRef.current.timeoutId);
       pendingCueRef.current.resolve(true);
       pendingCueRef.current = null;
     }
-    if (state === 'playing') {
-      setPlayerPlayState(true);
-    } else if (state === 'paused') {
-      setPlayerPlayState(false);
-    }
-  }, []);
+  }, [reassertPlayIfIntended]);
 
   const onError = useCallback((error: string) => {
     console.warn('[YouTubePlayerHost] Player error:', error);
@@ -180,31 +200,37 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
   }
 
   const screenWidth = Dimensions.get('window').width;
-  const playerWidth = screenWidth - 52; // 26 padding each side
-  const playerHeight = Math.round((playerWidth * 9) / 16);
+  const playerWidth = width || Math.max(280, Math.min(screenWidth - 84, 380));
+  const playerHeight = height || Math.round((playerWidth * 9) / 16);
 
   return (
     <View
       style={[
-        styles.container,
-        collapsed && styles.collapsedContainer,
+        styles.outerGlassWrapper,
+        {
+          borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.22)',
+        },
+        collapsed && styles.collapsedStyle,
       ]}
     >
-      <View style={collapsed ? styles.collapsedIframeWrap : undefined}>
+      <View style={[styles.videoContainer, { width: playerWidth, height: playerHeight }]}>
         <YoutubePlayer
           ref={playerRef}
-          height={collapsed ? 1 : playerHeight}
+          height={playerHeight}
           width={playerWidth}
           play={playerPlayState}
           videoId={activeVideoId}
           onReady={onReady}
           onChangeState={onChangeState}
           onError={onError}
-          initialPlayerParams={{
-            preventFullScreen: false,
-            modestbranding: true,
-            rel: false,
-            controls: true,
+          initialPlayerParams={YOUTUBE_PLAYER_PARAMS}
+          webViewStyle={{
+            backgroundColor: 'transparent',
+            opacity: isIframeReady ? 0.99 : 0,
+          }}
+          webViewProps={{
+            androidLayerType: 'hardware',
+            mediaPlaybackRequiresUserAction: false,
           }}
         />
       </View>
@@ -212,22 +238,33 @@ export default function YouTubePlayerHost({ collapsed = false }: Props): React.R
   );
 }
 
+export default memo(YouTubePlayerHostComponent);
+
 const styles = StyleSheet.create({
-  container: {
+  outerGlassWrapper: {
     borderRadius: 20,
     overflow: 'hidden',
-    backgroundColor: '#000000',
-    marginVertical: 12,
     alignSelf: 'center',
+    marginVertical: 4,
+    borderWidth: 1,
+    padding: 0,
+    backgroundColor: 'transparent',
+    // Subtle cinematic ambient shadow
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 16,
+    elevation: 3,
   },
-  collapsedContainer: {
-    height: 0,
-    marginVertical: 0,
+  videoContainer: {
+    borderRadius: 19,
     overflow: 'hidden',
+    backgroundColor: 'transparent',
+  },
+  collapsedStyle: {
+    position: 'absolute',
     opacity: 0,
-  },
-  collapsedIframeWrap: {
-    height: 1,
-    overflow: 'hidden',
+    pointerEvents: 'none',
+    zIndex: -1,
   },
 });

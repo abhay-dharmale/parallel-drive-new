@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -67,6 +67,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
   const [msgModalOpen, setMsgModalOpen] = useState(false);
   const [message, setMessage] = useState('');
   const [soundsEnabled, setSoundsEnabled] = useState(true);
+  const msgInputRef = useRef<TextInput | null>(null);
 
   const userName = appState.user?.displayName || 'Driver';
   const partnerConnected = appState.partner?.isConnected ?? false;
@@ -284,11 +285,15 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
           visible={msgModalOpen}
           transparent
           animationType="fade"
+          statusBarTranslucent
+          onShow={() => {
+            setTimeout(() => msgInputRef.current?.focus(), 180);
+          }}
           onRequestClose={() => setMsgModalOpen(false)}
         >
           <KeyboardAvoidingView
             style={styles.modalBackdrop}
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            behavior="padding"
           >
             <TouchableOpacity
               style={styles.modalBackdropInner}
@@ -320,6 +325,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
                 </View>
 
                 <TextInput
+                  ref={msgInputRef}
                   style={[
                     styles.textInput,
                     {
@@ -335,7 +341,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
                   maxLength={80}
                   returnKeyType="send"
                   onSubmitEditing={handleSendMessage}
-                  autoFocus
+                  showSoftInputOnFocus
                   accessibilityLabel="Short message input"
                 />
 

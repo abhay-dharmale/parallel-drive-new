@@ -66,7 +66,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
     >
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Theme Toggle */}

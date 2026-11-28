@@ -11,10 +11,13 @@ import {
   Platform,
   ScrollView,
   Animated,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import AppIcon, { IconName } from './AppIcon';
@@ -64,37 +67,29 @@ export default function StatusSheet({
   const [customText, setCustomText] = useState('');
   const [selectedEmoji, setSelectedEmoji] = useState('💬');
   const [sentToast, setSentToast] = useState<string | null>(null);
-  const [keyboardOffset, setKeyboardOffset] = useState(0);
+  const { keyboardHeight: keyboardOffset } = useKeyboardHeight();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
 
   const isMountedRef = useRef(true);
+  const scrollViewRef = useRef<ScrollView>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  // Keyboard offset listener for responsive layout
   useEffect(() => {
     isMountedRef.current = true;
-    const showSub = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
-      (e) => {
-        if (isMountedRef.current) {
-          setKeyboardOffset(e.endCoordinates.height);
-        }
-      }
-    );
-    const hideSub = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
-      () => {
-        if (isMountedRef.current) {
-          setKeyboardOffset(0);
-        }
-      }
-    );
-
     return () => {
       isMountedRef.current = false;
-      showSub.remove();
-      hideSub.remove();
     };
   }, []);
+
+  useEffect(() => {
+    if (keyboardOffset > 0 && visible) {
+      const timer = setTimeout(() => {
+        scrollViewRef.current?.scrollToEnd({ animated: true });
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [keyboardOffset, visible]);
 
   // Reset inputs when opened/closed
   useEffect(() => {
@@ -185,7 +180,12 @@ export default function StatusSheet({
             {
               backgroundColor: isDark ? 'rgba(15, 22, 49, 0.98)' : '#FFFFFF',
               borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(10, 18, 48, 0.1)',
-              paddingBottom: keyboardOffset > 0 ? keyboardOffset + 16 : 36,
+              marginBottom: keyboardOffset > 0 ? keyboardOffset : 0,
+              maxHeight:
+                keyboardOffset > 0
+                  ? Math.max(240, windowHeight - keyboardOffset - insets.top - 16)
+                  : Math.round(windowHeight * 0.85),
+              paddingBottom: keyboardOffset > 0 ? 14 : Math.max(insets.bottom + 16, 36),
             },
           ]}
         >
@@ -235,6 +235,7 @@ export default function StatusSheet({
               )}
 
               <ScrollView
+                ref={scrollViewRef}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
                 style={styles.scrollContent}
@@ -370,6 +371,11 @@ export default function StatusSheet({
                       autoCorrect
                       autoCapitalize="sentences"
                       returnKeyType="send"
+                      onFocus={() => {
+                        setTimeout(() => {
+                          scrollViewRef.current?.scrollToEnd({ animated: true });
+                        }, 140);
+                      }}
                       onSubmitEditing={handleSendCustomMessage}
                     />
                     {customText.length > 0 && (
