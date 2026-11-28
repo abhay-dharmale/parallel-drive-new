@@ -157,7 +157,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
     >
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Theme Toggle */}

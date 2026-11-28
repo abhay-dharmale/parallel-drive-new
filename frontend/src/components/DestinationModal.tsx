@@ -46,6 +46,8 @@ export default function DestinationModal({
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchRequestIdRef = useRef(0);
   const isMountedRef = useRef(true);
+  const inputRef = useRef<TextInput | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ── Keyboard Listener (Android & iOS) ─────────────────────────
   useEffect(() => {
@@ -71,7 +73,18 @@ export default function DestinationModal({
       showSub.remove();
       hideSub.remove();
       if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
     };
+  }, []);
+
+  const focusSearchInput = useCallback(() => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    // Delay slightly so Android Modal window finishes attaching before requesting IME
+    focusTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) {
+        inputRef.current?.focus();
+      }
+    }, 180);
   }, []);
 
   // ── Reset state on open/close ─────────────────────────────────
@@ -163,6 +176,7 @@ export default function DestinationModal({
       visible={isOpen}
       transparent
       animationType="slide"
+      onShow={focusSearchInput}
       onRequestClose={handleClose}
       statusBarTranslucent
     >
@@ -218,6 +232,7 @@ export default function DestinationModal({
           {/* Search Input (Always anchored and visible) */}
           <View style={styles.searchBox}>
             <TextInput
+              ref={inputRef}
               style={[
                 styles.input,
                 {
@@ -231,8 +246,8 @@ export default function DestinationModal({
               value={query}
               onChangeText={handleQueryChange}
               autoCapitalize="words"
-              autoFocus
               returnKeyType="search"
+              showSoftInputOnFocus
               accessibilityLabel="Search destination"
             />
             {searching ? (

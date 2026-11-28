@@ -8,6 +8,7 @@ import {
   FlatList,
   ActivityIndicator,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -200,7 +201,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     >
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Consistent Theme Toggle */}
@@ -298,7 +299,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     latitude: item.lat,
                     longitude: item.lng,
                   });
-                  distText = dMeters >= 1000 ? `${Math.round(dMeters / 1000)} km` : `${Math.round(dMeters)} m`;
+                  distText = dMeters >= 1000 ? `~${Math.round(dMeters / 1000)} km` : `~${Math.round(dMeters)} m`;
                 }
 
                 return (
@@ -306,6 +307,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     onPress={() => {
                       setSelected(item);
                       setQuery(item.name);
+                      Keyboard.dismiss();
                     }}
                     style={({ pressed }) => [
                       styles.resultRow,

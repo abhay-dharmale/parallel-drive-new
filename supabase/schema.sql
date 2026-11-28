@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS public.sessions (
   creator_last_seen_at timestamptz DEFAULT now(),
   partner_last_seen_at timestamptz,
   termination_reason   text,
+  destination_name     text,
+  destination_lat      float8,
+  destination_lng      float8,
   created_at           timestamptz NOT NULL DEFAULT now()
 );
 

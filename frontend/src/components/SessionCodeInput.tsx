@@ -57,13 +57,18 @@ export default function SessionCodeInput({
   const handleChange = useCallback(
     (text: string, index: number) => {
       const upper = text.toUpperCase().replace(/[^A-Z0-9]/g, '');
-      if (!upper) return;
+      if (!upper) {
+        const newChars = Array.from({ length: CODE_LENGTH }, (_, i) => cleanChars[i] ?? '');
+        newChars[index] = '';
+        onChange(newChars.join(''));
+        return;
+      }
 
       const char = upper[upper.length - 1];
       const newChars = Array.from({ length: CODE_LENGTH }, (_, i) => cleanChars[i] ?? '');
       newChars[index] = char;
 
-      const newValue = newChars.join('').replace(/\s/g, '').slice(0, CODE_LENGTH);
+      const newValue = newChars.join('').slice(0, CODE_LENGTH);
       onChange(newValue);
 
       if (index < CODE_LENGTH - 1) {
@@ -86,10 +91,10 @@ export default function SessionCodeInput({
 
         if (newChars[index]) {
           newChars[index] = '';
-          onChange(newChars.join('').trimEnd());
+          onChange(newChars.join(''));
         } else if (index > 0) {
           newChars[index - 1] = '';
-          onChange(newChars.join('').trimEnd());
+          onChange(newChars.join(''));
           inputsRef.current[index - 1]?.focus();
         }
       }

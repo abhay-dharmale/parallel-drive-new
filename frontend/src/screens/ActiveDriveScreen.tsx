@@ -33,6 +33,8 @@ import {
   broadcastRouteDecision,
   broadcastVibe,
   broadcastMessage,
+  broadcastMusicPause,
+  broadcastMusicResume,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
@@ -316,6 +318,62 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     [channel, appState.user?.displayName]
   );
 
+  // Quick Play/Pause control from the Drive Tab Live Audio Capsule
+  const handleToggleDriveMusicPlayPause = useCallback(async () => {
+    const song = appState.music.currentSong;
+    if (!song) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    try {
+      if (appState.music.isPlaying) {
+        await audioService.pauseAudio();
+        const nextSeq = (appState.music.eventSeq || 0) + 1;
+        dispatch({ type: 'SET_PLAYING', payload: false });
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+        const pos = await audioService.getPosition();
+        if (channel && appState.user) {
+          broadcastMusicPause(
+            channel,
+            pos,
+            appState.user.displayName || 'Driver',
+            song.id,
+            appState.music.tickAuthorityUserId ?? appState.user.id,
+            appState.user.id,
+            appState.music.activeEventId || undefined,
+            nextSeq,
+            appState.session?.id
+          );
+        }
+      } else {
+        const resumed = await audioService.resumeAudio();
+        if (!resumed) {
+          setActiveTab('music');
+          return;
+        }
+        const nextSeq = (appState.music.eventSeq || 0) + 1;
+        dispatch({ type: 'SET_PLAYING', payload: true });
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+        const pos = await audioService.getPosition();
+        if (channel && appState.user) {
+          const eventId = `music-res-${Date.now()}`;
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          broadcastMusicResume(
+            channel,
+            pos,
+            appState.user.displayName || 'Driver',
+            song.id,
+            appState.music.tickAuthorityUserId || appState.user.id,
+            appState.user.id,
+            eventId,
+            nextSeq,
+            appState.session?.id
+          );
+        }
+      }
+    } catch {
+      setActiveTab('music');
+    }
+  }, [appState.music, appState.user, appState.session?.id, channel, dispatch]);
+
   // Copy drive code handler
   const handleCopyCode = useCallback(async () => {
     if (appState.session?.code) {
@@ -401,6 +459,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const minutesStr = minutes < 10 ? `0${minutes}` : minutes;
     return `${hours}:${minutesStr} ${ampm}`;
   }, [activeDurationSeconds]);
+
+  // Reset route selection & expanded steps whenever destination changes
+  useEffect(() => {
+    setSelectedRouteId(null);
+    setStepsExpanded(false);
+  }, [myDestination?.lat, myDestination?.lng]);
 
   useEffect(() => {
     if (myLocation && myDestination) {
@@ -1001,23 +1065,29 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   {stepsExpanded && activeSteps && (
                     <View style={styles.expandedStepsContainer}>
                       <Text style={[styles.allDirectionsTitle, { color: colors.onSurfaceVariant }]}>
-                        TURN-BY-TURN DIRECTIONS
+                        TURN-BY-TURN DIRECTIONS ({activeSteps.length})
                       </Text>
-                      {activeSteps.map((step, idx) => (
-                        <View key={idx} style={styles.stepItemRow}>
-                          <View style={[styles.stepDot, { backgroundColor: idx === 0 ? colors.cobalt : colors.outline }]} />
-                          <View style={{ flex: 1, marginLeft: 10 }}>
-                            <Text style={[styles.stepInstruction, { color: colors.onBackground }]}>
-                              {step.maneuver?.instruction || step.name || 'Proceed along route'}
-                            </Text>
-                            <Text style={[styles.stepDistance, { color: colors.onSurfaceVariant }]}>
-                              {step.distanceMeters >= 1000
-                                ? `${(step.distanceMeters / 1000).toFixed(1)} km`
-                                : `${Math.round(step.distanceMeters)} m`}
-                            </Text>
+                      <ScrollView
+                        style={{ maxHeight: 220 }}
+                        nestedScrollEnabled
+                        showsVerticalScrollIndicator
+                      >
+                        {activeSteps.map((step, idx) => (
+                          <View key={idx} style={styles.stepItemRow}>
+                            <View style={[styles.stepDot, { backgroundColor: idx === 0 ? colors.cobalt : colors.outline }]} />
+                            <View style={{ flex: 1, marginLeft: 10 }}>
+                              <Text style={[styles.stepInstruction, { color: colors.onBackground }]}>
+                                {step.maneuver?.instruction || step.name || 'Proceed along route'}
+                              </Text>
+                              <Text style={[styles.stepDistance, { color: colors.onSurfaceVariant }]}>
+                                {step.distanceMeters >= 1000
+                                  ? `${(step.distanceMeters / 1000).toFixed(1)} km`
+                                  : `${Math.round(step.distanceMeters)} m`}
+                              </Text>
+                            </View>
                           </View>
-                        </View>
-                      ))}
+                        ))}
+                      </ScrollView>
                     </View>
                   )}
 
@@ -1074,7 +1144,55 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
               )}
 
-              {/* Standard Quick Vibes Bar */}
+              {/* Floating Live Audio Capsule on Drive Tab */}
+              {appState.music.currentSong && (
+                <TouchableOpacity
+                  onPress={() => setActiveTab('music')}
+                  activeOpacity={0.88}
+                  style={[
+                    styles.driveMusicCapsule,
+                    {
+                      backgroundColor: isDark ? 'rgba(15, 22, 49, 0.94)' : '#0A1230',
+                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(10, 18, 48, 0.12)',
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open music player"
+                >
+                  <View style={styles.driveMusicCapsuleLeft}>
+                    <View
+                      style={[
+                        styles.driveMusicPulseDot,
+                        { backgroundColor: appState.music.isPlaying ? '#5CE0A8' : '#60A5FA' },
+                      ]}
+                    />
+                    <View style={{ flex: 1, marginRight: 10 }}>
+                      <Text style={styles.driveMusicCapsuleTitle} numberOfLines={1}>
+                        {appState.music.currentSong.title}
+                      </Text>
+                      <Text style={styles.driveMusicCapsuleSub} numberOfLines={1}>
+                        {appState.music.currentSong.artist || 'Now playing'} · Tap for Music
+                      </Text>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    onPress={handleToggleDriveMusicPlayPause}
+                    style={styles.driveMusicCapsuleBtn}
+                    activeOpacity={0.8}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel={appState.music.isPlaying ? 'Pause music' : 'Play music'}
+                  >
+                    <AppIcon
+                      name={appState.music.isPlaying ? 'pause' : 'play'}
+                      size={16}
+                      color="#0A1230"
+                    />
+                  </TouchableOpacity>
+                </TouchableOpacity>
+              )}
+
+              {/* Standard Quick Vibes Bar (Bespoke Custom Vector Icon System) */}
               <View style={[styles.driverVibeBar, { backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)', borderColor: colors.line }]}>
                 <TouchableOpacity
                   onPress={() => handleSendDriverVibe('🎶', 'Jamming')}
@@ -1082,7 +1200,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   accessibilityRole="button"
                   accessibilityLabel="Send jamming vibe"
                 >
-                  <Text style={styles.quickVibeEmoji}>🎶</Text>
+                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(99, 102, 241, 0.18)' : 'rgba(27, 70, 245, 0.1)' }]}>
+                    <AppIcon name="jamming" size={18} color={colors.cobalt} />
+                  </View>
                   <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Jam</Text>
                 </TouchableOpacity>
 
@@ -1092,7 +1212,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   accessibilityRole="button"
                   accessibilityLabel="Send fuel vibe"
                 >
-                  <Text style={styles.quickVibeEmoji}>⛽</Text>
+                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(245, 158, 11, 0.16)' : 'rgba(245, 158, 11, 0.12)' }]}>
+                    <AppIcon name="low-fuel" size={18} color="#F59E0B" />
+                  </View>
                   <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Fuel</Text>
                 </TouchableOpacity>
 
@@ -1102,7 +1224,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   accessibilityRole="button"
                   accessibilityLabel="Send pit stop vibe"
                 >
-                  <Text style={styles.quickVibeEmoji}>🛑</Text>
+                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.1)' }]}>
+                    <AppIcon name="pit-stop" size={18} color="#EF4444" />
+                  </View>
                   <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Stop</Text>
                 </TouchableOpacity>
 
@@ -1112,7 +1236,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   accessibilityRole="button"
                   accessibilityLabel="Send coffee vibe"
                 >
-                  <Text style={styles.quickVibeEmoji}>☕</Text>
+                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(16, 185, 129, 0.16)' : 'rgba(15, 77, 56, 0.1)' }]}>
+                    <AppIcon name="coffee" size={18} color={isDark ? '#5CE0A8' : '#0F4D38'} />
+                  </View>
                   <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Coffee</Text>
                 </TouchableOpacity>
 
@@ -1121,8 +1247,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   style={[styles.quickVibeBtn, styles.quickVibeMoreBtn]}
                   accessibilityRole="button"
                   accessibilityLabel="More vibes"
+                  hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
                 >
-                  <AppIcon name="more" size={18} color={colors.cobalt} />
+                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(10, 18, 48, 0.06)' }]}>
+                    <AppIcon name="more" size={18} color={colors.cobalt} />
+                  </View>
                   <Text style={[styles.quickVibeLabel, { color: colors.cobalt }]}>More</Text>
                 </TouchableOpacity>
               </View>
@@ -1302,7 +1431,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setDestModalOpen(false)}
         currentDestination={myDestination}
         onClear={async () => {
-          const prevDest = myDestination;
           dispatch({ type: 'SET_MY_DESTINATION', payload: null });
           setDestModalOpen(false);
           try {
@@ -1310,30 +1438,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               broadcastDestinationClear(channel, appState.user?.displayName || 'Driver', appState.user?.id || '');
             }
             if (appState.session?.id) {
-              const { error } = await supabase
+              await supabase
                 .from('sessions')
                 .update({
                   destination_name: null,
-                  destination_lat: null,
-                  destination_lng: null,
                 })
                 .eq('id', appState.session.id);
-              if (error) throw error;
             }
           } catch (err) {
-            dispatch({ type: 'SET_MY_DESTINATION', payload: prevDest });
-            notify({
-              id: `dest-clear-err-${Date.now()}`,
-              type: 'destination',
-              priority: 'high',
-              title: 'Destination Clear Failed',
-              message: 'Could not remove destination. Restored previous destination.',
-              duration: 3500,
-            });
+            console.warn('[ActiveDrive] destination clear warning:', err);
           }
         }}
         onSelect={async (dest: any) => {
-          const prevDest = myDestination;
           dispatch({ type: 'SET_MY_DESTINATION', payload: dest });
           setDestModalOpen(false);
           try {
@@ -1341,26 +1457,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               broadcastDestinationSet(channel, dest, appState.user?.displayName || 'Driver', appState.user?.id || '');
             }
             if (appState.session?.id) {
-              const { error } = await supabase
+              await supabase
                 .from('sessions')
                 .update({
                   destination_name: dest.name,
-                  destination_lat: dest.lat ?? dest.latitude,
-                  destination_lng: dest.lng ?? dest.longitude,
                 })
                 .eq('id', appState.session.id);
-              if (error) throw error;
             }
           } catch (err) {
-            dispatch({ type: 'SET_MY_DESTINATION', payload: prevDest });
-            notify({
-              id: `dest-set-err-${Date.now()}`,
-              type: 'destination',
-              priority: 'high',
-              title: 'Destination Update Failed',
-              message: 'Failed to update destination. Reverted.',
-              duration: 3500,
-            });
+            console.warn('[ActiveDrive] destination update warning:', err);
           }
         }}
       />
@@ -2250,5 +2355,60 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '600',
     marginTop: 2,
+  },
+  quickVibeIconPill: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 3,
+  },
+  driveMusicCapsule: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginHorizontal: 20,
+    marginBottom: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: BorderRadius.pill,
+    borderWidth: 1,
+    shadowColor: '#0A122A',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.16,
+    shadowRadius: 12,
+    elevation: 4,
+  },
+  driveMusicCapsuleLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  driveMusicPulseDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginRight: 10,
+  },
+  driveMusicCapsuleTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  driveMusicCapsuleSub: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontSize: 11,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+  driveMusicCapsuleBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

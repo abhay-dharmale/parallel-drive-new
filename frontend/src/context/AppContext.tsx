@@ -964,7 +964,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 type: 'UPDATE_POSITION',
                 payload: {
                   positionMs: status.positionMillis,
-                  durationMs: status.durationMillis,
+                  durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
                 },
               });
               if (status.didJustFinish) {

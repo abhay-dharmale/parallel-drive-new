@@ -177,10 +177,13 @@ export async function connectSpotify(): Promise<{
 
     const result = await request.promptAsync(discovery);
 
-    if (result.type !== 'success' || !result.params.code) {
+    if (result.type !== 'success' || !result.params?.code) {
+      if (result.type === 'cancel' || result.type === 'dismiss') {
+        return { success: false };
+      }
       return {
         success: false,
-        error: result.type === 'cancel' ? 'Authentication cancelled' : 'Authentication failed',
+        error: (result as any).error?.message || 'Authentication failed',
       };
     }
 

@@ -7,7 +7,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { Image } from 'expo-image';
-import Slider from '@react-native-community/slider';
+import MusicScrubber from './MusicScrubber';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
@@ -369,39 +369,18 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
                 </View>
               </View>
 
-              {/* Progress slider */}
+              {/* Progress slider (Zero-jitter leaf component) */}
               <View style={styles.progressArea}>
-                <Slider
-                  style={styles.slider}
-                  minimumValue={0}
-                  maximumValue={durationMs > 0 ? durationMs : 1}
-                  value={Math.min(progressMs, durationMs > 0 ? durationMs : 0)}
-                  minimumTrackTintColor={colors.primary}
-                  maximumTrackTintColor={
-                    isDark ? colors.surfaceContainerHigh : colors.surfaceContainer
-                  }
-                  thumbTintColor={colors.primary}
+                <MusicScrubber
+                  positionMs={progressMs}
+                  durationMs={durationMs}
+                  onSeekComplete={handleSeekComplete}
+                  accentColor={colors.primary}
+                  trackColor={isDark ? colors.surfaceContainerHigh : colors.surfaceContainer}
+                  thumbColor={colors.primary}
+                  timeTextColor={colors.onSurfaceVariant}
                   disabled={durationMs === 0}
-                  onSlidingStart={(v) => {
-                    setSeekDragging(true);
-                    setSeekValue(v);
-                  }}
-                  onValueChange={(v) => setSeekValue(v)}
-                  onSlidingComplete={handleSeekComplete}
-                  accessibilityLabel="Seek music position"
                 />
-                <View style={styles.timeRow}>
-                  <Text
-                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
-                  >
-                    {formatDuration(Math.floor(progressMs / 1000))}
-                  </Text>
-                  <Text
-                    style={[styles.timeText, { color: colors.onSurfaceVariant }]}
-                  >
-                    {formatDuration(Math.floor(durationMs / 1000))}
-                  </Text>
-                </View>
               </View>
 
               {/* Play/Pause button */}

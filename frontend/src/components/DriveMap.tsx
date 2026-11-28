@@ -8,6 +8,7 @@ import {
   Platform,
   ActivityIndicator,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
@@ -193,6 +194,15 @@ function DriveMapComponent({
       if (partnerLocation) points.push([partnerLocation.longitude, partnerLocation.latitude]);
     }
 
+    // Include sampled route coordinates so curved routes stay inside the viewport
+    const activeCoords = routeGeometry?.coordinates;
+    if (activeCoords && activeCoords.length > 2) {
+      const step = Math.max(1, Math.floor(activeCoords.length / 20));
+      for (let i = 0; i < activeCoords.length; i += step) {
+        points.push(activeCoords[i]);
+      }
+    }
+
     if (points.length === 0) return;
 
     if (points.length === 1) {
@@ -229,11 +239,11 @@ function DriveMapComponent({
 
     if (typeof cam.fitBounds === 'function') {
       cam.fitBounds([minLng, minLat, maxLng, maxLat], {
-        padding: { top: 50, right: 50, bottom: 50, left: 50 },
+        padding: { top: 68, right: 64, bottom: 76, left: 64 },
         duration: 800,
       });
     }
-  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading]);
+  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry]);
 
   // Handle mode switch between 3D Turn Navigation and standard 2D overview
   useEffect(() => {
@@ -308,6 +318,70 @@ function DriveMapComponent({
         },
       }));
   }, [alternativeRoutes, selectedRouteId]);
+
+  // Choose non-overlapping anchor coordinates for each route badge so close routes never stack pills
+  const routeBadgeCoords = useMemo(() => {
+    const map: Record<string, [number, number]> = {};
+    if (!alternativeRoutes || alternativeRoutes.length <= 1) return map;
+
+    const placed: [number, number][] = [];
+    const anchorRefs: [number, number][] = [];
+    if (myLocation) anchorRefs.push([myLocation.longitude, myLocation.latitude]);
+    if (destination) anchorRefs.push([destination.lng, destination.lat]);
+
+    const distSqMeters = (a: [number, number], b: [number, number]) => {
+      const cosLat = Math.cos(((a[1] + b[1]) / 2) * (Math.PI / 180));
+      const dx = (a[0] - b[0]) * 111320 * cosLat;
+      const dy = (a[1] - b[1]) * 110540;
+      return dx * dx + dy * dy;
+    };
+
+    // Place selected route first so its label gets the cleanest midpoint, then alternatives spread out
+    const ordered = [...alternativeRoutes].sort((a, b) => {
+      const aSel = (selectedRouteId ? a.id === selectedRouteId : a.isPrimary) ? 0 : 1;
+      const bSel = (selectedRouteId ? b.id === selectedRouteId : b.isPrimary) ? 0 : 1;
+      return aSel - bSel;
+    });
+
+    const candidateFractions = [0.5, 0.35, 0.65, 0.25, 0.75, 0.42, 0.58];
+
+    ordered.forEach((route, orderIdx) => {
+      const coords = route.geometry?.coordinates;
+      if (!coords || coords.length < 2) return;
+
+      if (orderIdx === 0) {
+        const pt = coords[Math.floor(coords.length * 0.5)];
+        map[route.id] = pt;
+        placed.push(pt);
+        return;
+      }
+
+      let bestPt = coords[Math.floor(coords.length * 0.35)];
+      let bestScore = -1;
+
+      candidateFractions.forEach((frac) => {
+        const pt = coords[Math.min(coords.length - 1, Math.max(0, Math.floor(coords.length * frac)))];
+        let minPlacedDist = Infinity;
+        placed.forEach((p) => {
+          minPlacedDist = Math.min(minPlacedDist, distSqMeters(pt, p));
+        });
+        let minEndDist = Infinity;
+        anchorRefs.forEach((p) => {
+          minEndDist = Math.min(minEndDist, distSqMeters(pt, p));
+        });
+        const score = Math.min(minPlacedDist, minEndDist * 0.8);
+        if (score > bestScore) {
+          bestScore = score;
+          bestPt = pt;
+        }
+      });
+
+      map[route.id] = bestPt;
+      placed.push(bestPt);
+    });
+
+    return map;
+  }, [alternativeRoutes, selectedRouteId, myLocation, destination]);
 
   // ── Compact Map Placeholder / Fallback ────────────────────────
   const renderFallback = () => (
@@ -544,11 +618,11 @@ function DriveMapComponent({
               : route.isPrimary;
             const coords = route.geometry?.coordinates;
             if (!coords || coords.length < 2) return null;
-            const midCoord = coords[Math.floor(coords.length / 2)];
+            const badgeCoord = routeBadgeCoords[route.id] || coords[Math.floor(coords.length / 2)];
             const mins = Math.round(route.durationSeconds / 60);
 
             return (
-              <Marker key={`route-badge-${route.id}`} id={`route-badge-${route.id}`} lngLat={midCoord}>
+              <Marker key={`route-badge-${route.id}`} id={`route-badge-${route.id}`} lngLat={badgeCoord}>
                 <TouchableOpacity
                   onPress={() => onSelectRoute?.(route)}
                   activeOpacity={0.8}
@@ -579,6 +653,66 @@ function DriveMapComponent({
             );
           })}
         </Map>
+
+        {/* Floating Route Selection Chips on Map (Google Maps Style) */}
+        {alternativeRoutes && alternativeRoutes.length > 1 && (
+          <View
+            style={[
+              styles.floatingRoutesBar,
+              isNavigating ? styles.floatingRoutesBarNavigating : styles.floatingRoutesBarOverview,
+              {
+                backgroundColor: isDark
+                  ? 'rgba(15, 23, 42, 0.94)'
+                  : 'rgba(255, 255, 255, 0.96)',
+                borderColor: colors.line,
+              },
+            ]}
+          >
+            {alternativeRoutes.map((route, idx) => {
+              const isSelected = selectedRouteId
+                ? route.id === selectedRouteId
+                : route.isPrimary;
+              const mins = Math.round(route.durationSeconds / 60);
+              const label = idx === 0 ? `${mins}m Fastest` : `${mins}m Alt ${idx}`;
+
+              return (
+                <TouchableOpacity
+                  key={`floating-route-${route.id}`}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                    onSelectRoute?.(route);
+                  }}
+                  activeOpacity={0.8}
+                  style={[
+                    styles.floatingRouteChip,
+                    isSelected
+                      ? {
+                          backgroundColor: colors.cobalt,
+                          borderColor: colors.cobalt,
+                        }
+                      : {
+                          backgroundColor: isDark
+                            ? 'rgba(255, 255, 255, 0.08)'
+                            : 'rgba(10, 18, 48, 0.05)',
+                          borderColor: colors.line,
+                        },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Select ${label}`}
+                >
+                  <Text
+                    style={[
+                      styles.floatingRouteChipText,
+                      { color: isSelected ? '#FFFFFF' : colors.onSurface },
+                    ]}
+                  >
+                    {isSelected ? `✓ ${label}` : label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
 
         {/* Floating Controls Toolbar */}
         {isNavigating ? (
@@ -956,5 +1090,33 @@ const styles = StyleSheet.create({
     ...Typography.labelLg,
     fontWeight: '700',
     fontSize: 13,
+  },
+  floatingRoutesBar: {
+    position: 'absolute',
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 5,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    zIndex: 99,
+    elevation: 8,
+  },
+  floatingRoutesBarOverview: {
+    bottom: 20,
+  },
+  floatingRoutesBarNavigating: {
+    bottom: 110,
+  },
+  floatingRouteChip: {
+    paddingVertical: 7,
+    paddingHorizontal: 13,
+    borderRadius: BorderRadius.full,
+    marginHorizontal: 3,
+    borderWidth: 1,
+  },
+  floatingRouteChipText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

@@ -61,9 +61,27 @@ export class YouTubeProvider implements IMusicProvider {
     if (state === 'playing') {
       this.isPlayingState = true;
       if (this.confirmedTrack) this.confirmedTrack.status = 'playing';
+      if (this.currentStatusCallback) {
+        this.currentStatusCallback({
+          isLoaded: true,
+          playing: true,
+          positionMillis: this.lastPositionMs,
+          durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
+          didJustFinish: false,
+        });
+      }
     } else if (state === 'paused') {
       this.isPlayingState = false;
       if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
+      if (this.currentStatusCallback) {
+        this.currentStatusCallback({
+          isLoaded: true,
+          playing: false,
+          positionMillis: this.lastPositionMs,
+          durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
+          didJustFinish: false,
+        });
+      }
     } else if (state === 'ended') {
       this.isPlayingState = false;
       if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
@@ -85,6 +103,16 @@ export class YouTubeProvider implements IMusicProvider {
       this.confirmedTrack.status = 'error';
     }
     this.isPlayingState = false;
+    this.stopPolling();
+    if (this.currentStatusCallback) {
+      this.currentStatusCallback({
+        isLoaded: false,
+        playing: false,
+        positionMillis: this.lastPositionMs,
+        durationMillis: 0,
+        didJustFinish: false,
+      });
+    }
   }
 
   private stopPolling() {
@@ -160,7 +188,10 @@ export class YouTubeProvider implements IMusicProvider {
     };
 
     if (this.bridge) {
-      this.bridge.cueVideo(videoId, gen).catch(() => {});
+      const cued = await this.bridge.cueVideo(videoId, gen).catch(() => false);
+      if (!cued && this.confirmedTrack?.status === 'error') {
+        return false;
+      }
     }
 
     return true;
