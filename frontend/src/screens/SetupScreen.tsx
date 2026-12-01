@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,7 @@ import { useTheme } from '../utils/theme';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { useAppState } from '../context/AppContext';
+import { warmUpBackendAndAuth } from '../services/supabaseClient';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
@@ -40,6 +41,11 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
 
   const trimmed = displayName.trim();
   const isValid = trimmed.length >= 1 && trimmed.length <= 30;
+
+  // Warm Supabase anonymous auth & backend edge lambda while user enters name
+  useEffect(() => {
+    warmUpBackendAndAuth();
+  }, []);
 
   // Gracefully scale down font size for long names (never truncate)
   const nameFontSize = displayName.length > 18 ? 38 : displayName.length > 12 ? 48 : 60;

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,7 @@ import {
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
@@ -59,6 +60,43 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const userLocation = appState.myLocation;
+
+  // Warm up GPS coordinates in the background while user searches so ActiveDrive opens with instant map & ETA
+  useEffect(() => {
+    if (appState.myLocation) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const perm = await Location.getForegroundPermissionsAsync();
+        if (perm.status !== 'granted' || cancelled) return;
+        const last = await Location.getLastKnownPositionAsync();
+        if (last && !cancelled) {
+          dispatch({
+            type: 'SET_MY_LOCATION',
+            payload: {
+              latitude: last.coords.latitude,
+              longitude: last.coords.longitude,
+            },
+          });
+        }
+        const current = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        });
+        if (current && !cancelled) {
+          dispatch({
+            type: 'SET_MY_LOCATION',
+            payload: {
+              latitude: current.coords.latitude,
+              longitude: current.coords.longitude,
+            },
+          });
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appState.myLocation, dispatch]);
 
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
@@ -124,14 +162,14 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             },
           });
 
-          // Persist session context for process-death recovery
-          await saveActiveSession({
+          // Persist session context in background (do not block navigation transition)
+          void saveActiveSession({
             version: 1,
             sessionId: activeSessionId,
             role: 'creator',
             userId: myUserId,
             createdAt: new Date().toISOString(),
-          });
+          }).catch(() => {});
 
           // Join realtime channel immediately
           setupChannel(activeSessionId, myUserId);
@@ -156,16 +194,16 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           if (activeSessionId) {
-            try {
-              await supabase
+            void Promise.resolve(
+              supabase
                 .from('sessions')
                 .update({
                   destination_name: destinationResult.name,
                   destination_lat: destinationResult.lat,
                   destination_lng: destinationResult.lng,
                 })
-                .eq('id', activeSessionId);
-            } catch {}
+                .eq('id', activeSessionId)
+            ).catch(() => {});
           }
         }
 

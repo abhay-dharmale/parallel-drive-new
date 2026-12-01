@@ -18,6 +18,7 @@ import PrivacyDisclosureModal, {
 } from '../components/PrivacyDisclosureModal';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+import { warmUpBackendAndAuth } from '../services/supabaseClient';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -29,6 +30,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
 
   useEffect(() => {
+    warmUpBackendAndAuth();
     (async () => {
       try {
         const acknowledged = await AsyncStorage.getItem(PRIVACY_STORAGE_KEY);

@@ -4,20 +4,19 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Modal,
-  TouchableWithoutFeedback,
+  Pressable,
   TextInput,
   Keyboard,
+  KeyboardAvoidingView,
+  BackHandler,
   Platform,
   ScrollView,
   Animated,
-  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
-import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import AppIcon, { IconName } from './AppIcon';
@@ -67,13 +66,11 @@ export default function StatusSheet({
   const [customText, setCustomText] = useState('');
   const [selectedEmoji, setSelectedEmoji] = useState('💬');
   const [sentToast, setSentToast] = useState<string | null>(null);
-  const { keyboardHeight: keyboardOffset } = useKeyboardHeight();
   const insets = useSafeAreaInsets();
-  const { height: windowHeight } = useWindowDimensions();
 
   const isMountedRef = useRef(true);
-  const scrollViewRef = useRef<ScrollView>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
+  const textInputRef = useRef<TextInput>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -82,14 +79,16 @@ export default function StatusSheet({
     };
   }, []);
 
+  // Dismiss smoothly on Android hardware Back while open
   useEffect(() => {
-    if (keyboardOffset > 0 && visible) {
-      const timer = setTimeout(() => {
-        scrollViewRef.current?.scrollToEnd({ animated: true });
-      }, 100);
-      return () => clearTimeout(timer);
-    }
-  }, [keyboardOffset, visible]);
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      Keyboard.dismiss();
+      onClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible, onClose]);
 
   // Reset inputs when opened/closed
   useEffect(() => {
@@ -100,7 +99,7 @@ export default function StatusSheet({
       setSentToast(null);
       Animated.timing(fadeAnim, {
         toValue: 1,
-        duration: 200,
+        duration: 120,
         useNativeDriver: true,
       }).start();
     }
@@ -160,32 +159,27 @@ export default function StatusSheet({
 
   const canSend = customText.trim().length > 0;
 
+  if (!visible) return <></>;
+
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      onRequestClose={onClose}
-      statusBarTranslucent
-    >
-      <View style={styles.backdrop}>
+    <View style={styles.overlayRoot} pointerEvents="box-none">
+      <KeyboardAvoidingView style={styles.backdrop} behavior="padding">
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
-          onPress={onClose}
+          onPress={() => {
+            Keyboard.dismiss();
+            onClose();
+          }}
         />
-        <View
+        <Animated.View
           style={[
             styles.sheetContainer,
             {
+              opacity: fadeAnim,
               backgroundColor: isDark ? 'rgba(15, 22, 49, 0.98)' : '#FFFFFF',
               borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(10, 18, 48, 0.1)',
-              marginBottom: keyboardOffset > 0 ? keyboardOffset : 0,
-              maxHeight:
-                keyboardOffset > 0
-                  ? Math.max(240, windowHeight - keyboardOffset - insets.top - 16)
-                  : Math.round(windowHeight * 0.85),
-              paddingBottom: keyboardOffset > 0 ? 14 : Math.max(insets.bottom + 16, 36),
+              paddingBottom: Math.max(insets.bottom + 12, 24),
             },
           ]}
         >
@@ -210,7 +204,10 @@ export default function StatusSheet({
                   </Text>
                 </View>
                 <TouchableOpacity
-                  onPress={onClose}
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    onClose();
+                  }}
                   style={[
                     styles.closeBtn,
                     {
@@ -235,70 +232,12 @@ export default function StatusSheet({
               )}
 
               <ScrollView
-                ref={scrollViewRef}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
                 style={styles.scrollContent}
               >
-                {/* ── Section: Quick Vibes ──────────────────────────────── */}
+                {/* ── Section: Custom Message (At top so keyboard never covers input or Send) ── */}
                 <View style={styles.sectionHeader}>
-                  <Text style={[styles.sectionTitle, { color: colors.onSurfaceVariant }]}>
-                    QUICK VIBES
-                  </Text>
-                </View>
-
-                <View style={styles.grid}>
-                  {STATUS_TILES.map((item) => {
-                    const isSelected = selectedId === item.id;
-                    return (
-                      <TouchableOpacity
-                        key={item.id}
-                        onPress={() => handleSelectStatus(item)}
-                        activeOpacity={0.75}
-                        style={[
-                          styles.tile,
-                          {
-                            backgroundColor: isSelected
-                              ? colors.cobalt
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.05)'
-                              : '#F4F6FC',
-                            borderColor: isSelected
-                              ? colors.cobalt
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.08)'
-                              : 'rgba(10, 18, 48, 0.08)',
-                          },
-                        ]}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Send status ${item.label}`}
-                      >
-                        <View style={styles.tileLeft}>
-                          <Text style={styles.tileEmoji}>{item.emoji}</Text>
-                          <Text
-                            style={[
-                              styles.tileLabel,
-                              {
-                                color: isSelected ? '#FFFFFF' : colors.onBackground,
-                              },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {item.label}
-                          </Text>
-                        </View>
-                        <AppIcon
-                          name={item.icon}
-                          size={18}
-                          color={isSelected ? '#FFFFFF' : colors.cobalt}
-                        />
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-
-                {/* ── Section: Custom Message ───────────────────────────── */}
-                <View style={[styles.sectionHeader, { marginTop: Spacing.lg }]}>
                   <Text style={[styles.sectionTitle, { color: colors.onSurfaceVariant }]}>
                     CUSTOM MESSAGE
                   </Text>
@@ -308,6 +247,7 @@ export default function StatusSheet({
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator={false}
+                  keyboardShouldPersistTaps="handled"
                   contentContainerStyle={styles.emojiRow}
                 >
                   {QUICK_EMOJIS.map((emoji) => {
@@ -357,9 +297,14 @@ export default function StatusSheet({
                     },
                   ]}
                 >
-                  <View style={styles.inputRow}>
+                  <Pressable
+                    onPress={() => textInputRef.current?.focus()}
+                    style={styles.inputRow}
+                    accessible={false}
+                  >
                     <Text style={styles.inputLeadingEmoji}>{selectedEmoji}</Text>
                     <TextInput
+                      ref={textInputRef}
                       style={[styles.textInput, { color: colors.onBackground }]}
                       placeholder={`Type a note to ${partnerName}...`}
                       placeholderTextColor={
@@ -371,11 +316,7 @@ export default function StatusSheet({
                       autoCorrect
                       autoCapitalize="sentences"
                       returnKeyType="send"
-                      onFocus={() => {
-                        setTimeout(() => {
-                          scrollViewRef.current?.scrollToEnd({ animated: true });
-                        }, 140);
-                      }}
+                      showSoftInputOnFocus
                       onSubmitEditing={handleSendCustomMessage}
                     />
                     {customText.length > 0 && (
@@ -387,7 +328,7 @@ export default function StatusSheet({
                         <AppIcon name="close" size={14} color={colors.onSurfaceVariant} />
                       </TouchableOpacity>
                     )}
-                  </View>
+                  </Pressable>
 
                   {/* Input Footer: Character Count & Send Button */}
                   <View style={styles.inputFooter}>
@@ -445,14 +386,76 @@ export default function StatusSheet({
                     </TouchableOpacity>
                   </View>
                 </View>
+
+                {/* ── Section: Quick Vibes ──────────────────────────────── */}
+                <View style={[styles.sectionHeader, { marginTop: Spacing.xs }]}>
+                  <Text style={[styles.sectionTitle, { color: colors.onSurfaceVariant }]}>
+                    QUICK VIBES
+                  </Text>
+                </View>
+
+                <View style={styles.grid}>
+                  {STATUS_TILES.map((item) => {
+                    const isSelected = selectedId === item.id;
+                    return (
+                      <TouchableOpacity
+                        key={item.id}
+                        onPress={() => handleSelectStatus(item)}
+                        activeOpacity={0.75}
+                        style={[
+                          styles.tile,
+                          {
+                            backgroundColor: isSelected
+                              ? colors.cobalt
+                              : isDark
+                              ? 'rgba(255, 255, 255, 0.05)'
+                              : '#F4F6FC',
+                            borderColor: isSelected
+                              ? colors.cobalt
+                              : isDark
+                              ? 'rgba(255, 255, 255, 0.08)'
+                              : 'rgba(10, 18, 48, 0.08)',
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Send status ${item.label}`}
+                      >
+                        <View style={styles.tileLeft}>
+                          <Text style={styles.tileEmoji}>{item.emoji}</Text>
+                          <Text
+                            style={[
+                              styles.tileLabel,
+                              {
+                                color: isSelected ? '#FFFFFF' : colors.onBackground,
+                              },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {item.label}
+                          </Text>
+                        </View>
+                        <AppIcon
+                          name={item.icon}
+                          size={18}
+                          color={isSelected ? '#FFFFFF' : colors.cobalt}
+                        />
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
               </ScrollView>
-            </View>
-      </View>
-    </Modal>
+        </Animated.View>
+      </KeyboardAvoidingView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  overlayRoot: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 1000,
+    elevation: 24,
+  },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.55)',
@@ -591,6 +594,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    minHeight: 48,
   },
   inputLeadingEmoji: {
     fontSize: 22,
@@ -598,8 +602,9 @@ const styles = StyleSheet.create({
   textInput: {
     flex: 1,
     ...Typography.bodyMd,
-    fontSize: 14,
-    paddingVertical: Platform.OS === 'ios' ? 8 : 4,
+    fontSize: 15,
+    minHeight: 48,
+    paddingVertical: Platform.OS === 'ios' ? 10 : 8,
   },
   clearBtn: {
     padding: 4,

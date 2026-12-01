@@ -41,6 +41,8 @@ import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
 import {
   isSpotifyConnected,
+  getSpotifyAccountSummary,
+  SpotifyAccountSummary,
   connectSpotify,
   getValidSpotifyAccessToken,
   clearSpotifyTokens,
@@ -102,6 +104,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const [isPro, setIsPro] = useState(previewOverrides?.previewIsPro ?? false);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [spotifyLinked, setSpotifyLinked] = useState(false);
+  const [spotifyAccount, setSpotifyAccount] = useState<SpotifyAccountSummary | null>(null);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
 
@@ -134,7 +137,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // Check Pro and Spotify connection on mount
   useEffect(() => {
     isProUser().then(setIsPro);
-    isSpotifyConnected().then(setSpotifyLinked);
+    getSpotifyAccountSummary().then((summary) => {
+      setSpotifyAccount(summary);
+      setSpotifyLinked(Boolean(summary));
+    });
   }, []);
 
   // Handle hardware Back button to dismiss search focus first
@@ -190,7 +196,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           .finally(() => setSearching(false));
       } else if (selectedSource === 'youtube') {
         setSearching(true);
-        authFetch('/api/music/search?q=top%20hits&source=youtube')
+        authFetch('/api/music/search?q=trending%20songs%20lyrics&source=youtube')
           .then((r) => r.json())
           .then((songs) => {
             if (Array.isArray(songs)) {
@@ -204,8 +210,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       } else if (selectedSource === 'spotify') {
         setSearching(true);
         const populateFallbackSpotifyTracks = () => {
-          fetch('https://itunes.apple.com/search?term=Bollywood+Top+Hits&entity=song&limit=15&country=IN')
-            .then((r) => r.json())
+          const itunesController = new AbortController();
+          const itunesTimer = setTimeout(() => itunesController.abort(), 4000);
+          fetch('https://itunes.apple.com/search?term=Bollywood+Top+Hits&entity=song&limit=15&country=IN', {
+            signal: itunesController.signal,
+          })
+            .then((r) => {
+              clearTimeout(itunesTimer);
+              return r.json();
+            })
             .then((data) => {
               if (Array.isArray(data.results) && data.results.length > 0) {
                 const mapped = data.results.map((item: any) => ({
@@ -214,6 +227,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   artist: item.artistName || 'Artist',
                   thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
                   duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+                  audioUrl: item.previewUrl || undefined,
                   source: 'spotify' as const,
                   uri: `spotify:track:${item.trackId}`,
                 }));
@@ -249,6 +263,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
         getValidSpotifyAccessToken().then(async (token) => {
           if (!token) {
+            setSpotifyLinked(false);
+            setSpotifyAccount(null);
             populateFallbackSpotifyTracks();
             return;
           }
@@ -389,11 +405,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
               // Additional regional music catalog fallback if YouTube returned empty
               if (songs.length === 0) {
+                const itunesController = new AbortController();
+                const itunesTimer = setTimeout(() => itunesController.abort(), 4000);
+                const forwardAbort = () => itunesController.abort();
+                controller.signal.addEventListener?.('abort', forwardAbort);
                 try {
                   const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
                     trimmed
                   )}&entity=song&limit=25&country=IN`;
-                  const itunesRes = await fetch(itunesUrl, { signal: controller.signal });
+                  const itunesRes = await fetch(itunesUrl, { signal: itunesController.signal });
                   if (reqId !== searchRequestIdRef.current) return;
                   if (itunesRes.ok) {
                     const itunesData = await itunesRes.json();
@@ -404,6 +424,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                         artist: item.artistName || 'Artist',
                         thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
                         duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+                        audioUrl: item.previewUrl || undefined,
                         source: 'spotify' as const,
                         uri: `spotify:track:${item.trackId}`,
                       }));
@@ -411,6 +432,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   }
                 } catch (itunesErr) {
                   console.warn('[iTunes search fallback error]:', itunesErr);
+                } finally {
+                  clearTimeout(itunesTimer);
+                  controller.signal.removeEventListener?.('abort', forwardAbort);
                 }
               }
 
@@ -488,10 +512,23 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     try {
       await clearSpotifyTokens();
       setSpotifyLinked(false);
+      setSpotifyAccount(null);
       const ok = await connectSpotify();
       if (ok?.success) {
+        const summary = await getSpotifyAccountSummary();
+        setSpotifyAccount(summary);
         setSpotifyLinked(true);
         setSearchError(null);
+        if (ok.product && ok.product !== 'premium') {
+          notify({
+            id: `spotify-free-${Date.now()}`,
+            type: 'app',
+            priority: 'normal',
+            title: 'Spotify Connected (Free Tier)',
+            message: 'Remote Spotify Connect requires Premium; tracks will stream in-app automatically.',
+            duration: 4500,
+          });
+        }
         const token = await getValidSpotifyAccessToken();
         if (token) {
           fetch('https://api.spotify.com/v1/search?q=top%20hits&type=track&limit=15', {
@@ -555,6 +592,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     } finally {
       setConnectingSpotify(false);
     }
+  }, [notify]);
+
+  const handleDisconnectSpotify = useCallback(async () => {
+    await clearSpotifyTokens();
+    setSpotifyLinked(false);
+    setSpotifyAccount(null);
+    setSearchError(null);
+    topHitsCache.delete('spotify');
   }, []);
 
   const handleSelectSourceTab = useCallback(
@@ -580,8 +625,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         setResults([]);
         setQuery('');
 
-        const linked = await isSpotifyConnected();
-        setSpotifyLinked(linked);
+        const summary = await getSpotifyAccountSummary();
+        setSpotifyAccount(summary);
+        setSpotifyLinked(Boolean(summary));
         return;
       }
 
@@ -618,10 +664,13 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       Keyboard.dismiss();
 
       try {
-        let audioUrl = song.audioUrl || audioUrlCache.current[song.id] || '';
-
-        // For non-YouTube tracks, guarantee an in-app streamable audio URL
+        // For non-YouTube tracks, prefer full-length Audius/YouTube streams over 30s previews
+        let audioUrl = '';
         let resolvedYoutubeVideoId = song.youtubeVideoId;
+        if (song.source === 'audius') {
+          audioUrl = song.audioUrl || audioUrlCache.current[song.id] || '';
+        }
+
         if (!audioUrl && song.source !== 'youtube') {
           const cleanTitle = cleanHtmlEntities(song.title).replace(/\([^)]*\)/g, '').trim();
           const primaryArtist = cleanHtmlEntities(song.artist || '')
@@ -629,16 +678,18 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             .trim();
           const cleanQuery = `${cleanTitle} ${primaryArtist}`.trim();
 
-          // 1. First attempt: direct stream lookup by song.id
-          try {
-            const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
-            if (resp.ok) {
-              const data = await resp.json();
-              if (data.audioUrl) audioUrl = data.audioUrl;
-            }
-          } catch {}
+          // 1. Direct stream lookup for Audius / backend IDs
+          if (song.source === 'audius') {
+            try {
+              const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
+              if (resp.ok) {
+                const data = await resp.json();
+                if (data.audioUrl) audioUrl = data.audioUrl;
+              }
+            } catch {}
+          }
 
-          // 2. Second attempt: match by sanitized track title + artist in Audius stream catalog
+          // 2. Match full-length stream in Audius catalog
           if (!audioUrl && cleanQuery) {
             try {
               const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=audius`);
@@ -655,8 +706,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             } catch {}
           }
 
-          // 3. Third attempt: match in YouTube for full track audio/video
-          if (!audioUrl && cleanQuery) {
+          // 3. Match full-length track in YouTube catalog
+          if (!audioUrl && !resolvedYoutubeVideoId && cleanQuery) {
             try {
               const ytResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=youtube`);
               if (ytResp.ok) {
@@ -666,6 +717,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 }
               }
             } catch {}
+          }
+
+          // 4. Last-resort fallback to preview clip URL if full-length resolution failed
+          if (!audioUrl && !resolvedYoutubeVideoId && song.audioUrl) {
+            audioUrl = song.audioUrl;
           }
 
           if (audioUrl) {
@@ -688,11 +744,25 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         // Ensure store song always carries resolved youtubeVideoId/audioUrl BEFORE player prepares/mounts
         dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
 
+        let reportedPlaybackErr = false;
         const onStatusUpdate = (status: any) => {
           if (statusGen !== trackStatusGenerationRef.current) return;
           if (!status.isLoaded && !status.playing) {
             dispatch({ type: 'SET_PLAYING', payload: false });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+            if (!reportedPlaybackErr) {
+              reportedPlaybackErr = true;
+              notify({
+                id: `music-err-${Date.now()}`,
+                type: 'music',
+                priority: 'normal',
+                title: 'Track Unavailable',
+                message: unifiedTrack.youtubeVideoId
+                  ? 'Uploader restricted in-app embed for this video. Try another track.'
+                  : 'Could not stream this track. Try another song.',
+                duration: 3500,
+              });
+            }
             return;
           }
           if (status.isLoaded) {
@@ -915,16 +985,18 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   );
 
   const progressMs = seekDragging ? seekValue : positionMs;
+  const artworkUrl = getTrackArtwork(currentSong);
+  const artworkSource = useMemo(() => (artworkUrl ? { uri: artworkUrl } : null), [artworkUrl]);
 
-  const renderListHeader = useCallback(() => {
-    const isCurrentSourceActive = Boolean(currentSong && selectedSource === currentSong.source);
-    const isYouTubeEngine = Boolean(
-      currentSong && (currentSong.source === 'youtube' || currentSong.youtubeVideoId)
-    );
-    const artworkUrl = getTrackArtwork(currentSong);
-    const showVideoCanvas = Boolean(isCurrentSourceActive && isYouTubeEngine && ytPlayerMode === 'video');
+  const isCurrentSourceActive = Boolean(currentSong && selectedSource === currentSong.source);
+  const isYouTubeEngine = Boolean(
+    currentSong && (currentSong.source === 'youtube' || currentSong.youtubeVideoId)
+  );
+  const showVideoCanvas = Boolean(isCurrentSourceActive && isYouTubeEngine && ytPlayerMode === 'video');
 
-    return (
+  // Rendered as JSX element (not a changing function constructor) so FlatList reconciles
+  // header views in place without unmounting images/WebView/touchables every 500ms tick.
+  const listHeaderElement = (
       <View style={styles.listHeaderContainer}>
         {/* ── Unified Persistent Now Playing Stage (Never unmounts WebView across tabs or Audio/Video modes) ── */}
         {currentSong && (
@@ -947,9 +1019,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   activeOpacity={0.85}
                 >
                   <View style={styles.miniBarLeft}>
-                    {artworkUrl ? (
+                    {artworkSource ? (
                       <Image
-                        source={{ uri: artworkUrl }}
+                        source={artworkSource}
                         style={styles.miniBarArtwork as ImageStyle}
                         contentFit="cover"
                         cachePolicy="memory-disk"
@@ -1050,9 +1122,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     showVideoCanvas ? styles.videoStageContainer : styles.backgroundHostWrap
                   }
                 >
-                  {showVideoCanvas && artworkUrl && (
+                  {showVideoCanvas && artworkSource && (
                     <Image
-                      source={{ uri: artworkUrl }}
+                      source={artworkSource}
                       style={styles.videoUnderlayArt as ImageStyle}
                       contentFit="cover"
                       cachePolicy="memory-disk"
@@ -1073,9 +1145,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                       ]}
                     />
                     <View style={styles.artworkFrame}>
-                      {artworkUrl ? (
+                      {artworkSource ? (
                         <Image
-                          source={{ uri: artworkUrl }}
+                          source={artworkSource}
                           style={styles.artworkImage as ImageStyle}
                           contentFit="cover"
                           cachePolicy="memory-disk"
@@ -1173,40 +1245,77 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           </View>
         )}
 
-        {/* ── Spotify Connect Banner if Unlinked ── */}
-        {selectedSource === 'spotify' && !spotifyLinked && (
-          <TouchableOpacity
-            onPress={handleConnectSpotify}
-            style={[
-              styles.spotifyConnectCard,
-              {
-                backgroundColor: isDark ? colors.surface : colors.surface,
-                borderColor: colors.line,
-              },
-            ]}
-            activeOpacity={0.85}
-            accessibilityRole="button"
-            accessibilityLabel="Connect Spotify account"
-          >
-            <View style={styles.spotifyLogoBadge}>
-              <AppIcon name="music" size={24} color="#1DB954" />
+        {/* ── Spotify Connect / Account Status Card (Always accessible on Spotify tab) ── */}
+        {selectedSource === 'spotify' && (
+          spotifyLinked ? (
+            <View
+              style={[
+                styles.spotifyConnectCard,
+                {
+                  backgroundColor: isDark ? colors.surface : colors.surface,
+                  borderColor: colors.line,
+                },
+              ]}
+            >
+              <View style={styles.spotifyLogoBadge}>
+                <AppIcon name="music" size={22} color="#1DB954" />
+              </View>
+              <View style={{ flex: 1, marginLeft: 12 }}>
+                <Text style={[styles.spotifyConnectTitle, { color: colors.onBackground }]} numberOfLines={1}>
+                  {spotifyAccount?.displayName
+                    ? `Spotify · ${spotifyAccount.displayName}`
+                    : 'Spotify Connected'}
+                </Text>
+                <Text style={[styles.spotifyConnectSubtitle, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+                  {spotifyAccount?.product === 'premium'
+                    ? 'Premium linked · Spotify Connect or in-app stream'
+                    : 'Account linked · Streams in-app across both cars'}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={handleDisconnectSpotify}
+                style={[styles.spotifyConnectPill, { backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(10,18,48,0.08)' }]}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="Disconnect Spotify account"
+              >
+                <Text style={[styles.spotifyConnectPillText, { color: colors.onBackground }]}>Disconnect</Text>
+              </TouchableOpacity>
             </View>
-            <View style={{ flex: 1, marginLeft: 14 }}>
-              <Text style={[styles.spotifyConnectTitle, { color: colors.onBackground }]}>
-                {connectingSpotify ? 'Connecting to Spotify...' : 'Connect Spotify'}
-              </Text>
-              <Text style={[styles.spotifyConnectSubtitle, { color: colors.onSurfaceVariant }]}>
-                Link your account to sync full playback with Spotify
-              </Text>
-            </View>
-            <View style={styles.spotifyConnectPill}>
-              {connectingSpotify ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <Text style={styles.spotifyConnectPillText}>Connect</Text>
-              )}
-            </View>
-          </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              onPress={handleConnectSpotify}
+              style={[
+                styles.spotifyConnectCard,
+                {
+                  backgroundColor: isDark ? colors.surface : colors.surface,
+                  borderColor: colors.line,
+                },
+              ]}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Connect Spotify account"
+            >
+              <View style={styles.spotifyLogoBadge}>
+                <AppIcon name="music" size={24} color="#1DB954" />
+              </View>
+              <View style={{ flex: 1, marginLeft: 14 }}>
+                <Text style={[styles.spotifyConnectTitle, { color: colors.onBackground }]}>
+                  {connectingSpotify ? 'Connecting to Spotify...' : 'Connect Spotify'}
+                </Text>
+                <Text style={[styles.spotifyConnectSubtitle, { color: colors.onSurfaceVariant }]}>
+                  Link your account for Spotify library search & sync
+                </Text>
+              </View>
+              <View style={styles.spotifyConnectPill}>
+                {connectingSpotify ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.spotifyConnectPillText}>Connect</Text>
+                )}
+              </View>
+            </TouchableOpacity>
+          )
         )}
 
         {/* ── Shared Driving Queue Row ── */}
@@ -1278,33 +1387,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           </Text>
         </View>
       </View>
-    );
-  }, [
-    isDark,
-    colors,
-    selectedSource,
-    query,
-    currentSong,
-    previewOverrides,
-    partner?.isConnected,
-    syncStatus,
-    effectivePartnerName,
-    isPlaying,
-    positionMs,
-    durationMs,
-    handlePlayPause,
-    handleSkipTrack,
-    handleSeekComplete,
-    spotifyLinked,
-    connectingSpotify,
-    handleConnectSpotify,
-    alwaysAllowMusic,
-    handleToggleAlwaysAllow,
-    searchError,
-    ytPlayerMode,
-    getTrackArtwork,
-    results,
-  ]);
+  );
 
   return (
     <View style={styles.container}>
@@ -1466,7 +1549,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
-        ListHeaderComponent={renderListHeader}
+        ListHeaderComponent={listHeaderElement}
         contentContainerStyle={[styles.resultsListContent, { paddingBottom: 160 }]}
         scrollIndicatorInsets={{ bottom: 120 }}
         style={styles.resultsArea}
@@ -1487,7 +1570,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           />
         )}
         ListEmptyComponent={
-          !searching && query.length >= 2 ? (
+          searching ? (
+            <View style={styles.emptyBox}>
+              <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: 8 }} />
+              <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
+                Loading tracks...
+              </Text>
+            </View>
+          ) : query.length >= 2 ? (
             <View style={styles.emptyBox}>
               <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
                 No tracks found for "{query}". Try another title or artist.

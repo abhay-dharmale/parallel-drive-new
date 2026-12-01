@@ -91,6 +91,22 @@ export async function isSpotifyConnected(): Promise<boolean> {
   return tokens !== null && Boolean(tokens.refreshToken);
 }
 
+export interface SpotifyAccountSummary {
+  displayName?: string;
+  product?: string;
+  userEmail?: string;
+}
+
+export async function getSpotifyAccountSummary(): Promise<SpotifyAccountSummary | null> {
+  const tokens = await getStoredSpotifyTokens();
+  if (!tokens || !tokens.refreshToken) return null;
+  return {
+    displayName: tokens.displayName,
+    product: tokens.product,
+    userEmail: tokens.userEmail,
+  };
+}
+
 // ── Silent Token Refresh ──────────────────────────────────────────────────────
 
 export async function getValidSpotifyAccessToken(): Promise<string | null> {

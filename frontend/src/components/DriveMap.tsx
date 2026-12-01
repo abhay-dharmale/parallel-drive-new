@@ -239,11 +239,13 @@ function DriveMapComponent({
 
     if (typeof cam.fitBounds === 'function') {
       cam.fitBounds([minLng, minLat, maxLng, maxLat], {
-        padding: { top: 68, right: 64, bottom: 76, left: 64 },
+        padding: { top: 68, right: 64, bottom: 96, left: 64 },
         duration: 800,
       });
     }
   }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry]);
+
+  const wasNavigatingRef = useRef(isNavigating);
 
   // Handle mode switch between 3D Turn Navigation and standard 2D overview
   useEffect(() => {
@@ -252,6 +254,7 @@ function DriveMapComponent({
     if (!cam) return;
 
     if (isNavigating) {
+      wasNavigatingRef.current = true;
       if (typeof cam.flyTo === 'function') {
         cam.flyTo({
           center: [myLocation.longitude, myLocation.latitude],
@@ -269,6 +272,22 @@ function DriveMapComponent({
           animationDuration: 800,
         });
       }
+    } else if (wasNavigatingRef.current) {
+      wasNavigatingRef.current = false;
+      // Reset 3D pitch & bearing cleanly first, then refit overview after LayoutAnimation settles
+      if (typeof cam.setCamera === 'function') {
+        cam.setCamera({ pitch: 0, heading: 0, animationDuration: 250 });
+      } else if (typeof cam.easeTo === 'function') {
+        cam.easeTo({ pitch: 0, bearing: 0, duration: 250 });
+      }
+      handleRecenter();
+      const timer = setTimeout(() => {
+        if (typeof cam.setCamera === 'function') {
+          cam.setCamera({ pitch: 0, heading: 0, animationDuration: 200 });
+        }
+        handleRecenter();
+      }, 220);
+      return () => clearTimeout(timer);
     } else {
       handleRecenter();
     }

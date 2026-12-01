@@ -36,16 +36,26 @@ function MusicScrubberComponent({
   const [isDragging, setIsDragging] = useState(false);
   const [localMs, setLocalMs] = useState(positionMs);
   const lastEmittedMs = useRef(positionMs);
+  const lastDurationMs = useRef(durationMs);
 
   useEffect(() => {
-    if (!isDragging) {
-      setLocalMs(positionMs);
+    if (isDragging) return;
+    // Reset monotonic guard on track change or seek back to start
+    if (
+      durationMs !== lastDurationMs.current ||
+      positionMs <= 1500 ||
+      positionMs >= lastEmittedMs.current ||
+      lastEmittedMs.current - positionMs > 1800
+    ) {
+      lastDurationMs.current = durationMs;
       lastEmittedMs.current = positionMs;
+      setLocalMs(positionMs);
     }
-  }, [positionMs, isDragging]);
+  }, [positionMs, durationMs, isDragging]);
 
   const maxVal = Math.max(1, durationMs);
-  const currentVal = Math.min(isDragging ? localMs : positionMs, maxVal);
+  const displayMs = isDragging ? localMs : localMs;
+  const currentVal = Math.min(Math.max(0, displayMs), maxVal);
 
   return (
     <View style={styles.sliderBox}>
@@ -54,7 +64,6 @@ function MusicScrubberComponent({
         minimumValue={0}
         maximumValue={maxVal}
         value={currentVal}
-        step={500}
         minimumTrackTintColor={accentColor}
         maximumTrackTintColor={trackColor}
         thumbTintColor={thumbColor}
@@ -76,7 +85,7 @@ function MusicScrubberComponent({
       />
       <View style={styles.timeRow}>
         <Text style={[styles.timeLabel, { color: timeTextColor }]}>
-          {formatDuration(Math.floor((isDragging ? localMs : positionMs) / 1000))}
+          {formatDuration(Math.floor(currentVal / 1000))}
         </Text>
         <Text style={[styles.timeLabel, { color: timeTextColor }]}>
           {formatDuration(Math.floor(durationMs / 1000))}
