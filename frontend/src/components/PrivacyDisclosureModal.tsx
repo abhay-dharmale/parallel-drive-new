@@ -165,7 +165,7 @@ const styles = StyleSheet.create({
   },
   card: {
     width: '100%',
-    maxHeight: '82%',
+    maxHeight: '88%',
     borderRadius: BorderRadius.xl,
     padding: Spacing.lg,
     borderWidth: 1,
@@ -196,10 +196,11 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   scroll: {
+    flexShrink: 1,
     marginVertical: Spacing.sm,
   },
   scrollContent: {
-    paddingBottom: 36,
+    paddingBottom: 48,
   },
   intro: {
     ...Typography.bodySmall,

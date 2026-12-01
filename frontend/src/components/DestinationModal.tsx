@@ -7,9 +7,9 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   FlatList,
-  Modal,
+  KeyboardAvoidingView,
+  BackHandler,
   Keyboard,
-  Platform,
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -41,7 +41,6 @@ export default function DestinationModal({
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
   const [searching, setSearching] = useState(false);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchRequestIdRef = useRef(0);
@@ -49,45 +48,16 @@ export default function DestinationModal({
   const inputRef = useRef<TextInput | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // ── Keyboard Listener (Android & iOS) ─────────────────────────
   useEffect(() => {
     isMountedRef.current = true;
-
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-
-    const showSub = Keyboard.addListener(showEvent, (e) => {
-      if (isMountedRef.current) {
-        setKeyboardHeight(e.endCoordinates.height);
-      }
-    });
-
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      if (isMountedRef.current) {
-        setKeyboardHeight(0);
-      }
-    });
-
     return () => {
       isMountedRef.current = false;
-      showSub.remove();
-      hideSub.remove();
       if (debounceRef.current) clearTimeout(debounceRef.current);
       if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
     };
   }, []);
 
-  const focusSearchInput = useCallback(() => {
-    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
-    // Delay slightly so Android Modal window finishes attaching before requesting IME
-    focusTimerRef.current = setTimeout(() => {
-      if (isMountedRef.current) {
-        inputRef.current?.focus();
-      }
-    }, 180);
-  }, []);
-
-  // ── Reset state on open/close ─────────────────────────────────
+  // Reset state on close & focus input cleanly when opened in-window
   useEffect(() => {
     if (!isOpen) {
       if (debounceRef.current) {
@@ -98,9 +68,26 @@ export default function DestinationModal({
       setQuery('');
       setResults([]);
       setSearching(false);
-      setKeyboardHeight(0);
+      return;
     }
-  }, [isOpen]);
+
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) {
+        inputRef.current?.focus();
+      }
+    }, 80);
+
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      Keyboard.dismiss();
+      onClose();
+      return true;
+    });
+    return () => {
+      sub.remove();
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    };
+  }, [isOpen, onClose]);
 
   // ── Debounced Search with Race Condition Protection ───────────
   const handleQueryChange = useCallback((text: string) => {
@@ -136,7 +123,7 @@ export default function DestinationModal({
           setSearching(false);
         }
       }
-    }, 280);
+    }, 180);
   }, []);
 
   const handleSelect = useCallback(
@@ -165,22 +152,11 @@ export default function DestinationModal({
 
   if (!isOpen) return null;
 
-  // Compute maximum available height above the keyboard so modal never overflows underneath
-  const availableSheetHeight = Math.max(
-    280,
-    windowHeight - keyboardHeight - insets.top - 24
-  );
+  const availableSheetHeight = Math.max(320, windowHeight - insets.top - 48);
 
   return (
-    <Modal
-      visible={isOpen}
-      transparent
-      animationType="slide"
-      onShow={focusSearchInput}
-      onRequestClose={handleClose}
-      statusBarTranslucent
-    >
-      <View style={styles.backdrop}>
+    <View style={styles.overlayRoot} pointerEvents="box-none">
+      <KeyboardAvoidingView style={styles.backdrop} behavior="padding">
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
@@ -194,10 +170,7 @@ export default function DestinationModal({
               backgroundColor: colors.surface,
               borderColor: colors.divider,
               maxHeight: availableSheetHeight,
-              marginBottom: keyboardHeight,
-              paddingBottom: keyboardHeight > 0
-                ? Spacing.md
-                : Math.max(insets.bottom + Spacing.sm, Spacing.lg),
+              paddingBottom: Math.max(insets.bottom + Spacing.sm, Spacing.lg),
             },
           ]}
         >
@@ -360,12 +333,17 @@ export default function DestinationModal({
             </View>
           ) : null}
         </View>
-      </View>
-    </Modal>
+      </KeyboardAvoidingView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  overlayRoot: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 1000,
+    elevation: 24,
+  },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.55)',

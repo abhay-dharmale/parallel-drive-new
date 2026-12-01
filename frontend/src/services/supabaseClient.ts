@@ -158,3 +158,25 @@ export async function authFetch(
     clearTimeout(timeout);
   }
 }
+
+let warmUpPromise: Promise<void> | null = null;
+
+/**
+ * Non-blocking warm-up for Supabase anonymous auth & Vercel backend edge lambda.
+ * Calling on Home/Setup avoids cold-start + sequential auth stalls when tapping Start driving.
+ */
+export function warmUpBackendAndAuth(): void {
+  if (warmUpPromise) return;
+  warmUpPromise = (async () => {
+    try {
+      const existing = await getAccessToken();
+      if (!existing) {
+        await supabase.auth.signInAnonymously();
+      }
+      await fetch(`${API_URL}/health`).catch(() => {});
+    } catch {
+      // Allow future warm-up retry if network was temporarily unavailable
+      warmUpPromise = null;
+    }
+  })();
+}

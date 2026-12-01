@@ -235,8 +235,129 @@ export interface FetchRouteOptions {
 
 const ROUTING_BASE_URL =
   process.env.EXPO_PUBLIC_ROUTING_URL || 'https://router.project-osrm.org';
+const VALHALLA_URL =
+  process.env.EXPO_PUBLIC_VALHALLA_URL || 'https://valhalla1.openstreetmap.de/route';
 
-const REQUEST_TIMEOUT_MS = 7000;
+const REQUEST_TIMEOUT_MS = 8500;
+
+/**
+ * Decodes Valhalla precision-6 encoded polyline string into GeoJSON [lng, lat][] coordinates.
+ */
+function decodePolyline6(encoded: string): [number, number][] {
+  const coords: [number, number][] = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte: number;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dLat = (result & 1) !== 0 ? ~(result >> 1) : result >> 1;
+    lat += dLat;
+
+    shift = 0;
+    result = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dLng = (result & 1) !== 0 ? ~(result >> 1) : result >> 1;
+    lng += dLng;
+
+    coords.push([lng / 1e6, lat / 1e6]);
+  }
+  return coords;
+}
+
+function inferManeuverFromValhalla(instruction: string, valhallaType?: number): { type: string; modifier?: string } {
+  const lower = (instruction || '').toLowerCase();
+  if (valhallaType === 4 || valhallaType === 5 || valhallaType === 6 || lower.includes('destination') || lower.includes('arrive')) {
+    return { type: 'arrive' };
+  }
+  if (valhallaType === 1 || valhallaType === 2 || valhallaType === 3) {
+    return { type: 'depart' };
+  }
+  if (lower.includes('roundabout')) return { type: 'roundabout' };
+  if (lower.includes('u-turn')) return { type: 'turn', modifier: 'u-turn' };
+  if (lower.includes('sharp left')) return { type: 'turn', modifier: 'sharp left' };
+  if (lower.includes('sharp right')) return { type: 'turn', modifier: 'sharp right' };
+  if (lower.includes('bear left') || lower.includes('slight left') || lower.includes('keep left')) {
+    return { type: 'turn', modifier: 'slight left' };
+  }
+  if (lower.includes('bear right') || lower.includes('slight right') || lower.includes('keep right')) {
+    return { type: 'turn', modifier: 'slight right' };
+  }
+  if (lower.includes('left')) return { type: 'turn', modifier: 'left' };
+  if (lower.includes('right')) return { type: 'turn', modifier: 'right' };
+  return { type: 'new name' };
+}
+
+function parseValhallaTrip(
+  trip: any,
+  origin: Coordinate,
+  destination: Coordinate,
+  title: string,
+  isPrimary: boolean
+): RouteOption | null {
+  const leg = trip?.legs?.[0];
+  if (!leg?.shape) return null;
+
+  const coords = decodePolyline6(leg.shape);
+  if (coords.length < 2) return null;
+
+  const distanceMeters = Math.round((trip.summary?.length ?? leg.summary?.length ?? 0) * 1000);
+  const durationSeconds = Math.round(trip.summary?.time ?? leg.summary?.time ?? 0);
+  if (distanceMeters <= 0 || durationSeconds <= 0) return null;
+
+  const rawManeuvers: any[] = leg.maneuvers || [];
+  const steps: RouteStep[] = rawManeuvers.map((m) => {
+    const instr = (m.instruction || 'Proceed along route').replace(/\.$/, '');
+    const street = Array.isArray(m.street_names) && m.street_names.length > 0 ? m.street_names[0] : '';
+    const { type, modifier } = inferManeuverFromValhalla(instr, m.type);
+    const shapeIdx = Math.min(coords.length - 1, Math.max(0, m.begin_shape_index ?? 0));
+    const mLoc = coords[shapeIdx] || [origin.longitude, origin.latitude];
+    return {
+      name: street,
+      distanceMeters: Math.round((m.length || 0) * 1000),
+      durationSeconds: Math.round(m.time || 0),
+      maneuver: {
+        type,
+        modifier,
+        location: mLoc,
+        instruction: instr,
+        icon: '⇡',
+      },
+    };
+  });
+
+  const roadNames = rawManeuvers
+    .flatMap((m) => (Array.isArray(m.street_names) ? m.street_names : []))
+    .filter(Boolean);
+  const summary = roadNames[0] ? `Via ${roadNames[0]}` : title;
+
+  return {
+    id: isPrimary ? 'route-opt-0' : `route-opt-${title.toLowerCase().replace(/\s+/g, '-')}`,
+    distanceMeters,
+    durationSeconds,
+    geometry: {
+      type: 'LineString',
+      coordinates: coords.length > 0 ? coords : [[origin.longitude, origin.latitude], [destination.longitude, destination.latitude]],
+    },
+    summary,
+    title,
+    deltaDistanceMeters: 0,
+    deltaDurationSeconds: 0,
+    isPrimary,
+    steps,
+  };
+}
 const MAX_CACHE_ENTRIES = 40;
 
 // LRU in-memory cache keyed by 4-decimal rounded coordinates (~11m precision)
@@ -400,22 +521,113 @@ export async function fetchDrivingRoute(
   }, REQUEST_TIMEOUT_MS);
 
   try {
-    // Request up to 3 alternative routes and turn steps from OSRM engine
-    const url = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=true&alternatives=3`;
+    const spanMeters = getDistanceMeters(origin, destination);
+    const locationsPayload = [
+      { lat: origin.latitude, lon: origin.longitude },
+      { lat: destination.latitude, lon: destination.longitude },
+    ];
 
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'ParallelDrive/1.0',
-      },
+    const fetchValhalla = async (bodyObj: Record<string, unknown>, timeoutMs = 6500): Promise<any | null> => {
+      const ctrl = new AbortController();
+      const abortRelay = () => ctrl.abort();
+      controller.signal.addEventListener('abort', abortRelay, { once: true });
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(VALHALLA_URL, {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'ParallelDrive/1.0',
+          },
+          body: JSON.stringify(bodyObj),
+        });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+        controller.signal.removeEventListener('abort', abortRelay);
+      }
+    };
+
+    const fetchOsrm = async (): Promise<RouteOption[]> => {
+      const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=true&alternatives=3`;
+      try {
+        const res = await fetch(osrmUrl, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json', 'User-Agent': 'ParallelDrive/1.0' },
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (data.code !== 'Ok' || !Array.isArray(data.routes)) return [];
+        return (data.routes as any[]).map((r, index) => {
+          const dist = r.distance ?? 0;
+          const dur = calibrateDrivingDurationSeconds(r.duration ?? 0, dist);
+          const geo: RouteGeometry = r.geometry ?? {
+            type: 'LineString',
+            coordinates: [
+              [origin.longitude, origin.latitude],
+              [destination.longitude, destination.latitude],
+            ],
+          };
+          const rawSteps: any[] = r.legs?.[0]?.steps || [];
+          const parsedSteps: RouteStep[] = rawSteps.map((st) => {
+            const stepName = st.name || '';
+            const mType = st.maneuver?.type || 'turn';
+            const mModifier = st.maneuver?.modifier;
+            const mLoc = st.maneuver?.location || [origin.longitude, origin.latitude];
+            const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
+            return {
+              name: stepName,
+              distanceMeters: Math.round(st.distance || 0),
+              durationSeconds: Math.round(st.duration || 0),
+              maneuver: { type: mType, modifier: mModifier, location: mLoc, instruction, icon },
+            };
+          });
+          return {
+            id: `osrm-${index}`,
+            distanceMeters: dist,
+            durationSeconds: dur,
+            geometry: geo,
+            summary: r.legs?.[0]?.summary || (index === 0 ? 'Fastest Route' : `Alternative Route ${index}`),
+            title: index === 0 ? 'Fastest' : `Alt ${index}`,
+            deltaDistanceMeters: 0,
+            deltaDurationSeconds: 0,
+            isPrimary: index === 0,
+            steps: parsedSteps,
+          } as RouteOption;
+        });
+      } catch {
+        return [];
+      }
+    };
+
+    // Query Valhalla (fastest + graph alternates) and optional No-Tolls profile in parallel, plus OSRM backup
+    const valhallaPrimaryPromise = fetchValhalla({
+      locations: locationsPayload,
+      costing: 'auto',
+      alternates: 2,
+      directions_options: { units: 'kilometers' },
     });
+    const valhallaNoTollPromise =
+      spanMeters > 2500
+        ? fetchValhalla({
+            locations: locationsPayload,
+            costing: 'auto',
+            costing_options: { auto: { use_tolls: 0.0, use_highways: 0.35 } },
+            directions_options: { units: 'kilometers' },
+          })
+        : Promise.resolve(null);
+    const osrmPromise = fetchOsrm();
 
-    if (!response.ok) {
-      return null;
-    }
-
-    const data = await response.json();
+    const [valhallaPrimary, valhallaNoToll, osrmRoutes] = await Promise.all([
+      valhallaPrimaryPromise,
+      valhallaNoTollPromise,
+      osrmPromise,
+    ]);
 
     // Verify request is still the newest for THIS PURPOSE
     const currentEntry = activeRequestsByPurpose.get(purpose);
@@ -423,186 +635,95 @@ export async function fetchDrivingRoute(
       return null;
     }
 
-    if (data.code !== 'Ok' || !data.routes || data.routes.length === 0) {
+    const candidateRoutes: RouteOption[] = [];
+
+    if (valhallaPrimary?.trip) {
+      const parsedPrimary = parseValhallaTrip(valhallaPrimary.trip, origin, destination, 'Fastest', true);
+      if (parsedPrimary) candidateRoutes.push(parsedPrimary);
+
+      if (Array.isArray(valhallaPrimary.alternates)) {
+        valhallaPrimary.alternates.forEach((altEntry: any, i: number) => {
+          const parsedAlt = parseValhallaTrip(
+            altEntry?.trip,
+            origin,
+            destination,
+            `Alt ${i + 1}`,
+            false
+          );
+          if (parsedAlt) candidateRoutes.push(parsedAlt);
+        });
+      }
+    }
+
+    if (valhallaNoToll?.trip) {
+      const parsedNoToll = parseValhallaTrip(
+        valhallaNoToll.trip,
+        origin,
+        destination,
+        'No Tolls',
+        candidateRoutes.length === 0
+      );
+      if (parsedNoToll) candidateRoutes.push(parsedNoToll);
+    }
+
+    // Only use OSRM as a clean fallback when Valhalla returns no routes.
+    // Never mix Valhalla and OSRM duration models side-by-side (their speed profiles differ).
+    if (candidateRoutes.length === 0) {
+      osrmRoutes.forEach((osrmOpt, idx) => {
+        candidateRoutes.push({
+          ...osrmOpt,
+          isPrimary: idx === 0,
+        });
+      });
+    }
+
+    if (candidateRoutes.length === 0) {
       return null;
     }
 
-    const primaryRaw = data.routes[0];
-    const primaryDistance = primaryRaw.distance ?? 0;
-    const rawPrimaryDuration = primaryRaw.duration ?? 0;
-    const primaryDuration = calibrateDrivingDurationSeconds(rawPrimaryDuration, primaryDistance);
-    const primaryGeoCoords: [number, number][] = primaryRaw.geometry?.coordinates || [];
+    // Rank same-engine candidates strictly by duration ascending so "Fastest" is always shortest ETA
+    candidateRoutes.sort((a, b) => a.durationSeconds - b.durationSeconds);
 
-    // Parse all returned routes into stable RouteOptions with steps
-    const alternatives: RouteOption[] = [];
+    const primaryOptionRaw = candidateRoutes[0];
+    const primaryDistance = primaryOptionRaw.distanceMeters;
+    const primaryDuration = primaryOptionRaw.durationSeconds;
+    const primaryGeoCoords = primaryOptionRaw.geometry.coordinates;
 
-    (data.routes as any[]).forEach((r, index) => {
-      const dist = r.distance ?? 0;
-      const geo: RouteGeometry = r.geometry ?? {
-        type: 'LineString',
-        coordinates: [
-          [origin.longitude, origin.latitude],
-          [destination.longitude, destination.latitude],
-        ],
-      };
+    const alternatives: RouteOption[] = [{
+      ...primaryOptionRaw,
+      id: 'route-opt-0',
+      isPrimary: true,
+      title: 'Fastest',
+      deltaDistanceMeters: 0,
+      deltaDurationSeconds: 0,
+    }];
 
-      if (index > 0) {
-        if (!isGenuineDistinctAlternative(geo.coordinates, dist, primaryGeoCoords, primaryDistance)) {
-          return;
-        }
-        if (alternatives.some((existing) => Math.abs(existing.distanceMeters - dist) < 350)) {
-          return;
-        }
+    // Strictly admit only genuine distinct real-road alternatives (never duplicates or wild spurs)
+    for (let i = 1; i < candidateRoutes.length && alternatives.length < 3; i++) {
+      const cand = candidateRoutes[i];
+      if (!isGenuineDistinctAlternative(cand.geometry.coordinates, cand.distanceMeters, primaryGeoCoords, primaryDistance)) {
+        continue;
       }
-
-      const dur = calibrateDrivingDurationSeconds(r.duration ?? 0, dist);
-      const legSummary = r.legs?.[0]?.summary;
-      const summaryText = legSummary
-        ? legSummary
-        : index === 0
-        ? 'Fastest Route'
-        : `Alternative Route ${alternatives.length}`;
-
-      const rawSteps: any[] = r.legs?.[0]?.steps || [];
-      const parsedSteps: RouteStep[] = rawSteps.map((st) => {
-        const stepName = st.name || '';
-        const mType = st.maneuver?.type || 'turn';
-        const mModifier = st.maneuver?.modifier;
-        const mLoc = st.maneuver?.location || [origin.longitude, origin.latitude];
-        const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
-
-        return {
-          name: stepName,
-          distanceMeters: Math.round(st.distance || 0),
-          durationSeconds: Math.round(st.duration || 0),
-          maneuver: {
-            type: mType,
-            modifier: mModifier,
-            location: mLoc,
-            instruction,
-            icon,
-          },
-        };
-      });
+      const alreadyDuplicate = alternatives.some((existing) =>
+        !isGenuineDistinctAlternative(
+          cand.geometry.coordinates,
+          cand.distanceMeters,
+          existing.geometry.coordinates,
+          existing.distanceMeters
+        ) && Math.abs(existing.distanceMeters - cand.distanceMeters) < 600
+      );
+      if (alreadyDuplicate) continue;
 
       alternatives.push({
+        ...cand,
         id: `route-opt-${alternatives.length}`,
-        distanceMeters: dist,
-        durationSeconds: dur,
-        geometry: geo,
-        summary: summaryText,
-        deltaDistanceMeters: Math.round(dist - primaryDistance),
-        deltaDurationSeconds: Math.round(dur - primaryDuration),
-        isPrimary: alternatives.length === 0,
-        steps: parsedSteps,
+        isPrimary: false,
+        deltaDistanceMeters: Math.round(cand.distanceMeters - primaryDistance),
+        deltaDurationSeconds: Math.round(cand.durationSeconds - primaryDuration),
       });
-    });
-
-    // If fewer than 2 viable alternatives and trip > 1.2 km, sample genuine parallel arterial corridors
-    if (alternatives.length < 2 && primaryDistance > 1200) {
-      try {
-        const midLatRad = ((origin.latitude + destination.latitude) / 2) * (Math.PI / 180);
-        const cosLat = Math.max(0.2, Math.cos(midLatRad));
-        const dLngMeters = (destination.longitude - origin.longitude) * 111320 * cosLat;
-        const dLatMeters = (destination.latitude - origin.latitude) * 110540;
-        const spanMeters = Math.sqrt(dLngMeters * dLngMeters + dLatMeters * dLatMeters);
-
-        if (spanMeters > 500) {
-          // Lateral corridor offset scaled in meters (500m..4500m), converted cleanly back to lng/lat
-          const lateralMeters = Math.max(500, Math.min(4500, spanMeters * 0.1));
-          const ux = -dLatMeters / spanMeters;
-          const uy = dLngMeters / spanMeters;
-          const dPerpLng = (ux * lateralMeters) / (111320 * cosLat);
-          const dPerpLat = (uy * lateralMeters) / 110540;
-
-          const midLng = (origin.longitude + destination.longitude) / 2;
-          const midLat = (origin.latitude + destination.latitude) / 2;
-
-          const waypoints: [number, number][] = [
-            [midLng + dPerpLng, midLat + dPerpLat],
-            [midLng - dPerpLng, midLat - dPerpLat],
-          ];
-
-          const radiusMeters = Math.max(1200, Math.min(5000, Math.round(lateralMeters * 1.1)));
-
-          const altPromises = waypoints.map(async ([wpLng, wpLat], altIdx) => {
-            try {
-              const altUrl = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${wpLng.toFixed(5)},${wpLat.toFixed(5)};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=true&radiuses=1000;${radiusMeters};1000&continue_straight=true`;
-              const altCtrl = new AbortController();
-              const altTimer = setTimeout(() => altCtrl.abort(), 4500);
-              const altRes = await fetch(altUrl, {
-                signal: altCtrl.signal,
-                headers: { Accept: 'application/json', 'User-Agent': 'ParallelDrive/1.0' },
-              });
-              clearTimeout(altTimer);
-              if (!altRes.ok) return null;
-              const altData = await altRes.json();
-              if (altData.code !== 'Ok' || !altData.routes || altData.routes.length === 0) return null;
-              const r = altData.routes[0];
-              const dist = r.distance ?? 0;
-              const geo: RouteGeometry = r.geometry ?? {
-                type: 'LineString',
-                coordinates: [
-                  [origin.longitude, origin.latitude],
-                  [destination.longitude, destination.latitude],
-                ],
-              };
-
-              if (!isGenuineDistinctAlternative(geo.coordinates, dist, primaryGeoCoords, primaryDistance)) {
-                return null;
-              }
-
-              const dur = calibrateDrivingDurationSeconds(r.duration ?? 0, dist);
-              const legs = r.legs || [];
-              const rawSteps: any[] = legs.flatMap((l: any) => l.steps || []);
-              const parsedSteps: RouteStep[] = rawSteps.map((st: any) => {
-                const stepName = st.name || '';
-                const mType = st.maneuver?.type || 'turn';
-                const mModifier = st.maneuver?.modifier;
-                const mLoc = st.maneuver?.location || [origin.longitude, origin.latitude];
-                const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
-                return {
-                  name: stepName,
-                  distanceMeters: Math.round(st.distance || 0),
-                  durationSeconds: Math.round(st.duration || 0),
-                  maneuver: { type: mType, modifier: mModifier, location: mLoc, instruction, icon },
-                };
-              });
-
-              const summaryText = legs
-                .map((l: any) => l.summary)
-                .filter(Boolean)
-                .join(' / ') || (altIdx === 0 ? 'Via Arterial Corridor' : 'Via Bypass Corridor');
-
-              return {
-                id: `route-opt-corridor-${altIdx + 1}`,
-                distanceMeters: dist,
-                durationSeconds: dur,
-                geometry: geo,
-                summary: summaryText,
-                deltaDistanceMeters: Math.round(dist - primaryDistance),
-                deltaDurationSeconds: Math.round(dur - primaryDuration),
-                isPrimary: false,
-                steps: parsedSteps,
-              } as RouteOption;
-            } catch {
-              return null;
-            }
-          });
-
-          const fetchedAlts = await Promise.all(altPromises);
-          fetchedAlts.forEach((alt) => {
-            if (alt && !alternatives.some((existing) => Math.abs(existing.distanceMeters - alt.distanceMeters) < 350)) {
-              alternatives.push(alt);
-            }
-          });
-        }
-      } catch (altErr) {
-        console.warn('[routingService] Alternative corridors fetch skipped:', altErr);
-      }
     }
 
-    // Sort non-primary alternatives by duration ascending and normalize IDs/deltas
+    // Re-normalize deltas and indices after deduplication
     const firstOption = alternatives[0];
     if (alternatives.length > 1 && firstOption) {
       const rest = alternatives.slice(1).sort((a, b) => a.durationSeconds - b.durationSeconds);
@@ -618,8 +739,8 @@ export async function fetchDrivingRoute(
 
     const primaryOption = alternatives[0];
     const result: RouteResult = {
-      distanceMeters: primaryDistance,
-      durationSeconds: primaryDuration,
+      distanceMeters: primaryOption?.distanceMeters ?? primaryDistance,
+      durationSeconds: primaryOption?.durationSeconds ?? primaryDuration,
       geometry: primaryOption?.geometry ?? {
         type: 'LineString',
         coordinates: [

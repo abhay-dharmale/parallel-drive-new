@@ -11,6 +11,7 @@ import {
   Keyboard,
   Animated,
   LayoutAnimation,
+  StatusBar,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -643,6 +644,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       ]}
       edges={isNavigating && !navMinimized ? [] : ['top']}
     >
+      <StatusBar
+        barStyle={isDark ? 'light-content' : 'dark-content'}
+        backgroundColor="transparent"
+        translucent
+      />
       {/* ── Top Bar (Hidden when navigating full-screen for clean Google Maps-style driving HUD) ── */}
       {(!isNavigating || navMinimized) && (
         <View style={styles.topBar}>
@@ -1022,7 +1028,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           const km = (route.distanceMeters / 1000).toFixed(1);
                           const fastestMins = Math.round((myRoute.alternatives?.[0]?.durationSeconds || 0) / 60);
                           const diff = mins - fastestMins;
-                          const subtitle = idx === 0 ? 'Fastest' : diff > 0 ? `+${diff} min` : 'Alt';
+                          const labelTag =
+                            idx === 0
+                              ? 'Fastest'
+                              : route.title === 'No Tolls'
+                              ? 'No Tolls'
+                              : diff > 0
+                              ? `+${diff} min`
+                              : 'Alt';
 
                           return (
                             <TouchableOpacity
@@ -1042,7 +1055,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                                 {isSelected ? `✓ ${mins} min` : `${mins} min`}
                               </Text>
                               <Text style={[styles.multiRouteSub, { color: isSelected ? 'rgba(255,255,255,0.85)' : colors.onSurfaceVariant }]}>
-                                {`${subtitle} · ${km} km`}
+                                {`${labelTag} · ${km} km`}
                               </Text>
                             </TouchableOpacity>
                           );

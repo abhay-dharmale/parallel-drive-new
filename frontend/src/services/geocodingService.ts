@@ -53,8 +53,8 @@ async function throttledFetch(url: string, signal?: AbortSignal): Promise<Respon
 }
 
 /**
- * Search for places using Nominatim (OpenStreetMap) free geocoding.
- * Includes in-memory caching and automatic stale request cancellation.
+ * Search for places quickly using Photon (Komoot/OSM, zero forced client sleep)
+ * with Nominatim as automatic fallback, plus in-memory caching and abort support.
  */
 export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
   const trimmed = query.trim().toLowerCase();
@@ -72,10 +72,105 @@ export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
   activeSearchAbortController = new AbortController();
   const currentSignal = activeSearchAbortController.signal;
 
+  const cacheAndReturn = (items: GeocodingResult[]): GeocodingResult[] => {
+    if (items.length > 0) {
+      if (recentSearchCache.size >= MAX_CACHE_SIZE) {
+        const firstKey = recentSearchCache.keys().next().value;
+        if (firstKey) recentSearchCache.delete(firstKey);
+      }
+      recentSearchCache.set(trimmed, items);
+    }
+    return items;
+  };
+
   try {
     const encoded = encodeURIComponent(query.trim());
-    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1`;
 
+    // Primary fast search: Photon API (~100-250ms, no 1000ms forced delay)
+    try {
+      const photonController = new AbortController();
+      const photonTimeout = setTimeout(() => photonController.abort(), REQUEST_TIMEOUT_MS);
+      const onParentAbort = () => photonController.abort();
+      currentSignal.addEventListener?.('abort', onParentAbort);
+
+      try {
+        const photonUrl = `https://photon.komoot.io/api/?q=${encoded}&limit=6&lang=en`;
+        const photonRes = await fetch(photonUrl, {
+          headers: { Accept: 'application/json' },
+          signal: photonController.signal,
+        });
+        if (photonRes.ok) {
+          const json: {
+            features?: Array<{
+              geometry?: { coordinates?: [number, number] };
+              properties?: {
+                name?: string;
+                street?: string;
+                housenumber?: string;
+                locality?: string;
+                city?: string;
+                town?: string;
+                village?: string;
+                district?: string;
+                state?: string;
+                country?: string;
+              };
+            }>;
+          } = await photonRes.json();
+
+          const mapped: GeocodingResult[] = [];
+          const seen = new Set<string>();
+          for (const feat of json.features || []) {
+            const coords = feat.geometry?.coordinates;
+            if (!coords || coords.length < 2) continue;
+            const [lng, lat] = coords;
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+            const p = feat.properties || {};
+            const primary =
+              p.name ||
+              [p.housenumber, p.street].filter(Boolean).join(' ') ||
+              p.locality ||
+              p.city ||
+              p.town ||
+              p.village ||
+              p.state ||
+              'Pinned location';
+            const secondary = [p.city || p.town || p.village || p.district, p.state, p.country]
+              .filter((part, idx, arr) => Boolean(part) && part !== primary && arr.indexOf(part) === idx)
+              .slice(0, 2)
+              .join(', ');
+            const dedupeKey = `${primary.toLowerCase()}|${lat.toFixed(3)}|${lng.toFixed(3)}`;
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+
+            mapped.push({
+              name: secondary ? `${primary}, ${secondary.split(',')[0].trim()}` : primary,
+              displayName: secondary ? `${primary}, ${secondary}` : primary,
+              lat,
+              lng,
+            });
+            if (mapped.length >= 5) break;
+          }
+
+          if (mapped.length > 0) {
+            return cacheAndReturn(mapped);
+          }
+        }
+      } finally {
+        clearTimeout(photonTimeout);
+        currentSignal.removeEventListener?.('abort', onParentAbort);
+      }
+    } catch (photonErr: any) {
+      if (photonErr?.name === 'AbortError' && currentSignal.aborted) {
+        return [];
+      }
+    }
+
+    if (currentSignal.aborted) return [];
+
+    // Fallback: Nominatim (OpenStreetMap)
+    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1`;
     const response = await throttledFetch(url, currentSignal);
     if (!response.ok) throw new Error(`Nominatim ${response.status}`);
 
@@ -99,14 +194,7 @@ export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
       };
     });
 
-    // Cache the result
-    if (recentSearchCache.size >= MAX_CACHE_SIZE) {
-      const firstKey = recentSearchCache.keys().next().value;
-      if (firstKey) recentSearchCache.delete(firstKey);
-    }
-    recentSearchCache.set(trimmed, results);
-
-    return results;
+    return cacheAndReturn(results);
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       return [];

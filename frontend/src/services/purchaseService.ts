@@ -100,7 +100,16 @@ export async function isProUser(): Promise<boolean> {
     }
   }
 
-  // 2. In demo/development or offline mode, honor cached device keychain status
+  // 2. In demo/development or offline mode, honor cached status (default unlocked in demo-key builds)
+  if (isDemoKey) {
+    try {
+      const raw = await SecureStore.getItemAsync(PRO_KEYCHAIN_KEY);
+      if (raw === 'false') return false;
+      return true;
+    } catch {
+      return true;
+    }
+  }
   return getCachedProStatus();
 }
 

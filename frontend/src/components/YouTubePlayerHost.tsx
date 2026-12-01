@@ -13,7 +13,7 @@
  */
 
 import React, { useRef, useEffect, useState, useCallback, memo } from 'react';
-import { View, StyleSheet, Dimensions } from 'react-native';
+import { View, Text, StyleSheet, Dimensions, ActivityIndicator } from 'react-native';
 import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
 import { useAppState } from '../context/AppContext';
@@ -48,6 +48,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const targetVideoId = isYouTubeActive ? currentSong?.youtubeVideoId || currentSong?.id || '' : '';
 
   const [isIframeReady, setIsIframeReady] = useState(false);
+  const [hasEmbedError, setHasEmbedError] = useState(false);
   const [activeVideoId, setActiveVideoId] = useState(targetVideoId);
   const [playerPlayState, setPlayerPlayState] = useState(isPlaying);
 
@@ -75,6 +76,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // Sync videoId when track changes
   useEffect(() => {
     if (targetVideoId && targetVideoId !== activeVideoId) {
+      setHasEmbedError(false);
       setActiveVideoId(targetVideoId);
     }
   }, [targetVideoId, activeVideoId]);
@@ -165,6 +167,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
 
   const onReady = useCallback(() => {
     setIsIframeReady(true);
+    setHasEmbedError(false);
     if (pendingCueRef.current) {
       clearTimeout(pendingCueRef.current.timeoutId);
       pendingCueRef.current.resolve(true);
@@ -175,7 +178,10 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
 
   const onChangeState = useCallback((state: string) => {
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
-    if (state === 'cued') {
+    if (state === 'playing' || state === 'buffering') {
+      setHasEmbedError(false);
+    }
+    if (state === 'video cued' || state === 'cued') {
       reassertPlayIfIntended();
     }
     if (pendingCueRef.current) {
@@ -185,9 +191,11 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     }
   }, [reassertPlayIfIntended]);
 
-  const onError = useCallback((error: string) => {
-    console.warn('[YouTubePlayerHost] Player error:', error);
-    youtubeProvider.onPlayerError(error);
+  const onError = useCallback((error?: string) => {
+    const resolvedError = error || 'embed_restricted';
+    console.warn('[YouTubePlayerHost] Player error:', resolvedError);
+    setHasEmbedError(true);
+    youtubeProvider.onPlayerError(resolvedError);
     if (pendingCueRef.current) {
       clearTimeout(pendingCueRef.current.timeoutId);
       pendingCueRef.current.resolve(false);
@@ -226,13 +234,28 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
           initialPlayerParams={YOUTUBE_PLAYER_PARAMS}
           webViewStyle={{
             backgroundColor: 'transparent',
-            opacity: isIframeReady ? 0.99 : 0,
+            opacity: isIframeReady && !hasEmbedError ? 0.99 : 0,
           }}
           webViewProps={{
             androidLayerType: 'hardware',
             mediaPlaybackRequiresUserAction: false,
+            allowsInlineMediaPlayback: true,
           }}
         />
+        {!collapsed && (hasEmbedError || !isIframeReady) && (
+          <View style={styles.statusOverlay} pointerEvents="none">
+            {hasEmbedError ? (
+              <Text style={styles.statusOverlayText}>
+                Embed blocked for this video · Try another result or switch to Audio Flow
+              </Text>
+            ) : (
+              <>
+                <ActivityIndicator size="small" color="#FFFFFF" style={{ marginBottom: 8 }} />
+                <Text style={styles.statusOverlayText}>Loading video stream...</Text>
+              </>
+            )}
+          </View>
+        )}
       </View>
     </View>
   );
@@ -260,6 +283,20 @@ const styles = StyleSheet.create({
     borderRadius: 19,
     overflow: 'hidden',
     backgroundColor: 'transparent',
+  },
+  statusOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+    backgroundColor: 'rgba(10, 18, 42, 0.52)',
+  },
+  statusOverlayText: {
+    color: 'rgba(255, 255, 255, 0.9)',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+    lineHeight: 17,
   },
   collapsedStyle: {
     position: 'absolute',

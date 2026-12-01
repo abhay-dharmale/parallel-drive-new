@@ -114,7 +114,10 @@ export class SpotifyProvider implements IMusicProvider {
       this.currentStatusCallback = onStatusUpdate;
     }
 
-    // 1. Direct In-App Streaming Mode (Guarantees in-app playback and cross-car sync)
+    const uri = track.uri || (track.id.startsWith('spotify:track:') ? track.id : undefined);
+    const token = await getValidSpotifyAccessToken();
+
+    // 1. Direct In-App Streaming Mode (keep uri too so Premium Connect works if active device exists)
     if (track.audioUrl) {
       const ok = await audiusProvider.prepare(track, onStatusUpdate, timeoutMs);
       if (ok) {
@@ -122,6 +125,7 @@ export class SpotifyProvider implements IMusicProvider {
           songId,
           source: 'spotify',
           audioUrl: track.audioUrl,
+          uri,
           generation: ++this.currentGeneration,
           status: 'ready',
         };
@@ -129,14 +133,12 @@ export class SpotifyProvider implements IMusicProvider {
       }
     }
 
-    // 2. Spotify Connect Web API Mode (Only if user has active Spotify Connect session)
-    const token = await getValidSpotifyAccessToken();
+    // 2. Spotify Connect Web API Mode (when valid Spotify OAuth token is present)
     if (token) {
-      const uri = track.uri || (track.id.startsWith('spotify:track:') ? track.id : `spotify:track:${track.id}`);
       this.confirmedTrack = {
         songId,
         source: 'spotify',
-        uri,
+        uri: uri || `spotify:track:${track.id}`,
         generation: ++this.currentGeneration,
         status: 'ready',
       };
@@ -156,7 +158,45 @@ export class SpotifyProvider implements IMusicProvider {
       return false;
     }
 
-    // 1. In-app native stream playback (delegated to native audio player)
+    const gen = this.currentGeneration;
+
+    // 1. Try Spotify Connect Web API if user has a valid token & active Spotify device
+    const token = this.confirmedTrack.uri ? await getValidSpotifyAccessToken() : null;
+    if (token && this.confirmedTrack.uri) {
+      try {
+        const deviceId = await this.getActiveDeviceId(token);
+        if (deviceId) {
+          const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
+          const res = await fetch(url, {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              uris: [this.confirmedTrack.uri],
+              position_ms: Math.max(0, positionMs),
+            }),
+          });
+
+          if (res.ok || res.status === 204) {
+            this.confirmedTrack.status = 'playing';
+            this.isPlayingState = true;
+            this.lastPositionMs = positionMs;
+            this.startPolling(trackId, gen);
+            return true;
+          }
+          const errorText = await res.text().catch(() => '');
+          console.warn(`[SpotifyProvider] Spotify Connect returned ${res.status}:`, errorText);
+        } else {
+          console.warn('[SpotifyProvider] No active Spotify Connect device; falling back to in-app stream if available.');
+        }
+      } catch (err) {
+        console.warn('[SpotifyProvider] Spotify Connect error:', err);
+      }
+    }
+
+    // 2. Fallback to in-app native stream playback (works without Spotify app / Premium)
     if (this.confirmedTrack.audioUrl) {
       const ok = await audiusProvider.playPrepared(trackId, positionMs);
       if (ok) {
@@ -167,51 +207,7 @@ export class SpotifyProvider implements IMusicProvider {
       return ok;
     }
 
-    // 2. Spotify Connect Web API (Only for active Connect devices, NEVER opens external app!)
-    const token = await getValidSpotifyAccessToken();
-    if (!token) return false;
-
-    const uri = this.confirmedTrack.uri;
-    if (!uri) return false;
-
-    const gen = this.currentGeneration;
-
-    try {
-      const deviceId = await this.getActiveDeviceId(token);
-      if (!deviceId) {
-        console.warn('[SpotifyProvider] No active Spotify Connect device found.');
-        return false;
-      }
-
-      const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
-      const res = await fetch(url, {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          uris: [uri],
-          position_ms: Math.max(0, positionMs),
-        }),
-      });
-
-      if (!res.ok && res.status !== 204) {
-        const errorText = await res.text();
-        console.warn(`[SpotifyProvider] play failed status ${res.status}:`, errorText);
-        return false;
-      }
-
-      this.confirmedTrack.status = 'playing';
-      this.isPlayingState = true;
-      this.lastPositionMs = positionMs;
-      this.startPolling(trackId, gen);
-
-      return true;
-    } catch (err) {
-      console.warn('[SpotifyProvider] play error:', err);
-      return false;
-    }
+    return false;
   }
 
   async play(
