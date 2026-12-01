@@ -150,7 +150,9 @@ function isGenuineDistinctAlternative(
     return false;
   }
   if (altDistance <= 0 || primaryDistance <= 0) return false;
-  if (altDistance > primaryDistance * 1.45 || altDistance < primaryDistance * 0.9) {
+  // Google-style tolerance: a genuine alternative can be up to ~60% longer
+  // (e.g. motorway vs through-town). The old 1.45x cap rejected many real alternatives.
+  if (altDistance > primaryDistance * 1.6 || altDistance < primaryDistance * 0.85) {
     return false;
   }
 
@@ -172,8 +174,8 @@ function isGenuineDistinctAlternative(
   if (overlapRatio > 0.8 && altDistance > primaryDistance * 1.2) {
     return false;
   }
-  // Must diverge meaningfully somewhere (at least 180m for local trips, 450m for long trips)
-  const minRequiredDiv = primaryDistance > 25000 ? 450 : 180;
+  // Must diverge meaningfully somewhere (at least 120m for local trips, 300m for long trips)
+  const minRequiredDiv = primaryDistance > 25000 ? 300 : 120;
   if (maxDeviation < minRequiredDiv && Math.abs(altDistance - primaryDistance) < 400) {
     return false;
   }
@@ -313,8 +315,13 @@ function parseValhallaTrip(
   if (coords.length < 2) return null;
 
   const distanceMeters = Math.round((trip.summary?.length ?? leg.summary?.length ?? 0) * 1000);
-  const durationSeconds = Math.round(trip.summary?.time ?? leg.summary?.time ?? 0);
-  if (distanceMeters <= 0 || durationSeconds <= 0) return null;
+  const rawDurationSeconds = Math.round(trip.summary?.time ?? leg.summary?.time ?? 0);
+  if (distanceMeters <= 0 || rawDurationSeconds <= 0) return null;
+  // Apply the SAME real-world duration calibration used for OSRM routes.
+  // Previously Valhalla durations were used raw while OSRM durations were inflated
+  // ~1.35-1.4x, so the ETA for the same road jumped whenever the answering engine flipped.
+  const durationSeconds = calibrateDrivingDurationSeconds(rawDurationSeconds, distanceMeters);
+  const durationScale = rawDurationSeconds > 0 ? durationSeconds / rawDurationSeconds : 1;
 
   const rawManeuvers: any[] = leg.maneuvers || [];
   const steps: RouteStep[] = rawManeuvers.map((m) => {
@@ -326,7 +333,7 @@ function parseValhallaTrip(
     return {
       name: street,
       distanceMeters: Math.round((m.length || 0) * 1000),
-      durationSeconds: Math.round(m.time || 0),
+      durationSeconds: Math.round((m.time || 0) * durationScale),
       maneuver: {
         type,
         modifier,
@@ -413,6 +420,157 @@ export function hasMovedMaterially(
 ): boolean {
   if (!prev || !current) return true;
   return getDistanceMeters(prev, current) >= thresholdMeters;
+}
+
+/**
+ * Stable identity for a route corridor, derived from its geometry + length.
+ * Rank-based ids (route-opt-0/1/2) change whenever a refetch re-ranks routes, which made a
+ * saved selection (or a partner's route proposal) silently point at a different corridor.
+ * A fingerprint id stays attached to the same physical corridor across refetches.
+ */
+export function routeFingerprint(coords: [number, number][], distanceMeters: number): string {
+  if (!coords || coords.length === 0) return `route-${Math.round(distanceMeters)}`;
+  const samples: [number, number][] = [
+    coords[0],
+    coords[Math.floor(coords.length / 4)],
+    coords[Math.floor(coords.length / 2)],
+    coords[Math.floor((3 * coords.length) / 4)],
+    coords[coords.length - 1],
+  ];
+  let hash = 5381;
+  const str = samples.map(([lng, lat]) => `${lng.toFixed(4)},${lat.toFixed(4)}`).join(';') + `|${Math.round(distanceMeters / 50)}`;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) + hash + str.charCodeAt(i)) | 0;
+  }
+  return `route-${(hash >>> 0).toString(36)}`;
+}
+
+// ─── Preferred route (chosen on the destination screen, applied on the drive screen) ──
+let preferredRouteId: string | null = null;
+export function setPreferredRouteId(id: string | null): void {
+  preferredRouteId = id;
+}
+export function consumePreferredRouteId(): string | null {
+  const id = preferredRouteId;
+  preferredRouteId = null;
+  return id;
+}
+
+// ─── Live route progress (turn-by-turn) ──────────────────────────────────────
+
+export interface RouteProgress {
+  /** Distance from the user to the nearest point on the route polyline. >~50m sustained = off route. */
+  crossTrackMeters: number;
+  /** Distance still to travel along the route, in meters. */
+  remainingDistanceMeters: number;
+  /** Estimated seconds remaining, scaled from the route's own duration by remaining fraction. */
+  remainingDurationSeconds: number;
+  /** Index into `steps` of the next maneuver the user has not yet reached. */
+  currentStepIndex: number;
+  /** Along-route distance to that next maneuver, in meters (not straight-line). */
+  distanceToNextManeuverMeters: number | null;
+}
+
+/**
+ * Projects a GPS position onto a route polyline and derives live navigation progress:
+ * remaining distance/duration, which step is next, and how far along the route that step is.
+ * Uses cumulative along-route distances, so values stay correct on curved roads
+ * (unlike straight-line distance to the maneuver point).
+ */
+export function getRouteProgress(
+  location: Coordinate,
+  geometry: RouteGeometry,
+  totalDistanceMeters: number,
+  totalDurationSeconds: number,
+  steps?: RouteStep[]
+): RouteProgress {
+  const coords = geometry?.coordinates ?? [];
+  const fallback: RouteProgress = {
+    crossTrackMeters: Infinity,
+    remainingDistanceMeters: totalDistanceMeters,
+    remainingDurationSeconds: totalDurationSeconds,
+    currentStepIndex: 0,
+    distanceToNextManeuverMeters: null,
+  };
+  if (coords.length < 2) return fallback;
+
+  const R = 6371000;
+  const rad = Math.PI / 180;
+
+  // Cumulative along-route distance at each polyline vertex
+  const cumulative: number[] = [0];
+  for (let i = 1; i < coords.length; i++) {
+    cumulative.push(cumulative[i - 1] + getDistanceMeters(
+      { latitude: coords[i - 1][1], longitude: coords[i - 1][0] },
+      { latitude: coords[i][1], longitude: coords[i][0] }
+    ));
+  }
+  const totalAlong = cumulative[cumulative.length - 1] || totalDistanceMeters;
+
+  // Project the user onto every segment; keep the closest projection
+  let bestCross = Infinity;
+  let bestAlong = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const [aLng, aLat] = coords[i];
+    const [bLng, bLat] = coords[i + 1];
+    const cosLat = Math.cos((((aLat + bLat) / 2) * Math.PI) / 180);
+    const abX = (bLng - aLng) * rad * R * cosLat;
+    const abY = (bLat - aLat) * rad * R;
+    const apX = (location.longitude - aLng) * rad * R * cosLat;
+    const apY = (location.latitude - aLat) * rad * R;
+    const abLenSq = abX * abX + abY * abY;
+    let t = 0;
+    if (abLenSq > 0) t = Math.max(0, Math.min(1, (apX * abX + apY * abY) / abLenSq));
+    const dx = apX - t * abX;
+    const dy = apY - t * abY;
+    const cross = Math.sqrt(dx * dx + dy * dy);
+    if (cross < bestCross) {
+      bestCross = cross;
+      bestAlong = cumulative[i] + t * (cumulative[i + 1] - cumulative[i]);
+    }
+  }
+
+  const remainingAlong = Math.max(0, totalAlong - bestAlong);
+  // Scale the polyline-derived remainder onto the provider's official route distance
+  const scale = totalAlong > 0 ? totalDistanceMeters / totalAlong : 1;
+  const remainingDistanceMeters = Math.round(remainingAlong * scale);
+  const remainingDurationSeconds = totalDistanceMeters > 0
+    ? Math.round(totalDurationSeconds * (remainingDistanceMeters / totalDistanceMeters))
+    : Math.round(totalDurationSeconds * (totalAlong > 0 ? remainingAlong / totalAlong : 0));
+
+  // Next step = first step whose maneuver point lies ahead of the user's along-route position.
+  // Maneuver along-positions are computed from cumulative step distances (each step's
+  // distanceMeters is the length of that step, so maneuvers sit at cumulative boundaries).
+  let currentStepIndex = 0;
+  let distanceToNextManeuverMeters: number | null = null;
+  if (steps && steps.length > 0) {
+    // A step's maneuver sits at the START of that step (you turn, then travel the step's
+    // distance), so maneuver i is at the cumulative distance of all steps before it.
+    // Step 0 is "depart" at position 0 — the next real maneuver is what we report.
+    let maneuverAlong = 0;
+    let found = false;
+    for (let i = 0; i < steps.length; i++) {
+      if (i > 0 && maneuverAlong > bestAlong + 10) {
+        currentStepIndex = i;
+        distanceToNextManeuverMeters = Math.round((maneuverAlong - bestAlong) * scale);
+        found = true;
+        break;
+      }
+      maneuverAlong += steps[i].distanceMeters || 0;
+    }
+    if (!found) {
+      currentStepIndex = steps.length - 1;
+      distanceToNextManeuverMeters = remainingDistanceMeters;
+    }
+  }
+
+  return {
+    crossTrackMeters: Math.round(bestCross),
+    remainingDistanceMeters,
+    remainingDurationSeconds,
+    currentStepIndex,
+    distanceToNextManeuverMeters,
+  };
 }
 
 /**
@@ -691,7 +849,7 @@ export async function fetchDrivingRoute(
 
     const alternatives: RouteOption[] = [{
       ...primaryOptionRaw,
-      id: 'route-opt-0',
+      id: routeFingerprint(primaryOptionRaw.geometry.coordinates, primaryOptionRaw.distanceMeters),
       isPrimary: true,
       title: 'Fastest',
       deltaDistanceMeters: 0,
@@ -710,13 +868,13 @@ export async function fetchDrivingRoute(
           cand.distanceMeters,
           existing.geometry.coordinates,
           existing.distanceMeters
-        ) && Math.abs(existing.distanceMeters - cand.distanceMeters) < 600
+        ) && Math.abs(existing.distanceMeters - cand.distanceMeters) < 400
       );
       if (alreadyDuplicate) continue;
 
       alternatives.push({
         ...cand,
-        id: `route-opt-${alternatives.length}`,
+        id: routeFingerprint(cand.geometry.coordinates, cand.distanceMeters),
         isPrimary: false,
         deltaDistanceMeters: Math.round(cand.distanceMeters - primaryDistance),
         deltaDurationSeconds: Math.round(cand.durationSeconds - primaryDuration),
@@ -730,7 +888,8 @@ export async function fetchDrivingRoute(
       const sorted = [firstOption, ...rest].slice(0, 3);
       alternatives.splice(0, alternatives.length, ...sorted.map((opt, idx) => ({
         ...opt,
-        id: `route-opt-${idx}`,
+        // Keep the corridor fingerprint id — do NOT reassign by rank, or selections break on refetch.
+        id: opt.id && opt.id.startsWith('route-') ? opt.id : routeFingerprint(opt.geometry.coordinates, opt.distanceMeters),
         isPrimary: idx === 0,
         deltaDistanceMeters: Math.round(opt.distanceMeters - firstOption.distanceMeters),
         deltaDurationSeconds: Math.round(opt.durationSeconds - firstOption.durationSeconds),

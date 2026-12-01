@@ -91,6 +91,10 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         userId?: string;
         creatorId?: string;
         partnerName?: string;
+        destinationName?: string | null;
+        destinationLat?: number | null;
+        destinationLng?: number | null;
+        destinationVersion?: number;
         error?: string;
       };
 
@@ -133,6 +137,30 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
           payload: { userId: myUserId },
         })
         .catch(() => {});
+
+      // If the creator already set a destination, it is shared: apply it and go
+      // straight into the drive. Previously the joiner was always forced through a
+      // blank "Where to?" screen and could unknowingly overwrite the creator's
+      // destination in the database.
+      if (
+        data.destinationName &&
+        typeof data.destinationLat === 'number' &&
+        typeof data.destinationLng === 'number'
+      ) {
+        dispatch({
+          type: 'SET_MY_DESTINATION',
+          payload: {
+            destination: {
+              name: data.destinationName,
+              lat: data.destinationLat,
+              lng: data.destinationLng,
+            },
+            version: data.destinationVersion,
+          },
+        });
+        navigation.replace('ActiveDrive');
+        return;
+      }
 
       navigation.navigate('Destination', {
         displayName,

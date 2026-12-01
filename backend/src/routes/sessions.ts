@@ -150,6 +150,7 @@ router.post(
         .from('sessions')
         .select(`
           id, creator_id, partner_id, status, created_at,
+          destination_name, destination_lat, destination_lng, destination_version,
           creator:users!sessions_creator_id_fkey(display_name)
         `)
         .eq('code', code.trim().toUpperCase())
@@ -236,6 +237,13 @@ router.post(
         activatedAt,
         leaseExpiresAt,
         maxExpiresAt,
+        // Authoritative destination (set by the creator before the joiner arrived, if any).
+        // Lets the joiner land directly on the shared destination instead of depending
+        // on a one-shot realtime broadcast that can race their channel subscription.
+        destinationName: (session as any).destination_name ?? null,
+        destinationLat: (session as any).destination_lat ?? null,
+        destinationLng: (session as any).destination_lng ?? null,
+        destinationVersion: Number((session as any).destination_version ?? 0),
       });
     } catch (err) {
       console.error(`[sessions/join][${reqId}] unexpected error:`, (err as Error).message);
@@ -259,7 +267,7 @@ router.get(
           `id, code, status, creator_id, partner_id, created_at,
            activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
            checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
-           destination_version, destination_name,
+           destination_version, destination_name, destination_lat, destination_lng,
            creator:users!sessions_creator_id_fkey(display_name),
            partner:users!sessions_partner_id_fkey(display_name)`
         )
@@ -335,6 +343,8 @@ router.get(
         partnerName: partner?.display_name ?? null,
         destinationVersion: Number(session.destination_version ?? 0),
         destinationName: session.destination_name ?? null,
+        destinationLat: (session as any).destination_lat ?? null,
+        destinationLng: (session as any).destination_lng ?? null,
         activatedAt: session.activated_at,
         leaseExpiresAt: session.lease_expires_at,
         maxExpiresAt: session.max_expires_at,
@@ -1208,60 +1218,70 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
-    const { destinationName } = req.body as { destinationName?: string };
+    const body = req.body as {
+      destinationName?: string | null;
+      destinationLat?: number | null;
+      destinationLng?: number | null;
+      clear?: boolean;
+    };
+    const clearing = body.clear === true || body.destinationName === null;
+    const destinationName = typeof body.destinationName === 'string' ? body.destinationName.trim() : '';
+    const destinationLat = typeof body.destinationLat === 'number' && isFinite(body.destinationLat) ? body.destinationLat : null;
+    const destinationLng = typeof body.destinationLng === 'number' && isFinite(body.destinationLng) ? body.destinationLng : null;
 
-    if (!destinationName || typeof destinationName !== 'string' || !destinationName.trim()) {
+    if (!clearing && !destinationName) {
       res.status(400).json({ error: 'Valid destinationName is required' });
+      return;
+    }
+    if (!clearing && (destinationLat === null || destinationLng === null)) {
+      // Coordinates are required so join/recovery never have to guess them by re-geocoding the name.
+      res.status(400).json({ error: 'destinationLat and destinationLng are required' });
       return;
     }
 
     try {
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('update_session_destination', {
-        p_session_id: id,
-        p_actor_id: userId,
-        p_destination_name: destinationName.trim(),
-      });
+      // Verify membership and read the current version in one roundtrip.
+      const { data: session, error: findErr } = await supabase
+        .from('sessions')
+        .select('id, creator_id, partner_id, status, destination_version')
+        .eq('id', id)
+        .maybeSingle();
 
-      if (rpcErr || !rpcRes) {
-        console.error('[sessions/destination] RPC update error:', rpcErr?.message);
+      if (findErr || !session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+      if (session.creator_id !== userId && session.partner_id !== userId) {
+        res.status(403).json({ error: 'Active session membership required' });
+        return;
+      }
+      if (session.status === 'ended') {
+        res.status(410).json({ error: 'Session has ended' });
+        return;
+      }
+
+      const nextVersion = Number(session.destination_version ?? 0) + 1;
+      const { error: updateErr } = await supabase
+        .from('sessions')
+        .update(
+          clearing
+            ? { destination_name: null, destination_lat: null, destination_lng: null, destination_version: nextVersion }
+            : { destination_name: destinationName, destination_lat: destinationLat, destination_lng: destinationLng, destination_version: nextVersion }
+        )
+        .eq('id', id);
+
+      if (updateErr) {
+        console.error('[sessions/destination] update error:', updateErr.message);
         res.status(500).json({ error: 'Failed to update destination', code: 'DATABASE_ERROR' });
         return;
       }
 
-      if (rpcRes.success === false) {
-        switch (rpcRes.code) {
-          case 'SESSION_NOT_ACTIVE': {
-            // Allow initial destination update on waiting sessions as well
-            const { error: directErr } = await supabase
-              .from('sessions')
-              .update({
-                destination_name: destinationName.trim(),
-              })
-              .eq('id', id);
-            if (!directErr) {
-              res.json({
-                success: true,
-                destinationName: destinationName.trim(),
-                destinationVersion: 0,
-              });
-              return;
-            }
-            res.status(403).json({ error: rpcRes.error || 'Session is not active' });
-            return;
-          }
-          case 'UNAUTHORIZED':
-            res.status(403).json({ error: rpcRes.error || 'Active session membership required' });
-            return;
-          default:
-            res.status(400).json({ error: rpcRes.error || 'Failed to update destination' });
-            return;
-        }
-      }
-
       res.json({
         success: true,
-        destinationName: rpcRes.destinationName,
-        destinationVersion: Number(rpcRes.destinationVersion),
+        destinationName: clearing ? null : destinationName,
+        destinationLat: clearing ? null : destinationLat,
+        destinationLng: clearing ? null : destinationLng,
+        destinationVersion: nextVersion,
       });
     } catch (err) {
       console.error('[sessions/destination] error:', (err as Error).message);
