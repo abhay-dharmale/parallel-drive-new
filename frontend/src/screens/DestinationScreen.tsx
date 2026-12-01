@@ -19,9 +19,15 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
-import { authFetch, supabase } from '../services/supabaseClient';
+import { authFetch } from '../services/supabaseClient';
 import { saveActiveSession } from '../services/sessionStorage';
-import { getDistanceMeters } from '../services/routingService';
+import {
+  getDistanceMeters,
+  fetchDrivingRoute,
+  setPreferredRouteId,
+  RouteResult,
+} from '../services/routingService';
+import DriveMap from '../components/DriveMap';
 import {
   useAppDispatch,
   useAppState,
@@ -58,8 +64,16 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
   const isSubmittingRef = useRef(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRequestRef = useRef(0);
 
   const userLocation = appState.myLocation;
+  const userLocationRef = useRef(userLocation);
+  userLocationRef.current = userLocation;
+
+  // Route preview (alternatives on a map) for the currently selected destination
+  const [previewRoute, setPreviewRoute] = useState<RouteResult | null>(null);
+  const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   // Warm up GPS coordinates in the background while user searches so ActiveDrive opens with instant map & ETA
   useEffect(() => {
@@ -106,14 +120,50 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       setResults([]);
       return;
     }
-    // 250ms debounce
+    // 250ms debounce, with a stale-response guard: a slow earlier search must
+    // never overwrite the results of a newer one.
+    const requestId = ++searchRequestRef.current;
     debounceRef.current = setTimeout(async () => {
       setSearching(true);
-      const places = await searchPlaces(text);
+      const places = await searchPlaces(text, userLocationRef.current);
+      if (searchRequestRef.current !== requestId) return;
       setResults(places);
       setSearching(false);
     }, 250);
   }, []);
+
+  // Fetch route options as soon as a destination is picked, so alternatives are
+  // visible (and selectable) BEFORE the drive starts — previously routes only
+  // appeared later on the drive screen, after the destination was already locked in.
+  useEffect(() => {
+    if (!selected || !userLocation) {
+      setPreviewRoute(null);
+      setPreviewRouteId(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    fetchDrivingRoute(
+      userLocation,
+      { latitude: selected.lat, longitude: selected.lng },
+      { purpose: 'destination-preview' }
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setPreviewRoute(res);
+        const primary = res?.alternatives?.find((r) => r.isPrimary) ?? res?.alternatives?.[0] ?? null;
+        setPreviewRouteId(primary?.id ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewRoute(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.lat, selected?.lng, userLocation?.latitude, userLocation?.longitude]);
 
   const proceedToDrive = useCallback(
     async (destinationResult: GeocodingResult | null) => {
@@ -194,16 +244,23 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           if (activeSessionId) {
-            void Promise.resolve(
-              supabase
-                .from('sessions')
-                .update({
-                  destination_name: destinationResult.name,
-                  destination_lat: destinationResult.lat,
-                  destination_lng: destinationResult.lng,
-                })
-                .eq('id', activeSessionId)
-            ).catch(() => {});
+            // Persist through the authoritative backend endpoint: it verifies
+            // membership, stores name + coordinates together, and increments the
+            // server destination_version. The old direct client-side table update
+            // was fire-and-forget and its failures were invisible.
+            void authFetch(`/api/sessions/${activeSessionId}/destination`, {
+              method: 'POST',
+              body: JSON.stringify({
+                destinationName: destinationResult.name,
+                destinationLat: destinationResult.lat,
+                destinationLng: destinationResult.lng,
+              }),
+            }).catch(() => {});
+          }
+
+          // Carry the route the user picked in the preview into the drive screen.
+          if (previewRouteId) {
+            setPreferredRouteId(previewRouteId);
           }
         }
 
@@ -229,6 +286,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       existingChannel,
       appState.user?.id,
       navigation,
+      previewRouteId,
     ]
   );
 
@@ -282,7 +340,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               Where to?
             </Text>
             <Text style={[Typography.secondary2027, { color: colors.textSecondary }]}>
-              Optional. Gives you both an arrival time.
+              {mode === 'join' && appState.myDestination
+                ? `Your partner already set ${appState.myDestination.name} — just tap Start driving to use it, or pick a different destination below.`
+                : 'Optional. Gives you both an arrival time.'}
             </Text>
           </View>
 
@@ -337,7 +397,13 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     latitude: item.lat,
                     longitude: item.lng,
                   });
-                  distText = dMeters >= 1000 ? `~${Math.round(dMeters / 1000)} km` : `~${Math.round(dMeters)} m`;
+                  // This is straight-line distance, NOT road distance — label it as such
+                  // and keep one decimal. Rounding to whole km made the app look
+                  // badly inaccurate next to Google Maps' road distance.
+                  distText =
+                    dMeters >= 1000
+                      ? `~${(dMeters / 1000).toFixed(1)} km straight line`
+                      : `~${Math.round(dMeters)} m straight line`;
                 }
 
                 return (
@@ -412,6 +478,53 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               }}
             />
           </View>
+
+          {/* Route preview: alternatives on the map, selectable before starting */}
+          {selected && userLocation && (
+            <View style={{ marginBottom: Spacing.md }}>
+              {previewLoading && !previewRoute ? (
+                <View style={{ height: 200, alignItems: 'center', justifyContent: 'center' }}>
+                  <ActivityIndicator size="small" color={colors.cobalt} />
+                  <Text style={[Typography.bodySm, { color: colors.textSecondary, marginTop: Spacing.xs }]}>
+                    Finding routes…
+                  </Text>
+                </View>
+              ) : previewRoute ? (
+                <>
+                  <DriveMap
+                    myLocation={userLocation}
+                    destination={{ name: selected.name, lat: selected.lat, lng: selected.lng }}
+                    routeGeometry={
+                      previewRoute.alternatives?.find((r) => r.id === previewRouteId)?.geometry ??
+                      previewRoute.geometry
+                    }
+                    alternativeRoutes={previewRoute.alternatives}
+                    selectedRouteId={previewRouteId ?? undefined}
+                    onSelectRoute={(route) => {
+                      setPreviewRouteId(route.id);
+                      setPreferredRouteId(route.id);
+                    }}
+                    focusedTarget="destination"
+                    style={{ height: 220, borderRadius: BorderRadius.lg, overflow: 'hidden' }}
+                  />
+                  <Text style={[Typography.bodySm, { color: colors.textSecondary, marginTop: Spacing.xs }]}>
+                    {(() => {
+                      const active =
+                        previewRoute.alternatives?.find((r) => r.id === previewRouteId) ??
+                        previewRoute.alternatives?.[0];
+                      const dist = active?.distanceMeters ?? previewRoute.distanceMeters;
+                      const dur = active?.durationSeconds ?? previewRoute.durationSeconds;
+                      return `${(dist / 1000).toFixed(1)} km by road · ~${Math.max(1, Math.round(dur / 60))} min — tap another route on the map to switch`;
+                    })()}
+                  </Text>
+                </>
+              ) : (
+                <Text style={[Typography.bodySm, { color: colors.textSecondary }]}>
+                  Couldn't load route options — you'll still get a route once the drive starts.
+                </Text>
+              )}
+            </View>
+          )}
 
           {/* Bottom Actions */}
           <View style={styles.bottomArea}>
