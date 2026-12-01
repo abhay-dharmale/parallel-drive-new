@@ -56,12 +56,16 @@ async function throttledFetch(url: string, signal?: AbortSignal): Promise<Respon
  * Search for places quickly using Photon (Komoot/OSM, zero forced client sleep)
  * with Nominatim as automatic fallback, plus in-memory caching and abort support.
  */
-export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
+export async function searchPlaces(
+  query: string,
+  bias?: { latitude: number; longitude: number } | null
+): Promise<GeocodingResult[]> {
   const trimmed = query.trim().toLowerCase();
   if (trimmed.length < 2) return [];
 
-  // 1. Check in-memory cache
-  if (recentSearchCache.has(trimmed)) {
+  // Cache is keyed without bias; biased and unbiased results for the same text can
+  // differ, so only use the cache when no bias is requested.
+  if (!bias && recentSearchCache.has(trimmed)) {
     return recentSearchCache.get(trimmed)!;
   }
 
@@ -94,7 +98,10 @@ export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
       currentSignal.addEventListener?.('abort', onParentAbort);
 
       try {
-        const photonUrl = `https://photon.komoot.io/api/?q=${encoded}&limit=6&lang=en`;
+        // Location bias: without it, Photon can return a same-named place in another
+      // city/state, and picking it silently routes the user to the wrong town.
+      const biasParams = bias ? `&lat=${bias.latitude}&lon=${bias.longitude}` : '';
+      const photonUrl = `https://photon.komoot.io/api/?q=${encoded}&limit=6&lang=en${biasParams}`;
         const photonRes = await fetch(photonUrl, {
           headers: { Accept: 'application/json' },
           signal: photonController.signal,
@@ -170,7 +177,7 @@ export async function searchPlaces(query: string): Promise<GeocodingResult[]> {
     if (currentSignal.aborted) return [];
 
     // Fallback: Nominatim (OpenStreetMap)
-    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1`;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1${bias ? `&viewbox=${bias.longitude - 1.5},${bias.latitude + 1.5},${bias.longitude + 1.5},${bias.latitude - 1.5}` : ''}`;
     const response = await throttledFetch(url, currentSignal);
     if (!response.ok) throw new Error(`Nominatim ${response.status}`);
 

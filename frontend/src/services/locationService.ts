@@ -5,7 +5,24 @@ import { supabase } from './supabaseClient';
 let locationSubscription: Location.LocationSubscription | null = null;
 let lastPersistedAt = 0;
 let isTrackingActive = false;
-let currentLocationCallback: ((coords: { latitude: number; longitude: number }) => void) | null = null;
+
+export interface RichCoords {
+  latitude: number;
+  longitude: number;
+  heading?: number | null;
+  speed?: number | null;
+  accuracy?: number | null;
+}
+
+let currentLocationCallback: ((coords: RichCoords) => void) | null = null;
+
+// Remembered so navigation mode can restart the watcher at a navigation-grade cadence
+let activeTrackingArgs: {
+  sessionId: string;
+  userId: string;
+  channel: RealtimeChannel;
+} | null = null;
+let navigationMode = false;
 
 /**
  * Request foreground location permissions.
@@ -30,7 +47,7 @@ export function startLocationTracking(
   sessionId: string,
   userId: string,
   channel: RealtimeChannel,
-  onLocationUpdate?: (coords: { latitude: number; longitude: number }) => void
+  onLocationUpdate?: (coords: RichCoords) => void
 ): void {
   if (!sessionId || !userId || !channel) {
     console.warn('[location] startLocationTracking skipped: missing sessionId, userId, or channel');
@@ -40,25 +57,35 @@ export function startLocationTracking(
   if (onLocationUpdate) {
     currentLocationCallback = onLocationUpdate;
   }
+  activeTrackingArgs = { sessionId, userId, channel };
 
   stopLocationTracking(false); // clear any stale subscription but preserve callback
   isTrackingActive = true;
 
-  // Start watching — High accuracy engages GPS provider for real driving & emulators
+  // Start watching — High accuracy engages GPS provider for real driving & emulators.
+  // During turn-by-turn navigation we switch to BestForNavigation at a 1s / 5m cadence:
+  // at 50 km/h the standard 4s cadence moves ~55m between fixes, enough to overshoot a turn.
   Location.watchPositionAsync(
-    {
-      accuracy: Location.Accuracy.High,
-      timeInterval: 4000,      // min 4 s between updates
-      distanceInterval: 10,    // OR 10 m movement, whichever comes first
-    },
+    navigationMode
+      ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 }
+      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 10 },
     async (location) => {
       if (!isTrackingActive) return;
-      const { latitude, longitude } = location.coords;
+      const { latitude, longitude, heading, speed, accuracy } = location.coords;
       const now = new Date().toISOString();
 
       if (currentLocationCallback) {
         try {
-          currentLocationCallback({ latitude, longitude });
+          // Heading/speed/accuracy used to be discarded here, which silently disabled
+          // camera bearing, speed-adaptive maneuver thresholds and GPS-quality filtering
+          // in every consumer. Pass them through.
+          currentLocationCallback({
+            latitude,
+            longitude,
+            heading: heading != null && heading >= 0 ? heading : null,
+            speed: speed != null && speed >= 0 ? speed : null,
+            accuracy: accuracy ?? null,
+          });
         } catch (updateErr) {
           console.warn('[location] onLocationUpdate callback error:', updateErr);
         }
@@ -107,6 +134,19 @@ export function startLocationTracking(
 }
 
 /**
+ * Switch the active watcher between normal drive cadence (4s / 10m, High accuracy)
+ * and navigation cadence (1s / 5m, BestForNavigation). No-op if tracking isn't running.
+ */
+export function setNavigationMode(enabled: boolean): void {
+  if (navigationMode === enabled) return;
+  navigationMode = enabled;
+  if (isTrackingActive && activeTrackingArgs) {
+    const { sessionId, userId, channel } = activeTrackingArgs;
+    startLocationTracking(sessionId, userId, channel);
+  }
+}
+
+/**
  * Stop the location watcher.
  * Call on session end or component unmount.
  */
@@ -114,7 +154,11 @@ export function stopLocationTracking(clearCallback = true): void {
   isTrackingActive = false;
   lastPersistedAt = 0;
   if (clearCallback) {
+    // Full stop only — the internal restart path (clearCallback=false) must preserve
+    // navigation mode so setNavigationMode() can re-create the watcher with it applied.
+    navigationMode = false;
     currentLocationCallback = null;
+    activeTrackingArgs = null;
   }
   if (locationSubscription) {
     locationSubscription.remove();
