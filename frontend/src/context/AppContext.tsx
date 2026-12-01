@@ -115,7 +115,13 @@ export interface AppState {
     lastSeen: number | null;
     location?: { latitude: number; longitude: number } | null;
   } | null;
-  myLocation: { latitude: number; longitude: number } | null;
+  myLocation: {
+    latitude: number;
+    longitude: number;
+    heading?: number | null;
+    speed?: number | null;
+    accuracy?: number | null;
+  } | null;
   myDestination: DestinationData | null;
   destinationVersion: number;
   alwaysAllowMusic: boolean;
@@ -153,7 +159,16 @@ export type AppAction =
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
   | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number } }
-  | { type: 'SET_MY_LOCATION'; payload: { latitude: number; longitude: number } }
+  | {
+      type: 'SET_MY_LOCATION';
+      payload: {
+        latitude: number;
+        longitude: number;
+        heading?: number | null;
+        speed?: number | null;
+        accuracy?: number | null;
+      };
+    }
   | {
       type: 'SET_MY_DESTINATION';
       payload:
@@ -793,54 +808,36 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         'broadcast',
         { event: 'destination_set' },
         ({ payload }: { payload: any }) => {
-          console.log('[destination_set] broadcast received on channel:', payload);
           if (!payload || isDuplicate(payload.eventId)) return;
-          if (payload.version && payload.version <= destVersionRef.current) return;
 
           const { destination, userName, sourceUserId } = payload;
           if (sourceUserId === userRef.current?.id || !destination) return;
 
-          if (!myDestinationRef.current) {
-            dispatch({
-              type: 'SET_MY_DESTINATION',
-              payload: { destination, version: payload.version },
-            });
-            notify({
-              id: payload.eventId || `dest-${Date.now()}`,
-              type: 'destination',
-              priority: 'normal',
-              title: 'Destination Set',
-              message: `${userName} set the destination to ${destination.name}`,
-              duration: 4000,
-            });
-            return;
-          }
+          // Shared-drive semantics: a destination set by either driver applies to BOTH.
+          // The old flow only prompted (KEEP/CHANGE) when the receiver already had a
+          // destination — and its CHANGE action was wired to a modal opener that was
+          // never registered, so the two maps could diverge permanently. Now: always
+          // apply, and notify. Identical re-broadcasts (e.g. creator re-sends on every
+          // reconnect) are applied silently without a duplicate notification.
+          const current = myDestinationRef.current;
+          const isSameDestination =
+            current &&
+            current.lat === destination.lat &&
+            current.lng === destination.lng &&
+            current.name === destination.name;
+          if (isSameDestination) return;
 
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: { destination, version: payload.version },
+          });
           notify({
             id: payload.eventId || `dest-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
-            title: 'Destination Set',
+            title: current ? 'Destination Updated' : 'Destination Set',
             message: `${userName} set the destination to ${destination.name}`,
-            actions: [
-              {
-                label: 'KEEP',
-                style: 'primary',
-                onPress: () => {
-                  dispatch({
-                    type: 'SET_MY_DESTINATION',
-                    payload: { destination, version: payload.version },
-                  });
-                },
-              },
-              {
-                label: 'CHANGE',
-                style: 'default',
-                onPress: () => {
-                  openDestinationModal();
-                },
-              },
-            ],
+            duration: 4000,
           });
         }
       );
@@ -850,34 +847,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'destination_changed' },
         ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
-          if (payload.version && payload.version <= destVersionRef.current) return;
 
           const { destination, userName, sourceUserId } = payload;
           if (sourceUserId === userRef.current?.id || !destination) return;
 
+          // Auto-apply + notify (same shared-drive semantics as destination_set).
+          // The previous opt-in SYNC THEIRS / KEEP MINE prompt left the two maps
+          // diverged forever if it was dismissed.
+          const current = myDestinationRef.current;
+          if (
+            current &&
+            current.lat === destination.lat &&
+            current.lng === destination.lng &&
+            current.name === destination.name
+          ) {
+            return;
+          }
+
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: { destination, version: payload.version },
+          });
           notify({
             id: payload.eventId || `dest-chg-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: 'Destination Changed',
             message: `${userName} changed the destination to ${destination.name}`,
-            actions: [
-              {
-                label: 'SYNC THEIRS',
-                style: 'primary',
-                onPress: () => {
-                  dispatch({
-                    type: 'SET_MY_DESTINATION',
-                    payload: { destination, version: payload.version },
-                  });
-                },
-              },
-              {
-                label: 'KEEP MINE',
-                style: 'cancel',
-                onPress: () => {},
-              },
-            ],
+            duration: 4000,
           });
         }
       );
@@ -889,30 +886,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!payload || isDuplicate(payload.eventId)) return;
           const { userName, sourceUserId } = payload;
           if (sourceUserId === userRef.current?.id) return;
+          if (!myDestinationRef.current) return;
 
+          // Auto-apply + notify, consistent with set/change above.
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: { destination: null },
+          });
           notify({
             id: payload.eventId || `dest-clr-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: 'Destination Cleared',
             message: `${userName} cleared the destination`,
-            actions: [
-              {
-                label: 'CLEAR MINE',
-                style: 'destructive',
-                onPress: () => {
-                  dispatch({
-                    type: 'SET_MY_DESTINATION',
-                    payload: { destination: null },
-                  });
-                },
-              },
-              {
-                label: 'KEEP MINE',
-                style: 'cancel',
-                onPress: () => {},
-              },
-            ],
+            duration: 4000,
           });
         }
       );
@@ -1905,6 +1892,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             scheduledEndAt?: string | null;
             checkinId?: string;
             terminationReason?: string;
+            destinationName?: string | null;
+            destinationLat?: number | null;
+            destinationLng?: number | null;
+            destinationVersion?: number;
           };
 
           if (channelRef.current !== channel) return;
@@ -1954,6 +1945,40 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           const partnerName = isCreator
             ? serverSession.partnerName ?? 'Driver'
             : serverSession.creatorName;
+
+          // Authoritative destination catch-up: the server row is the source of truth.
+          // This is what guarantees a joiner (or a reconnected driver) ends up with the
+          // shared destination even if every realtime broadcast was missed — previously
+          // delivery depended entirely on one-shot broadcasts racing the subscription.
+          if (
+            serverSession.destinationName &&
+            typeof serverSession.destinationLat === 'number' &&
+            typeof serverSession.destinationLng === 'number'
+          ) {
+            const serverDest = {
+              name: serverSession.destinationName,
+              lat: serverSession.destinationLat,
+              lng: serverSession.destinationLng,
+            };
+            const current = myDestinationRef.current;
+            if (!current || current.lat !== serverDest.lat || current.lng !== serverDest.lng || current.name !== serverDest.name) {
+              dispatch({
+                type: 'SET_MY_DESTINATION',
+                payload: { destination: serverDest, version: serverSession.destinationVersion },
+              });
+            }
+          } else if (
+            serverSession.destinationName == null &&
+            (serverSession.destinationVersion ?? 0) > 0 &&
+            myDestinationRef.current &&
+            serverSession.status === 'active'
+          ) {
+            // A destination existed on the server (version > 0) and is now cleared —
+            // e.g. partner cleared it while we were offline. Trust the server.
+            // (Version 0 + no name means one was never saved; a just-set local
+            // destination whose save is still in flight must not be wiped.)
+            dispatch({ type: 'SET_MY_DESTINATION', payload: { destination: null } });
+          }
 
           if (partnerId && serverSession.status === 'active') {
             dispatch({
@@ -2428,6 +2453,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           partnerName: string | null;
           destinationVersion?: number;
           destinationName?: string | null;
+          destinationLat?: number | null;
+          destinationLng?: number | null;
           activatedAt?: string | null;
           leaseExpiresAt?: string | null;
           maxExpiresAt?: string | null;
@@ -2478,30 +2505,42 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         if (serverSession.destinationName) {
           const destName = serverSession.destinationName;
-          dispatch({
-            type: 'SET_MY_DESTINATION',
-            payload: {
-              name: destName,
-              lat: 0,
-              lng: 0,
-            },
-          });
-          searchPlaces(destName)
-            .then((places) => {
-              if (places && places.length > 0) {
-                dispatch({
-                  type: 'SET_MY_DESTINATION',
-                  payload: {
-                    name: destName,
-                    lat: places[0].lat,
-                    lng: places[0].lng,
-                  },
-                });
-              }
-            })
-            .catch((err) => {
-              console.warn('[SessionRecovery] Geocoding recovered destination failed:', err);
+          if (
+            typeof serverSession.destinationLat === 'number' &&
+            typeof serverSession.destinationLng === 'number'
+          ) {
+            // The server now returns the real coordinates — use them directly.
+            // Previously recovery dispatched a 0,0 destination and then re-geocoded
+            // the name, silently picking the first same-named place (or leaving a
+            // broken 0,0 destination if geocoding failed).
+            dispatch({
+              type: 'SET_MY_DESTINATION',
+              payload: {
+                name: destName,
+                lat: serverSession.destinationLat,
+                lng: serverSession.destinationLng,
+              },
             });
+          } else {
+            // Legacy sessions saved before coordinates were returned: fall back to
+            // geocoding, but never dispatch a placeholder 0,0 destination.
+            searchPlaces(destName)
+              .then((places) => {
+                if (places && places.length > 0) {
+                  dispatch({
+                    type: 'SET_MY_DESTINATION',
+                    payload: {
+                      name: destName,
+                      lat: places[0].lat,
+                      lng: places[0].lng,
+                    },
+                  });
+                }
+              })
+              .catch((err) => {
+                console.warn('[SessionRecovery] Geocoding recovered destination failed:', err);
+              });
+          }
         }
 
         const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;

@@ -25,6 +25,8 @@ interface DestinationModalProps {
   onSelect: (dest: DestinationData) => void;
   onClear: () => void;
   currentDestination?: DestinationData | null;
+  /** Used to bias place search towards the driver's area (avoids same-named places elsewhere). */
+  userLocation?: { latitude: number; longitude: number } | null;
 }
 
 export default function DestinationModal({
@@ -33,6 +35,7 @@ export default function DestinationModal({
   onSelect,
   onClear,
   currentDestination,
+  userLocation,
 }: DestinationModalProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -43,6 +46,8 @@ export default function DestinationModal({
   const [searching, setSearching] = useState(false);
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userLocationRef = useRef(userLocation);
+  userLocationRef.current = userLocation;
   const searchRequestIdRef = useRef(0);
   const isMountedRef = useRef(true);
   const inputRef = useRef<TextInput | null>(null);
@@ -109,7 +114,7 @@ export default function DestinationModal({
 
     debounceRef.current = setTimeout(async () => {
       try {
-        const places = await searchPlaces(text);
+        const places = await searchPlaces(text, userLocationRef.current ?? null);
         if (!isMountedRef.current || reqId !== searchRequestIdRef.current) {
           return;
         }

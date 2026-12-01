@@ -17,6 +17,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
+import * as Speech from 'expo-speech';
 import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
@@ -55,6 +56,23 @@ import AppIcon, { IconName } from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
 
+function formatNavDistance(meters: number): string {
+  if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
+  if (meters >= 100) return `${Math.round(meters / 10) * 10} m`;
+  return `${Math.max(0, Math.round(meters))} m`;
+}
+
+function formatEtaClock(totalSecondsFromNow: number): string {
+  const arrivalDate = new Date(Date.now() + totalSecondsFromNow * 1000);
+  let hours = arrivalDate.getHours();
+  const minutes = arrivalDate.getMinutes();
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  hours = hours ? hours : 12;
+  const minutesStr = minutes < 10 ? `0${minutes}` : minutes;
+  return `${hours}:${minutesStr} ${ampm}`;
+}
+
 function getManeuverIconName(type?: string, modifier?: string): IconName {
   const t = (type || '').toLowerCase();
   const m = (modifier || '').toLowerCase();
@@ -71,8 +89,12 @@ import {
   fetchDrivingRoute,
   hasMovedMaterially,
   cancelPendingRouteRequest,
+  getRouteProgress,
+  getDistanceMeters,
+  consumePreferredRouteId,
   RouteResult,
   RouteOption,
+  RouteProgress,
 } from '../services/routingService';
 
 export interface ActiveDriveScreenPreviewProps {
@@ -126,6 +148,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [activeVibe, setActiveVibe] = useState<VibeItem | null>(null);
   const [stepsExpanded, setStepsExpanded] = useState(false);
+
+  // ── Turn-by-turn navigation state ──────────────────────────────────────────
+  // Real step tracking over the locked route (previously "Start Navigation" only
+  // tilted the camera and showed step 0 of a constantly re-fetched route).
+  const [navProgress, setNavProgress] = useState<RouteProgress | null>(null);
+  const [navArrived, setNavArrived] = useState(false);
+  const [navVoiceEnabled, setNavVoiceEnabled] = useState(true);
+  const navSpokenStepRef = useRef<number>(-1);
+  const navAnnouncedStepRef = useRef<number>(-1);
+  const offRouteSamplesRef = useRef(0);
+  const navArrivedRef = useRef(false);
+  const rerouteCooldownRef = useRef(0);
 
   // Auto-acquire current location if not yet populated so map renders instantly
   useEffect(() => {
@@ -467,19 +501,170 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setStepsExpanded(false);
   }, [myDestination?.lat, myDestination?.lng]);
 
+  // Route fetching is gated by real movement (>= 50m from the last fetch origin) and
+  // paused while turn-by-turn navigation is locked onto a route. Previously this
+  // effect fired a routing HTTP request on EVERY GPS tick, and each response replaced
+  // the route object — churning the whole screen and resetting route selection.
+  const lastRouteFetchRef = useRef<{ lat: number; lng: number; destLat: number; destLng: number } | null>(null);
+  const forceRouteRefetchRef = useRef(true);
+
+  const fetchRouteNow = useCallback(() => {
+    if (!myLocation || !myDestination) return;
+    lastRouteFetchRef.current = {
+      lat: myLocation.latitude,
+      lng: myLocation.longitude,
+      destLat: myDestination.lat,
+      destLng: myDestination.lng,
+    };
+    forceRouteRefetchRef.current = false;
+    fetchDrivingRoute(
+      myLocation,
+      { latitude: myDestination.lat, longitude: myDestination.lng },
+      { purpose: 'destination' }
+    )
+      .then((res) => {
+        if (res) {
+          setMyRoute(res);
+          // Apply a route the user picked on the destination screen, if it is
+          // among the freshly fetched alternatives (ids are corridor fingerprints).
+          const preferredId = consumePreferredRouteId();
+          if (preferredId && res.alternatives?.some((r) => r.id === preferredId)) {
+            setSelectedRouteId(preferredId);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [myLocation, myDestination]);
+
   useEffect(() => {
-    if (myLocation && myDestination) {
-      fetchDrivingRoute(
+    if (!myLocation || !myDestination) return;
+    if (isNavigating) return; // navigation owns rerouting (off-route detection below)
+    const last = lastRouteFetchRef.current;
+    const destChanged =
+      !last || last.destLat !== myDestination.lat || last.destLng !== myDestination.lng;
+    if (
+      forceRouteRefetchRef.current ||
+      destChanged ||
+      hasMovedMaterially(
+        last ? { latitude: last.lat, longitude: last.lng } : null,
         myLocation,
-        { latitude: myDestination.lat, longitude: myDestination.lng },
-        { purpose: 'destination' }
+        50
       )
-        .then((res) => {
-          if (res) setMyRoute(res);
-        })
-        .catch(() => {});
+    ) {
+      fetchRouteNow();
     }
-  }, [myLocation?.latitude, myLocation?.longitude, myDestination?.lat, myDestination?.lng]);
+  }, [myLocation, myDestination, isNavigating, fetchRouteNow]);
+
+  // ── Turn-by-turn controls ───────────────────────────────────────────────────
+  const startNavigation = useCallback(() => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    navSpokenStepRef.current = -1;
+    navAnnouncedStepRef.current = -1;
+    offRouteSamplesRef.current = 0;
+    navArrivedRef.current = false;
+    setNavArrived(false);
+    setNavProgress(null);
+    setIsNavigating(true);
+    setNavMinimized(false);
+    locationService.setNavigationMode(true);
+    if (navVoiceEnabled) {
+      const firstRealStep = activeSteps.find((s) => s.maneuver?.type !== 'depart') ?? activeSteps[0];
+      if (firstRealStep?.maneuver?.instruction) {
+        Speech.stop();
+        Speech.speak(firstRealStep.maneuver.instruction, { language: 'en', rate: 1.0 });
+      }
+    }
+  }, [activeSteps, navVoiceEnabled]);
+
+  const stopNavigation = useCallback(() => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    Speech.stop();
+    locationService.setNavigationMode(false);
+    setIsNavigating(false);
+    setNavMinimized(false);
+    forceRouteRefetchRef.current = true;
+  }, []);
+
+  // Reset step tracking whenever the route or destination changes mid-navigation.
+  useEffect(() => {
+    navSpokenStepRef.current = -1;
+    navAnnouncedStepRef.current = -1;
+    offRouteSamplesRef.current = 0;
+    setNavProgress(null);
+  }, [selectedRouteId, myDestination?.lat, myDestination?.lng]);
+
+  // Live navigation progress: step advancement, distance-to-turn, voice prompts,
+  // arrival detection and off-route rerouting — all from the locked route, with no
+  // per-tick route refetching.
+  useEffect(() => {
+    if (!isNavigating || navArrivedRef.current) return;
+    if (!myLocation || !selectedRouteOption) return;
+    const steps = selectedRouteOption.steps ?? activeSteps;
+    if (!steps || steps.length === 0) return;
+
+    const progress = getRouteProgress(
+      myLocation,
+      selectedRouteOption.geometry,
+      selectedRouteOption.distanceMeters,
+      selectedRouteOption.durationSeconds,
+      steps
+    );
+    setNavProgress(progress);
+
+    // Arrival: within 45m of the destination (along-route remainder or straight-line)
+    const straightLineToDest = myDestination
+      ? getDistanceMeters(myLocation, { latitude: myDestination.lat, longitude: myDestination.lng })
+      : Infinity;
+    if (progress.remainingDistanceMeters <= 45 || straightLineToDest <= 45) {
+      navArrivedRef.current = true;
+      setNavArrived(true);
+      locationService.setNavigationMode(false);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      if (navVoiceEnabled) {
+        Speech.stop();
+        Speech.speak('You have arrived at your destination', { language: 'en', rate: 1.0 });
+      }
+      return;
+    }
+
+    // Voice: announce the upcoming maneuver once, when within 400m of it
+    const stepIdx = progress.currentStepIndex;
+    const step = steps[stepIdx];
+    if (
+      navVoiceEnabled &&
+      step?.maneuver?.instruction &&
+      progress.distanceToNextManeuverMeters != null &&
+      progress.distanceToNextManeuverMeters <= 400 &&
+      navAnnouncedStepRef.current !== stepIdx
+    ) {
+      navAnnouncedStepRef.current = stepIdx;
+      navSpokenStepRef.current = stepIdx;
+      const distText =
+        progress.distanceToNextManeuverMeters >= 100
+          ? `In ${Math.round(progress.distanceToNextManeuverMeters / 10) * 10} metres, `
+          : '';
+      Speech.speak(`${distText}${step.maneuver.instruction}`, { language: 'en', rate: 1.0 });
+    }
+
+    // Off-route: >50m cross-track for 3 consecutive reliable GPS samples → reroute once
+    const gpsReliable = myLocation.accuracy == null || myLocation.accuracy <= 40;
+    if (progress.crossTrackMeters > 50 && gpsReliable) {
+      offRouteSamplesRef.current += 1;
+    } else {
+      offRouteSamplesRef.current = 0;
+    }
+    if (offRouteSamplesRef.current >= 3 && Date.now() - rerouteCooldownRef.current > 10000) {
+      rerouteCooldownRef.current = Date.now();
+      offRouteSamplesRef.current = 0;
+      navAnnouncedStepRef.current = -1;
+      navSpokenStepRef.current = -1;
+      if (navVoiceEnabled) {
+        Speech.speak('Rerouting', { language: 'en', rate: 1.0 });
+      }
+      forceRouteRefetchRef.current = true;
+      fetchRouteNow();
+    }
+  }, [isNavigating, myLocation, selectedRouteOption, activeSteps, myDestination, navVoiceEnabled, fetchRouteNow]);
 
   const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
   const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
@@ -488,7 +673,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? elapsedSeconds;
   const effectiveDestinationName = previewOverrides?.destinationName ?? myDestination?.name ?? null;
   const effectiveMyEtaMinutes = previewOverrides?.myEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
-  const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
+  // Partner ETA is not computed from a partner route anywhere yet — the previous
+  // code silently reused MY route's duration, so the partner's ETA always equalled
+  // mine. Show nothing rather than a wrong number until a partner route exists.
+  const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? null;
 
   const handleSelectRoute = useCallback((route: RouteOption) => {
     setSelectedRouteId(route.id);
@@ -813,26 +1001,43 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 <View style={styles.navManeuverRow}>
                   <View style={styles.navManeuverIconBadgeGreen}>
                     <AppIcon
-                      name={getManeuverIconName(activeSteps[0]?.maneuver?.type, activeSteps[0]?.maneuver?.modifier)}
+                      name={getManeuverIconName(
+                        (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.type,
+                        (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.modifier
+                      )}
                       size={28}
                       color="#FFFFFF"
                     />
                   </View>
                   <View style={{ flex: 1, marginLeft: 14 }}>
                     <Text style={styles.navInstructionTextGreen} numberOfLines={2}>
-                      {activeSteps[0]?.maneuver?.instruction || activeSteps[0]?.name || 'Proceed along route'}
+                      {navArrived
+                        ? 'You have arrived at your destination'
+                        : (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.instruction ||
+                          (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.name ||
+                          'Proceed along route'}
                     </Text>
+                    {!navArrived && navProgress?.distanceToNextManeuverMeters != null ? (
+                      <Text style={styles.navNextStepSubText}>
+                        {`in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`}
+                      </Text>
+                    ) : null}
                     {activeSteps.length > 1 ? (
                       <View style={styles.navNextStepSubRow}>
                         <Text style={styles.navNextStepSubLabel}>Then</Text>
                         <AppIcon
-                          name={getManeuverIconName(activeSteps[1]?.maneuver?.type, activeSteps[1]?.maneuver?.modifier)}
+                          name={getManeuverIconName(
+                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.type,
+                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.modifier
+                          )}
                           size={14}
                           color="#A7F3D0"
                           style={{ marginHorizontal: 4 }}
                         />
                         <Text style={styles.navNextStepSubText} numberOfLines={1}>
-                          {activeSteps[1]?.maneuver?.instruction || activeSteps[1]?.name || ''}
+                          {activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.instruction ||
+                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.name ||
+                            ''}
                         </Text>
                       </View>
                     ) : (
@@ -841,6 +1046,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       </Text>
                     )}
                   </View>
+                  {/* Voice guidance toggle */}
+                  <TouchableOpacity
+                    onPress={() => {
+                      if (navVoiceEnabled) Speech.stop();
+                      setNavVoiceEnabled((v) => !v);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={navVoiceEnabled ? 'Mute voice guidance' : 'Unmute voice guidance'}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    style={{ marginLeft: 10 }}
+                  >
+                    <Text style={{ fontSize: 20 }}>{navVoiceEnabled ? '🔊' : '🔇'}</Text>
+                  </TouchableOpacity>
                 </View>
               </View>
             )}
@@ -859,10 +1077,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               >
                 {/* ✕ Button on Left: Immediately exits navigation and restores map overview */}
                 <TouchableOpacity
-                  onPress={() => {
-                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                    setIsNavigating(false);
-                  }}
+                  onPress={stopNavigation}
                   style={[
                     styles.navExitCircleBtn,
                     {
@@ -881,12 +1096,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 <View style={styles.navEtaCenterWrap}>
                   <View style={styles.navEtaRow}>
                     <Text style={styles.navDurationGreen}>
-                      {`${activeDurationMins} min`}
+                      {navArrived
+                        ? 'Arrived'
+                        : navProgress
+                        ? `${Math.max(1, Math.round(navProgress.remainingDurationSeconds / 60))} min`
+                        : `${activeDurationMins} min`}
                     </Text>
                     <Text style={styles.navEcoIcon}> 🍃</Text>
                   </View>
                   <Text style={[styles.navDistanceEtaSub, { color: colors.onSurfaceVariant }]}>
-                    {`${activeDistanceKm} km · ${calculatedEtaTime}`}
+                    {navProgress && !navArrived
+                      ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km · ${formatEtaClock(navProgress.remainingDurationSeconds)}`
+                      : `${activeDistanceKm} km · ${calculatedEtaTime}`}
                   </Text>
                 </View>
 
@@ -976,7 +1197,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <View style={{ flex: 1 }}>
                     <Text style={styles.navMinimizedBannerTitle}>Navigation in progress</Text>
                     <Text style={styles.navMinimizedBannerSub} numberOfLines={1}>
-                      {myRoute?.steps?.[0]?.maneuver?.instruction || 'Follow route'} · Tap to expand ↗
+                      {navArrived
+                        ? 'You have arrived · Tap to expand ↗'
+                        : `${activeSteps[navProgress?.currentStepIndex ?? 0]?.maneuver?.instruction || 'Follow route'}${
+                            navProgress?.distanceToNextManeuverMeters != null
+                              ? ` · in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`
+                              : ''
+                          } · Tap to expand ↗`}
                     </Text>
                   </View>
                 </TouchableOpacity>
@@ -1125,9 +1352,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       variant="primary"
                       icon="navigate"
                       onPress={() => {
-                        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                        setIsNavigating(true);
-                        setNavMinimized(false);
+                        if (isNavigating) {
+                          LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                          setNavMinimized(false);
+                        } else {
+                          startNavigation();
+                        }
                       }}
                       accessibilityLabel="Start in-app road navigation"
                       style={{ flex: 1, marginLeft: activeSteps && activeSteps.length > 1 ? 8 : 0 }}
@@ -1443,6 +1673,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         isOpen={destModalOpen}
         onClose={() => setDestModalOpen(false)}
         currentDestination={myDestination}
+        userLocation={myLocation}
         onClear={async () => {
           dispatch({ type: 'SET_MY_DESTINATION', payload: null });
           setDestModalOpen(false);
@@ -1451,12 +1682,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               broadcastDestinationClear(channel, appState.user?.displayName || 'Driver', appState.user?.id || '');
             }
             if (appState.session?.id) {
-              await supabase
-                .from('sessions')
-                .update({
-                  destination_name: null,
-                })
-                .eq('id', appState.session.id);
+              // Authoritative clear via backend: nulls name AND coordinates and
+              // bumps destination_version. The old client-side update nulled only
+              // the name, leaving stale coordinates paired with no destination.
+              await authFetch(`/api/sessions/${appState.session.id}/destination`, {
+                method: 'POST',
+                body: JSON.stringify({ clear: true }),
+              });
             }
           } catch (err) {
             console.warn('[ActiveDrive] destination clear warning:', err);
@@ -1470,12 +1702,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               broadcastDestinationSet(channel, dest, appState.user?.displayName || 'Driver', appState.user?.id || '');
             }
             if (appState.session?.id) {
-              await supabase
-                .from('sessions')
-                .update({
-                  destination_name: dest.name,
-                })
-                .eq('id', appState.session.id);
+              // Authoritative save via backend (name + coordinates + version bump).
+              // The old client-side update saved only the name, so the database
+              // ended up with the new name paired with the previous destination's
+              // coordinates.
+              await authFetch(`/api/sessions/${appState.session.id}/destination`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  destinationName: dest.name,
+                  destinationLat: dest.lat,
+                  destinationLng: dest.lng,
+                }),
+              });
             }
           } catch (err) {
             console.warn('[ActiveDrive] destination update warning:', err);
