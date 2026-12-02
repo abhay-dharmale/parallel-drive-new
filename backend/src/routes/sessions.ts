@@ -164,6 +164,10 @@ router.post(
       }
 
       if (!session) {
+        // Log every refusal: join failures used to be invisible in the
+        // backend logs, making "works on create, fails on join" cases
+        // undiagnosable after the fact.
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=NOT_FOUND_OR_NOT_WAITING`);
         res.status(404).json({ error: 'Session not found or already started', code: 'SESSION_NOT_FOUND' });
         return;
       }
@@ -176,6 +180,7 @@ router.post(
       const sessionCreatedAt = new Date(session.created_at).getTime();
       const waitingWindowMs = 2 * 60 * 60 * 1000;
       if (Date.now() - sessionCreatedAt > waitingWindowMs) {
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=SESSION_EXPIRED session=${session.id} created_at=${session.created_at}`);
         // Expire session server-side
         await supabase
           .from('sessions')
@@ -191,11 +196,13 @@ router.post(
       }
 
       if (session.partner_id) {
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=SESSION_FULL session=${session.id}`);
         res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
         return;
       }
 
       if (session.creator_id === userId) {
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=CANNOT_JOIN_OWN_SESSION session=${session.id}`);
         res.status(400).json({ error: 'Cannot join your own session', code: 'CANNOT_JOIN_OWN_SESSION' });
         return;
       }
