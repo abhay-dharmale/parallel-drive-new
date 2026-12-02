@@ -238,6 +238,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             payload: destPayload,
           });
 
+          // setupChannel is idempotent per session now (returns the live
+          // channel), so this can no longer create a second channel
+          // generation the way it used to when existingChannel was stale.
           const channel = existingChannel || (activeSessionId ? setupChannel(activeSessionId, appState.user?.id || '') : null);
           if (channel) {
             broadcastDestinationSet(channel, destPayload, displayName, appState.user?.id || '');

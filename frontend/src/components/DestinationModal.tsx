@@ -7,7 +7,6 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   FlatList,
-  KeyboardAvoidingView,
   BackHandler,
   Keyboard,
   Platform,
@@ -18,6 +17,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import AppIcon from './AppIcon';
 
 interface DestinationModalProps {
@@ -41,6 +41,7 @@ export default function DestinationModal({
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
+  const { keyboardHeight } = useKeyboardHeight();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
@@ -162,13 +163,10 @@ export default function DestinationModal({
 
   return (
     <View style={styles.overlayRoot} pointerEvents="box-none">
-      {/* Same double-compensation fix as StatusSheet: on Android the
-          window already resizes for the keyboard (adjustResize), so KAV
-          padding must only apply on iOS. */}
-      <KeyboardAvoidingView
-        style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
+      {/* Same measured-lift approach as StatusSheet: pad the backdrop by
+          the actual keyboard height (edge-to-edge builds get no window
+          resize, and a behavior-less KeyboardAvoidingView is a plain View). */}
+      <View style={[styles.backdrop, { paddingBottom: keyboardHeight }]}>
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
@@ -345,7 +343,7 @@ export default function DestinationModal({
             </View>
           ) : null}
         </View>
-      </KeyboardAvoidingView>
+      </View>
     </View>
   );
 }
