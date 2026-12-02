@@ -109,13 +109,15 @@ export async function getSpotifyAccountSummary(): Promise<SpotifyAccountSummary 
 
 // ── Silent Token Refresh ──────────────────────────────────────────────────────
 
-export async function getValidSpotifyAccessToken(): Promise<string | null> {
+export async function getValidSpotifyAccessToken(forceRefresh = false): Promise<string | null> {
   const tokens = await getStoredSpotifyTokens();
   if (!tokens || !tokens.refreshToken) return null;
 
-  // 5 minute safety threshold before expiry
+  // 5 minute safety threshold before expiry. forceRefresh exists for the
+  // 401-retry path: a revoked-but-unexpired token otherwise gets returned
+  // unchanged and the retry fails identically, forever.
   const isExpired = Date.now() >= tokens.expiresAt - 5 * 60 * 1000;
-  if (!isExpired && tokens.accessToken) {
+  if (!forceRefresh && !isExpired && tokens.accessToken) {
     return tokens.accessToken;
   }
 

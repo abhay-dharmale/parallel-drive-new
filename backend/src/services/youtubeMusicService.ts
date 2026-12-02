@@ -95,6 +95,50 @@ const searchMemoryCache = new Map<string, SearchMemoryCacheEntry>();
 const MEMORY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_MEMORY_CACHE_ENTRIES = 120;
 
+const trendingMemoryCache = new Map<string, SearchMemoryCacheEntry>();
+
+/**
+ * Real Audius charts (GET /v1/tracks/trending) — the Audius tab's default
+ * content. Previously the tab searched the literal word "trending", which
+ * returns songs whose metadata matches the word, not the charts.
+ */
+export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
+  const cacheKey = 'audius:trending:week:v1';
+
+  const memCached = trendingMemoryCache.get(cacheKey);
+  if (memCached && memCached.expiresAt > Date.now()) {
+    return memCached.data;
+  }
+
+  const cached = await redisService.get(cacheKey);
+  if (cached) {
+    const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
+    if (Array.isArray(data) && data.length > 0) {
+      trendingMemoryCache.set(cacheKey, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+      return data;
+    }
+  }
+
+  const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/trending', {
+    limit: String(limit),
+    time: 'week',
+  });
+
+  const results = (response.data ?? [])
+    .filter((track) => track.id && track.duration && track.duration > 0 && isFreeToStream(track))
+    .map(mapTrack);
+
+  if (results.length > 0) {
+    await redisService.set(cacheKey, JSON.stringify(results), 1800);
+    trendingMemoryCache.set(cacheKey, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+    for (const track of results.slice(0, 3)) {
+      getAudioUrl(track.id).catch(() => {});
+    }
+  }
+
+  return results;
+}
+
 export async function searchSongs(query: string): Promise<SongResult[]> {
   const safe = query.trim().slice(0, 120);
   if (!safe) return [];
@@ -133,14 +177,20 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
     )
     .map(mapTrack);
 
-  await redisService.set(cacheKey, JSON.stringify(results), 1800);
+  // Never cache an empty result: a transient upstream hiccup (or a
+  // response variant the free-stream filter zeroes out) used to poison
+  // this query for up to 30 minutes, making the app show "no tracks"
+  // long after Audius had recovered.
+  if (results.length > 0) {
+    await redisService.set(cacheKey, JSON.stringify(results), 1800);
 
-  // Store in memory cache
-  if (searchMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
-    const oldestKey = searchMemoryCache.keys().next().value;
-    if (oldestKey) searchMemoryCache.delete(oldestKey);
+    // Store in memory cache
+    if (searchMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+      const oldestKey = searchMemoryCache.keys().next().value;
+      if (oldestKey) searchMemoryCache.delete(oldestKey);
+    }
+    searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
   }
-  searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
 
   // Pre-resolve stream URLs for top 3 tracks in background for instant tap-to-play
   if (results.length > 0) {

@@ -1,10 +1,37 @@
 import { Router, Request, Response } from 'express';
-import { searchSongs, getAudioUrl, getTrackInfo } from '../services/youtubeMusicService';
-import { searchYouTube } from '../services/youtubeSearchService';
+import { searchSongs, getAudioUrl, getTrackInfo, getTrendingTracks } from '../services/youtubeMusicService';
+import { searchYouTube, getTrendingYouTube } from '../services/youtubeSearchService';
 import { searchLimiter, playLimiter } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
 
 const router = Router();
+
+// Real per-source charts for the music tabs' default content.
+// Spotify trending is served client-side with the user's own token
+// (the backend holds no Spotify credentials), so it is rejected here.
+router.get(
+  '/trending',
+  requireAuth,
+  searchLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const source = typeof req.query.source === 'string' ? req.query.source : 'audius';
+
+    try {
+      if (source === 'audius') {
+        res.json(await getTrendingTracks());
+      } else if (source === 'youtube') {
+        res.json(await getTrendingYouTube());
+      } else {
+        res.status(400).json({ error: `Trending is not available for source: ${source}` });
+      }
+    } catch (err) {
+      console.error(`[music/trending] [source=${source}]`, (err as Error).message);
+      const message = (err as Error).message;
+      const status = message.includes('timed out') ? 504 : 502;
+      res.status(status).json({ error: 'Trending is temporarily unavailable. Please try again.' });
+    }
+  }
+);
 
 router.get(
   '/search',

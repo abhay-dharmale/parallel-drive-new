@@ -14,6 +14,7 @@ import ErrorBoundary from './src/components/ErrorBoundary';
 
 import { NotificationProvider } from './src/context/NotificationContext';
 import NotificationHost from './src/components/NotificationHost';
+import { initPurchases } from './src/services/purchaseService';
 
 function ThemedApp(): React.ReactElement {
   const { colors, isDark } = useTheme();
@@ -51,6 +52,11 @@ export default function App(): React.ReactElement {
     const t = setTimeout(() => {
       SplashScreen.hideAsync().catch(() => {});
     }, 100);
+    // RevenueCat was never initialised anywhere: with real keys,
+    // isProUser() would skip its live entitlement check and read only the
+    // cached flag (default false), paywalling even paying Pro users out
+    // of Spotify/YouTube permanently.
+    initPurchases().catch(() => {});
     return () => clearTimeout(t);
   }, []);
 
