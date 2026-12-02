@@ -141,13 +141,13 @@ DECLARE
   v_purged int := 0;
   v_loc_deleted int := 0;
 BEGIN
-  -- 1. Expire waiting sessions older than 30 minutes
+  -- 1. Expire waiting sessions older than 2 hours
   WITH exp_waiting AS (
     UPDATE public.sessions
     SET status = 'ended',
         termination_reason = 'waiting_timeout'
     WHERE status = 'waiting'
-      AND created_at < now() - INTERVAL '30 minutes'
+      AND created_at < now() - INTERVAL '2 hours'
     RETURNING id
   )
   SELECT count(*) INTO v_waiting_expired FROM exp_waiting;

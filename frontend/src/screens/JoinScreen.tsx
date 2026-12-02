@@ -96,10 +96,34 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         destinationLng?: number | null;
         destinationVersion?: number;
         error?: string;
+        code?: string;
       };
 
       if (!response.ok) {
-        setError('No drive with that code. Check the letters and try again.');
+        // The backend distinguishes WHY a join failed — surface the real
+        // reason instead of blaming the code for everything (an expired
+        // code, a full session, and joining your own session all used to
+        // show "No drive with that code").
+        switch (data.code) {
+          case 'SESSION_EXPIRED':
+            setError('That drive code expired — codes are valid for 2 hours. Ask your partner to create a new drive and share the fresh code.');
+            break;
+          case 'SESSION_FULL':
+            setError('That drive already has two drivers connected.');
+            break;
+          case 'CANNOT_JOIN_OWN_SESSION':
+            setError("That's your own drive code — enter it on the other phone to join.");
+            break;
+          case 'SESSION_NOT_FOUND':
+            setError('No drive with that code. Check the letters and try again.');
+            break;
+          default:
+            setError(
+              response.status >= 500
+                ? "Couldn't reach the server. Check your connection and try again."
+                : 'No drive with that code. Check the letters and try again.'
+            );
+        }
         setLoading(false);
         isJoiningRef.current = false;
         return;
