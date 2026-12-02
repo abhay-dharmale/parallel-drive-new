@@ -121,6 +121,16 @@ function DriveMapComponent({
   const cameraRef = useRef<any>(null);
   const hasFittedInitialRef = useRef<boolean>(false);
   const lastTargetRef = useRef<MapFocusTarget>(focusedTarget);
+  // True once the user pinch-zooms/pans the map themselves. While set, no
+  // automatic camera move may fight them; tapping recenter clears it and
+  // restores the default framing.
+  const userCameraRef = useRef<boolean>(false);
+
+  const handleRegionChange = useCallback((event: any) => {
+    if (event?.nativeEvent?.userInteraction) {
+      userCameraRef.current = true;
+    }
+  }, []);
 
   const effectiveHeading = heading ?? (myLocation as any)?.heading ?? null;
   const hasHeading = typeof effectiveHeading === 'number' && !isNaN(effectiveHeading);
@@ -153,7 +163,10 @@ function DriveMapComponent({
   }, [focusedTarget, destination, partnerLocation]);
 
   // ── Recenter Camera ──────────────────────────────────────────
+  // Restores the default view (overview: fit the whole journey; navigation:
+  // follow the user) and hands the camera back to automatic framing.
   const handleRecenter = useCallback(() => {
+    userCameraRef.current = false;
     const cam = cameraRef.current;
     if (!cam) return;
 
@@ -247,7 +260,11 @@ function DriveMapComponent({
 
   const wasNavigatingRef = useRef(isNavigating);
 
-  // Handle mode switch between 3D Turn Navigation and standard 2D overview
+  // Mode transitions only: entering navigation hands the camera to the follow
+  // effect below; leaving navigation resets pitch/bearing and refits the
+  // overview. This effect must NOT run per GPS tick — previously it re-fit
+  // the whole route every few seconds, so any pinch-zoom the user made was
+  // immediately undone and zooming in to inspect a route was impossible.
   useEffect(() => {
     if (!mapLoaded || !myLocation) return;
     const cam = cameraRef.current;
@@ -255,25 +272,10 @@ function DriveMapComponent({
 
     if (isNavigating) {
       wasNavigatingRef.current = true;
-      if (typeof cam.flyTo === 'function') {
-        cam.flyTo({
-          center: [myLocation.longitude, myLocation.latitude],
-          zoom: 17.5,
-          pitch: 50,
-          bearing: effectiveHeading ?? 0,
-          duration: 800,
-        });
-      } else if (typeof cam.setCamera === 'function') {
-        cam.setCamera({
-          centerCoordinate: [myLocation.longitude, myLocation.latitude],
-          zoomLevel: 17.5,
-          pitch: 50,
-          heading: effectiveHeading ?? 0,
-          animationDuration: 800,
-        });
-      }
+      userCameraRef.current = false;
     } else if (wasNavigatingRef.current) {
       wasNavigatingRef.current = false;
+      userCameraRef.current = false;
       // Reset 3D pitch & bearing cleanly first, then refit overview after LayoutAnimation settles
       if (typeof cam.setCamera === 'function') {
         cam.setCamera({ pitch: 0, heading: 0, animationDuration: 250 });
@@ -288,10 +290,35 @@ function DriveMapComponent({
         handleRecenter();
       }, 220);
       return () => clearTimeout(timer);
-    } else {
-      handleRecenter();
     }
-  }, [isNavigating, mapLoaded, myLocation, effectiveHeading, handleRecenter]);
+  }, [isNavigating, mapLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Navigation follow: keep the camera on the user while navigating, unless
+  // the user has grabbed the camera themselves (pinch/pan). Tapping the
+  // recenter button clears that and follow resumes.
+  useEffect(() => {
+    if (!mapLoaded || !myLocation || !isNavigating) return;
+    if (userCameraRef.current) return;
+    const cam = cameraRef.current;
+    if (!cam) return;
+    if (typeof cam.flyTo === 'function') {
+      cam.flyTo({
+        center: [myLocation.longitude, myLocation.latitude],
+        zoom: 17.5,
+        pitch: 50,
+        bearing: effectiveHeading ?? 0,
+        duration: 800,
+      });
+    } else if (typeof cam.setCamera === 'function') {
+      cam.setCamera({
+        centerCoordinate: [myLocation.longitude, myLocation.latitude],
+        zoomLevel: 17.5,
+        pitch: 50,
+        heading: effectiveHeading ?? 0,
+        animationDuration: 800,
+      });
+    }
+  }, [isNavigating, mapLoaded, myLocation, effectiveHeading]);
 
   // Initial fit when map first finishes loading
   useEffect(() => {
@@ -301,13 +328,27 @@ function DriveMapComponent({
     }
   }, [mapLoaded, myLocation, handleRecenter]);
 
-  // Focus when focusedTarget changes
+  // Focus when focusedTarget changes (unless the user is inspecting the map)
   useEffect(() => {
     if (mapLoaded && lastTargetRef.current !== focusedTarget) {
       lastTargetRef.current = focusedTarget;
-      handleRecenter();
+      if (!userCameraRef.current) {
+        handleRecenter();
+      }
     }
   }, [focusedTarget, mapLoaded, handleRecenter]);
+
+  // A new destination means a new journey: refit the overview framing even
+  // if the user had been inspecting the map.
+  const lastDestinationKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = destination ? `${destination.lat},${destination.lng}` : null;
+    const changed = lastDestinationKeyRef.current !== key;
+    lastDestinationKeyRef.current = key;
+    if (changed && key && mapLoaded && !isNavigating && hasFittedInitialRef.current) {
+      handleRecenter();
+    }
+  }, [destination, mapLoaded, isNavigating, handleRecenter]);
 
   // Prepare GeoJSON for the road-route line
   const routeGeoJSON = useMemo(() => {
@@ -463,6 +504,8 @@ function DriveMapComponent({
           attribution={false}
           compass={false}
           compassEnabled={false}
+          onRegionWillChange={handleRegionChange}
+          onRegionIsChanging={handleRegionChange}
           onDidFinishLoadingMap={() => {
             setMapLoaded(true);
             setMapError(false);
@@ -473,6 +516,8 @@ function DriveMapComponent({
         >
           <Camera
             ref={cameraRef}
+            minZoom={3}
+            maxZoom={19}
             initialViewState={{
               center: initialCenter,
               zoom: 13.5,
@@ -638,7 +683,7 @@ function DriveMapComponent({
             const coords = route.geometry?.coordinates;
             if (!coords || coords.length < 2) return null;
             const badgeCoord = routeBadgeCoords[route.id] || coords[Math.floor(coords.length / 2)];
-            const mins = Math.round(route.durationSeconds / 60);
+            const kmLabel = `${(route.distanceMeters / 1000).toFixed(1)} km`;
 
             return (
               <Marker key={`route-badge-${route.id}`} id={`route-badge-${route.id}`} lngLat={badgeCoord}>
@@ -665,7 +710,7 @@ function DriveMapComponent({
                       { color: isSelected ? '#FFFFFF' : colors.onSurface },
                     ]}
                   >
-                    {`${mins} min`}
+                    {kmLabel}
                   </Text>
                 </TouchableOpacity>
               </Marker>
@@ -691,8 +736,8 @@ function DriveMapComponent({
               const isSelected = selectedRouteId
                 ? route.id === selectedRouteId
                 : route.isPrimary;
-              const mins = Math.round(route.durationSeconds / 60);
-              const label = idx === 0 ? `${mins}m Fastest` : `${mins}m Alt ${idx}`;
+              const kmLabel = `${(route.distanceMeters / 1000).toFixed(1)} km`;
+              const label = idx === 0 ? `${kmLabel} · Fastest` : `${kmLabel} · Alt ${idx}`;
 
               return (
                 <TouchableOpacity
