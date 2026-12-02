@@ -41,6 +41,12 @@ import ProPaywallModal from './ProPaywallModal';
 import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
 import {
+  fetchAudiusTrending,
+  fetchYouTubeTrending,
+  fetchSpotifyTopTracks,
+  searchAudiusDirect,
+} from '../services/music/defaultTracks';
+import {
   isSpotifyConnected,
   getSpotifyAccountSummary,
   SpotifyAccountSummary,
@@ -180,7 +186,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     }
   }, [currentSong?.id, currentSong?.source]);
 
-  // Load default trending songs for Audius, Spotify, & YouTube (with in-memory TTL caching)
+  // Load default trending/popular songs per source (with in-memory TTL
+  // caching). Each tab shows ITS OWN source's charts — previously Audius
+  // searched the literal word "trending", YouTube searched a fixed phrase,
+  // and Spotify silently filled with iTunes previews / Audius songs
+  // labelled as Spotify. Failures now surface in the error banner instead
+  // of looking like an empty list, and a generation guard stops a slow
+  // previous-tab load from landing under the new tab.
+  const defaultLoadGenRef = useRef(0);
   useEffect(() => {
     if (results.length === 0 && !query) {
       const cached = topHitsCache.get(selectedSource);
@@ -189,120 +202,44 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         return;
       }
 
-      if (selectedSource === 'audius') {
-        setSearching(true);
-        authFetch('/api/music/search?q=trending&source=audius')
-          .then((r) => r.json())
-          .then((songs) => {
-            if (Array.isArray(songs)) {
-              const sliced = songs.slice(0, 15);
-              topHitsCache.set('audius', { data: sliced, timestamp: Date.now() });
-              setResults(sliced);
-            }
-          })
-          .catch(() => {})
-          .finally(() => setSearching(false));
-      } else if (selectedSource === 'youtube') {
-        setSearching(true);
-        authFetch('/api/music/search?q=trending%20songs%20lyrics&source=youtube')
-          .then((r) => r.json())
-          .then((songs) => {
-            if (Array.isArray(songs)) {
-              const sliced = songs.slice(0, 15);
-              topHitsCache.set('youtube', { data: sliced, timestamp: Date.now() });
-              setResults(sliced);
-            }
-          })
-          .catch(() => {})
-          .finally(() => setSearching(false));
-      } else if (selectedSource === 'spotify') {
-        setSearching(true);
-        const populateFallbackSpotifyTracks = () => {
-          const itunesController = new AbortController();
-          const itunesTimer = setTimeout(() => itunesController.abort(), 4000);
-          fetch('https://itunes.apple.com/search?term=Bollywood+Top+Hits&entity=song&limit=15&country=IN', {
-            signal: itunesController.signal,
-          })
-            .then((r) => {
-              clearTimeout(itunesTimer);
-              return r.json();
-            })
-            .then((data) => {
-              if (Array.isArray(data.results) && data.results.length > 0) {
-                const mapped = data.results.map((item: any) => ({
-                  id: String(item.trackId || item.collectionId),
-                  title: item.trackName || item.collectionName || 'Track',
-                  artist: item.artistName || 'Artist',
-                  thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
-                  duration: Math.round((item.trackTimeMillis || 180000) / 1000),
-                  audioUrl: item.previewUrl || undefined,
-                  source: 'spotify' as const,
-                  uri: `spotify:track:${item.trackId}`,
-                }));
-                topHitsCache.set('spotify', { data: mapped, timestamp: Date.now() });
-                setResults(mapped);
-              } else {
-                authFetch('/api/music/search?q=top%20hits&source=audius')
-                  .then((r) => r.json())
-                  .then((songs) => {
-                    if (Array.isArray(songs)) {
-                      const sliced = songs.slice(0, 15);
-                      topHitsCache.set('spotify', { data: sliced, timestamp: Date.now() });
-                      setResults(sliced);
-                    }
-                  })
-                  .catch(() => {});
-              }
-            })
-            .catch(() => {
-              authFetch('/api/music/search?q=top%20hits&source=audius')
-                .then((r) => r.json())
-                .then((songs) => {
-                  if (Array.isArray(songs)) {
-                    const sliced = songs.slice(0, 15);
-                    topHitsCache.set('spotify', { data: sliced, timestamp: Date.now() });
-                    setResults(sliced);
-                  }
-                })
-                .catch(() => {});
-            })
-            .finally(() => setSearching(false));
-        };
+      const gen = ++defaultLoadGenRef.current;
+      const source = selectedSource;
+      setSearching(true);
+      setSearchError(null);
 
-        getValidSpotifyAccessToken().then(async (token) => {
-          if (!token) {
-            setSpotifyLinked(false);
-            setSpotifyAccount(null);
-            populateFallbackSpotifyTracks();
-            return;
-          }
-          try {
-            const res = await fetch(
-              'https://api.spotify.com/v1/search?q=top%20hits&type=track&limit=15&market=IN',
-              { headers: { Authorization: `Bearer ${token}` } }
-            );
-            if (res.ok) {
-              const data = await res.json();
-              const songs = (data.tracks?.items || []).map((item: any) => ({
-                id: item.id,
-                title: item.name,
-                artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
-                thumbnail: item.album?.images?.[0]?.url || '',
-                duration: Math.round((item.duration_ms || 0) / 1000),
-                source: 'spotify' as const,
-                uri: item.uri,
-              }));
-              if (songs.length > 0) {
-                topHitsCache.set('spotify', { data: songs, timestamp: Date.now() });
-                setResults(songs);
-                setSearching(false);
-                return;
-              }
+      (async () => {
+        try {
+          let songs: Song[] | null = [];
+          if (source === 'audius') {
+            songs = await fetchAudiusTrending();
+          } else if (source === 'youtube') {
+            songs = await fetchYouTubeTrending();
+          } else {
+            songs = await fetchSpotifyTopTracks();
+            if (songs === null) {
+              // Not connected: the Spotify connect card in the header is
+              // the correct empty state — no substitute catalog.
+              setSpotifyLinked(false);
+              setSpotifyAccount(null);
             }
-          } catch {}
-          populateFallbackSpotifyTracks();
-        });
-      }
+          }
+          if (gen !== defaultLoadGenRef.current) return;
+          const list = (songs ?? []).slice(0, 15);
+          if (list.length > 0) {
+            topHitsCache.set(source, { data: list, timestamp: Date.now() });
+            setResults(list);
+          } else if (songs !== null) {
+            setSearchError('Could not load trending right now — pull a search or try again.');
+          }
+        } catch {
+          if (gen !== defaultLoadGenRef.current) return;
+          setSearchError('Could not load trending right now — check your connection and try again.');
+        } finally {
+          if (gen === defaultLoadGenRef.current) {
+            setSearching(false);
+          }
+        }
+      })();
     }
   }, [selectedSource, results.length, query, spotifyLinked]);
 
@@ -356,8 +293,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 if (reqId !== searchRequestIdRef.current) return;
 
                 // Auto-refresh token and retry once if 401 Unauthorized occurs
+                // (force the refresh — a revoked-but-unexpired token would
+                // otherwise be returned unchanged and 401 identically)
                 if (res.status === 401) {
-                  token = await getValidSpotifyAccessToken();
+                  token = await getValidSpotifyAccessToken(true);
                   if (token) {
                     res = await fetch(searchUrl, {
                       headers: { Authorization: `Bearer ${token}` },
@@ -494,12 +433,27 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               source: 'youtube' as const,
             }));
           } else {
-            // Audius via backend proxy
+            // Audius via backend proxy, with a DIRECT Audius API fallback:
+            // the backend→Audius hop failing (timeout/stale deploy) used to
+            // mean "nothing loads" even though Audius itself was healthy.
             const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
-            const response = await authFetch(endpoint, { signal: controller.signal });
+            let backendSongs: Song[] = [];
+            let backendFailed = false;
+            try {
+              const response = await authFetch(endpoint, { signal: controller.signal });
+              if (reqId !== searchRequestIdRef.current) return;
+              if (!response.ok) throw new Error('Search failed');
+              backendSongs = await response.json();
+            } catch (backendErr) {
+              if ((backendErr as Error).name === 'AbortError') throw backendErr;
+              backendFailed = true;
+            }
             if (reqId !== searchRequestIdRef.current) return;
-            if (!response.ok) throw new Error('Search failed');
-            songs = await response.json();
+            if (!backendFailed && Array.isArray(backendSongs) && backendSongs.length > 0) {
+              songs = backendSongs;
+            } else {
+              songs = await searchAudiusDirect(trimmed);
+            }
           }
 
           if (reqId !== searchRequestIdRef.current) return;
@@ -550,57 +504,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             duration: 4500,
           });
         }
-        const token = await getValidSpotifyAccessToken();
-        if (token) {
-          fetch('https://api.spotify.com/v1/search?q=top%20hits&type=track&limit=15', {
-            headers: { Authorization: `Bearer ${token}` },
-          })
-            .then((r) => r.json())
-            .then((data) => {
-              const songs = (data.tracks?.items || []).map((item: any) => ({
-                id: item.id,
-                title: item.name,
-                artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
-                thumbnail: item.album?.images?.[0]?.url || '',
-                duration: Math.round((item.duration_ms || 0) / 1000),
-                source: 'spotify' as const,
-                uri: item.uri,
-              }));
-              if (songs.length > 0) {
-                setResults(songs);
-              } else {
-                authFetch('/api/music/search?q=top%20hits&source=audius')
-                  .then((r) => r.json())
-                  .then((fallback) => {
-                    if (Array.isArray(fallback)) {
-                      setResults(
-                        fallback.slice(0, 15).map((s: Song) => ({
-                          ...s,
-                          source: 'spotify' as const,
-                          uri: `spotify:track:${s.id}`,
-                        }))
-                      );
-                    }
-                  })
-                  .catch(() => {});
-              }
-            })
-            .catch(() => {
-              authFetch('/api/music/search?q=top%20hits&source=audius')
-                .then((r) => r.json())
-                .then((fallback) => {
-                  if (Array.isArray(fallback)) {
-                    setResults(
-                      fallback.slice(0, 15).map((s: Song) => ({
-                        ...s,
-                        source: 'spotify' as const,
-                        uri: `spotify:track:${s.id}`,
-                      }))
-                    );
-                  }
-                })
-                .catch(() => {});
-            });
+        // Load Spotify's own popular list via the shared loader. The old
+        // code fell back to Audius songs explicitly RELABELLED as Spotify
+        // (with fabricated spotify:track: URIs) whenever the Spotify call
+        // came back empty — that substitution is gone. Clearing results
+        // re-fires the default loader for the spotify tab; also drop any
+        // stale cached list first.
+        topHitsCache.delete('spotify');
+        if (selectedSource === 'spotify' && !query) {
+          setResults([]);
         }
       } else if (ok?.error) {
         setSearchError(ok.error);

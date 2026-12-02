@@ -26,11 +26,16 @@ interface Props {
 }
 
 // Frozen static parameters: Prevents react-native-youtube-iframe from recreating the WebView
+// controls: false — the iframe's native controls were a SECOND control
+// surface that bypassed the app entirely and desynced it (native pause
+// changed the player but not the app's play prop, after which the app's
+// own pause could never stop playback). The app transport is now the
+// only control surface in both audio and video modes.
 const YOUTUBE_PLAYER_PARAMS = Object.freeze({
   preventFullScreen: false,
   modestbranding: true,
   rel: false,
-  controls: true,
+  controls: false,
   iv_load_policy: 3,
   playsinline: 1,
 });
@@ -81,18 +86,28 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     }
   }, [targetVideoId, activeVideoId]);
 
-  // Sync play state cleanly without thrashing
-  useEffect(() => {
-    setPlayerPlayState((prev) => (prev !== isPlaying ? isPlaying : prev));
-  }, [isPlaying]);
+  // NOTE: there is deliberately NO effect mirroring app isPlaying into
+  // playerPlayState. That mirror was a second writer of the play prop:
+  // when it and the bridge disagreed with the iframe's real state, every
+  // app play/pause became a no-op (the prop only acts on transitions).
+  // The bridge — driven by YouTubeProvider — is the ONLY writer now, and
+  // app state follows the player via state-change events.
 
-  // Trigger playback when iframe finishes loading or cueing a new video while play is intended
+  // The video this host first mounted with — onReady may only confirm a
+  // pending cue for THIS video (the player is ready with it loaded); a
+  // cue for a later video must wait for its real 'cued' state.
+  const initialVideoIdRef = useRef(targetVideoId);
+
+  // Trigger playback when iframe finishes loading or cueing a new video
+  // while play is intended (per the provider's desired state). The pulse
+  // (false → true) manufactures the prop transition the iframe needs
+  // when a play command was issued while the prop already read true.
   const reassertPlayIfIntended = useCallback(() => {
-    if (isPlaying) {
+    if (youtubeProvider.isPlayDesired()) {
       setPlayerPlayState(false);
       setTimeout(() => setPlayerPlayState(true), 60);
     }
-  }, [isPlaying]);
+  }, []);
 
   // Register bridge with YouTubeProvider
   useEffect(() => {
@@ -173,7 +188,10 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const onReady = useCallback(() => {
     setIsIframeReady(true);
     setHasEmbedError(false);
-    if (pendingCueRef.current) {
+    // Only the initially-mounted video is actually loaded at onReady —
+    // resolving a pending cue for any other video here would declare
+    // readiness for a video that hasn't cued yet.
+    if (pendingCueRef.current && pendingCueRef.current.videoId === initialVideoIdRef.current) {
       clearTimeout(pendingCueRef.current.timeoutId);
       pendingCueRef.current.resolve(true);
       pendingCueRef.current = null;

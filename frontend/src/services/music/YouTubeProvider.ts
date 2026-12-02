@@ -51,13 +51,60 @@ export class YouTubeProvider implements IMusicProvider {
   private isPlayingState = false;
   private lastKnownPlayerState: YouTubePlayerState = 'unstarted';
   private currentTrackDurationSec?: number;
+  // The single source of truth for what the app WANTS the player to do.
+  // The host's re-assert pulse reads this (instead of app state), and
+  // play/pause commands are verified against real player states.
+  private desiredPlaying = false;
+  private stateWaiters: Array<{
+    states: YouTubePlayerState[];
+    resolve: (ok: boolean) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
 
   registerBridge(bridge: YouTubePlayerBridge | null): void {
     this.bridge = bridge;
   }
 
+  isPlayDesired(): boolean {
+    return this.desiredPlaying;
+  }
+
+  /** Resolves true when the player reports one of `states`, false on timeout. */
+  private waitForPlayerState(
+    states: YouTubePlayerState[],
+    timeoutMs: number
+  ): Promise<boolean> {
+    if (states.includes(this.lastKnownPlayerState)) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const waiter = {
+        states,
+        resolve,
+        timer: setTimeout(() => {
+          this.stateWaiters = this.stateWaiters.filter((w) => w !== waiter);
+          resolve(false);
+        }, timeoutMs),
+      };
+      this.stateWaiters.push(waiter);
+    });
+  }
+
   onPlayerStateChange(state: YouTubePlayerState): void {
     this.lastKnownPlayerState = state;
+    // Settle any command verifications waiting on this state
+    if (this.stateWaiters.length > 0) {
+      const remaining: typeof this.stateWaiters = [];
+      for (const waiter of this.stateWaiters) {
+        if (waiter.states.includes(state)) {
+          clearTimeout(waiter.timer);
+          waiter.resolve(true);
+        } else {
+          remaining.push(waiter);
+        }
+      }
+      this.stateWaiters = remaining;
+    }
     if (state === 'playing') {
       this.isPlayingState = true;
       if (this.confirmedTrack) this.confirmedTrack.status = 'playing';
@@ -149,7 +196,11 @@ export class YouTubeProvider implements IMusicProvider {
         if (this.currentStatusCallback) {
           this.currentStatusCallback({
             isLoaded: true,
-            playing: this.isPlayingState,
+            // Report the iframe-CONFIRMED state, not the optimistic flag:
+            // the poll used to re-assert "playing" from a value set before
+            // the player ever confirmed, so the UI insisted a silent
+            // player was playing.
+            playing: this.lastKnownPlayerState === 'playing',
             positionMillis: this.lastPositionMs,
             durationMillis: durationMs > 0 ? durationMs : 0,
             didJustFinish: false,
@@ -179,6 +230,7 @@ export class YouTubeProvider implements IMusicProvider {
 
     const gen = ++this.currentGeneration;
     this.currentTrackDurationSec = track.duration;
+    this.desiredPlaying = false;
     this.confirmedTrack = {
       songId: track.id,
       source: 'youtube',
@@ -229,23 +281,37 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     const gen = this.currentGeneration;
-    this.confirmedTrack.status = 'playing';
-    this.isPlayingState = true;
     this.lastPositionMs = positionMs;
+    this.desiredPlaying = true;
 
-    if (this.bridge) {
-      try {
-        if (positionMs > 0) {
-          await this.bridge.seekTo(positionMs / 1000);
-        }
-        await this.bridge.play();
-      } catch (err) {
-        console.warn('[YouTubeProvider] playPrepared error:', err);
+    if (!this.bridge) {
+      return false;
+    }
+
+    try {
+      if (positionMs > 0) {
+        await this.bridge.seekTo(positionMs / 1000);
       }
+      await this.bridge.play();
+    } catch (err) {
+      console.warn('[YouTubeProvider] playPrepared error:', err);
+      return false;
     }
 
     this.startPolling(trackId, gen);
-    return true;
+
+    // VERIFY the command landed: bridge.play() is only a React state flip
+    // in the host, and the iframe acts on prop *transitions* — if the prop
+    // already held `true`, the command was silently dropped while every
+    // layer above reported success. Wait for the player itself to confirm
+    // 'playing' (the host's re-assert pulse recovers dropped transitions
+    // on cued/ready events). On timeout we report failure honestly and
+    // the callers surface it instead of marking the app "playing".
+    const confirmed = await this.waitForPlayerState(['playing'], 2500);
+    if (confirmed) {
+      this.confirmedTrack.status = 'playing';
+    }
+    return confirmed;
   }
 
   async play(
@@ -259,10 +325,15 @@ export class YouTubeProvider implements IMusicProvider {
   }
 
   async pause(): Promise<void> {
+    this.desiredPlaying = false;
     this.stopPolling();
     if (this.bridge) {
       try {
         await this.bridge.pause();
+        // Verify: a dropped prop transition used to leave the iframe
+        // playing while the app showed paused — the "pause doesn't stop
+        // it" bug. Wait briefly for the player's own confirmation.
+        await this.waitForPlayerState(['paused', 'ended'], 1500);
       } catch {}
     }
     if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
@@ -271,12 +342,15 @@ export class YouTubeProvider implements IMusicProvider {
 
   async resume(): Promise<boolean> {
     if (this.bridge && this.confirmedTrack) {
+      this.desiredPlaying = true;
       try {
         await this.bridge.play();
-        this.confirmedTrack.status = 'playing';
-        this.isPlayingState = true;
         this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
-        return true;
+        const confirmed = await this.waitForPlayerState(['playing'], 2500);
+        if (confirmed) {
+          this.confirmedTrack.status = 'playing';
+        }
+        return confirmed;
       } catch {
         return false;
       }
@@ -338,6 +412,7 @@ export class YouTubeProvider implements IMusicProvider {
   }
 
   async unload(): Promise<void> {
+    this.desiredPlaying = false;
     this.stopPolling();
     await this.pause().catch(() => {});
     this.confirmedTrack = null;

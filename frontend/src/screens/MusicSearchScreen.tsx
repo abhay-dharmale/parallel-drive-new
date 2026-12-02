@@ -27,6 +27,12 @@ import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
 import ProPaywallModal from '../components/ProPaywallModal';
 import { isProUser } from '../services/purchaseService';
+import {
+  fetchAudiusTrending,
+  fetchYouTubeTrending,
+  fetchSpotifyTopTracks,
+  searchAudiusDirect,
+} from '../services/music/defaultTracks';
 import AppIcon from '../components/AppIcon';
 import {
   isSpotifyConnected,
@@ -83,6 +89,32 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     isProUser().then(setIsPro);
     isSpotifyConnected().then(setSpotifyLinked);
   }, []);
+
+  // Default per-source charts when not searching (parity with MusicTab —
+  // this screen previously showed a blank list until the user searched).
+  const defaultGenRef = useRef(0);
+  useEffect(() => {
+    if (query.trim().length >= 2 || results.length > 0) return;
+    const gen = ++defaultGenRef.current;
+    const source = selectedSource;
+    setLoading(true);
+    (async () => {
+      try {
+        let songs: Song[] | null = [];
+        if (source === 'audius') songs = await fetchAudiusTrending();
+        else if (source === 'youtube') songs = await fetchYouTubeTrending();
+        else songs = await fetchSpotifyTopTracks();
+        if (gen !== defaultGenRef.current) return;
+        if (songs && songs.length > 0) setResults(songs.slice(0, 15));
+      } catch {
+        if (gen === defaultGenRef.current) {
+          setError('Could not load trending right now.');
+        }
+      } finally {
+        if (gen === defaultGenRef.current) setLoading(false);
+      }
+    })();
+  }, [selectedSource, query, results.length, spotifyLinked]);
 
   const handleSelectSourceTab = async (source: MusicSource) => {
     if (source === 'audius') {
@@ -275,12 +307,26 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             source: 'youtube' as const,
           }));
         } else {
-          // Audius via backend proxy
+          // Audius via backend proxy, with the same direct-Audius fallback
+          // as MusicTab when the backend hop fails or returns nothing.
           const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
-          const response = await authFetch(endpoint, { signal });
+          let backendSongs: Song[] = [];
+          let backendFailed = false;
+          try {
+            const response = await authFetch(endpoint, { signal });
+            if (reqId !== searchRequestIdRef.current) return;
+            if (!response.ok) throw new Error('Search failed');
+            backendSongs = await response.json();
+          } catch (backendErr) {
+            if ((backendErr as Error).name === 'AbortError') throw backendErr;
+            backendFailed = true;
+          }
           if (reqId !== searchRequestIdRef.current) return;
-          if (!response.ok) throw new Error('Search failed');
-          songs = await response.json();
+          if (!backendFailed && Array.isArray(backendSongs) && backendSongs.length > 0) {
+            songs = backendSongs;
+          } else {
+            songs = await searchAudiusDirect(trimmed);
+          }
         }
 
         if (reqId !== searchRequestIdRef.current) return;

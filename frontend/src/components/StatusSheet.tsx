@@ -18,7 +18,7 @@ import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
-import { playVibeSound, categorizeVibe } from '../services/soundService';
+
 import AppIcon, { IconName } from './AppIcon';
 
 export interface StatusItem {
@@ -111,7 +111,10 @@ export default function StatusSheet({
     async (item: StatusItem) => {
       setSelectedId(item.id);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-      playVibeSound(categorizeVibe(item.emoji)).catch(() => {});
+      // No sound on SEND: the vibe cue is for the receiving device only
+      // (played in AppContext's vibe handlers). The sender keeps haptic
+      // feedback. Previously the cue played here AND in the screen's send
+      // handler AND in the overlay — up to 3 plays per sent vibe.
 
       if (onSendVibe) {
         onSendVibe(item.emoji, item.label);
@@ -139,7 +142,7 @@ export default function StatusSheet({
 
     Keyboard.dismiss();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    playVibeSound(categorizeVibe(selectedEmoji, trimmed)).catch(() => {});
+    // No sound on send — receiver-only cue (see handleSelectStatus).
 
     if (onSendMessage) {
       onSendMessage(trimmed, selectedEmoji);
