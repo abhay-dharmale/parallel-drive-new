@@ -141,6 +141,7 @@ export interface AppState {
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
+  navInvite: { fromName: string; at: number } | null;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
@@ -190,6 +191,7 @@ export type AppAction =
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
+  | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
   | { type: 'SESSION_RECOVERY_ERROR'; payload: string }
@@ -226,6 +228,7 @@ const initialState: AppState = {
   lastVibe: null,
   routeProposal: null,
   acceptedAlternativeRoute: null,
+  navInvite: null,
 };
 
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
@@ -287,6 +290,7 @@ function reducer(state: AppState, action: AppAction): AppState {
         lastVibe: null,
         routeProposal: null,
         acceptedAlternativeRoute: null,
+        navInvite: null,
       };
 
     case 'SET_PARTNER':
@@ -407,6 +411,9 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_ROUTE_PROPOSAL':
       return { ...state, routeProposal: action.payload };
+
+    case 'SET_NAV_INVITE':
+      return { ...state, navInvite: action.payload };
 
     case 'SET_ACCEPTED_ALTERNATIVE_ROUTE':
       return { ...state, acceptedAlternativeRoute: action.payload };
@@ -1778,6 +1785,40 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       });
 
+      // ── Navigation start/stop sync ────────────────────────────
+      // When the partner starts navigating, offer to start here too
+      // (ActiveDriveScreen renders the prompt from state.navInvite).
+      channel.on('broadcast', { event: 'navigation_started' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        if (payload.sourceUserId === userRef.current?.id) return;
+        const fromName = payload.userName || 'Partner';
+        dispatch({ type: 'SET_NAV_INVITE', payload: { fromName, at: Date.now() } });
+        notify({
+          id: payload.eventId || `nav-start-${Date.now()}`,
+          type: 'route',
+          priority: 'high',
+          title: 'Navigation Started',
+          message: `${fromName} started navigation. Tap the prompt to start yours too.`,
+          duration: 10000,
+        });
+      });
+
+      channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        if (payload.sourceUserId === userRef.current?.id) return;
+        // Clear any pending invite; never force-stop this device's own
+        // navigation — just let the user know.
+        dispatch({ type: 'SET_NAV_INVITE', payload: null });
+        notify({
+          id: payload.eventId || `nav-stop-${Date.now()}`,
+          type: 'route',
+          priority: 'normal',
+          title: 'Navigation Stopped',
+          message: `${payload.userName || 'Partner'} stopped navigation.`,
+          duration: 4000,
+        });
+      });
+
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
         const { vibeEmoji, userName, message } = payload as {
@@ -1997,6 +2038,32 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   dispatch({ type: 'SET_MY_LOCATION', payload: coords });
                 }
               );
+              // Catch-up: partner location used to depend entirely on live
+              // broadcasts arriving while subscribed — miss that window and
+              // the partner marker never appeared. The persisted
+              // session_locations row (written every 15s by the partner's
+              // own device) seeds the marker until live ticks take over.
+              supabase
+                .from('session_locations')
+                .select('latitude, longitude, updated_at')
+                .eq('session_id', sessionId)
+                .eq('user_id', partnerId)
+                .maybeSingle()
+                .then(({ data }) => {
+                  if (
+                    data &&
+                    typeof data.latitude === 'number' &&
+                    typeof data.longitude === 'number'
+                  ) {
+                    dispatch({
+                      type: 'SET_PARTNER_LOCATION',
+                      payload: { latitude: data.latitude, longitude: data.longitude },
+                    });
+                  }
+                })
+                .then(undefined, () => {
+                  // Catch-up is best-effort; live broadcasts remain primary.
+                });
               if (myDestinationRef.current && isCreator) {
                 broadcastDestinationSet(
                   channelRef.current,
@@ -2711,6 +2778,40 @@ export function broadcastDestinationClear(
   });
 }
 
+export function broadcastNavigationStarted(
+  channel: RealtimeChannel,
+  userName: string,
+  userId: string
+): void {
+  channel.send({
+    type: 'broadcast',
+    event: 'navigation_started',
+    payload: {
+      eventId: `nav-start-${Date.now()}`,
+      userName,
+      sourceUserId: userId,
+      version: Date.now(),
+    },
+  });
+}
+
+export function broadcastNavigationStopped(
+  channel: RealtimeChannel,
+  userName: string,
+  userId: string
+): void {
+  channel.send({
+    type: 'broadcast',
+    event: 'navigation_stopped',
+    payload: {
+      eventId: `nav-stop-${Date.now()}`,
+      userName,
+      sourceUserId: userId,
+      version: Date.now(),
+    },
+  });
+}
+
 export function broadcastMusicInvite(
   channel: RealtimeChannel,
   song: Song,
@@ -2898,7 +2999,15 @@ export async function broadcastRouteProposal(
   const destName = proposal.destinationName || proposal.destination?.name || '';
   const allowlistedPayload = {
     destinationName: destName,
+    // Route identity must survive the backend round-trip: without routeId /
+    // routeTitle the canonical proposal came back anonymous and the
+    // partner's "Keep New Route" accept could never match (or switch to)
+    // the proposed route — it silently closed the popup and kept theirs.
+    routeId: proposal.routeId,
+    routeTitle: proposal.routeTitle || proposal.alternativeRouteSummary,
     alternativeRouteSummary: proposal.alternativeRouteSummary,
+    distanceMeters: Math.round(proposal.distanceMeters ?? 0),
+    durationSeconds: Math.round(proposal.durationSeconds ?? 0),
     deltaDistanceMeters: Math.round(proposal.deltaDistanceMeters ?? 0),
     deltaDurationSeconds: Math.round(proposal.deltaDurationSeconds ?? 0),
     destinationVersion: proposal.destinationVersion,

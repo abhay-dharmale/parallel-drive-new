@@ -33,6 +33,8 @@ import {
   broadcastSessionDecision,
   broadcastRouteProposal,
   broadcastRouteDecision,
+  broadcastNavigationStarted,
+  broadcastNavigationStopped,
   broadcastVibe,
   broadcastMessage,
   broadcastMusicPause,
@@ -51,6 +53,7 @@ import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
 import StatusSheet from '../components/StatusSheet';
 import SessionContinuationModal from '../components/SessionContinuationModal';
 import RouteProposalModal from '../components/RouteProposalModal';
+import NavInviteModal from '../components/NavInviteModal';
 import NotificationSettingsModal from '../components/NotificationSettingsModal';
 import AppIcon, { IconName } from '../components/AppIcon';
 import AppButton from '../components/AppButton';
@@ -60,17 +63,6 @@ function formatNavDistance(meters: number): string {
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
   if (meters >= 100) return `${Math.round(meters / 10) * 10} m`;
   return `${Math.max(0, Math.round(meters))} m`;
-}
-
-function formatEtaClock(totalSecondsFromNow: number): string {
-  const arrivalDate = new Date(Date.now() + totalSecondsFromNow * 1000);
-  let hours = arrivalDate.getHours();
-  const minutes = arrivalDate.getMinutes();
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const minutesStr = minutes < 10 ? `0${minutes}` : minutes;
-  return `${hours}:${minutesStr} ${ampm}`;
 }
 
 function getManeuverIconName(type?: string, modifier?: string): IconName {
@@ -147,7 +139,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [activeVibe, setActiveVibe] = useState<VibeItem | null>(null);
-  const [stepsExpanded, setStepsExpanded] = useState(false);
 
   // ── Turn-by-turn navigation state ──────────────────────────────────────────
   // Real step tracking over the locked route (previously "Start Navigation" only
@@ -479,26 +470,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   const activeRouteGeometry = selectedRouteOption?.geometry ?? myRoute?.geometry ?? null;
   const activeDistanceMeters = selectedRouteOption?.distanceMeters ?? myRoute?.distanceMeters ?? 0;
-  const activeDurationSeconds = selectedRouteOption?.durationSeconds ?? myRoute?.durationSeconds ?? 0;
   const activeSteps = selectedRouteOption?.steps ?? myRoute?.steps ?? [];
-  const activeDurationMins = Math.max(1, Math.round(activeDurationSeconds / 60));
   const activeDistanceKm = (activeDistanceMeters / 1000).toFixed(1);
 
-  const calculatedEtaTime = useMemo(() => {
-    const arrivalDate = new Date(Date.now() + activeDurationSeconds * 1000);
-    let hours = arrivalDate.getHours();
-    const minutes = arrivalDate.getMinutes();
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    hours = hours % 12;
-    hours = hours ? hours : 12;
-    const minutesStr = minutes < 10 ? `0${minutes}` : minutes;
-    return `${hours}:${minutesStr} ${ampm}`;
-  }, [activeDurationSeconds]);
-
-  // Reset route selection & expanded steps whenever destination changes
+  // Reset route selection whenever destination changes
   useEffect(() => {
     setSelectedRouteId(null);
-    setStepsExpanded(false);
   }, [myDestination?.lat, myDestination?.lng]);
 
   // Route fetching is gated by real movement (>= 50m from the last fetch origin) and
@@ -574,7 +551,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         Speech.speak(firstRealStep.maneuver.instruction, { language: 'en', rate: 1.0 });
       }
     }
-  }, [activeSteps, navVoiceEnabled]);
+    // Offer the partner to start navigation on their device too.
+    if (channel && partner?.isConnected && appState.user) {
+      broadcastNavigationStarted(channel, appState.user.displayName || 'Driver', appState.user.id);
+    }
+  }, [activeSteps, navVoiceEnabled, channel, partner?.isConnected, appState.user]);
 
   const stopNavigation = useCallback(() => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -583,7 +564,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setIsNavigating(false);
     setNavMinimized(false);
     forceRouteRefetchRef.current = true;
-  }, []);
+    if (channel && partner?.isConnected && appState.user) {
+      broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
+    }
+  }, [channel, partner?.isConnected, appState.user]);
+
+  // Partner started navigation on their device — the invite prompt's actions.
+  const handleAcceptNavInvite = useCallback(() => {
+    dispatch({ type: 'SET_NAV_INVITE', payload: null });
+    if (!isNavigating && myDestination && activeSteps.length > 0) {
+      startNavigation();
+    }
+  }, [dispatch, isNavigating, myDestination, activeSteps.length, startNavigation]);
+
+  const handleDeclineNavInvite = useCallback(() => {
+    dispatch({ type: 'SET_NAV_INVITE', payload: null });
+  }, [dispatch]);
 
   // Reset step tracking whenever the route or destination changes mid-navigation.
   useEffect(() => {
@@ -721,33 +717,60 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const proposal = appState.routeProposal;
     if (!proposal) return;
 
-    // Switch our own route if matching route found in our alternatives
-    if (proposal.routeId) {
-      const matchingRoute = myRoute?.alternatives?.find(
-        (r) => r.id === proposal.routeId || r.title === proposal.routeTitle || r.summary === proposal.alternativeRouteSummary
-      );
-      if (matchingRoute) {
-        setSelectedRouteId(matchingRoute.id);
-      } else {
-        setSelectedRouteId(proposal.routeId);
-      }
-    }
+    // Match the proposed route against OUR alternatives. Route ids are
+    // corridor fingerprints computed from each device's own origin, so the
+    // proposer's id often won't exist here — title/summary matching is the
+    // reliable path, with the id as a fast path when it does match.
+    const matchingRoute = myRoute?.alternatives?.find(
+      (r) =>
+        (proposal.routeId && r.id === proposal.routeId) ||
+        (proposal.routeTitle && (r.title === proposal.routeTitle || r.summary === proposal.routeTitle)) ||
+        r.title === proposal.alternativeRouteSummary ||
+        r.summary === proposal.alternativeRouteSummary
+    );
 
-    if (channel) {
-      await broadcastRouteDecision(
-        channel,
-        proposal.id,
-        'accepted',
-        appState.user?.displayName || 'Partner',
-        appState.user?.id || '',
-        appState.session?.id,
-        proposal.alternativeRouteSummary
-      );
+    if (matchingRoute) {
+      setSelectedRouteId(matchingRoute.id);
+      if (channel) {
+        await broadcastRouteDecision(
+          channel,
+          proposal.id,
+          'accepted',
+          appState.user?.displayName || 'Partner',
+          appState.user?.id || '',
+          appState.session?.id,
+          proposal.alternativeRouteSummary
+        );
+      }
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } else {
+      // Could not identify that route on this device (routes are computed
+      // per origin). Keep our own route and tell the proposer honestly —
+      // previously this path silently pretended to accept while the
+      // selection fell back to the primary route.
+      if (channel) {
+        await broadcastRouteDecision(
+          channel,
+          proposal.id,
+          'rejected',
+          appState.user?.displayName || 'Partner',
+          appState.user?.id || '',
+          appState.session?.id,
+          proposal.alternativeRouteSummary
+        );
+      }
+      notify({
+        id: `route-match-fail-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: 'Route Not Matched',
+        message: "That route isn't among your options, so you're staying on your current route.",
+        duration: 5000,
+      });
     }
 
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives]);
+  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, notify]);
 
   const handleRejectRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
@@ -965,7 +988,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             {myLocation ? (
               <DriveMap
                 myLocation={myLocation}
-                partnerLocation={partner?.location ?? null}
+                partnerLocation={
+                  // Hide a stale partner marker: if no location update has
+                  // arrived for 2 minutes the partner has likely lost GPS or
+                  // closed the app, and a frozen ghost marker is worse than
+                  // none. Live ticks refresh lastSeen continuously.
+                  partner?.location && partner.lastSeen && Date.now() - partner.lastSeen < 120_000
+                    ? partner.location
+                    : null
+                }
                 partnerProximity={partner?.proximity}
                 destination={myDestination}
                 routeGeometry={activeRouteGeometry}
@@ -1092,22 +1123,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <AppIcon name="close" size={22} color={colors.onBackground} />
                 </TouchableOpacity>
 
-                {/* Center: Bold Green Remaining Time & Subtitle ETA (Matching Image 1) */}
+                {/* Center: remaining distance. Drive-time estimates were
+                    removed app-wide: they come from free OSM engines with
+                    no traffic data and were consistently wrong vs reality. */}
                 <View style={styles.navEtaCenterWrap}>
                   <View style={styles.navEtaRow}>
                     <Text style={styles.navDurationGreen}>
                       {navArrived
                         ? 'Arrived'
                         : navProgress
-                        ? `${Math.max(1, Math.round(navProgress.remainingDurationSeconds / 60))} min`
-                        : `${activeDurationMins} min`}
+                        ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km`
+                        : `${activeDistanceKm} km`}
                     </Text>
                     <Text style={styles.navEcoIcon}> 🍃</Text>
                   </View>
                   <Text style={[styles.navDistanceEtaSub, { color: colors.onSurfaceVariant }]}>
-                    {navProgress && !navArrived
-                      ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km · ${formatEtaClock(navProgress.remainingDurationSeconds)}`
-                      : `${activeDistanceKm} km · ${calculatedEtaTime}`}
+                    {navArrived ? 'You have reached your destination' : 'remaining'}
                   </Text>
                 </View>
 
@@ -1141,9 +1172,20 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               contentContainerStyle={[styles.driveScrollContent, { paddingBottom: 160 }]}
               showsVerticalScrollIndicator={false}
             >
-              {/* Top Partner / Drive Status Strip */}
+              {/* Partner Box — paired with the Destination Box below, the
+                  two-box layout: where your partner is, and where you're
+                  both heading. */}
               {isConnected ? (
-                <View style={styles.liveMetricsHero}>
+                <View style={[styles.partnerBox, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
+                  <View style={styles.partnerBoxHeader}>
+                    <View style={[styles.partnerLiveDot, { backgroundColor: '#22C55E' }]} />
+                    <Text style={[styles.partnerBoxTitle, { color: colors.onBackground }]} numberOfLines={1}>
+                      {activePartnerName}
+                    </Text>
+                    <Text style={[styles.partnerBoxLiveLabel, { color: colors.onSurfaceVariant }]}>
+                      PARTNER · LIVE
+                    </Text>
+                  </View>
                   <View style={styles.heroDistanceRow}>
                     <Text style={[styles.heroDistanceNumber, { color: colors.ink }]}>
                       {distNumber}
@@ -1223,7 +1265,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         </Text>
                         {myRoute && (
                           <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]}>
-                            {activeDistanceKm} km · {activeDurationMins} min
+                            {activeDistanceKm} km
                           </Text>
                         )}
                       </View>
@@ -1251,18 +1293,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       >
                         {myRoute.alternatives.map((route, idx) => {
                           const isSelected = selectedRouteOption?.id === route.id;
-                          const mins = Math.round(route.durationSeconds / 60);
                           const km = (route.distanceMeters / 1000).toFixed(1);
-                          const fastestMins = Math.round((myRoute.alternatives?.[0]?.durationSeconds || 0) / 60);
-                          const diff = mins - fastestMins;
                           const labelTag =
                             idx === 0
-                              ? 'Fastest'
+                              ? 'Fastest route'
                               : route.title === 'No Tolls'
                               ? 'No Tolls'
-                              : diff > 0
-                              ? `+${diff} min`
-                              : 'Alt';
+                              : `Alt route ${idx}`;
 
                           return (
                             <TouchableOpacity
@@ -1276,10 +1313,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                               ]}
                               activeOpacity={0.8}
                               accessibilityRole="button"
-                              accessibilityLabel={`Route ${idx + 1}: ${mins} min`}
+                              accessibilityLabel={`Route ${idx + 1}: ${km} km`}
                             >
                               <Text style={[styles.multiRouteTime, { color: isSelected ? '#FFFFFF' : colors.onBackground }]}>
-                                {isSelected ? `✓ ${mins} min` : `${mins} min`}
+                                {isSelected ? `✓ ${km} km` : `${km} km`}
                               </Text>
                               <Text style={[styles.multiRouteSub, { color: isSelected ? 'rgba(255,255,255,0.85)' : colors.onSurfaceVariant }]}>
                                 {`${labelTag} · ${km} km`}
@@ -1301,51 +1338,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </View>
                   )}
 
-                  {/* Turn List */}
-                  {stepsExpanded && activeSteps && (
-                    <View style={styles.expandedStepsContainer}>
-                      <Text style={[styles.allDirectionsTitle, { color: colors.onSurfaceVariant }]}>
-                        TURN-BY-TURN DIRECTIONS ({activeSteps.length})
-                      </Text>
-                      <ScrollView
-                        style={{ maxHeight: 220 }}
-                        nestedScrollEnabled
-                        showsVerticalScrollIndicator
-                      >
-                        {activeSteps.map((step, idx) => (
-                          <View key={idx} style={styles.stepItemRow}>
-                            <View style={[styles.stepDot, { backgroundColor: idx === 0 ? colors.cobalt : colors.outline }]} />
-                            <View style={{ flex: 1, marginLeft: 10 }}>
-                              <Text style={[styles.stepInstruction, { color: colors.onBackground }]}>
-                                {step.maneuver?.instruction || step.name || 'Proceed along route'}
-                              </Text>
-                              <Text style={[styles.stepDistance, { color: colors.onSurfaceVariant }]}>
-                                {step.distanceMeters >= 1000
-                                  ? `${(step.distanceMeters / 1000).toFixed(1)} km`
-                                  : `${Math.round(step.distanceMeters)} m`}
-                              </Text>
-                            </View>
-                          </View>
-                        ))}
-                      </ScrollView>
-                    </View>
-                  )}
-
                   {/* Start / Expand Navigation Button */}
                   <View style={styles.routeActionRow}>
-                    {activeSteps && activeSteps.length > 1 && (
-                      <TouchableOpacity
-                        onPress={() => setStepsExpanded((prev) => !prev)}
-                        style={[styles.stepsToggleBtn, { borderColor: colors.line }]}
-                        accessibilityRole="button"
-                      >
-                        <AppIcon name="route" size={16} color={colors.onSurface} style={{ marginRight: 6 }} />
-                        <Text style={[styles.stepsToggleText, { color: colors.onSurface }]}>
-                          {stepsExpanded ? 'Hide turns' : 'View turns'}
-                        </Text>
-                      </TouchableOpacity>
-                    )}
-
                     <AppButton
                       title={isNavigating ? 'Expand Navigation' : 'Start Navigation'}
                       size="md"
@@ -1360,7 +1354,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         }
                       }}
                       accessibilityLabel="Start in-app road navigation"
-                      style={{ flex: 1, marginLeft: activeSteps && activeSteps.length > 1 ? 8 : 0 }}
+                      style={{ flex: 1 }}
                     />
                   </View>
                 </View>
@@ -1380,7 +1374,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       Where are you heading?
                     </Text>
                     <Text style={[styles.addDestSubtitle, { color: colors.onSurfaceVariant }]}>
-                      Set a destination to view live route, turns, and ETA
+                      Set a destination to see the route and start navigation
                     </Text>
                   </View>
                   <AppIcon name="navigate" size={18} color={colors.muted} />
@@ -1786,6 +1780,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onReject={handleRejectRouteProposal}
       />
 
+      {/* Navigation Invite Modal (Partner started navigation on their device) */}
+      <NavInviteModal
+        visible={!!appState.navInvite && !isNavigating}
+        fromName={appState.navInvite?.fromName ?? null}
+        canStart={!!myDestination && activeSteps.length > 0}
+        onAccept={handleAcceptNavInvite}
+        onDecline={handleDeclineNavInvite}
+      />
+
       {/* ── Prominent Attention-Grabbing Vibe Reaction Overlay ──── */}
       <VibeOverlay
         vibe={activeVibe}
@@ -1899,6 +1902,38 @@ const styles = StyleSheet.create({
     paddingTop: Spacing.sm,
     paddingHorizontal: 20,
     marginBottom: Spacing.xs,
+  },
+  partnerBox: {
+    alignItems: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    marginHorizontal: 20,
+    marginBottom: Spacing.sm,
+  },
+  partnerBoxHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'stretch',
+    marginBottom: 4,
+  },
+  partnerLiveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginRight: 8,
+  },
+  partnerBoxTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    flex: 1,
+  },
+  partnerBoxLiveLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1,
   },
   waitingHeroBanner: {
     flexDirection: 'row',

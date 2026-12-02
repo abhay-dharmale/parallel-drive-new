@@ -747,6 +747,8 @@ export interface RouteProposalSummary {
   durationSeconds: number;
   deltaDistanceMeters: number;
   deltaDurationSeconds: number;
+  routeId?: string;
+  routeTitle?: string;
 }
 
 export interface RouteProposal {
@@ -759,6 +761,8 @@ export interface RouteProposal {
   destinationVersion: number;
   destinationName: string;
   alternativeRouteSummary: string;
+  routeId?: string;
+  routeTitle?: string;
   routeSummary: RouteProposalSummary;
   deltaDistanceMeters: number;
   deltaDurationSeconds: number;
@@ -850,12 +854,16 @@ export function mapDbRowToRouteProposal(row: any, fallbackProposerName = 'Driver
     destinationVersion: Number(row.destination_version ?? 0),
     destinationName: row.destination_name,
     alternativeRouteSummary: summaryText,
+    routeId: typeof summary.routeId === 'string' ? summary.routeId : undefined,
+    routeTitle: typeof summary.routeTitle === 'string' ? summary.routeTitle : undefined,
     routeSummary: {
       summary: summaryText,
       distanceMeters: distMeters,
       durationSeconds: durSeconds,
       deltaDistanceMeters: deltaDist,
       deltaDurationSeconds: deltaDur,
+      routeId: typeof summary.routeId === 'string' ? summary.routeId : undefined,
+      routeTitle: typeof summary.routeTitle === 'string' ? summary.routeTitle : undefined,
     },
     deltaDistanceMeters: deltaDist,
     deltaDurationSeconds: deltaDur,
@@ -885,12 +893,16 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
     destinationVersion: Number(cached.destinationVersion ?? 0),
     destinationName: cached.destinationName,
     alternativeRouteSummary: summaryText,
+    routeId: cached.routeId || summary.routeId || undefined,
+    routeTitle: cached.routeTitle || summary.routeTitle || undefined,
     routeSummary: {
       summary: summaryText,
       distanceMeters: Number(summary.distanceMeters ?? 0),
       durationSeconds: Number(summary.durationSeconds ?? 0),
       deltaDistanceMeters: deltaDist,
       deltaDurationSeconds: deltaDur,
+      routeId: cached.routeId || summary.routeId || undefined,
+      routeTitle: cached.routeTitle || summary.routeTitle || undefined,
     },
     deltaDistanceMeters: deltaDist,
     deltaDurationSeconds: deltaDur,
@@ -906,6 +918,10 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
 const ALLOWED_PROPOSAL_KEYS = new Set([
   'destinationName',
   'alternativeRouteSummary',
+  'routeId',
+  'routeTitle',
+  'distanceMeters',
+  'durationSeconds',
   'deltaDistanceMeters',
   'deltaDurationSeconds',
   'destinationVersion',
@@ -936,6 +952,10 @@ export function validateRouteProposalBody(body: unknown): {
   data?: {
     destinationName: string;
     alternativeRouteSummary: string;
+    routeId?: string;
+    routeTitle?: string;
+    distanceMeters: number;
+    durationSeconds: number;
     deltaDistanceMeters: number;
     deltaDurationSeconds: number;
     destinationVersion?: number;
@@ -1000,6 +1020,34 @@ export function validateRouteProposalBody(body: unknown): {
     return { isValid: false, error: 'alternativeRouteSummary must be 100 characters or less' };
   }
 
+  // Validate route identity (optional, but must be short strings when sent).
+  // These let the partner's device match the proposed route to one of its
+  // own alternatives when they accept — without them the accept was a no-op.
+  let routeId: string | undefined = undefined;
+  if (raw.routeId !== undefined) {
+    if (typeof raw.routeId !== 'string' || raw.routeId.trim().length > 100) {
+      return { isValid: false, error: 'routeId must be a string of 100 characters or less' };
+    }
+    routeId = raw.routeId.trim();
+  }
+  let routeTitle: string | undefined = undefined;
+  if (raw.routeTitle !== undefined) {
+    if (typeof raw.routeTitle !== 'string' || raw.routeTitle.trim().length > 100) {
+      return { isValid: false, error: 'routeTitle must be a string of 100 characters or less' };
+    }
+    routeTitle = raw.routeTitle.trim();
+  }
+
+  // Validate absolute route figures
+  const distanceMeters = raw.distanceMeters !== undefined ? Number(raw.distanceMeters) : 0;
+  if (!Number.isFinite(distanceMeters) || distanceMeters < 0) {
+    return { isValid: false, error: 'distanceMeters must be a valid non-negative number' };
+  }
+  const durationSeconds = raw.durationSeconds !== undefined ? Number(raw.durationSeconds) : 0;
+  if (!Number.isFinite(durationSeconds) || durationSeconds < 0) {
+    return { isValid: false, error: 'durationSeconds must be a valid non-negative number' };
+  }
+
   // Validate numeric deltas
   const deltaDistanceMeters = raw.deltaDistanceMeters !== undefined ? Number(raw.deltaDistanceMeters) : 0;
   if (!Number.isFinite(deltaDistanceMeters)) {
@@ -1024,6 +1072,10 @@ export function validateRouteProposalBody(body: unknown): {
     data: {
       destinationName: raw.destinationName.trim(),
       alternativeRouteSummary: raw.alternativeRouteSummary.trim(),
+      routeId,
+      routeTitle,
+      distanceMeters: Math.round(distanceMeters),
+      durationSeconds: Math.round(durationSeconds),
       deltaDistanceMeters: Math.round(deltaDistanceMeters),
       deltaDurationSeconds: Math.round(deltaDurationSeconds),
       destinationVersion,
@@ -1351,12 +1403,16 @@ router.post(
         destinationVersion: currentDestVer,
         destinationName: validation.data.destinationName,
         alternativeRouteSummary: validation.data.alternativeRouteSummary,
+        routeId: validation.data.routeId,
+        routeTitle: validation.data.routeTitle,
         routeSummary: {
           summary: validation.data.alternativeRouteSummary,
-          distanceMeters: 0,
-          durationSeconds: 0,
+          distanceMeters: validation.data.distanceMeters,
+          durationSeconds: validation.data.durationSeconds,
           deltaDistanceMeters: validation.data.deltaDistanceMeters,
           deltaDurationSeconds: validation.data.deltaDurationSeconds,
+          routeId: validation.data.routeId,
+          routeTitle: validation.data.routeTitle,
         },
         deltaDistanceMeters: validation.data.deltaDistanceMeters,
         deltaDurationSeconds: validation.data.deltaDurationSeconds,

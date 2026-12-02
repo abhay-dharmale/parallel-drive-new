@@ -47,7 +47,8 @@ export function startLocationTracking(
   sessionId: string,
   userId: string,
   channel: RealtimeChannel,
-  onLocationUpdate?: (coords: RichCoords) => void
+  onLocationUpdate?: (coords: RichCoords) => void,
+  force = false
 ): void {
   if (!sessionId || !userId || !channel) {
     console.warn('[location] startLocationTracking skipped: missing sessionId, userId, or channel');
@@ -57,6 +58,24 @@ export function startLocationTracking(
   if (onLocationUpdate) {
     currentLocationCallback = onLocationUpdate;
   }
+
+  // Idempotence: session reconcile re-calls this on every Realtime
+  // (re)subscription. Restarting the native watcher each time made the
+  // Android status-bar location icon blink off/on all drive long, because
+  // the icon only shows while an app holds an active location request.
+  // If we are already tracking this exact session/user/channel, just keep
+  // the existing watcher (the callback above is already refreshed).
+  if (
+    !force &&
+    isTrackingActive &&
+    activeTrackingArgs &&
+    activeTrackingArgs.sessionId === sessionId &&
+    activeTrackingArgs.userId === userId &&
+    activeTrackingArgs.channel === channel
+  ) {
+    return;
+  }
+
   activeTrackingArgs = { sessionId, userId, channel };
 
   stopLocationTracking(false); // clear any stale subscription but preserve callback
@@ -68,7 +87,7 @@ export function startLocationTracking(
   Location.watchPositionAsync(
     navigationMode
       ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 }
-      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 10 },
+      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 0 },
     async (location) => {
       if (!isTrackingActive) return;
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
@@ -127,10 +146,53 @@ export function startLocationTracking(
       sub.remove();
       return;
     }
+    // Close the leak: if a previous start raced this one, remove its
+    // subscription instead of orphaning it (it would keep GPS running
+    // forever, unreachable by stopLocationTracking).
+    if (locationSubscription && locationSubscription !== sub) {
+      locationSubscription.remove();
+    }
     locationSubscription = sub;
   }).catch((err) => {
     console.warn('[location] watchPositionAsync failed:', (err as Error).message);
   });
+
+  // Emit one fix immediately. The watch callback alone can leave a
+  // stationary partner invisible at drive start (Android treats
+  // timeInterval as a hint), so the partner marker never appeared until
+  // they had already driven off.
+  Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
+    .then((loc) => {
+      if (!isTrackingActive) return;
+      const { latitude, longitude, heading, speed, accuracy } = loc.coords;
+      if (currentLocationCallback) {
+        try {
+          currentLocationCallback({
+            latitude,
+            longitude,
+            heading: heading != null && heading >= 0 ? heading : null,
+            speed: speed != null && speed >= 0 ? speed : null,
+            accuracy: accuracy ?? null,
+          });
+        } catch {
+          // callback errors are logged inside the watch path; ignore here
+        }
+      }
+      try {
+        Promise.resolve(
+          channel.send({
+            type: 'broadcast',
+            event: 'location_update',
+            payload: { userId, latitude, longitude, timestamp: Date.now() },
+          })
+        ).catch(() => {});
+      } catch {
+        // channel not ready yet — the watch ticks will follow
+      }
+    })
+    .catch(() => {
+      // No one-shot fix available; watch ticks will follow when they come.
+    });
 }
 
 /**
@@ -142,7 +204,9 @@ export function setNavigationMode(enabled: boolean): void {
   navigationMode = enabled;
   if (isTrackingActive && activeTrackingArgs) {
     const { sessionId, userId, channel } = activeTrackingArgs;
-    startLocationTracking(sessionId, userId, channel);
+    // Force: the cadence genuinely changes here, so a watcher restart is
+    // intended (this is the one legitimate restart besides start/stop).
+    startLocationTracking(sessionId, userId, channel, undefined, true);
   }
 }
 
