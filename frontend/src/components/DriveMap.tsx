@@ -7,6 +7,8 @@ import {
   Linking,
   Platform,
   ActivityIndicator,
+  Animated,
+  Easing,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -87,6 +89,7 @@ export interface DriveMapProps {
   myLocation: { latitude: number; longitude: number; heading?: number | null } | null;
   partnerLocation?: { latitude: number; longitude: number } | null;
   partnerProximity?: ProximityData | null;
+  partnerName?: string;
   destination: DestinationData | null;
   heading?: number | null;
   routeGeometry: RouteGeometry | null;
@@ -99,10 +102,66 @@ export interface DriveMapProps {
   style?: object;
 }
 
+/**
+ * Partner avatar puck: the partner's initial in a mint disc with a soft
+ * pulsing sonar ring, so they read as a person you're travelling WITH —
+ * not a generic map pin. The pulse is a plain Animated loop local to this
+ * tiny component, so it costs the rest of the map nothing.
+ */
+function PartnerPuck({
+  name,
+  isDark,
+}: {
+  name?: string;
+  isDark: boolean;
+}): React.ReactElement {
+  const pulse = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(pulse, {
+        toValue: 1,
+        duration: 2200,
+        easing: Easing.out(Easing.ease),
+        useNativeDriver: true,
+      })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse]);
+
+  const initial = (name?.trim()?.charAt(0) || 'P').toUpperCase();
+  const ringScale = pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.9] });
+  const ringOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.45, 0] });
+
+  return (
+    <View style={styles.partnerPuckWrap}>
+      <Animated.View
+        style={[
+          styles.partnerPuckRing,
+          {
+            backgroundColor: isDark ? '#5CE0A8' : '#10B981',
+            transform: [{ scale: ringScale }],
+            opacity: ringOpacity,
+          },
+        ]}
+      />
+      <View
+        style={[
+          styles.partnerPuckDisc,
+          { backgroundColor: isDark ? '#0F4D38' : '#0B3D2C' },
+        ]}
+      >
+        <Text style={styles.partnerPuckInitial}>{initial}</Text>
+      </View>
+    </View>
+  );
+}
+
 function DriveMapComponent({
   myLocation,
   partnerLocation,
   partnerProximity,
+  partnerName,
   destination,
   heading,
   routeGeometry,
@@ -296,26 +355,44 @@ function DriveMapComponent({
   // Navigation follow: keep the camera on the user while navigating, unless
   // the user has grabbed the camera themselves (pinch/pan). Tapping the
   // recenter button clears that and follow resumes.
+  // The animation is SHORT (250ms at a 1s fix cadence) and tiny movements
+  // are skipped entirely — an 800ms flight restarted every second never
+  // completed and made the map feel like it was permanently stuttering.
+  const lastNavCamRef = useRef<{ lat: number; lng: number; bearing: number } | null>(null);
   useEffect(() => {
     if (!mapLoaded || !myLocation || !isNavigating) return;
     if (userCameraRef.current) return;
     const cam = cameraRef.current;
     if (!cam) return;
+    const bearing = effectiveHeading ?? 0;
+    const last = lastNavCamRef.current;
+    if (last) {
+      const dLat = (myLocation.latitude - last.lat) * 110540;
+      const dLng =
+        (myLocation.longitude - last.lng) *
+        111320 *
+        Math.cos(myLocation.latitude * (Math.PI / 180));
+      const movedMeters = Math.sqrt(dLat * dLat + dLng * dLng);
+      let bearingDelta = Math.abs(bearing - last.bearing) % 360;
+      if (bearingDelta > 180) bearingDelta = 360 - bearingDelta;
+      if (movedMeters < 3 && bearingDelta < 4) return;
+    }
+    lastNavCamRef.current = { lat: myLocation.latitude, lng: myLocation.longitude, bearing };
     if (typeof cam.flyTo === 'function') {
       cam.flyTo({
         center: [myLocation.longitude, myLocation.latitude],
         zoom: 17.5,
         pitch: 50,
-        bearing: effectiveHeading ?? 0,
-        duration: 800,
+        bearing,
+        duration: 250,
       });
     } else if (typeof cam.setCamera === 'function') {
       cam.setCamera({
         centerCoordinate: [myLocation.longitude, myLocation.latitude],
         zoomLevel: 17.5,
         pitch: 50,
-        heading: effectiveHeading ?? 0,
-        animationDuration: 800,
+        heading: bearing,
+        animationDuration: 250,
       });
     }
   }, [isNavigating, mapLoaded, myLocation, effectiveHeading]);
@@ -362,13 +439,17 @@ function DriveMapComponent({
     };
   }, [routeGeometry]);
 
-  // Prepare GeoJSON for alternative road-route options
-  // Displays the unselected route(s) as dashed lines so all options remain visible on the map
+  // Prepare GeoJSON for alternative road-route options.
+  // ALL alternatives get a permanently mounted native source; the selected
+  // one is hidden via layer visibility (see render). Previously the selected
+  // route's source was filtered OUT, so every selection change unmounted one
+  // native source/layer set and mounted another in the same commit — the
+  // fragile MapLibre operation behind the route-change crash. Visibility
+  // toggles are cheap paint/layout updates and cannot collide natively.
   const alternativeGeoJSONs = useMemo(() => {
     if (!alternativeRoutes || alternativeRoutes.length <= 1) return [];
-    const activeId = selectedRouteId || alternativeRoutes.find((r) => r.isPrimary)?.id;
     return alternativeRoutes
-      .filter((r) => r.id !== activeId && r.geometry?.coordinates && r.geometry.coordinates.length >= 2)
+      .filter((r) => r.geometry?.coordinates && r.geometry.coordinates.length >= 2)
       .map((r) => ({
         id: r.id,
         feature: {
@@ -377,7 +458,7 @@ function DriveMapComponent({
           properties: {},
         },
       }));
-  }, [alternativeRoutes, selectedRouteId]);
+  }, [alternativeRoutes]);
 
   // Choose non-overlapping anchor coordinates for each route badge so close routes never stack pills
   const routeBadgeCoords = useMemo(() => {
@@ -396,10 +477,14 @@ function DriveMapComponent({
       return dx * dx + dy * dy;
     };
 
-    // Place selected route first so its label gets the cleanest midpoint, then alternatives spread out
+    // Badge placement is deliberately INDEPENDENT of the current selection:
+    // re-placing every badge marker in the same commit as a selection change
+    // was part of the native churn behind the route-change crash. Primary
+    // route first (cleanest midpoint), then alternatives spread out — and
+    // positions only change when the routes themselves change.
     const ordered = [...alternativeRoutes].sort((a, b) => {
-      const aSel = (selectedRouteId ? a.id === selectedRouteId : a.isPrimary) ? 0 : 1;
-      const bSel = (selectedRouteId ? b.id === selectedRouteId : b.isPrimary) ? 0 : 1;
+      const aSel = a.isPrimary ? 0 : 1;
+      const bSel = b.isPrimary ? 0 : 1;
       return aSel - bSel;
     });
 
@@ -441,7 +526,7 @@ function DriveMapComponent({
     });
 
     return map;
-  }, [alternativeRoutes, selectedRouteId, myLocation, destination]);
+  }, [alternativeRoutes, myLocation, destination]);
 
   // ── Compact Map Placeholder / Fallback ────────────────────────
   const renderFallback = () => (
@@ -574,15 +659,13 @@ function DriveMapComponent({
             </Marker>
           )}
 
-          {/* Partner Location Marker */}
+          {/* Partner Location Marker — avatar puck with sonar pulse */}
           {partnerLocation && (
             <Marker
               id="partner-location-marker"
               lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
             >
-              <View style={[styles.partnerMarkerPill, { backgroundColor: isDark ? '#5CE0A8' : '#0F4D38' }]}>
-                <View style={styles.partnerMarkerInner} />
-              </View>
+              <PartnerPuck name={partnerName} isDark={isDark} />
             </Marker>
           )}
 
@@ -598,16 +681,22 @@ function DriveMapComponent({
             </Marker>
           )}
 
-          {/* Alternative Routes Lines (Solid Slate Gray, matching Google Maps) */}
+          {/* Alternative Routes Lines (Solid Slate Gray, matching Google Maps).
+              Sources stay mounted for every alternative; the selected route's
+              layers are hidden by visibility (the main source draws it). */}
           {alternativeGeoJSONs.map((alt) => {
             const matchingRoute = alternativeRoutes?.find((r) => r.id === alt.id);
+            const activeRouteId =
+              selectedRouteId || alternativeRoutes?.find((r) => r.isPrimary)?.id;
+            const isAltSelected = alt.id === activeRouteId;
+            const altVisibility = isAltSelected ? 'none' : 'visible';
             return (
               <GeoJSONSource
                 key={alt.id}
                 id={`alt-route-source-${alt.id}`}
                 data={alt.feature}
                 onPress={() => {
-                  if (matchingRoute && onSelectRoute) {
+                  if (!isAltSelected && matchingRoute && onSelectRoute) {
                     onSelectRoute(matchingRoute);
                   }
                 }}
@@ -616,13 +705,14 @@ function DriveMapComponent({
                 <Layer
                   id={`alt-route-hit-${alt.id}`}
                   type="line"
+                  layout={{ visibility: altVisibility }}
                   paint={{
                     'line-color': '#000000',
                     'line-width': 28,
                     'line-opacity': 0.001,
                   }}
                   onPress={() => {
-                    if (matchingRoute && onSelectRoute) {
+                    if (!isAltSelected && matchingRoute && onSelectRoute) {
                       onSelectRoute(matchingRoute);
                     }
                   }}
@@ -630,6 +720,7 @@ function DriveMapComponent({
                 <Layer
                   id={`alt-route-line-${alt.id}`}
                   type="line"
+                  layout={{ visibility: altVisibility }}
                   paint={{
                     'line-color': isDark ? '#64748B' : '#94A3B8',
                     'line-width': 5,
@@ -638,7 +729,7 @@ function DriveMapComponent({
                     'line-join': 'round',
                   }}
                   onPress={() => {
-                    if (matchingRoute && onSelectRoute) {
+                    if (!isAltSelected && matchingRoute && onSelectRoute) {
                       onSelectRoute(matchingRoute);
                     }
                   }}
@@ -1055,21 +1146,32 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     backgroundColor: '#FFFFFF',
   },
-  partnerMarkerPill: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+  partnerPuckWrap: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  partnerPuckRing: {
+    position: 'absolute',
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+  },
+  partnerPuckDisc: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 2.5,
     borderColor: '#FFFFFF',
     ...Shadows.card,
   },
-  partnerMarkerInner: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#FFFFFF',
+  partnerPuckInitial: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
   },
   destMarkerPill: {
     width: 32,
