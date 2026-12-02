@@ -20,7 +20,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
-import { formatDistance, formatEta } from '../utils/proximity';
+import { formatDistance } from '../utils/proximity';
 import { RouteProposalItem } from '../context/AppContext';
 import AppIcon from './AppIcon';
 
@@ -50,15 +50,7 @@ export default function RouteProposalModal({
   if (!visible || !proposal) return null;
 
   const { proposerName, destinationName, routeSummary } = proposal;
-  const deltaSec = routeSummary?.deltaDurationSeconds ?? proposal.deltaDurationSeconds ?? 0;
   const deltaMeters = routeSummary?.deltaDistanceMeters ?? proposal.deltaDistanceMeters ?? 0;
-
-  const timeDeltaText =
-    deltaSec === 0
-      ? 'Same estimated time'
-      : deltaSec > 0
-      ? `+${Math.round(deltaSec / 60)} min longer`
-      : `${Math.round(Math.abs(deltaSec) / 60)} min faster`;
 
   const distDeltaText =
     deltaMeters === 0
@@ -114,7 +106,7 @@ export default function RouteProposalModal({
 
           {/* Heading */}
           <Text style={[styles.title, { color: colors.onSurface }]}>
-            {proposerName} suggested a route change
+            {proposerName} changed the route
           </Text>
           <Text style={[styles.destinationLabel, { color: colors.onSurfaceVariant }]}>
             Destination: <Text style={{ color: colors.primary, fontWeight: '700' }}>{destinationName}</Text>
@@ -148,25 +140,6 @@ export default function RouteProposalModal({
                 </Text>
                 <Text style={[styles.statSub, { color: colors.onSurfaceVariant }]}>
                   {distDeltaText}
-                </Text>
-              </View>
-
-              <View style={styles.statDivider} />
-
-              <View style={styles.statCol}>
-                <Text style={[styles.statVal, { color: colors.primary }]}>
-                  {formatEta(routeSummary?.durationSeconds ?? 0)}
-                </Text>
-                <Text
-                  style={[
-                    styles.statSub,
-                    {
-                      color: deltaSec <= 0 ? colors.tertiary : colors.onSurfaceVariant,
-                      fontWeight: deltaSec <= 0 ? '700' : '500',
-                    },
-                  ]}
-                >
-                  {timeDeltaText}
                 </Text>
               </View>
             </View>

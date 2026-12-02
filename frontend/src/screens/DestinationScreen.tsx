@@ -513,8 +513,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                         previewRoute.alternatives?.find((r) => r.id === previewRouteId) ??
                         previewRoute.alternatives?.[0];
                       const dist = active?.distanceMeters ?? previewRoute.distanceMeters;
-                      const dur = active?.durationSeconds ?? previewRoute.durationSeconds;
-                      return `${(dist / 1000).toFixed(1)} km by road · ~${Math.max(1, Math.round(dur / 60))} min — tap another route on the map to switch`;
+                      return `${(dist / 1000).toFixed(1)} km by road — tap another route on the map to switch`;
                     })()}
                   </Text>
                 </>

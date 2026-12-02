@@ -163,7 +163,16 @@ export default function StatusSheet({
 
   return (
     <View style={styles.overlayRoot} pointerEvents="box-none">
-      <KeyboardAvoidingView style={styles.backdrop} behavior="padding">
+      {/* Android: the activity already uses adjustResize, which lifts this
+          bottom-anchored sheet above the keyboard by itself. Adding KAV
+          "padding" on top compensated twice — the sheet jumped ~2x the
+          keyboard height and appeared doubled while the keyboard animated
+          (the glitch in the user's screen recording). iOS has no window
+          resize, so it keeps the padding behaviour. */}
+      <KeyboardAvoidingView
+        style={styles.backdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}

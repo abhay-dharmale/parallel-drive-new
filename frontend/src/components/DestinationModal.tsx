@@ -10,6 +10,7 @@ import {
   KeyboardAvoidingView,
   BackHandler,
   Keyboard,
+  Platform,
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -161,7 +162,13 @@ export default function DestinationModal({
 
   return (
     <View style={styles.overlayRoot} pointerEvents="box-none">
-      <KeyboardAvoidingView style={styles.backdrop} behavior="padding">
+      {/* Same double-compensation fix as StatusSheet: on Android the
+          window already resizes for the keyboard (adjustResize), so KAV
+          padding must only apply on iOS. */}
+      <KeyboardAvoidingView
+        style={styles.backdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
