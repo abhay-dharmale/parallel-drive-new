@@ -221,7 +221,16 @@ export class AudiusProvider implements IMusicProvider {
     timeoutMs = 25000
   ): Promise<boolean> {
     const songId = track.id;
-    const audioUrl = track.audioUrl;
+    // Direct-stream fallback: Audius stream URLs are public redirects
+    // (api.audius.co/v1/tracks/<id>/stream). If the backend resolver
+    // failed to supply one, construct it from the track id instead of
+    // failing the whole prepare — the backend must not be a single
+    // point of failure for the one free source.
+    const audioUrl =
+      track.audioUrl ||
+      (songId && !track.youtubeVideoId
+        ? `https://api.audius.co/v1/tracks/${encodeURIComponent(songId)}/stream?app_name=ParallelDrive`
+        : undefined);
     if (!songId || !audioUrl) return false;
 
     if (onStatusUpdate) {
