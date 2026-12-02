@@ -52,6 +52,103 @@ function cleanHtmlEntities(str: string): string {
     .replace(/&apos;/g, "'");
 }
 
+/** ISO-8601 duration (PT3M27S) → seconds. */
+function parseIsoDuration(iso: string | undefined): number {
+  if (!iso) return 0;
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso);
+  if (!m) return 0;
+  return (Number(m[1] || 0) * 3600) + (Number(m[2] || 0) * 60) + Number(m[3] || 0);
+}
+
+/**
+ * Real YouTube music charts via videos.list?chart=mostPopular — the
+ * YouTube tab's default content. Previously the tab searched the fixed
+ * phrase "trending songs lyrics", which is a keyword search, not the
+ * charts. Costs 1 quota unit per call (vs 100 for search.list), and
+ * contentDetails gives real durations (search results carry duration 0).
+ * Cached hard (charts change slowly): memory 30 min / Redis 24 h.
+ */
+export async function getTrendingYouTube(regionCode = 'IN', maxResults = 15): Promise<YouTubeSongResult[]> {
+  const cacheKey = `pd:music:yt:trending:${regionCode}`;
+  pruneMemoryCache();
+
+  const mem = memoryCache.get(cacheKey);
+  if (mem && Date.now() < mem.expiresAt) {
+    return mem.data;
+  }
+
+  try {
+    const cached = await redisService.get<any>(cacheKey);
+    if (cached) {
+      const parsed: YouTubeSongResult[] =
+        typeof cached === 'string' ? JSON.parse(cached) : cached;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        memoryCache.set(cacheKey, { data: parsed, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn('[youtubeTrending] redis read warning:', (err as Error).message);
+  }
+
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  if (!apiKey) {
+    return [];
+  }
+
+  const url = new URL('https://www.googleapis.com/youtube/v3/videos');
+  url.searchParams.set('part', 'snippet,contentDetails');
+  url.searchParams.set('chart', 'mostPopular');
+  url.searchParams.set('videoCategoryId', '10'); // Music
+  url.searchParams.set('regionCode', regionCode);
+  url.searchParams.set('maxResults', String(maxResults));
+  url.searchParams.set('key', apiKey);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`YouTube API returned ${response.status}`);
+    }
+
+    const data: any = await response.json();
+    const items: any[] = data.items || [];
+
+    const results: YouTubeSongResult[] = items
+      .filter((item) => item.id)
+      .map((item) => {
+        const thumb =
+          item.snippet?.thumbnails?.medium?.url ||
+          item.snippet?.thumbnails?.high?.url ||
+          item.snippet?.thumbnails?.default?.url ||
+          '';
+        return {
+          id: item.id,
+          youtubeVideoId: item.id,
+          title: cleanHtmlEntities(item.snippet?.title || 'Unknown Track'),
+          artist: cleanHtmlEntities(item.snippet?.channelTitle || 'Artist'),
+          thumbnail: thumb,
+          duration: parseIsoDuration(item.contentDetails?.duration),
+          source: 'youtube' as const,
+        };
+      });
+
+    if (results.length > 0) {
+      memoryCache.set(cacheKey, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+      redisService.set(cacheKey, JSON.stringify(results), REDIS_CACHE_TTL_SECS).catch(() => {});
+    }
+
+    return results;
+  } catch (err) {
+    console.warn('[youtubeTrending] API error:', (err as Error).message);
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function searchYouTube(query: string): Promise<YouTubeSongResult[]> {
   const safe = query.trim().slice(0, 100);
   if (!safe) return [];
@@ -132,14 +229,17 @@ export async function searchYouTube(query: string): Promise<YouTubeSongResult[]>
           };
         });
 
-      // Save in caches
-      memoryCache.set(cacheKey, {
-        data: results,
-        expiresAt: Date.now() + MEMORY_CACHE_TTL_MS,
-      });
-      redisService
-        .set(cacheKey, JSON.stringify(results), REDIS_CACHE_TTL_SECS)
-        .catch(() => {});
+      // Save in caches — never cache an empty result (a transient API
+      // hiccup would otherwise pin "no results" for up to 24h in Redis).
+      if (results.length > 0) {
+        memoryCache.set(cacheKey, {
+          data: results,
+          expiresAt: Date.now() + MEMORY_CACHE_TTL_MS,
+        });
+        redisService
+          .set(cacheKey, JSON.stringify(results), REDIS_CACHE_TTL_SECS)
+          .catch(() => {});
+      }
 
       return results;
     } catch (err) {

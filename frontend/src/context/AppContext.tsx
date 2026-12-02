@@ -1003,6 +1003,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
                 },
               });
+              // Close the feedback loop on the receiver too (MusicTab's
+              // selector callback already does this): app playing state
+              // follows the player's CONFIRMED state, so if the native
+              // player diverges (missed command, ad behaviour), the app
+              // learns it instead of insisting on a stale value.
+              if (typeof status.playing === 'boolean' && status.playing !== musicRef.current.isPlaying) {
+                dispatch({ type: 'SET_PLAYING', payload: status.playing });
+              }
               if (status.didJustFinish) {
                 dispatch({ type: 'SET_PLAYING', payload: false });
               }

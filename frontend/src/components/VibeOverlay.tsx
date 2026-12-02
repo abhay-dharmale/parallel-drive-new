@@ -11,7 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
-import { playVibeSound, categorizeVibe } from '../services/soundService';
+
 import AppIcon from './AppIcon';
 
 export interface VibeItem {
@@ -106,11 +106,11 @@ export default function VibeOverlay({
     activeVibeIdRef.current = vibe.id;
     cleanupTimer();
 
-    // Trigger haptics and sound for strong driver attraction
+    // Haptics + visual only. The audible cue is played exactly once, by
+    // AppContext's receive handlers — this overlay also fires for the
+    // sender's own "You sent…" echo, which must stay silent, and it used
+    // to double-play on the receiver as well.
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    if (vibe.emoji) {
-      playVibeSound(categorizeVibe(vibe.emoji)).catch(() => {});
-    }
 
     scale.setValue(0.6);
     opacity.setValue(0);

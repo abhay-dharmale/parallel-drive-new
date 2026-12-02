@@ -44,7 +44,7 @@ import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
-import { playVibeSound, categorizeVibe } from '../services/soundService';
+
 import DestinationModal from '../components/DestinationModal';
 import MusicTab from '../components/MusicTab';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
@@ -422,7 +422,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const handleSendDriverVibe = useCallback(
     (emoji: string, label: string) => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-      playVibeSound(categorizeVibe(emoji)).catch(() => {});
+      // No sound on send — the vibe cue plays only on the receiving
+      // device (AppContext vibe handlers). Haptics remain as send feedback.
       if (channel) {
         broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver');
       }
@@ -440,7 +441,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const handleSendCustomMessage = useCallback(
     (message: string, emoji?: string) => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-      playVibeSound(categorizeVibe(emoji, message)).catch(() => {});
+      // No sound on send — receiver-only cue (see handleSendDriverVibe).
       if (channel) {
         broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji);
       }
