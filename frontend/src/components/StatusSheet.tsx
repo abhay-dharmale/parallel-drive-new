@@ -7,7 +7,6 @@ import {
   Pressable,
   TextInput,
   Keyboard,
-  KeyboardAvoidingView,
   BackHandler,
   Platform,
   ScrollView,
@@ -18,6 +17,7 @@ import * as Haptics from 'expo-haptics';
 import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
 import AppIcon, { IconName } from './AppIcon';
 
@@ -61,6 +61,7 @@ export default function StatusSheet({
   const { colors, isDark } = useTheme();
   const channel = useChannel();
   const appState = useAppState();
+  const { keyboardHeight } = useKeyboardHeight();
 
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? null);
   const [customText, setCustomText] = useState('');
@@ -163,16 +164,14 @@ export default function StatusSheet({
 
   return (
     <View style={styles.overlayRoot} pointerEvents="box-none">
-      {/* Android: the activity already uses adjustResize, which lifts this
-          bottom-anchored sheet above the keyboard by itself. Adding KAV
-          "padding" on top compensated twice — the sheet jumped ~2x the
-          keyboard height and appeared doubled while the keyboard animated
-          (the glitch in the user's screen recording). iOS has no window
-          resize, so it keeps the padding behaviour. */}
-      <KeyboardAvoidingView
-        style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
+      {/* Keyboard handling is measured, not assumed: the shipped build is
+          edge-to-edge (Expo SDK 55 default), where adjustResize never
+          resizes the window, and RN's KeyboardAvoidingView with no Android
+          behavior renders as a plain View — the sheet previously had NO
+          working lift and the keyboard covered/jumped it. Instead we pad
+          the bottom-anchored backdrop by the actual IME height from
+          useKeyboardHeight: one mechanism, exact height, both platforms. */}
+      <View style={[styles.backdrop, { paddingBottom: keyboardHeight }]}>
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
@@ -454,7 +453,7 @@ export default function StatusSheet({
                 </View>
               </ScrollView>
         </Animated.View>
-      </KeyboardAvoidingView>
+      </View>
     </View>
   );
 }

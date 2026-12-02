@@ -108,6 +108,106 @@ type Props = {
 
 type ActiveTab = 'drive' | 'music';
 
+/**
+ * Self-ticking elapsed-drive clock. Isolated in its own component so the
+ * 1-second interval re-renders only this tiny text node — previously the
+ * interval lived in the screen body and re-rendered the entire drive
+ * screen (and the hidden MusicTab) every second.
+ */
+function ElapsedClockText({
+  activatedAt,
+  style,
+}: {
+  activatedAt?: string | null;
+  style?: any;
+}): React.ReactElement {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const startTime = activatedAt ? new Date(activatedAt).getTime() : Date.now();
+  const totalSecs = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return (
+    <Text style={style}>
+      {`${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`}
+    </Text>
+  );
+}
+
+/**
+ * Partner radar: you at the centre, your partner as a glowing dot placed by
+ * live bearing and log-scaled distance (rings ≈ 100 m / 1 km / 10 km+).
+ * Log scale keeps the dot meaningful both across a car park and across a
+ * city, where a linear scale would pin it to the centre or the edge.
+ */
+function PartnerRadar({
+  bearingDegrees,
+  distanceMeters,
+  partnerInitial,
+  isDark,
+}: {
+  bearingDegrees: number | null;
+  distanceMeters: number | null;
+  partnerInitial: string;
+  isDark: boolean;
+}): React.ReactElement {
+  const size = 88;
+  const maxR = size / 2 - 8;
+  let dotPos: { x: number; y: number } | null = null;
+  if (bearingDegrees != null && distanceMeters != null) {
+    const frac = Math.min(
+      1,
+      Math.log10(Math.max(distanceMeters, 1) + 10) / Math.log10(20010)
+    );
+    const rad = (bearingDegrees * Math.PI) / 180;
+    dotPos = {
+      x: Math.sin(rad) * maxR * frac,
+      y: -Math.cos(rad) * maxR * frac,
+    };
+  }
+  const ringColor = isDark ? 'rgba(92, 224, 168, 0.25)' : 'rgba(15, 77, 56, 0.18)';
+  return (
+    <View
+      style={[
+        styles.partnerRadar,
+        { width: size, height: size, borderColor: ringColor },
+      ]}
+    >
+      <View
+        style={[
+          styles.partnerRadarRing,
+          { width: size * 0.66, height: size * 0.66, borderRadius: size * 0.33, borderColor: ringColor },
+        ]}
+      />
+      <View
+        style={[
+          styles.partnerRadarRing,
+          { width: size * 0.36, height: size * 0.36, borderRadius: size * 0.18, borderColor: ringColor },
+        ]}
+      />
+      <Text style={[styles.partnerRadarNorth, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>N</Text>
+      <View style={[styles.partnerRadarMe, { backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }]} />
+      {dotPos && (
+        <View
+          style={[
+            styles.partnerRadarDot,
+            {
+              left: size / 2 + dotPos.x - 11,
+              top: size / 2 + dotPos.y - 11,
+              backgroundColor: isDark ? '#0F4D38' : '#0B3D2C',
+            },
+          ]}
+        >
+          <Text style={styles.partnerRadarDotText}>{partnerInitial}</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
 export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
   const { colors, isDark, setMode, toggleTheme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -118,6 +218,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const { notify, registerNavigationHandler } = useNotification();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(previewOverrides?.initialTab ?? 'drive');
+  const [hasVisitedMusicTab, setHasVisitedMusicTab] = useState(
+    (previewOverrides?.initialTab ?? 'drive') === 'music'
+  );
+  useEffect(() => {
+    if (activeTab === 'music') setHasVisitedMusicTab(true);
+  }, [activeTab]);
   const tabAnim = useRef(new Animated.Value(previewOverrides?.initialTab === 'music' ? 1 : 0)).current;
 
   useEffect(() => {
@@ -152,8 +258,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const navArrivedRef = useRef(false);
   const rerouteCooldownRef = useRef(0);
 
-  // Auto-acquire current location if not yet populated so map renders instantly
+  // Latest location in a ref so mount-only effects can read it without
+  // subscribing to every GPS tick.
+  const myLocationRef = useRef(appState.myLocation);
   useEffect(() => {
+    myLocationRef.current = appState.myLocation;
+  }, [appState.myLocation]);
+
+  // Auto-acquire current location if not yet populated so map renders instantly.
+  // MOUNT-ONLY: this effect previously depended on appState.myLocation, so it
+  // re-ran on EVERY watcher tick and issued a fresh one-shot GPS request each
+  // time — a self-sustaining one-shot loop that made the Android status-bar
+  // location icon blink for the entire drive.
+  const autoAcquireDoneRef = useRef(false);
+  useEffect(() => {
+    if (autoAcquireDoneRef.current) return;
+    autoAcquireDoneRef.current = true;
     let mounted = true;
     (async () => {
       try {
@@ -192,7 +312,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
     // Fallback: if no GPS fix resolved within 2.5s, default to Pune region so map and OSRM routes render smoothly
     const fallbackTimer = setTimeout(() => {
-      if (mounted && !appState.myLocation) {
+      if (mounted && !myLocationRef.current) {
         dispatch({
           type: 'SET_MY_LOCATION',
           payload: { latitude: 18.5204, longitude: 73.8567 },
@@ -204,14 +324,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       mounted = false;
       clearTimeout(fallbackTimer);
     };
-  }, [dispatch, appState.myLocation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dispatch]);
 
   // Proximity smoothing (3-sample moving average)
   const [smoothedDistance, setSmoothedDistance] = useState<number | null>(null);
   const distanceHistoryRef = useRef<number[]>([]);
-
-  // Elapsed time state
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   // Temporary partner status display (20s dissolve)
   const [partnerStatus, setPartnerStatus] = useState<{ emoji: string; text?: string } | null>(null);
@@ -247,16 +365,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     });
   }, [registerNavigationHandler]);
 
-  // Drive Elapsed Timer
-  useEffect(() => {
-    const startTime = appState.session?.activatedAt
-      ? new Date(appState.session.activatedAt).getTime()
-      : Date.now();
-    const interval = setInterval(() => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startTime) / 1000)));
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [appState.session?.activatedAt]);
+  // Drive Elapsed Timer lives in <ElapsedClockText> (see below the imports):
+  // it ticks inside its own tiny component so the 1s clock no longer
+  // re-renders this entire screen every second.
 
   // Distance smoothing
   const rawDistance = appState.partner?.proximity?.distanceMeters ?? null;
@@ -485,18 +596,28 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const lastRouteFetchRef = useRef<{ lat: number; lng: number; destLat: number; destLng: number } | null>(null);
   const forceRouteRefetchRef = useRef(true);
 
+  // Stable fetchRouteNow: reads location/destination from a ref so its
+  // identity never changes per GPS tick (previously every effect that
+  // depended on it re-ran on every tick).
+  const routeFetchInputsRef = useRef({ myLocation, myDestination });
+  useEffect(() => {
+    routeFetchInputsRef.current = { myLocation, myDestination };
+  }, [myLocation, myDestination]);
+
   const fetchRouteNow = useCallback(() => {
-    if (!myLocation || !myDestination) return;
+    const loc = routeFetchInputsRef.current.myLocation;
+    const dest = routeFetchInputsRef.current.myDestination;
+    if (!loc || !dest) return;
     lastRouteFetchRef.current = {
-      lat: myLocation.latitude,
-      lng: myLocation.longitude,
-      destLat: myDestination.lat,
-      destLng: myDestination.lng,
+      lat: loc.latitude,
+      lng: loc.longitude,
+      destLat: dest.lat,
+      destLng: dest.lng,
     };
     forceRouteRefetchRef.current = false;
     fetchDrivingRoute(
-      myLocation,
-      { latitude: myDestination.lat, longitude: myDestination.lng },
+      loc,
+      { latitude: dest.lat, longitude: dest.lng },
       { purpose: 'destination' }
     )
       .then((res) => {
@@ -511,7 +632,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         }
       })
       .catch(() => {});
-  }, [myLocation, myDestination]);
+  }, []);
 
   useEffect(() => {
     if (!myLocation || !myDestination) return;
@@ -666,7 +787,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
   const effectiveDistance = previewOverrides?.distanceMeters ?? smoothedDistance;
   const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
-  const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? elapsedSeconds;
+  const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
   const effectiveDestinationName = previewOverrides?.destinationName ?? myDestination?.name ?? null;
   const effectiveMyEtaMinutes = previewOverrides?.myEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
   // Partner ETA is not computed from a partner route anywhere yet — the previous
@@ -717,6 +838,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const proposal = appState.routeProposal;
     if (!proposal) return;
 
+    // Dismiss the popup IMMEDIATELY. It previously stayed on screen until
+    // the backend answered the decision POST — on a cold backend that read
+    // as a frozen app. The decision broadcast is fire-and-forget now.
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+
     // Match the proposed route against OUR alternatives. Route ids are
     // corridor fingerprints computed from each device's own origin, so the
     // proposer's id often won't exist here — title/summary matching is the
@@ -732,7 +858,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (matchingRoute) {
       setSelectedRouteId(matchingRoute.id);
       if (channel) {
-        await broadcastRouteDecision(
+        void broadcastRouteDecision(
           channel,
           proposal.id,
           'accepted',
@@ -749,7 +875,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       // previously this path silently pretended to accept while the
       // selection fell back to the primary route.
       if (channel) {
-        await broadcastRouteDecision(
+        void broadcastRouteDecision(
           channel,
           proposal.id,
           'rejected',
@@ -768,16 +894,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 5000,
       });
     }
-
-    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
   }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, notify]);
 
   const handleRejectRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
     if (!proposal) return;
 
+    // Dismiss first (see handleAcceptRouteProposal) — never wait on network.
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+
     if (channel) {
-      await broadcastRouteDecision(
+      void broadcastRouteDecision(
         channel,
         proposal.id,
         'rejected',
@@ -788,7 +915,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       );
     }
 
-    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
 
@@ -925,9 +1051,16 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           {/* Top Right: Theme Toggle, Timer & Close Action */}
           <View style={styles.topRightActions}>
             {isConnected && (
-              <Text style={[styles.elapsedTimerText, { color: colors.onSurfaceVariant }]}>
-                {elapsedFormatted}
-              </Text>
+              previewOverrides?.elapsedSeconds != null ? (
+                <Text style={[styles.elapsedTimerText, { color: colors.onSurfaceVariant }]}>
+                  {elapsedFormatted}
+                </Text>
+              ) : (
+                <ElapsedClockText
+                  activatedAt={appState.session?.activatedAt}
+                  style={[styles.elapsedTimerText, { color: colors.onSurfaceVariant }]}
+                />
+              )
             )}
 
             <TouchableOpacity
@@ -998,6 +1131,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     : null
                 }
                 partnerProximity={partner?.proximity}
+                partnerName={activePartnerName}
                 destination={myDestination}
                 routeGeometry={activeRouteGeometry}
                 alternativeRoutes={myRoute?.alternatives}
@@ -1186,17 +1320,27 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       PARTNER · LIVE
                     </Text>
                   </View>
-                  <View style={styles.heroDistanceRow}>
-                    <Text style={[styles.heroDistanceNumber, { color: colors.ink }]}>
-                      {distNumber}
-                    </Text>
-                    <Text style={[styles.heroDistanceUnit, { color: colors.ink }]}>
-                      {distUnit}
-                    </Text>
+                  <View style={styles.partnerBoxBody}>
+                    <View style={{ flex: 1 }}>
+                      <View style={styles.heroDistanceRow}>
+                        <Text style={[styles.heroDistanceNumber, { color: colors.ink }]}>
+                          {distNumber}
+                        </Text>
+                        <Text style={[styles.heroDistanceUnit, { color: colors.ink }]}>
+                          {distUnit}
+                        </Text>
+                      </View>
+                      <Text style={[styles.directionSentence, { color: colors.muted }]}>
+                        {directionSentence}
+                      </Text>
+                    </View>
+                    <PartnerRadar
+                      bearingDegrees={effectiveBearing}
+                      distanceMeters={effectiveDistance}
+                      partnerInitial={(activePartnerName?.trim()?.charAt(0) || 'P').toUpperCase()}
+                      isDark={isDark}
+                    />
                   </View>
-                  <Text style={[styles.directionSentence, { color: colors.muted }]}>
-                    {directionSentence}
-                  </Text>
                 </View>
               ) : (
                 <View style={[styles.waitingHeroBanner, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
@@ -1496,7 +1640,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           )}
         </View>
 
-        {/* Music Tab (Persistent offscreen when on Drive tab, zero background audio interruption) */}
+        {/* Music Tab: lazy-mounted on first visit, then kept mounted
+            (persistent offscreen when on Drive tab, zero background audio
+            interruption). It used to be mounted from drive start, so its
+            ~2,100 lines re-rendered on every drive-screen render — a
+            constant lag tax while looking at the map. */}
         <View
           pointerEvents={activeTab === 'music' ? 'auto' : 'none'}
           style={[
@@ -1505,7 +1653,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             activeTab !== 'music' && styles.hiddenTabContent,
           ]}
         >
-          <MusicTab />
+          {hasVisitedMusicTab && <MusicTab />}
         </View>
       </View>
 
@@ -2193,6 +2341,48 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
     marginTop: 2,
     marginBottom: Spacing.sm,
+  },
+  partnerBoxBody: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  partnerRadar: {
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  partnerRadarRing: {
+    position: 'absolute',
+    borderWidth: 1,
+  },
+  partnerRadarNorth: {
+    position: 'absolute',
+    top: 2,
+    fontSize: 8,
+    fontWeight: '800',
+  },
+  partnerRadarMe: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  partnerRadarDot: {
+    position: 'absolute',
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#5CE0A8',
+  },
+  partnerRadarDotText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
   },
   twoPointsVisualBox: {
     alignItems: 'center',

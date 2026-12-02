@@ -16,13 +16,35 @@ export interface RichCoords {
 
 let currentLocationCallback: ((coords: RichCoords) => void) | null = null;
 
-// Remembered so navigation mode can restart the watcher at a navigation-grade cadence
+// Remembered so navigation mode can restart the watcher at a navigation-grade cadence.
+// NOTE: deliberately does NOT key on the channel object. The app recreates
+// its Realtime channel during session setup, and keying watcher restarts on
+// channel identity restarted the native GPS watcher on every recreation.
 let activeTrackingArgs: {
   sessionId: string;
   userId: string;
-  channel: RealtimeChannel;
+  fallbackChannel: RealtimeChannel;
 } | null = null;
 let navigationMode = false;
+
+// The live channel is resolved at SEND time through this provider, so
+// broadcasts always go out on the current channel even after the app
+// recreates it — without ever restarting the GPS watcher.
+let channelProvider: (() => RealtimeChannel | null) | null = null;
+
+export function setChannelProvider(
+  provider: (() => RealtimeChannel | null) | null
+): void {
+  channelProvider = provider;
+}
+
+function resolveChannel(): RealtimeChannel | null {
+  try {
+    return channelProvider?.() ?? activeTrackingArgs?.fallbackChannel ?? null;
+  } catch {
+    return activeTrackingArgs?.fallbackChannel ?? null;
+  }
+}
 
 /**
  * Request foreground location permissions.
@@ -60,23 +82,24 @@ export function startLocationTracking(
   }
 
   // Idempotence: session reconcile re-calls this on every Realtime
-  // (re)subscription. Restarting the native watcher each time made the
-  // Android status-bar location icon blink off/on all drive long, because
-  // the icon only shows while an app holds an active location request.
-  // If we are already tracking this exact session/user/channel, just keep
-  // the existing watcher (the callback above is already refreshed).
+  // (re)subscription, and the app recreates its channel during session
+  // setup. Restarting the native watcher on any of those made the Android
+  // status-bar location icon blink off/on, because the icon only shows
+  // while an app holds an active location request. The watcher keys on
+  // session + user ONLY; the channel is resolved live at send time (see
+  // setChannelProvider), so channel churn never touches the watcher.
   if (
     !force &&
     isTrackingActive &&
     activeTrackingArgs &&
     activeTrackingArgs.sessionId === sessionId &&
-    activeTrackingArgs.userId === userId &&
-    activeTrackingArgs.channel === channel
+    activeTrackingArgs.userId === userId
   ) {
+    activeTrackingArgs.fallbackChannel = channel;
     return;
   }
 
-  activeTrackingArgs = { sessionId, userId, channel };
+  activeTrackingArgs = { sessionId, userId, fallbackChannel: channel };
 
   stopLocationTracking(false); // clear any stale subscription but preserve callback
   isTrackingActive = true;
@@ -87,7 +110,7 @@ export function startLocationTracking(
   Location.watchPositionAsync(
     navigationMode
       ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 }
-      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 0 },
+      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 10 },
     async (location) => {
       if (!isTrackingActive) return;
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
@@ -115,13 +138,16 @@ export function startLocationTracking(
       const writes: Promise<unknown>[] = [];
 
       try {
-        writes.push(
-          channel.send({
-            type: 'broadcast',
-            event: 'location_update',
-            payload: { userId, latitude, longitude, timestamp: Date.now() },
-          })
-        );
+        const liveChannel = resolveChannel();
+        if (liveChannel) {
+          writes.push(
+            liveChannel.send({
+              type: 'broadcast',
+              event: 'location_update',
+              payload: { userId, latitude, longitude, timestamp: Date.now() },
+            })
+          );
+        }
       } catch (sendErr) {
         console.warn('[location] broadcast send skipped:', sendErr);
       }
@@ -179,13 +205,16 @@ export function startLocationTracking(
         }
       }
       try {
-        Promise.resolve(
-          channel.send({
-            type: 'broadcast',
-            event: 'location_update',
-            payload: { userId, latitude, longitude, timestamp: Date.now() },
-          })
-        ).catch(() => {});
+        const liveChannel = resolveChannel();
+        if (liveChannel) {
+          Promise.resolve(
+            liveChannel.send({
+              type: 'broadcast',
+              event: 'location_update',
+              payload: { userId, latitude, longitude, timestamp: Date.now() },
+            })
+          ).catch(() => {});
+        }
       } catch {
         // channel not ready yet — the watch ticks will follow
       }
@@ -203,10 +232,10 @@ export function setNavigationMode(enabled: boolean): void {
   if (navigationMode === enabled) return;
   navigationMode = enabled;
   if (isTrackingActive && activeTrackingArgs) {
-    const { sessionId, userId, channel } = activeTrackingArgs;
+    const { sessionId, userId, fallbackChannel } = activeTrackingArgs;
     // Force: the cadence genuinely changes here, so a watcher restart is
     // intended (this is the one legitimate restart besides start/stop).
-    startLocationTracking(sessionId, userId, channel, undefined, true);
+    startLocationTracking(sessionId, userId, fallbackChannel, undefined, true);
   }
 }
 
