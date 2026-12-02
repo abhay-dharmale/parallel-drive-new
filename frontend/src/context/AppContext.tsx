@@ -2105,7 +2105,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               message: serverSession.terminationReason === 'max_duration_reached'
                 ? 'Maximum 24-hour drive limit reached.'
                 : serverSession.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 30 min waiting limit.'
+                ? 'Session expired — 2 hour waiting limit.'
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
@@ -2407,7 +2407,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               message: newRec.termination_reason === 'max_duration_reached'
                 ? 'Maximum 24-hour drive limit reached.'
                 : newRec.termination_reason === 'waiting_timeout'
-                ? 'Session expired — 30 min waiting limit.'
+                ? 'Session expired — 2 hour waiting limit.'
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
@@ -2511,7 +2511,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               message: data.terminationReason === 'max_duration_reached'
                 ? 'Maximum 24-hour drive limit reached.'
                 : data.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 30 min waiting limit.'
+                ? 'Session expired — 2 hour waiting limit.'
                 : 'Driving session ended.',
               duration: 5000,
             });

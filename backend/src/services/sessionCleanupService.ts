@@ -30,18 +30,18 @@ export async function runSessionCleanup(): Promise<{
   }
 
   const nowIso = new Date().toISOString();
-  const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const waitingCutoff = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
   let waitingExpired = 0;
   let activeExpired = 0;
   let locationsDeleted = 0;
 
   try {
-    // 1. Expire waiting sessions older than 30 minutes
+    // 1. Expire waiting sessions older than 2 hours (matches join/GET checks)
     const { data: waiting, error: waitErr } = await supabase
       .from('sessions')
       .update({ status: 'ended', ended_at: nowIso, termination_reason: 'waiting_timeout' })
       .eq('status', 'waiting')
-      .lt('created_at', thirtyMinsAgo)
+      .lt('created_at', waitingCutoff)
       .select('id');
 
     if (!waitErr && waiting) {
