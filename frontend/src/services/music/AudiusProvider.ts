@@ -276,7 +276,12 @@ export class AudiusProvider implements IMusicProvider {
       if (!this.player) {
         this.player = createAudioPlayer(
           { uri: audioUrl },
-          { updateInterval: 500 }
+          // 1000ms (was 500): status callbacks dispatch into global app
+          // state, so each one re-renders the drive screen + music tab.
+          // Sync math never uses these — getPosition() reads the player's
+          // exact currentTime synchronously — and the scrubber now
+          // interpolates between updates, so 1s updates stay smooth.
+          { updateInterval: 1000 }
         );
         this.player.pause();
       }

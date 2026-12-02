@@ -32,6 +32,11 @@ export class SpotifyProvider implements IMusicProvider {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private lastPositionMs = 0;
   private isPlayingState = false;
+  // Connect mode: device discovered during prepare() (pre-armed) so the
+  // scheduled start doesn't burn its margin on a devices lookup, and the
+  // wall-clock time of the last position poll for extrapolation.
+  private connectDeviceId: string | null = null;
+  private lastPollAtMs = 0;
 
   private stopPolling() {
     if (this.pollTimer) {
@@ -65,6 +70,7 @@ export class SpotifyProvider implements IMusicProvider {
             const data = await res.json();
             this.isPlayingState = data.is_playing ?? false;
             this.lastPositionMs = data.progress_ms ?? 0;
+            this.lastPollAtMs = Date.now();
             const durationMs = data.item?.duration_ms ?? 0;
 
             if (this.currentStatusCallback) {
@@ -135,6 +141,17 @@ export class SpotifyProvider implements IMusicProvider {
 
     // 2. Spotify Connect Web API Mode (when valid Spotify OAuth token is present)
     if (token) {
+      // Verify a Connect device actually exists NOW and pre-arm it.
+      // Previously prepare() declared readiness from the token alone and
+      // the device lookup happened at the scheduled start instant — two
+      // sequential HTTPS round-trips after the start time, so Connect
+      // playback always started late, differently on each device. With no
+      // device, readiness is honestly false instead of failing at start.
+      this.connectDeviceId = await this.getActiveDeviceId(token);
+      if (!this.connectDeviceId) {
+        console.warn('[SpotifyProvider] prepare failed: no Spotify Connect device available');
+        return false;
+      }
       this.confirmedTrack = {
         songId,
         source: 'spotify',
@@ -164,7 +181,9 @@ export class SpotifyProvider implements IMusicProvider {
     const token = this.confirmedTrack.uri ? await getValidSpotifyAccessToken() : null;
     if (token && this.confirmedTrack.uri) {
       try {
-        const deviceId = await this.getActiveDeviceId(token);
+        // Device was pre-armed in prepare(); only re-discover if the
+        // cached one turns out to be gone (handled by the caller retry).
+        const deviceId = this.connectDeviceId || (await this.getActiveDeviceId(token));
         if (deviceId) {
           const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
           const res = await fetch(url, {
@@ -183,6 +202,7 @@ export class SpotifyProvider implements IMusicProvider {
             this.confirmedTrack.status = 'playing';
             this.isPlayingState = true;
             this.lastPositionMs = positionMs;
+            this.lastPollAtMs = Date.now();
             this.startPolling(trackId, gen);
             return true;
           }
@@ -288,6 +308,7 @@ export class SpotifyProvider implements IMusicProvider {
         }
       );
       this.lastPositionMs = positionMs;
+      this.lastPollAtMs = Date.now();
     } catch (err) {
       console.warn('[SpotifyProvider] seek error:', err);
     }
@@ -296,6 +317,13 @@ export class SpotifyProvider implements IMusicProvider {
   async getPosition(): Promise<number> {
     if (this.confirmedTrack?.audioUrl) {
       return audiusProvider.getPosition();
+    }
+    // Connect mode: extrapolate from the last poll while playing instead
+    // of returning a value that can be up to 1.5s stale — the tick/drift
+    // math is only as good as this number.
+    if (this.isPlayingState && this.lastPollAtMs > 0) {
+      const extrapolated = this.lastPositionMs + (Date.now() - this.lastPollAtMs);
+      return Math.min(extrapolated, this.lastPositionMs + 2000);
     }
     return this.lastPositionMs;
   }

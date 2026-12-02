@@ -1,5 +1,5 @@
 import React, { memo } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { Song } from '../context/AppContext';
@@ -9,6 +9,7 @@ import AppIcon from './AppIcon';
 interface SongRowProps {
   song: Song;
   isPlaying: boolean;
+  isLoading?: boolean;
   onPress: (song: Song) => void;
 }
 
@@ -27,7 +28,7 @@ function cleanHtmlEntities(str: string): string {
     .replace(/&apos;/g, "'");
 }
 
-function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement {
+function SongRow({ song, isPlaying, isLoading, onPress }: SongRowProps): React.ReactElement {
   const { colors, isDark } = useTheme();
 
   return (
@@ -99,11 +100,13 @@ function SongRow({ song, isPlaying, onPress }: SongRowProps): React.ReactElement
 
       {/* Duration + playing indicator */}
       <View style={styles.right}>
-        {isPlaying && (
+        {isLoading ? (
+          <ActivityIndicator size="small" color={colors.primary} />
+        ) : isPlaying ? (
           <View
             style={[styles.playingDot, { backgroundColor: colors.primary }]}
           />
-        )}
+        ) : null}
         {song.duration > 0 && (
           <Text style={[styles.duration, { color: colors.onSurfaceVariant }]}>
             {formatDuration(song.duration)}

@@ -523,6 +523,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   musicEventSeqRef.current = state.music.eventSeq || 1;
   const lastReceivedTickSeqRef = useRef<number>(0);
   const localTickSequenceRef = useRef<number>(0);
+  const lastTickCorrectionAtRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state.session?.id || null;
 
@@ -532,24 +533,51 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
   }, []);
 
-  // Clock synchronization with server (NTP-style skew estimation)
+  // (sharedClockOffsetMs mirror lives at module level below the provider —
+  // see getClockOffsetMs — so UI components can compute server time too.)
+
+  // Clock synchronization with server (NTP-style skew estimation).
+  // Multi-sample: the previous single sample was taken before authFetch's
+  // token work, so local auth time was counted as network RTT and half of
+  // it polluted the offset — and it was never refreshed. Now: first sample
+  // is a warm-up (absorbs token fetch), then we keep the minimum-RTT
+  // sample of the rest, which is the least-queued, most symmetric one.
+  const lastClockSyncAtRef = useRef<number>(0);
   const syncServerClock = useCallback(async (sessionId: string) => {
-    try {
-      const t0 = Date.now();
-      const res = await authFetch(`/api/sessions/${sessionId}/time`);
-      const t1 = Date.now();
-      if (res.ok) {
+    let best: { rtt: number; offset: number } | null = null;
+    for (let sample = 0; sample < 3; sample++) {
+      try {
+        const t0 = Date.now();
+        const res = await authFetch(`/api/sessions/${sessionId}/time`);
+        const t1 = Date.now();
+        if (!res.ok) break;
         const data = (await res.json()) as { serverTimestamp: number };
         const rtt = Math.max(0, t1 - t0);
         const serverEstimated = data.serverTimestamp + Math.round(rtt / 2);
         const offset = serverEstimated - t1;
-        clockOffsetMsRef.current = offset;
-        logMusicSync('clock_synced', { rtt, clockOffsetMs: offset });
+        if (sample > 0 && (!best || rtt < best.rtt)) {
+          best = { rtt, offset };
+        }
+      } catch (err) {
+        console.warn('[MusicSync] Clock sync error:', err);
+        break;
       }
-    } catch (err) {
-      console.warn('[MusicSync] Clock sync error:', err);
+    }
+    if (best) {
+      clockOffsetMsRef.current = best.offset;
+      sharedClockOffsetMs = best.offset;
+      lastClockSyncAtRef.current = Date.now();
+      logMusicSync('clock_synced', { rtt: best.rtt, clockOffsetMs: best.offset });
     }
   }, [logMusicSync]);
+
+  // Refresh the offset if it has gone stale (>30s) — used right before a
+  // scheduled start is computed, where offset error IS start error.
+  const ensureFreshClock = useCallback(async (sessionId: string) => {
+    if (Date.now() - lastClockSyncAtRef.current > 30_000) {
+      await syncServerClock(sessionId);
+    }
+  }, [syncServerClock]);
 
   // Persists authoritative playback state snapshot to backend
   const persistAuthoritativeMusicState = useCallback(async (sessionId: string, stateUpdate: {
@@ -1268,11 +1296,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
 
           // Prepare synchronized future timestamp using server-skew-compensated time
+          await ensureFreshClock(sessionId);
           const nowServerMs = Date.now() + clockOffsetMsRef.current;
-          const startDelay = 350; // ms transmission & buffer margin
+          // 1000ms margin (was 350): some providers still do real start work
+          // when play fires (bridge seek, Connect PUT), and a too-tight
+          // margin made starts land at different real times per device.
+          // Both players are paused at the prepared position, so the target
+          // is that position itself — the old code added the delay to the
+          // position, silently skipping the first 350ms of every song.
+          const startDelay = 1000;
           const startAtServerMs = nowServerMs + startDelay;
           const currentPos = await audioService.getPosition();
-          const targetPositionMs = currentPos + startDelay;
+          const targetPositionMs = currentPos;
           const newSeq = (musicEventSeqRef.current || 0) + 1;
           musicEventSeqRef.current = newSeq;
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
@@ -1299,10 +1334,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
 
-          // Local playback starts at the exact scheduled instant
+          // Local playback starts at the exact scheduled instant. If the
+          // timer fires late (busy JS thread), compensate by starting at
+          // target + overshoot instead of pretending no time passed. And
+          // check the start result — previously SET_PLAYING was dispatched
+          // unconditionally, so a device whose start failed believed it was
+          // playing (and became tick authority) while silent.
           setTimeout(async () => {
-            await audioService.playPreparedAudio(songId, targetPositionMs);
-            dispatch({ type: 'SET_PLAYING', payload: true });
+            const overshoot = Math.max(
+              0,
+              Date.now() + clockOffsetMsRef.current - startAtServerMs
+            );
+            const started = await audioService.playPreparedAudio(
+              songId,
+              targetPositionMs + Math.min(overshoot, 5000)
+            );
+            if (started) {
+              dispatch({ type: 'SET_PLAYING', payload: true });
+            } else {
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+              notify({
+                id: `music-start-fail-${Date.now()}`,
+                type: 'music',
+                priority: 'high',
+                title: 'Playback Failed',
+                message: 'This device could not start the track. Try selecting it again.',
+                duration: 5000,
+              });
+            }
           }, startDelay);
 
           // Persist authoritative music state to backend
@@ -1396,11 +1455,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               return;
             }
 
+            // Compensate timer overshoot: if we fire late, the song should
+            // already be this far in on the authority's device too.
+            let playPositionMs = targetPositionMs;
+            if (typeof startAtServerMs === 'number') {
+              const overshoot = Math.max(
+                0,
+                Date.now() + clockOffsetMsRef.current - startAtServerMs
+              );
+              playPositionMs = targetPositionMs + Math.min(overshoot, 5000);
+            }
+
             const started = await audioService.playPreparedAudio(
               songId,
-              targetPositionMs
+              playPositionMs
             );
             if (started) {
+              // New playback instance: accept the authority's ticks from
+              // sequence 0 (previously a stale high watermark could make
+              // us drop a new authority's ticks for minutes).
+              lastReceivedTickSeqRef.current = 0;
               dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
               dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
               dispatch({ type: 'SET_PLAYING', payload: true });
@@ -1479,8 +1553,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         const currentLocalPos = await audioService.getPosition();
         const drift = Math.abs(target - currentLocalPos);
 
-        // Correct only meaningful drift (> 1200ms) to prevent audible stutter
-        if (drift > 1200) {
+        // Provider-aware correction threshold. The old single 1200ms
+        // dead-zone meant a stable, clearly audible ~1s offset was NEVER
+        // corrected for a whole song. Native players (Audius, and Spotify
+        // tracks delegated to the native player) seek in tens of ms, so
+        // they correct at 350ms; bridge/API players (YouTube iframe,
+        // Spotify Connect) seek slowly, so they keep a wider 900ms band.
+        const threshold =
+          activeTrack.source === 'youtube' || activeTrack.source === 'spotify'
+            ? 900
+            : 350;
+        const nowMs = Date.now();
+        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 4000) {
+          lastTickCorrectionAtRef.current = nowMs;
           await audioService.seekAudio(target);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
         }
@@ -1535,6 +1620,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         dispatch({ type: 'SET_PLAYING', payload: false });
         if (validPos !== undefined) {
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: validPos } });
+          // Align the NATIVE paused position too — previously only state
+          // was updated, so the two devices resumed from different actual
+          // positions while the UI showed one shared position.
+          void (async () => {
+            try {
+              const localPos = await audioService.getPosition();
+              if (Math.abs(localPos - validPos) > 300) {
+                await audioService.seekAudio(validPos);
+              }
+            } catch {
+              // best-effort alignment; state position is already set
+            }
+          })();
         }
 
         if (musicRef.current.tickAuthorityUserId === userRef.current?.id) {
@@ -1563,6 +1661,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           eventId?: string;
           eventSeq?: number;
           serverTimestamp?: number;
+          startAtServerMs?: number;
         };
 
         if (!p.songId || !p.requestingUserId) return;
@@ -1596,13 +1695,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
             dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
           }
-          await audioService.resumeAudio();
-          dispatch({ type: 'SET_PLAYING', payload: true });
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
-          if (p.eventId) {
-            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
+          // Scheduled resume: the sender now names a shared future instant
+          // (startAtServerMs) instead of resuming immediately and letting
+          // this device resume whenever the broadcast happened to land —
+          // that gap WAS the resume skew. Legacy payloads without it fall
+          // back to immediate resume.
+          const doResume = async () => {
+            if (musicRef.current.currentSong?.id !== p.songId) return;
+            await audioService.resumeAudio();
+            dispatch({ type: 'SET_PLAYING', payload: true });
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
+            if (p.eventId) {
+              dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: p.eventId });
+            }
+            dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+          };
+          if (typeof p.startAtServerMs === 'number') {
+            const resumeDelay = Math.max(
+              0,
+              p.startAtServerMs - (Date.now() + clockOffsetMsRef.current)
+            );
+            if (resumeDelay > 30) {
+              setTimeout(() => void doResume(), resumeDelay);
+            } else {
+              await doResume();
+            }
+          } else {
+            await doResume();
           }
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
         } else if (currentSong.audioUrl) {
           await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
           await audioService.playPreparedAudio(currentSong.id, p.positionMs ?? 0);
@@ -1672,8 +1792,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
 
         try {
-          await audioService.seekAudio(p.positionMs);
-          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
+          // Transit compensation: while playing, the song has advanced
+          // since the sender seeked. The payload's serverTimestamp tells us
+          // by how much — previously it was ignored and the receiver
+          // seeked to a stale position, instantly drifting by the network
+          // latency on every seek.
+          let targetPos = p.positionMs;
+          if (musicRef.current.isPlaying && typeof p.serverTimestamp === 'number') {
+            const transit = Math.max(
+              0,
+              Math.min(1000, Date.now() + clockOffsetMsRef.current - p.serverTimestamp)
+            );
+            targetPos = p.positionMs + transit;
+          }
+          await audioService.seekAudio(targetPos);
+          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: targetPos } });
           if (p.authorityUserId) {
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId });
           }
@@ -2431,7 +2564,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     [notify, openDestinationModal]
   );
 
-  // ── Authoritative Sync Playback Tick (every 3s ONLY when local user is authority) ─
+  // Keep the clock offset fresh for the whole session (offsets drift as
+  // network conditions change; start/tick math is only as good as this).
+  useEffect(() => {
+    const sessionId = state.session?.id;
+    if (!sessionId) return;
+    const timer = setInterval(() => {
+      void syncServerClock(sessionId);
+    }, 90_000);
+    return () => clearInterval(timer);
+  }, [state.session?.id, syncServerClock]);
+
+  // ── Authoritative Sync Playback Tick (every 2s ONLY when local user is authority) ─
   useEffect(() => {
     if (
       !state.music.isPlaying ||
@@ -2441,15 +2585,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       return;
     }
 
-    const timer = setInterval(async () => {
+    let cancelled = false;
+    const sendTick = async () => {
       const ch = channelRef.current;
       const song = musicRef.current.currentSong;
       const authorityId = musicRef.current.tickAuthorityUserId;
       const eventId = musicRef.current.activeEventId;
-      if (!ch || !song || !eventId || authorityId !== userRef.current?.id) return;
+      if (cancelled || !ch || !song || !eventId || authorityId !== userRef.current?.id) return;
 
       localTickSequenceRef.current += 1;
       const positionMs = await audioService.getPosition();
+      if (cancelled) return;
       ch.send({
         type: 'broadcast',
         event: 'music_tick',
@@ -2464,9 +2610,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           serverTimestamp: Date.now() + clockOffsetMsRef.current,
         },
       }).catch(() => {});
-    }, 3000);
+    };
 
-    return () => clearInterval(timer);
+    // Immediate first tick (a fresh start/resume shouldn't wait a full
+    // interval for its first correction), then every 2s (was 3s).
+    void sendTick();
+    const timer = setInterval(() => void sendTick(), 2000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [
     state.music.isPlaying,
     state.music.currentSong?.id,
@@ -2926,7 +3080,8 @@ export function broadcastMusicResume(
   eventId?: string,
   revision?: number,
   sessionId?: string,
-  clockOffsetMs: number = 0
+  clockOffsetMs: number = 0,
+  startAtServerMs?: number
 ): void {
   if (!songId || !requestingUserId) {
     console.warn('[broadcastMusicResume] Cannot broadcast resume without songId and requestingUserId');
@@ -2946,6 +3101,7 @@ export function broadcastMusicResume(
       revision: rev,
       eventSeq: rev,
       serverTimestamp: Date.now() + clockOffsetMs,
+      startAtServerMs,
     },
   }).catch(() => {});
 }
@@ -3140,6 +3296,13 @@ export async function broadcastRouteDecision(
   }
 
   return sent;
+}
+
+// Module-level mirror of the provider's clock offset so UI components
+// (MusicTab) can compute server timestamps for scheduled actions.
+let sharedClockOffsetMs = 0;
+export function getClockOffsetMs(): number {
+  return sharedClockOffsetMs;
 }
 
 // ─── Custom Hooks ─────────────────────────────────────────────────────────────

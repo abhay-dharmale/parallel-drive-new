@@ -139,12 +139,17 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
             pendingCueRef.current.resolve(true);
           }
 
+          // Honest timeout: previously this resolved TRUE after 3s even if
+          // nothing had cued, so "ready" was fictional and the scheduled
+          // sync start fired into a still-loading (or ad-playing) player.
+          // Now the cue only resolves true on a real 'cued' state (see
+          // onChangeState), and a timeout is a genuine failure.
           const timeoutId = setTimeout(() => {
             if (pendingCueRef.current?.generation === gen) {
               pendingCueRef.current = null;
-              resolve(true);
+              resolve(false);
             }
-          }, 3000);
+          }, 8000);
 
           pendingCueRef.current = {
             videoId: vid,
@@ -183,11 +188,14 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     }
     if (state === 'video cued' || state === 'cued') {
       reassertPlayIfIntended();
-    }
-    if (pendingCueRef.current) {
-      clearTimeout(pendingCueRef.current.timeoutId);
-      pendingCueRef.current.resolve(true);
-      pendingCueRef.current = null;
+      // Only a genuine 'cued' state confirms a pending cue — previously
+      // ANY state change (including buffering of the previous video)
+      // resolved it, so readiness was declared before the video existed.
+      if (pendingCueRef.current) {
+        clearTimeout(pendingCueRef.current.timeoutId);
+        pendingCueRef.current.resolve(true);
+        pendingCueRef.current = null;
+      }
     }
   }, [reassertPlayIfIntended]);
 

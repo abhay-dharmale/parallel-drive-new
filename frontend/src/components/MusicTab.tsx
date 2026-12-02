@@ -27,6 +27,7 @@ import {
   broadcastMusicResume,
   broadcastMusicPause,
   broadcastMusicSeek,
+  getClockOffsetMs,
   ALWAYS_ALLOW_MUSIC_KEY,
   Song,
 } from '../context/AppContext';
@@ -116,7 +117,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const syncStatus = previewOverrides?.previewSyncStatus !== undefined ? previewOverrides.previewSyncStatus : music.syncStatus;
   const effectivePartnerName = previewOverrides?.previewPartnerName ?? partner?.displayName ?? 'Riya';
   const { activeEventId, tickAuthorityUserId, eventSeq } = music;
+  const musicStateRef = useRef(music);
+  musicStateRef.current = music;
 
+  const resultsRef = useRef<Song[]>([]);
+  useEffect(() => {
+    resultsRef.current = results;
+  }, [results]);
+  const skipContextRef = useRef<Song[]>([]);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
@@ -360,15 +368,24 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
                 if (res.ok) {
                   const data = await res.json();
-                  spotifySongs = (data.tracks?.items || []).map((item: any) => ({
-                    id: item.id,
-                    title: item.name,
-                    artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
-                    thumbnail: item.album?.images?.[0]?.url || '',
-                    duration: Math.round((item.duration_ms || 0) / 1000),
-                    source: 'spotify' as const,
-                    uri: item.uri,
-                  }));
+                  spotifySongs = (data.tracks?.items || []).map((item: any) => {
+                    // Rows render artwork at 44px — pick the smallest album
+                    // image ≥100px instead of the largest (usually 640px).
+                    const imgs: any[] = item.album?.images || [];
+                    const thumb =
+                      [...imgs].reverse().find((im: any) => (im.width ?? 0) >= 100)?.url ||
+                      imgs[imgs.length - 1]?.url ||
+                      '';
+                    return {
+                      id: item.id,
+                      title: item.name,
+                      artist: item.artists?.map((a: any) => a.name).join(', ') || 'Artist',
+                      thumbnail: thumb,
+                      duration: Math.round((item.duration_ms || 0) / 1000),
+                      source: 'spotify' as const,
+                      uri: item.uri,
+                    };
+                  });
                 }
               } catch (e) {
                 console.warn('[Spotify search error]:', e);
@@ -380,6 +397,24 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             if (spotifySongs.length > 0) {
               songs = spotifySongs;
             } else {
+              // Prefetch the slower fallbacks CONCURRENTLY: the chain below
+              // used to await YouTube, then iTunes, then Audius in sequence,
+              // so a search with no Spotify results paid the sum of all
+              // three latencies. Now they race and we take the first
+              // non-empty source in priority order (YouTube > iTunes > Audius).
+              const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
+                trimmed
+              )}&entity=song&limit=25&country=IN`;
+              const itunesRawPromise = fetch(itunesUrl, { signal: controller.signal })
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null);
+              const audiusRawPromise = authFetch(
+                `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`,
+                { signal: controller.signal }
+              )
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null);
+
               // High-fidelity fallback: query YouTube backend catalog first for latest releases & movie soundtracks
               try {
                 const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
@@ -404,54 +439,40 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               }
 
               // Additional regional music catalog fallback if YouTube returned empty
+              // (fetch already in flight — see prefetch above; artwork stays
+              // at 100px, the row renders it at 44px — the old code rewrote
+              // it to 600x600, wasting bandwidth and decode time per row)
               if (songs.length === 0) {
-                const itunesController = new AbortController();
-                const itunesTimer = setTimeout(() => itunesController.abort(), 4000);
-                const forwardAbort = () => itunesController.abort();
-                controller.signal.addEventListener?.('abort', forwardAbort);
                 try {
-                  const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
-                    trimmed
-                  )}&entity=song&limit=25&country=IN`;
-                  const itunesRes = await fetch(itunesUrl, { signal: itunesController.signal });
+                  const itunesData = await itunesRawPromise;
                   if (reqId !== searchRequestIdRef.current) return;
-                  if (itunesRes.ok) {
-                    const itunesData = await itunesRes.json();
-                    if (Array.isArray(itunesData.results) && itunesData.results.length > 0) {
-                      songs = itunesData.results.map((item: any) => ({
-                        id: String(item.trackId || item.collectionId),
-                        title: item.trackName || item.collectionName || 'Track',
-                        artist: item.artistName || 'Artist',
-                        thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
-                        duration: Math.round((item.trackTimeMillis || 180000) / 1000),
-                        audioUrl: item.previewUrl || undefined,
-                        source: 'spotify' as const,
-                        uri: `spotify:track:${item.trackId}`,
-                      }));
-                    }
+                  if (itunesData && Array.isArray(itunesData.results) && itunesData.results.length > 0) {
+                    songs = itunesData.results.map((item: any) => ({
+                      id: String(item.trackId || item.collectionId),
+                      title: item.trackName || item.collectionName || 'Track',
+                      artist: item.artistName || 'Artist',
+                      thumbnail: item.artworkUrl100 || '',
+                      duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+                      audioUrl: item.previewUrl || undefined,
+                      source: 'spotify' as const,
+                      uri: `spotify:track:${item.trackId}`,
+                    }));
                   }
                 } catch (itunesErr) {
                   console.warn('[iTunes search fallback error]:', itunesErr);
-                } finally {
-                  clearTimeout(itunesTimer);
-                  controller.signal.removeEventListener?.('abort', forwardAbort);
                 }
               }
 
-              // Final fallback if both returned empty
+              // Final fallback if both returned empty (also prefetched)
               if (songs.length === 0) {
                 try {
-                  const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
-                  const response = await authFetch(endpoint, { signal: controller.signal });
+                  const fallbackList = await audiusRawPromise;
                   if (reqId !== searchRequestIdRef.current) return;
-                  if (response.ok) {
-                    const fallbackList = await response.json();
-                    songs = (Array.isArray(fallbackList) ? fallbackList : []).map((s: Song) => ({
-                      ...s,
-                      source: 'spotify' as const,
-                      uri: `spotify:track:${s.id}`,
-                    }));
-                  }
+                  songs = (Array.isArray(fallbackList) ? fallbackList : []).map((s: Song) => ({
+                    ...s,
+                    source: 'spotify' as const,
+                    uri: `spotify:track:${s.id}`,
+                  }));
                 } catch {}
               }
             }
@@ -657,10 +678,17 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       dispatch({ type: 'SET_CURRENT_SONG', payload: song });
       dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
+      // Remember the list this song was picked from — Skip next/prev must
+      // cycle THAT list. (Selection used to clear the results, after which
+      // skip cycled whatever trending list refilled the tab, and the
+      // tapped row vanished before its loading spinner could ever show.
+      // Results now stay put; only the keyboard is dismissed.)
+      if (resultsRef.current.length > 0) {
+        skipContextRef.current = resultsRef.current;
+      }
+
       // Dismiss search focus and keyboard on selection
       setIsSearchFocused(false);
-      setQuery('');
-      setResults([]);
       Keyboard.dismiss();
 
       try {
@@ -810,6 +838,38 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 nextSeq,
                 0
               );
+
+              // Invite timeout: if the partner dismisses or misses the
+              // invite, no music_ready ever arrives — previously this
+              // device sat in 'syncing' forever with a prepared track that
+              // never played. After 20s, fall back to playing solo.
+              const inviteSongId = song.id;
+              setTimeout(async () => {
+                if (gen !== selectionGenerationRef.current) return;
+                const m = musicStateRef.current;
+                if (
+                  m.currentSong?.id !== inviteSongId ||
+                  m.isPlaying ||
+                  m.syncStatus !== 'syncing'
+                ) {
+                  return;
+                }
+                notify({
+                  id: `music-invite-timeout-${Date.now()}`,
+                  type: 'music',
+                  priority: 'normal',
+                  title: 'Partner Didn’t Respond',
+                  message: 'Playing on your device only. They can join in from the next track.',
+                  duration: 5000,
+                });
+                const started = await audioService.playPreparedAudio(inviteSongId, 0);
+                if (started) {
+                  dispatch({ type: 'SET_PLAYING', payload: true });
+                  dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                } else {
+                  dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+                }
+              }, 20000);
             }
           } else {
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
@@ -879,21 +939,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           return;
         }
 
-        const resumed = await audioService.resumeAudio();
-        if (gen !== selectionGenerationRef.current) return;
-
-        if (!resumed) {
-          await handleSelectSong(songToPlay);
-          return;
-        }
-
-        const nextSeq = (eventSeq || 0) + 1;
-        dispatch({ type: 'SET_PLAYING', payload: true });
-        dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
-        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         const pos = await audioService.getPosition();
-        if (channel && user) {
+        const nextSeq = (eventSeq || 0) + 1;
+
+        if (channel && user && partner?.isConnected) {
+          // Scheduled resume: name a shared server instant 600ms ahead and
+          // resume locally at that same instant. Previously this device
+          // resumed immediately and the partner resumed whenever the
+          // broadcast landed — that gap was the audible resume skew.
           const eventId = `music-res-${Date.now()}`;
+          const clockOffset = getClockOffsetMs();
+          const startAtServerMs = Date.now() + clockOffset + 600;
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
           broadcastMusicResume(
@@ -905,14 +963,53 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             user.id,
             eventId,
             nextSeq,
-            session?.id
+            session?.id,
+            clockOffset,
+            startAtServerMs
           );
+          setTimeout(async () => {
+            if (gen !== selectionGenerationRef.current) return;
+            const resumed = await audioService.resumeAudio();
+            if (!resumed) {
+              await handleSelectSong(songToPlay);
+              return;
+            }
+            dispatch({ type: 'SET_PLAYING', payload: true });
+          }, 600);
+        } else {
+          const resumed = await audioService.resumeAudio();
+          if (gen !== selectionGenerationRef.current) return;
+
+          if (!resumed) {
+            await handleSelectSong(songToPlay);
+            return;
+          }
+
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+          if (channel && user) {
+            const eventId = `music-res-${Date.now()}`;
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+            dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+            broadcastMusicResume(
+              channel,
+              pos,
+              user.displayName || 'Driver',
+              currentSong.id,
+              tickAuthorityUserId || user.id,
+              user.id,
+              eventId,
+              nextSeq,
+              session?.id
+            );
+          }
         }
       }
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong, partner?.isConnected]);
 
   // Scrub / Seek
   const handleSeekComplete = useCallback(
@@ -946,16 +1043,20 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     [channel, currentSong, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch]
   );
 
-  // Skip to Previous / Next track in visible list
+  // Skip to Previous / Next track — cycles the list the current song was
+  // picked from (search results / trending at selection time), falling
+  // back to the currently visible list.
   const handleSkipTrack = useCallback(
     (direction: -1 | 1) => {
-      if (!results || results.length === 0) return;
-      const idx = currentSong ? results.findIndex((item) => item.id === currentSong.id) : -1;
+      const list =
+        skipContextRef.current.length > 0 ? skipContextRef.current : results;
+      if (!list || list.length === 0) return;
+      const idx = currentSong ? list.findIndex((item) => item.id === currentSong.id) : -1;
       const nextIdx =
         idx === -1
           ? 0
-          : (idx + direction + results.length) % results.length;
-      const target = results[nextIdx];
+          : (idx + direction + list.length) % list.length;
+      const target = list[nextIdx];
       if (target) {
         handleSelectSong(target);
       }
@@ -1229,6 +1330,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   {/* 6. Zero-Jitter Scrub Slider */}
                   <MusicScrubber
                     positionMs={positionMs}
+                    isPlaying={isPlaying}
                     durationMs={
                       durationMs > 0
                         ? durationMs
@@ -1355,11 +1457,16 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           </View>
         )}
 
-        {/* ── Search / Connection Error Banner (Spotify only when user explicitly requested Spotify action) ── */}
-        {searchError && selectedSource === 'spotify' && searchError.toLowerCase().includes('spotify') && (
+        {/* ── Search / Connection Error Banner — shown for ALL sources
+            (Audius/YouTube errors used to be set into state and never
+            rendered, so failures looked like empty results). Spotify
+            errors keep their tap-to-connect behaviour. ── */}
+        {searchError && (
           <TouchableOpacity
             onPress={() => {
-              handleConnectSpotify();
+              if (selectedSource === 'spotify') {
+                handleConnectSpotify();
+              }
             }}
             activeOpacity={0.8}
             style={[
@@ -1557,8 +1664,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         maxToRenderPerBatch={10}
         windowSize={5}
         getItemLayout={(data, index) => ({
-          length: 72,
-          offset: 72 * index,
+          // Must equal the real row height: SONG_ROW_HEIGHT (68) + marginBottom (8).
+          // It previously declared 72, so scroll offsets drifted ~4px per row.
+          length: SONG_ROW_HEIGHT + 8,
+          offset: (SONG_ROW_HEIGHT + 8) * index,
           index,
         })}
         removeClippedSubviews={Platform.OS === 'android'}
@@ -1566,6 +1675,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           <SongRow
             song={item}
             isPlaying={isPlaying && currentSong?.id === item.id}
+            isLoading={loadingAudioId === item.id}
             onPress={handleSelectSong}
           />
         )}
