@@ -477,6 +477,24 @@ export interface RouteProgress {
  * Uses cumulative along-route distances, so values stay correct on curved roads
  * (unlike straight-line distance to the maneuver point).
  */
+const cumulativeDistancesCache = new WeakMap<object, number[]>();
+
+function getCumulativeDistances(
+  coords: [number, number][]
+): number[] {
+  const cached = cumulativeDistancesCache.get(coords as object);
+  if (cached) return cached;
+  const cumulative: number[] = [0];
+  for (let i = 1; i < coords.length; i++) {
+    cumulative.push(cumulative[i - 1] + getDistanceMeters(
+      { latitude: coords[i - 1][1], longitude: coords[i - 1][0] },
+      { latitude: coords[i][1], longitude: coords[i][0] }
+    ));
+  }
+  cumulativeDistancesCache.set(coords as object, cumulative);
+  return cumulative;
+}
+
 export function getRouteProgress(
   location: Coordinate,
   geometry: RouteGeometry,
@@ -497,14 +515,11 @@ export function getRouteProgress(
   const R = 6371000;
   const rad = Math.PI / 180;
 
-  // Cumulative along-route distance at each polyline vertex
-  const cumulative: number[] = [0];
-  for (let i = 1; i < coords.length; i++) {
-    cumulative.push(cumulative[i - 1] + getDistanceMeters(
-      { latitude: coords[i - 1][1], longitude: coords[i - 1][0] },
-      { latitude: coords[i][1], longitude: coords[i][0] }
-    ));
-  }
+  // Cumulative along-route distance at each polyline vertex — cached per
+  // geometry: getRouteProgress runs on every navigation GPS tick (1 Hz),
+  // and rebuilding this array over hundreds/thousands of vertices each
+  // time was pure waste for an unchanged route.
+  const cumulative = getCumulativeDistances(coords);
   const totalAlong = cumulative[cumulative.length - 1] || totalDistanceMeters;
 
   // Project the user onto every segment; keep the closest projection

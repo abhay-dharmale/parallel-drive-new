@@ -724,9 +724,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     audioService.configureAudioSession().catch(console.warn);
   }, []);
 
+  // The location watcher resolves the live channel through this provider at
+  // send time, so channel recreation never restarts the GPS watcher.
+  useEffect(() => {
+    locationService.setChannelProvider(() => channelRef.current);
+    return () => locationService.setChannelProvider(null);
+  }, []);
+
   // ── Setup Realtime Channel ────────────────────────────────────
   const setupChannel = useCallback(
     (sessionId: string, userId: string) => {
+      // Same session already has a live channel: reuse it. Recreating the
+      // channel object churned every consumer keyed on its identity (the
+      // creator's start flow used to call this twice per button press).
+      if (channelRef.current && activeSessionIdRef.current === sessionId) {
+        return channelRef.current;
+      }
+
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
@@ -2191,11 +2205,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       proposerUserId: createdBy,
                       proposerName: p.proposerName || 'Partner',
                       destinationName: p.destinationName || myDestinationRef.current?.name || 'Destination',
+                      // Route identity rides inside route_summary on the
+                      // backend record — restore it so "Keep New Route" can
+                      // match after a reconnect too.
+                      routeId: routeSummaryObj.routeId ?? p.routeId,
+                      routeTitle: routeSummaryObj.routeTitle ?? p.routeTitle,
                       alternativeRouteSummary: summaryText,
                       routeSummary: {
                         summary: summaryText,
-                        distanceMeters: routeSummaryObj.distanceMeters ?? 0,
-                        durationSeconds: routeSummaryObj.durationSeconds ?? 0,
+                        distanceMeters: routeSummaryObj.distanceMeters ?? p.distanceMeters ?? 0,
+                        durationSeconds: routeSummaryObj.durationSeconds ?? p.durationSeconds ?? 0,
                         deltaDistanceMeters: deltaDist,
                         deltaDurationSeconds: deltaDur,
                       },
@@ -3013,28 +3032,7 @@ export async function broadcastRouteProposal(
     destinationVersion: proposal.destinationVersion,
   };
 
-  // 1. Authoritative Backend Record (attempted first for persistent audit)
-  let canonicalProposal: RouteProposalItem | null = null;
-  if (sessionId) {
-    try {
-      const res = await authFetch(`/api/sessions/${sessionId}/route-proposal`, {
-        method: 'POST',
-        body: JSON.stringify(allowlistedPayload),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        canonicalProposal = data.proposal;
-      } else {
-        const errJson = await res.json().catch(() => ({}));
-        console.warn('[broadcastRouteProposal] Backend rejected proposal:', errJson);
-      }
-    } catch (err) {
-      console.warn('[broadcastRouteProposal] Backend network error:', err);
-    }
-  }
-
-  // Fallback proposal representation if backend request timed out or was offline
-  const broadcastPayload = canonicalProposal || {
+  const broadcastPayload = {
     id: proposal.proposalId || `prop-${Date.now()}`,
     proposalId: proposal.proposalId || `prop-${Date.now()}`,
     proposerUserId: proposal.proposerUserId,
@@ -3058,18 +3056,41 @@ export async function broadcastRouteProposal(
     createdAt: Date.now(),
   };
 
-  // 2. Broadcast via Realtime channel immediately to partner
+  // 1. Broadcast FIRST. The partner's popup must not wait on a backend
+  // round-trip — authFetch awaits a token fetch and the backend may be
+  // cold-starting, which made route changes feel frozen for seconds. The
+  // local payload already carries the full route identity.
+  let sent = false;
   try {
     const res = await channel.send({
       type: 'broadcast',
       event: 'route_proposal',
       payload: broadcastPayload,
     });
-    return res === 'ok';
+    sent = res === 'ok';
   } catch (bErr) {
     console.warn('[broadcastRouteProposal] Realtime broadcast error:', bErr);
-    return false;
   }
+
+  // 2. Persist to the backend fire-and-forget (audit trail + the reconnect
+  // catch-up path reads it back). Never blocks the live flow.
+  if (sessionId) {
+    authFetch(`/api/sessions/${sessionId}/route-proposal`, {
+      method: 'POST',
+      body: JSON.stringify(allowlistedPayload),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          console.warn('[broadcastRouteProposal] Backend rejected proposal:', errJson);
+        }
+      })
+      .catch((err) => {
+        console.warn('[broadcastRouteProposal] Backend network error:', err);
+      });
+  }
+
+  return sent;
 }
 
 export async function broadcastRouteDecision(
@@ -3081,22 +3102,9 @@ export async function broadcastRouteDecision(
   sessionId?: string,
   alternativeRouteSummary?: string
 ): Promise<boolean> {
-  // 1. Authoritative Backend Record (best-effort)
-  if (sessionId) {
-    try {
-      const res = await authFetch(`/api/sessions/${sessionId}/route-proposal/${proposalId}/decision`, {
-        method: 'POST',
-        body: JSON.stringify({ decision }),
-      });
-      if (!res.ok) {
-        console.warn('[broadcastRouteDecision] Backend rejected decision');
-      }
-    } catch (err) {
-      console.warn('[broadcastRouteDecision] Backend network error:', err);
-    }
-  }
-
-  // 2. Broadcast via Realtime channel
+  // 1. Broadcast FIRST (same reasoning as broadcastRouteProposal: the
+  // partner should see the decision immediately, not after a REST call).
+  let sent = false;
   try {
     const res = await channel.send({
       type: 'broadcast',
@@ -3110,11 +3118,28 @@ export async function broadcastRouteDecision(
         timestamp: Date.now(),
       },
     });
-    return res === 'ok';
+    sent = res === 'ok';
   } catch (bErr) {
     console.warn('[broadcastRouteDecision] Realtime broadcast error:', bErr);
-    return false;
   }
+
+  // 2. Persist fire-and-forget.
+  if (sessionId) {
+    authFetch(`/api/sessions/${sessionId}/route-proposal/${proposalId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    })
+      .then((res) => {
+        if (!res.ok) {
+          console.warn('[broadcastRouteDecision] Backend rejected decision');
+        }
+      })
+      .catch((err) => {
+        console.warn('[broadcastRouteDecision] Backend network error:', err);
+      });
+  }
+
+  return sent;
 }
 
 // ─── Custom Hooks ─────────────────────────────────────────────────────────────
