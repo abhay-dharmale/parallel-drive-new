@@ -6,6 +6,7 @@ import { formatDuration } from '../utils/proximity';
 export interface MusicScrubberProps {
   positionMs: number;
   durationMs: number;
+  isPlaying?: boolean;
   onSeekComplete: (value: number) => void;
   accentColor?: string;
   trackColor?: string;
@@ -26,6 +27,7 @@ export interface MusicScrubberProps {
 function MusicScrubberComponent({
   positionMs,
   durationMs,
+  isPlaying = false,
   onSeekComplete,
   accentColor = '#FFFFFF',
   trackColor = 'rgba(255, 255, 255, 0.3)',
@@ -37,21 +39,40 @@ function MusicScrubberComponent({
   const [localMs, setLocalMs] = useState(positionMs);
   const lastEmittedMs = useRef(positionMs);
   const lastDurationMs = useRef(durationMs);
+  // Interpolation anchor: provider position updates arrive every
+  // 500–1500ms, which made the bar advance in visible steps. Between
+  // updates we advance the display from the last anchor at wall-clock
+  // rate; an incoming update re-anchors only when it disagrees with the
+  // interpolated value by >700ms (a real correction/seek), so small
+  // corrections are absorbed instead of snapping the bar.
+  const anchorRef = useRef({ ms: positionMs, at: Date.now() });
 
   useEffect(() => {
     if (isDragging) return;
-    // Reset monotonic guard on track change or seek back to start
+    const anchor = anchorRef.current;
+    const interpolated = isPlaying ? anchor.ms + (Date.now() - anchor.at) : anchor.ms;
     if (
       durationMs !== lastDurationMs.current ||
       positionMs <= 1500 ||
-      positionMs >= lastEmittedMs.current ||
-      lastEmittedMs.current - positionMs > 1800
+      Math.abs(interpolated - positionMs) > 700 ||
+      !isPlaying
     ) {
       lastDurationMs.current = durationMs;
       lastEmittedMs.current = positionMs;
+      anchorRef.current = { ms: positionMs, at: Date.now() };
       setLocalMs(positionMs);
     }
-  }, [positionMs, durationMs, isDragging]);
+  }, [positionMs, durationMs, isDragging, isPlaying]);
+
+  useEffect(() => {
+    if (!isPlaying || isDragging) return;
+    const id = setInterval(() => {
+      const anchor = anchorRef.current;
+      const next = anchor.ms + (Date.now() - anchor.at);
+      setLocalMs(Math.min(next, Math.max(1, durationMs)));
+    }, 250);
+    return () => clearInterval(id);
+  }, [isPlaying, isDragging, durationMs]);
 
   const maxVal = Math.max(1, durationMs);
   const displayMs = isDragging ? localMs : localMs;
@@ -79,6 +100,7 @@ function MusicScrubberComponent({
           setIsDragging(false);
           setLocalMs(val);
           lastEmittedMs.current = val;
+          anchorRef.current = { ms: val, at: Date.now() };
           onSeekComplete(val);
         }}
         accessibilityLabel="Music progress slider"

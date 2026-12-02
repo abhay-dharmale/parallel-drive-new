@@ -184,16 +184,38 @@ export class YouTubeProvider implements IMusicProvider {
       source: 'youtube',
       youtubeVideoId: videoId,
       generation: gen,
-      status: 'ready',
+      status: 'loading',
     };
 
-    if (this.bridge) {
-      const cued = await this.bridge.cueVideo(videoId, gen).catch(() => false);
-      if (!cued && this.confirmedTrack?.status === 'error') {
-        return false;
+    // The player host mounts when this track becomes current, so the
+    // bridge may register a moment after prepare() is called. Wait briefly
+    // for it instead of declaring readiness with no player at all.
+    let waitedMs = 0;
+    while (!this.bridge && waitedMs < 3000) {
+      await new Promise((r) => setTimeout(r, 150));
+      waitedMs += 150;
+      if (gen !== this.currentGeneration) return false;
+    }
+    if (!this.bridge) {
+      if (this.confirmedTrack?.generation === gen) {
+        this.confirmedTrack.status = 'error';
       }
+      return false;
     }
 
+    // Genuine readiness: resolve only when the video is actually cued.
+    const cued = await this.bridge.cueVideo(videoId, gen).catch(() => false);
+    if (gen !== this.currentGeneration) return false;
+    if (!cued) {
+      if (this.confirmedTrack?.generation === gen) {
+        this.confirmedTrack.status = 'error';
+      }
+      return false;
+    }
+
+    if (this.confirmedTrack?.generation === gen) {
+      this.confirmedTrack.status = 'ready';
+    }
     return true;
   }
 
