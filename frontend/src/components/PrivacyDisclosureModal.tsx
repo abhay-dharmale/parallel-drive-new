@@ -128,7 +128,7 @@ export default function PrivacyDisclosureModal({
                 5. Strict Session Lifetime & Automated Cleanup
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • Waiting sessions automatically expire after 30 minutes if unattended.
+                • Waiting sessions automatically expire after 2 hours if unattended.
                 {'\n'}• Active sessions require periodic continuation every 6 hours and have an absolute hard limit of 24 hours.
                 {'\n'}• Ending a session immediately deletes all stored location rows on the server.
                 {'\n'}• A device that was temporarily offline automatically reconciles and purges session data upon reconnecting.

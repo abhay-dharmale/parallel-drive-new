@@ -168,10 +168,14 @@ router.post(
         return;
       }
 
-      // Check 30-minute waiting session expiry
+      // Check waiting-session expiry. Was 30 minutes — too short for
+      // real coordination (the other driver may need to install, update,
+      // or simply get to their phone), and a late join attempt used to
+      // surface as a misleading "no drive with that code". 2 hours is
+      // still bounded enough to retire abandoned codes.
       const sessionCreatedAt = new Date(session.created_at).getTime();
-      const thirtyMinutesMs = 30 * 60 * 1000;
-      if (Date.now() - sessionCreatedAt > thirtyMinutesMs) {
+      const waitingWindowMs = 2 * 60 * 60 * 1000;
+      if (Date.now() - sessionCreatedAt > waitingWindowMs) {
         // Expire session server-side
         await supabase
           .from('sessions')
@@ -286,10 +290,10 @@ router.get(
 
       const now = Date.now();
 
-      // Check waiting session expiry
+      // Check waiting session expiry (2h window — see join route)
       if (session.status === 'waiting') {
         const createdMs = new Date(session.created_at).getTime();
-        if (now - createdMs > 30 * 60 * 1000) {
+        if (now - createdMs > 2 * 60 * 60 * 1000) {
           const nowIso = new Date(now).toISOString();
           await supabase
             .from('sessions')
