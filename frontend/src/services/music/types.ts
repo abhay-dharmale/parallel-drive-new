@@ -40,6 +40,11 @@ export type StatusCallback = (status: {
    * is no longer current (stale events used to leak the previous track's
    * duration/position into the scrubber). */
   songId?: string;
+  /** Provider-reported failure detail (e.g. a YouTube player error
+   * code), so the UI can tell the user the REAL reason instead of
+   * guessing — every YouTube error used to be labelled "uploader
+   * restricted the embed", including plain timeouts. */
+  error?: string;
 }) => void;
 
 export interface ActiveTrackInfo {

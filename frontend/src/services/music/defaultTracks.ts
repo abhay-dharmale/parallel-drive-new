@@ -110,7 +110,8 @@ function mapSpotifyTrack(item: any): Song {
 export type SpotifyTopResult =
   | { kind: 'ok'; songs: Song[] }
   | { kind: 'not_connected' }
-  | { kind: 'needs_reconnect' };
+  | { kind: 'needs_reconnect' }
+  | { kind: 'forbidden' };
 
 /**
  * Spotify default content for a connected account: the user's OWN top
@@ -126,11 +127,27 @@ export type SpotifyTopResult =
 export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
   const tokens = await getStoredSpotifyTokens();
   if (!tokens?.refreshToken) return { kind: 'not_connected' };
-  if (!tokens.scope?.includes('user-top-read')) return { kind: 'needs_reconnect' };
+  // A stored scope string is a hint, not proof — the API result is
+  // the authority, so the call is always attempted when a refresh
+  // token exists, and the 403 branch below splits on the hint.
+  const scopeKnownMissing = !tokens.scope?.includes('user-top-read');
 
   const res = await spotifyApiFetch('/me/top/tracks?limit=15&time_range=medium_term');
   if (!res) return { kind: 'not_connected' };
-  if (res.status === 403) return { kind: 'needs_reconnect' };
+  if (res.status === 403) {
+    if (scopeKnownMissing) {
+      // Token genuinely predates the scope: re-consent is the cure.
+      return { kind: 'needs_reconnect' };
+    }
+    // The stored scope SAYS user-top-read is granted, yet Spotify
+    // refused: re-consenting cannot change that answer. This is the
+    // Development Mode allowlist pattern (account not listed under
+    // the app's "Users and Access" in the Spotify dashboard). Report
+    // it as its own state instead of looping the Reconnect pill.
+    const body = await res.text().catch(() => '');
+    console.warn('[spotify] /me/top/tracks 403 with scope present:', body.slice(0, 300));
+    return { kind: 'forbidden' };
+  }
   if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
   const data = await res.json();
   const items: any[] = data.items || [];

@@ -224,11 +224,23 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               // the correct empty state — no substitute catalog.
               setSpotifyLinked(false);
               setSpotifyAccount(null);
+              setSpotifyNeedsReconnect(false);
               songs = null;
             } else if (top.kind === 'needs_reconnect') {
               // Connected before the user-top-read scope existed: the
               // account card offers a one-tap reconnect. Not an error.
               setSpotifyNeedsReconnect(true);
+              suppressEmptyError = true;
+              songs = [];
+            } else if (top.kind === 'forbidden') {
+              // The token HAS the scope but Spotify still refused
+              // (403): re-consenting cannot fix this — it's the
+              // Development Mode allowlist. Show a real explanation
+              // instead of looping the Reconnect pill forever.
+              setSpotifyNeedsReconnect(false);
+              setSearchError(
+                'Spotify refused to share your top tracks (403). This usually means this Spotify account is not on the app’s allowlist in the Spotify developer dashboard (Users and Access), which only the app owner can change.'
+              );
               suppressEmptyError = true;
               songs = [];
             } else {
@@ -241,6 +253,31 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           if (list.length > 0) {
             topHitsCache.set(source, { data: list, timestamp: Date.now() });
             setResults(list);
+            if (source === 'audius') {
+              // Warm the stream-URL cache for the top rows while the
+              // user is still deciding — a tap then hands the native
+              // player a resolved URL (or the song's own audioUrl from
+              // the backend payload) instead of paying the redirect
+              // chain at tap time. Fire-and-forget; failures are silent.
+              for (const s of list.slice(0, 5)) {
+                if (s.audioUrl) {
+                  audioUrlCache.current[s.id] = s.audioUrl;
+                } else if (!audioUrlCache.current[s.id]) {
+                  authFetch(`/api/music/play/${encodeURIComponent(s.id)}`, {
+                    timeoutMs: 8000,
+                  })
+                    .then(async (res) => {
+                      if (!res.ok) return;
+                      const data = await res.json().catch(() => null);
+                      const url = (data as any)?.audioUrl || (data as any)?.streamUrl;
+                      if (typeof url === 'string' && url) {
+                        audioUrlCache.current[s.id] = url;
+                      }
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
           } else if (songs !== null && !suppressEmptyError) {
             setSearchError('Could not load trending right now — pull a search or try again.');
           }
@@ -506,6 +543,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         const summary = await getSpotifyAccountSummary();
         setSpotifyAccount(summary);
         setSpotifyLinked(true);
+        // Clear the reconnect flag explicitly: previously this relied
+        // on the loader re-running and returning ok, so any non-ok
+        // loader result left the Reconnect pill stuck on screen even
+        // with healthy fresh tokens.
+        setSpotifyNeedsReconnect(false);
         setSearchError(null);
         if (ok.product && ok.product !== 'premium') {
           notify({
@@ -544,6 +586,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     await clearSpotifyTokens();
     setSpotifyLinked(false);
     setSpotifyAccount(null);
+    setSpotifyNeedsReconnect(false);
     setSearchError(null);
     topHitsCache.delete('spotify');
   }, []);
@@ -717,20 +760,35 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
             if (!reportedPlaybackErr) {
               reportedPlaybackErr = true;
+              // Use the provider's actual error when there is one:
+              // every YouTube failure used to be labelled "uploader
+              // restricted the embed", including plain load timeouts,
+              // which sent diagnosis in the wrong direction.
+              const errText = typeof status.error === 'string' ? status.error : '';
+              const isEmbedBlock = /embed|101|150/i.test(errText);
               notify({
                 id: `music-err-${Date.now()}`,
                 type: 'music',
                 priority: 'normal',
                 title: 'Track Unavailable',
-                message: unifiedTrack.youtubeVideoId
-                  ? 'Uploader restricted in-app embed for this video. Try another track.'
-                  : 'Could not stream this track. Try another song.',
+                message: isEmbedBlock
+                  ? 'The uploader disabled in-app playback for this video. Try another track.'
+                  : unifiedTrack.youtubeVideoId
+                    ? 'YouTube could not play this video. Try another track.'
+                    : 'Could not stream this track. Try another song.',
                 duration: 3500,
               });
             }
             return;
           }
           if (status.isLoaded) {
+            // A confirmed 'playing' report clears any earlier error
+            // state: a slow-starting player that began at 3–4s used to
+            // leave the UI stuck on the red error dots forever, because
+            // nothing ever moved syncStatus back out of 'error'.
+            if (status.playing === true) {
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+            }
             dispatch({
               type: 'UPDATE_POSITION',
               payload: {
@@ -837,11 +895,16 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             });
           }
         } else {
-          // Solo driving: start local playback immediately
+          // Solo driving: start local playback immediately. For Audius,
+          // use the play-early path — play() is commanded as soon as
+          // the native player exists instead of after the JS readiness
+          // gate (readiness is confirmed in the background and failures
+          // still surface via onStatusUpdate).
           const success = await audioService.playTrack(
             unifiedTrack,
             0,
-            onStatusUpdate
+            onStatusUpdate,
+            unifiedTrack.source === 'audius' ? { immediate: true } : undefined
           );
           if (gen === selectionGenerationRef.current) {
             setLoadingAudioId(null);
