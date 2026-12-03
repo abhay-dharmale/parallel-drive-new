@@ -19,7 +19,7 @@ import {
   StatusCallback,
   ActiveTrackInfo,
 } from './types';
-import { getValidSpotifyAccessToken } from './spotifyAuthService';
+import { getValidSpotifyAccessToken, getStoredSpotifyTokens } from './spotifyAuthService';
 import { audiusProvider } from './AudiusProvider';
 
 export class SpotifyProvider implements IMusicProvider {
@@ -36,6 +36,12 @@ export class SpotifyProvider implements IMusicProvider {
   // scheduled start doesn't burn its margin on a devices lookup, and the
   // wall-clock time of the last position poll for extrapolation.
   private connectDeviceId: string | null = null;
+  // True when prepare() succeeded via the in-app stream (Mode A). In
+  // that case playPrepared must NOT try Spotify Connect first — it used
+  // to hijack playback into the Spotify app (different position source,
+  // different sync) or burn a 403 round-trip for free accounts at the
+  // exact scheduled start instant.
+  private preparedViaStream = false;
   private lastPollAtMs = 0;
 
   private stopPolling() {
@@ -80,6 +86,7 @@ export class SpotifyProvider implements IMusicProvider {
                 positionMillis: this.lastPositionMs,
                 durationMillis: durationMs,
                 didJustFinish: false,
+                songId: this.confirmedTrack?.songId,
               });
             }
           }
@@ -124,9 +131,11 @@ export class SpotifyProvider implements IMusicProvider {
     const token = await getValidSpotifyAccessToken();
 
     // 1. Direct In-App Streaming Mode (keep uri too so Premium Connect works if active device exists)
+    this.preparedViaStream = false;
     if (track.audioUrl) {
       const ok = await audiusProvider.prepare(track, onStatusUpdate, timeoutMs);
       if (ok) {
+        this.preparedViaStream = true;
         this.confirmedTrack = {
           songId,
           source: 'spotify',
@@ -140,6 +149,15 @@ export class SpotifyProvider implements IMusicProvider {
     }
 
     // 2. Spotify Connect Web API Mode (when valid Spotify OAuth token is present)
+    // Connect playback requires Premium — the API 403s for free accounts.
+    // The app KNOWS the tier (stored at connect time) but never consulted
+    // it, so free users burned a device lookup + a doomed play call.
+    const storedTokens = token ? await getStoredSpotifyTokens() : null;
+    const isFreeTier = storedTokens?.product === 'free' || storedTokens?.product === 'open';
+    if (token && isFreeTier) {
+      console.warn('[SpotifyProvider] prepare failed: Spotify Connect requires Premium and no in-app stream was resolved');
+      return false;
+    }
     if (token) {
       // Verify a Connect device actually exists NOW and pre-arm it.
       // Previously prepare() declared readiness from the token alone and
@@ -178,7 +196,12 @@ export class SpotifyProvider implements IMusicProvider {
     const gen = this.currentGeneration;
 
     // 1. Try Spotify Connect Web API if user has a valid token & active Spotify device
-    const token = this.confirmedTrack.uri ? await getValidSpotifyAccessToken() : null;
+    // (skipped entirely when prepare succeeded via the in-app stream —
+    // see preparedViaStream)
+    const token =
+      !this.preparedViaStream && this.confirmedTrack.uri
+        ? await getValidSpotifyAccessToken()
+        : null;
     if (token && this.confirmedTrack.uri) {
       try {
         // Device was pre-armed in prepare(); only re-discover if the

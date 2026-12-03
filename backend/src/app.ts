@@ -5,6 +5,11 @@ import sessionsRouter from './routes/sessions';
 import musicRouter from './routes/youtubeMusic';
 
 const app = express();
+// Behind Vercel's proxy, req.ip is the proxy's address unless Express is
+// told to trust it — every IP-keyed rate limit bucketed all users
+// together (and the limiters ran before auth, so per-user keying never
+// engaged either; routes now run requireAuth first).
+app.set('trust proxy', 1);
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 // ─── CORS ───────────────────────────────────────────────────────────────────

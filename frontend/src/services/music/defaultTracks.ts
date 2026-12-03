@@ -15,7 +15,7 @@
 
 import { Song } from '../../context/AppContext';
 import { authFetch } from '../supabaseClient';
-import { getValidSpotifyAccessToken } from './spotifyAuthService';
+import { getStoredSpotifyTokens, spotifyApiFetch } from './spotifyAuthService';
 
 const AUDIUS_API = 'https://api.audius.co/v1';
 
@@ -107,36 +107,32 @@ function mapSpotifyTrack(item: any): Song {
   };
 }
 
+export type SpotifyTopResult =
+  | { kind: 'ok'; songs: Song[] }
+  | { kind: 'not_connected' }
+  | { kind: 'needs_reconnect' };
+
 /**
- * Spotify popular content for a connected account: the region's Top 50
- * playlist, via the user's own token (existing scopes suffice for public
- * playlists). Returns null when Spotify is not connected — the caller
- * should show the connect card, not substitute another catalog.
+ * Spotify default content for a connected account: the user's OWN top
+ * tracks. The previous design read Spotify's "Top 50" editorial
+ * playlist, but Spotify removed API access to Spotify-owned editorial
+ * playlists for Development Mode apps (Nov 2024) — that call 404s for
+ * every user of this app, which is why the tab always errored. Top
+ * tracks are first-party user data, available in Development Mode; they
+ * need the user-top-read scope, so accounts connected before it existed
+ * get a distinct needs_reconnect result (one-tap re-consent) instead of
+ * an error. The caller must never substitute another catalog here.
  */
-export async function fetchSpotifyTopTracks(): Promise<Song[] | null> {
-  const token = await getValidSpotifyAccessToken();
-  if (!token) return null;
+export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
+  const tokens = await getStoredSpotifyTokens();
+  if (!tokens?.refreshToken) return { kind: 'not_connected' };
+  if (!tokens.scope?.includes('user-top-read')) return { kind: 'needs_reconnect' };
 
-  const headers = { Authorization: `Bearer ${token}` };
-
-  const searchRes = await fetch(
-    `https://api.spotify.com/v1/search?q=${encodeURIComponent('Top 50 India')}&type=playlist&limit=1`,
-    { headers }
-  );
-  if (!searchRes.ok) throw new Error(`Spotify playlist search failed: ${searchRes.status}`);
-  const searchData = await searchRes.json();
-  const playlistId = searchData.playlists?.items?.[0]?.id;
-  if (!playlistId) return [];
-
-  const tracksRes = await fetch(
-    `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=15&market=IN`,
-    { headers }
-  );
-  if (!tracksRes.ok) throw new Error(`Spotify playlist tracks failed: ${tracksRes.status}`);
-  const tracksData = await tracksRes.json();
-  const items: any[] = tracksData.items || [];
-  return items
-    .map((entry: any) => entry?.track)
-    .filter((t: any) => t && t.id)
-    .map(mapSpotifyTrack);
+  const res = await spotifyApiFetch('/me/top/tracks?limit=15&time_range=medium_term');
+  if (!res) return { kind: 'not_connected' };
+  if (res.status === 403) return { kind: 'needs_reconnect' };
+  if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
+  const data = await res.json();
+  const items: any[] = data.items || [];
+  return { kind: 'ok', songs: items.filter((t: any) => t && t.id).map(mapSpotifyTrack) };
 }

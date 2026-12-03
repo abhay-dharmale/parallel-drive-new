@@ -534,37 +534,42 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // End drive confirmed handler
   const handleConfirmEndDrive = useCallback(async () => {
     setEndConfirmOpen(false);
-    setEnding(true);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
 
-    try {
-      if (channel) {
-        broadcastSessionDecision(
-          channel,
-          'end_now',
-          new Date().toISOString(),
-          new Date().toISOString(),
-          new Date().toISOString()
-        );
-      }
-
-      if (appState.session?.id) {
-        await authFetch(`/api/sessions/${appState.session.id}/end`, {
-          method: 'PATCH',
-        }).catch(() => {});
-      }
-
-      await clearActiveSession();
-      await locationService.stopLocationTracking();
-      await audioService.unloadAudio().catch(() => {});
-
-      dispatch({ type: 'CLEAR_SESSION' });
-      navigation.replace('Home');
-    } catch {
-      navigation.replace('Home');
-    } finally {
-      setEnding(false);
+    // The partner gets the end decision FIRST (they should learn
+    // immediately), then we leave. Everything else — the end PATCH,
+    // storage clear, tracking/audio teardown — used to be awaited in
+    // sequence while the user stared at the drive screen; none of it
+    // depends on its result (the PATCH was already fire-and-forget
+    // guarded), so it finishes in the background.
+    if (channel) {
+      broadcastSessionDecision(
+        channel,
+        'end_now',
+        new Date().toISOString(),
+        new Date().toISOString(),
+        new Date().toISOString()
+      );
     }
+
+    const endingSessionId = appState.session?.id;
+    dispatch({ type: 'CLEAR_SESSION' });
+    navigation.replace('Home');
+
+    void (async () => {
+      try {
+        if (endingSessionId) {
+          await authFetch(`/api/sessions/${endingSessionId}/end`, {
+            method: 'PATCH',
+          }).catch(() => {});
+        }
+        await clearActiveSession().catch(() => {});
+        locationService.stopLocationTracking();
+        await audioService.unloadAudio().catch(() => {});
+      } catch {
+        // Teardown is best-effort; the user has already left the drive.
+      }
+    })();
   }, [channel, appState.session?.id, dispatch, navigation]);
 
   // Route calculation to destination
@@ -786,6 +791,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
   const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
+
+  // Memoised partner marker position: this used to be a fresh inline
+  // object on every render, which defeated DriveMap's memo() entirely —
+  // the whole map subtree re-rendered on every state tick of this
+  // screen. Identity now changes only when the partner's location or
+  // freshness actually changes.
+  const partnerMapLocation = React.useMemo(
+    () =>
+      partner?.location && partner.lastSeen && Date.now() - partner.lastSeen < 120_000
+        ? partner.location
+        : null,
+    [partner?.location, partner?.lastSeen]
+  );
   const effectiveDistance = previewOverrides?.distanceMeters ?? smoothedDistance;
   const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
   const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
@@ -1119,37 +1137,37 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 : styles.embeddedMapContainer,
             ]}
           >
-            {myLocation ? (
-              <DriveMap
-                myLocation={myLocation}
-                partnerLocation={
-                  // Hide a stale partner marker: if no location update has
-                  // arrived for 2 minutes the partner has likely lost GPS or
-                  // closed the app, and a frozen ghost marker is worse than
-                  // none. Live ticks refresh lastSeen continuously.
-                  partner?.location && partner.lastSeen && Date.now() - partner.lastSeen < 120_000
-                    ? partner.location
-                    : null
-                }
-                partnerProximity={partner?.proximity}
-                partnerName={activePartnerName}
-                destination={myDestination}
-                routeGeometry={activeRouteGeometry}
-                alternativeRoutes={myRoute?.alternatives}
-                selectedRouteId={selectedRouteOption?.id}
-                onSelectRoute={handleSelectRoute}
-                isNavigating={isNavigating && !navMinimized}
-                focusedTarget={myDestination ? 'destination' : isConnected ? 'partner' : 'user'}
-                style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
-              />
-            ) : (
-              <View style={[styles.locPendingCard, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
+            {/* The map mounts IMMEDIATELY (DriveMap accepts a null
+                location): its style + tiles download while GPS acquires,
+                instead of the old gate that showed a placeholder card
+                until the first fix and only then started loading the
+                map. The acquiring card becomes an overlay. */}
+            <DriveMap
+              myLocation={myLocation}
+              // Hide a stale partner marker: if no location update has
+              // arrived for 2 minutes the partner has likely lost GPS
+              // or closed the app, and a frozen ghost marker is worse
+              // than none. Live ticks refresh lastSeen continuously.
+              partnerLocation={partnerMapLocation}
+              partnerProximity={partner?.proximity}
+              partnerName={activePartnerName}
+              destination={myDestination}
+              routeGeometry={activeRouteGeometry}
+              alternativeRoutes={myRoute?.alternatives}
+              selectedRouteId={selectedRouteOption?.id}
+              onSelectRoute={handleSelectRoute}
+              isNavigating={isNavigating && !navMinimized}
+              focusedTarget={myDestination ? 'destination' : isConnected ? 'partner' : 'user'}
+              style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
+            />
+            {!myLocation && (
+              <View style={[styles.locPendingCard, styles.locPendingOverlay, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
                 <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: Spacing.xs }} />
                 <Text style={[styles.locPendingTitle, { color: colors.onBackground }]}>
                   Acquiring live GPS location...
                 </Text>
                 <Text style={[styles.locPendingSub, { color: colors.onSurfaceVariant }]}>
-                  Map will appear as soon as location is granted
+                  Map is loading while we find you
                 </Text>
               </View>
             )}
@@ -2145,6 +2163,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
+  },
+  locPendingOverlay: {
+    position: 'absolute',
+    top: 24,
+    left: 24,
+    right: 24,
+    height: 'auto',
+    paddingVertical: 16,
+    zIndex: 5,
   },
   locPendingTitle: {
     fontSize: 16,

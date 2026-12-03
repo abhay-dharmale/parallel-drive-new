@@ -88,6 +88,7 @@ export class AudiusProvider implements IMusicProvider {
             positionMillis: Math.round((status.currentTime ?? 0) * 1000),
             durationMillis: Math.round((status.duration ?? 0) * 1000),
             didJustFinish: status.didJustFinish ?? false,
+            songId: expectedSongId,
           });
         }
       }
