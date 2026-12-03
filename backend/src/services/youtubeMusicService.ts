@@ -10,6 +10,29 @@ export interface SongResult {
   thumbnail: string;
   duration: number;
   source: 'audius';
+  /**
+   * Pre-resolved final content-node stream URL. Attached at response
+   * time (never baked into the list caches — the URLs live ~10 min):
+   * the phone's native player otherwise has to follow the
+   * api.audius.co → 302 → content-node redirect chain itself on every
+   * tap, which cost ~1.5–2.5s of the tap-to-sound time.
+   */
+  audioUrl?: string;
+}
+
+/**
+ * Resolve the final stream URL for every result, in parallel, and
+ * return enriched copies. Resolution is a Redis hit (~ms) for warm
+ * tracks and ~150ms (manual-redirect trick) for cold ones; failures
+ * simply omit the field and the client falls back to the canonical
+ * redirect URL.
+ */
+async function attachStreamUrls(results: SongResult[]): Promise<SongResult[]> {
+  if (results.length === 0) return results;
+  const urls = await Promise.all(
+    results.map((t) => getAudioUrl(t.id).catch(() => null))
+  );
+  return results.map((t, i) => (urls[i] ? { ...t, audioUrl: urls[i] as string } : t));
 }
 
 function headers(): Record<string, string> {
@@ -107,7 +130,7 @@ export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
 
   const memCached = trendingMemoryCache.get(cacheKey);
   if (memCached && memCached.expiresAt > Date.now()) {
-    return memCached.data;
+    return attachStreamUrls(memCached.data);
   }
 
   const cached = await redisService.get(cacheKey);
@@ -115,7 +138,7 @@ export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
     const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
     if (Array.isArray(data) && data.length > 0) {
       trendingMemoryCache.set(cacheKey, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-      return data;
+      return attachStreamUrls(data);
     }
   }
 
@@ -131,12 +154,9 @@ export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
   if (results.length > 0) {
     await redisService.set(cacheKey, JSON.stringify(results), 1800);
     trendingMemoryCache.set(cacheKey, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-    for (const track of results.slice(0, 3)) {
-      getAudioUrl(track.id).catch(() => {});
-    }
   }
 
-  return results;
+  return attachStreamUrls(results);
 }
 
 export async function searchSongs(query: string): Promise<SongResult[]> {
@@ -148,7 +168,7 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   // 1. Instant in-memory cache (< 1ms)
   const memCached = searchMemoryCache.get(lower);
   if (memCached && memCached.expiresAt > Date.now()) {
-    return memCached.data;
+    return attachStreamUrls(memCached.data);
   }
 
   // 2. Redis distributed cache
@@ -157,7 +177,7 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
   if (cached) {
     const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
     searchMemoryCache.set(lower, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-    return data;
+    return attachStreamUrls(data);
   }
 
   // 3. Fast upstream Audius search (limit: 10 for rapid response and lean payload)
@@ -192,14 +212,7 @@ export async function searchSongs(query: string): Promise<SongResult[]> {
     searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
   }
 
-  // Pre-resolve stream URLs for top 3 tracks in background for instant tap-to-play
-  if (results.length > 0) {
-    for (const track of results.slice(0, 3)) {
-      getAudioUrl(track.id).catch(() => {});
-    }
-  }
-
-  return results;
+  return attachStreamUrls(results);
 }
 
 export async function getAudioUrl(trackId: string, forceRefresh = false): Promise<string> {
