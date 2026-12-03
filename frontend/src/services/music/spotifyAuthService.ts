@@ -104,11 +104,53 @@ export interface SpotifyAccountSummary {
 export async function getSpotifyAccountSummary(): Promise<SpotifyAccountSummary | null> {
   const tokens = await getStoredSpotifyTokens();
   if (!tokens || !tokens.refreshToken) return null;
+  // The stored tier is only ever written at connect time and can be
+  // wrong (older builds defaulted it to 'free' whenever the profile
+  // fetch failed). Re-read the profile so a wrong stored value
+  // self-heals instead of following the account forever; fall back to
+  // the stored values when the fetch fails.
+  const refreshed = await refreshSpotifyProfile();
+  if (refreshed) return refreshed;
   return {
     displayName: tokens.displayName,
     product: tokens.product,
     userEmail: tokens.userEmail,
   };
+}
+
+/**
+ * Re-fetch /me through the retrying API helper and merge the profile
+ * (product tier, display name, email) into the stored tokens. Returns
+ * null without touching storage when the fetch fails — an unknown tier
+ * must stay unknown, never silently become 'free'.
+ */
+export async function refreshSpotifyProfile(): Promise<SpotifyAccountSummary | null> {
+  const tokens = await getStoredSpotifyTokens();
+  if (!tokens?.refreshToken) return null;
+  try {
+    const res = await spotifyApiFetch('/me');
+    if (!res) return null;
+    if (!res.ok) {
+      console.warn('[spotifyAuth] /me refresh refused:', res.status);
+      return null;
+    }
+    const profile = await res.json();
+    const updated: SpotifyTokens = {
+      ...tokens,
+      product: profile.product || tokens.product,
+      userEmail: profile.email || tokens.userEmail,
+      displayName: profile.display_name || tokens.displayName,
+    };
+    await saveSpotifyTokens(updated);
+    return {
+      displayName: updated.displayName,
+      product: updated.product,
+      userEmail: updated.userEmail,
+    };
+  } catch (err) {
+    console.warn('[spotifyAuth] profile refresh failed:', err);
+    return null;
+  }
 }
 
 /**
@@ -244,42 +286,28 @@ export async function connectSpotify(): Promise<{
       discovery
     );
 
-    // Fetch user profile to detect Premium vs Free
-    let product = 'free';
-    let userEmail = '';
-    let displayName = '';
-
-    try {
-      const profileRes = await fetch('https://api.spotify.com/v1/me', {
-        headers: {
-          Authorization: `Bearer ${tokenResult.accessToken}`,
-        },
-      });
-      if (profileRes.ok) {
-        const profile = await profileRes.json();
-        product = profile.product || 'free';
-        userEmail = profile.email || '';
-        displayName = profile.display_name || '';
-      }
-    } catch (profileErr) {
-      console.warn('[spotifyAuth] could not fetch user profile:', profileErr);
-    }
-
     const tokens: SpotifyTokens = {
       accessToken: tokenResult.accessToken,
       refreshToken: tokenResult.refreshToken || '',
       expiresAt: Date.now() + (tokenResult.expiresIn ?? 3600) * 1000,
       scope: tokenResult.scope || SPOTIFY_SCOPES.join(' '),
-      product,
-      userEmail,
-      displayName,
     };
 
     await saveSpotifyTokens(tokens);
 
+    // Fetch the profile AFTER the tokens are stored, through the
+    // retrying API helper, and let only a successful response set the
+    // tier. The old code fetched /me once with the raw exchange token
+    // and defaulted product to 'free' on ANY failure — a Premium
+    // account whose /me call hiccuped (or was refused) was branded
+    // free permanently, which also disabled Spotify Connect for it.
+    // Unknown now stays unknown (undefined), and
+    // getSpotifyAccountSummary re-checks on later visits.
+    const profile = await refreshSpotifyProfile();
+
     return {
       success: true,
-      product,
+      product: profile?.product,
     };
   } catch (err) {
     console.error('[spotifyAuth] connectSpotify failed:', err);

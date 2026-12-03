@@ -15,7 +15,7 @@ import {
   StatusCallback,
   ActiveTrackInfo,
 } from './types';
-import { audiusProvider } from './AudiusProvider';
+import { audiusProvider, AudiusProvider } from './AudiusProvider';
 import { spotifyProvider } from './SpotifyProvider';
 import { youtubeProvider } from './YouTubeProvider';
 
@@ -108,7 +108,8 @@ class UnifiedMusicService {
   async play(
     track: UnifiedTrack,
     positionMs?: number,
-    onStatusUpdate?: StatusCallback
+    onStatusUpdate?: StatusCallback,
+    options?: { immediate?: boolean }
   ): Promise<boolean> {
     const targetSource =
       track.source === 'audius'
@@ -125,6 +126,12 @@ class UnifiedMusicService {
 
     const provider = this.getProvider(targetSource);
     const cb = onStatusUpdate || this.currentStatusCallback || undefined;
+    // Solo/local fast path (Audius only): command playback immediately
+    // and confirm readiness in the background. The paired flow keeps
+    // the gated play — the ready handshake needs confirmed readiness.
+    if (options?.immediate && provider instanceof AudiusProvider) {
+      return provider.playImmediate(track, positionMs, cb);
+    }
     return provider.play(track, positionMs, cb);
   }
 

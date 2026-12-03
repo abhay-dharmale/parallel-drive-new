@@ -180,6 +180,7 @@ export class YouTubeProvider implements IMusicProvider {
         durationMillis: 0,
         didJustFinish: false,
         songId: this.confirmedTrack?.songId,
+        error,
       });
     }
   }
@@ -235,6 +236,38 @@ export class YouTubeProvider implements IMusicProvider {
         this.isPollingQuerying = false;
       }
     }, 1000);
+  }
+
+  /**
+   * Forgiving play confirmation. The old hard 2.5s window failed the
+   * whole play whenever a cold WebView iframe took longer to report
+   * 'playing' (first load, ad preroll, slow network) — and the failure
+   * stranded the UI in an error state nothing recovered from, even
+   * when the player started at 3–4s. Now: watch for up to 8s, treat
+   * 'buffering' as progress (no command retry needed), retry the play
+   * command once if the player sits silent, and if it still hasn't
+   * confirmed, return 'pending' instead of failure — desiredPlaying
+   * stays set, so the host re-assert and the state reconcile keep
+   * pushing, and the player's own late 'playing' event settles the UI
+   * through the status callback.
+   */
+  private async confirmPlayStarted(): Promise<'confirmed' | 'pending'> {
+    // Read through a fresh local each time: the field is mutated by
+    // onPlayerStateChange between awaits, which TS's narrowing can't see.
+    const state = (): YouTubePlayerState => this.lastKnownPlayerState;
+    const deadline = Date.now() + 8000;
+    let retried = false;
+    while (Date.now() < deadline) {
+      if (state() === 'playing') return 'confirmed';
+      const remaining = deadline - Date.now();
+      await this.waitForPlayerState(['playing'], Math.min(2500, remaining));
+      if (state() === 'playing') return 'confirmed';
+      if (!retried && state() !== 'buffering' && this.bridge) {
+        retried = true;
+        await this.bridge.play().catch(() => {});
+      }
+    }
+    return state() === 'playing' ? 'confirmed' : 'pending';
   }
 
   // ─── IMusicProvider Implementation ──────────────────────────────────────────
@@ -335,18 +368,29 @@ export class YouTubeProvider implements IMusicProvider {
 
     this.startPolling(trackId, gen);
 
-    // VERIFY the command landed: bridge.play() is only a React state flip
-    // in the host, and the iframe acts on prop *transitions* — if the prop
-    // already held `true`, the command was silently dropped while every
-    // layer above reported success. Wait for the player itself to confirm
-    // 'playing' (the host's re-assert pulse recovers dropped transitions
-    // on cued/ready events). On timeout we report failure honestly and
-    // the callers surface it instead of marking the app "playing".
-    const confirmed = await this.waitForPlayerState(['playing'], 2500);
-    if (confirmed) {
+    // VERIFY the command landed — but forgivingly (see
+    // confirmPlayStarted): an unconfirmed start is 'pending', not a
+    // failure. The track stays 'ready', the UI is told honestly that
+    // nothing is audible yet, and the player's late 'playing' event
+    // settles everything. Returning false here used to strand the app
+    // in an error state for a player that started a second later.
+    const outcome = await this.confirmPlayStarted();
+    if (outcome === 'confirmed') {
       this.confirmedTrack.status = 'playing';
+    } else {
+      this.confirmedTrack.status = 'ready';
+      if (this.currentStatusCallback) {
+        this.currentStatusCallback({
+          isLoaded: true,
+          playing: false,
+          positionMillis: this.lastPositionMs,
+          durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
+          didJustFinish: false,
+          songId: trackId,
+        });
+      }
     }
-    return confirmed;
+    return true;
   }
 
   async play(
@@ -407,11 +451,17 @@ export class YouTubeProvider implements IMusicProvider {
         this.lastKnownPlayerState = 'buffering';
         await this.bridge.play();
         this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
-        const confirmed = await this.waitForPlayerState(['playing'], 2500);
-        if (confirmed) {
+        // Same forgiving confirmation as playPrepared: 'pending' is a
+        // success-with-patience, not a failure — returning false made
+        // the caller tear down and re-cue from zero, which converted
+        // slow starts into permanent ones.
+        const outcome = await this.confirmPlayStarted();
+        if (outcome === 'confirmed') {
           this.confirmedTrack.status = 'playing';
+        } else {
+          this.confirmedTrack.status = 'ready';
         }
-        return confirmed;
+        return true;
       } catch {
         return false;
       }

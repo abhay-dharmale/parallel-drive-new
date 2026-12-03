@@ -67,6 +67,19 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
 
   const pendingCueRef = useRef<PendingCue | null>(null);
 
+  // Ref mirrors of the two state values the bridge callbacks read:
+  // the registered bridge can be a render behind the latest state, and
+  // decisions made on stale copies (wrong video, not-yet-ready) were
+  // one source of cues resolving for the wrong video or not at all.
+  const activeVideoIdRef = useRef(targetVideoId);
+  const isIframeReadyRef = useRef(false);
+  useEffect(() => {
+    activeVideoIdRef.current = activeVideoId;
+  }, [activeVideoId]);
+  useEffect(() => {
+    isIframeReadyRef.current = isIframeReady;
+  }, [isIframeReady]);
+
   // Clean up any pending cue on unmount
   useEffect(() => {
     return () => {
@@ -97,6 +110,18 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     [setPlayProp]
   );
 
+  // Trigger playback when the iframe finishes loading or cueing a
+  // new video while play is intended (per the provider's desired
+  // state) — but only when the player's own last report disagrees. The
+  // old version pulsed unconditionally and always ended at `true`,
+  // which MANUFACTURED the stuck state whenever the underlying play
+  // command had been dropped.
+  const reassertPlayIfIntended = useCallback(() => {
+    if (youtubeProvider.isPlayDesired() && lastReportedStateRef.current !== 'playing') {
+      pulsePlayProp(true);
+    }
+  }, [pulsePlayProp]);
+
   // Sync videoId when track changes. The play prop is reset to false
   // first: a leftover `true` made the library AUTO-PLAY the new video on
   // cue (including on the receiver, before the scheduled sync start) and
@@ -107,8 +132,17 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
       setHasEmbedError(false);
       setPlayProp(false);
       setActiveVideoId(targetVideoId);
+      activeVideoIdRef.current = targetVideoId;
+      // Race guard: playPrepared for the new track can issue its play
+      // command BEFORE this render commits (the command path is
+      // microtasks; this effect is a commit). The reset above would
+      // then land AFTER the play and silently cancel it, with nothing
+      // left to re-issue it. If play is desired, re-assert shortly
+      // after the commit; the 'video cued' handler re-asserts too.
+      const t = setTimeout(() => reassertPlayIfIntended(), 350);
+      return () => clearTimeout(t);
     }
-  }, [targetVideoId, activeVideoId, setPlayProp]);
+  }, [targetVideoId, activeVideoId, setPlayProp, reassertPlayIfIntended]);
 
   // NOTE: there is deliberately NO effect mirroring app isPlaying into
   // playerPlayState. That mirror was a second writer of the play prop:
@@ -116,22 +150,6 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // app play/pause became a no-op (the prop only acts on transitions).
   // The bridge — driven by YouTubeProvider — is the ONLY writer now, and
   // app state follows the player via state-change events.
-
-  // The video this host first mounted with — onReady may only confirm a
-  // pending cue for THIS video (the player is ready with it loaded); a
-  // cue for a later video must wait for its real 'cued' state.
-  const initialVideoIdRef = useRef(targetVideoId);
-
-  // Trigger playback when iframe finishes loading or cueing a new video
-  // while play is intended (per the provider's desired state) — but only
-  // when the player's own last report disagrees. The old version pulsed
-  // unconditionally and always ended at `true`, which MANUFACTURED the
-  // stuck state whenever the underlying play command had been dropped.
-  const reassertPlayIfIntended = useCallback(() => {
-    if (youtubeProvider.isPlayDesired() && lastReportedStateRef.current !== 'playing') {
-      pulsePlayProp(true);
-    }
-  }, [pulsePlayProp]);
 
   // Register bridge with YouTubeProvider
   useEffect(() => {
@@ -175,7 +193,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
       cueVideo: async (vid: string, gen = 0) => {
         if (!vid) return false;
 
-        if (activeVideoId === vid && isIframeReady) {
+        if (activeVideoIdRef.current === vid && isIframeReadyRef.current) {
           return true;
         }
 
@@ -183,28 +201,26 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
         // changes so the library's load uses play=false.
         setPlayProp(false);
         setActiveVideoId(vid);
+        activeVideoIdRef.current = vid;
 
-        if (isIframeReady) {
-          return true;
-        }
-
+        // Wait for the REAL cue confirmation ('video cued' in
+        // onChangeState, or onReady for the video actually loaded).
+        // The previous switch path returned true immediately, so
+        // prepare() declared readiness before the new video existed
+        // and play+verification raced the library's injection — track
+        // switches were timing coin flips.
         return new Promise<boolean>((resolve) => {
           if (pendingCueRef.current) {
             clearTimeout(pendingCueRef.current.timeoutId);
             pendingCueRef.current.resolve(true);
           }
 
-          // Honest timeout: previously this resolved TRUE after 3s even if
-          // nothing had cued, so "ready" was fictional and the scheduled
-          // sync start fired into a still-loading (or ad-playing) player.
-          // Now the cue only resolves true on a real 'cued' state (see
-          // onChangeState), and a timeout is a genuine failure.
           const timeoutId = setTimeout(() => {
             if (pendingCueRef.current?.generation === gen) {
               pendingCueRef.current = null;
               resolve(false);
             }
-          }, 8000);
+          }, isIframeReadyRef.current ? 5000 : 8000);
 
           pendingCueRef.current = {
             videoId: vid,
@@ -228,10 +244,14 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const onReady = useCallback(() => {
     setIsIframeReady(true);
     setHasEmbedError(false);
-    // Only the initially-mounted video is actually loaded at onReady —
-    // resolving a pending cue for any other video here would declare
-    // readiness for a video that hasn't cued yet.
-    if (pendingCueRef.current && pendingCueRef.current.videoId === initialVideoIdRef.current) {
+    // The video actually loaded at onReady is the one fed to the
+    // player (activeVideoIdRef) — resolving a pending cue for any
+    // other video would declare readiness for a video that hasn't
+    // cued yet. (This used to compare against the FIRST video the host
+    // ever mounted with, so any host that had mounted earlier for a
+    // cross-matched song could never confirm a cue here and burned
+    // the full 8s timeout.)
+    if (pendingCueRef.current && pendingCueRef.current.videoId === activeVideoIdRef.current) {
       clearTimeout(pendingCueRef.current.timeoutId);
       pendingCueRef.current.resolve(true);
       pendingCueRef.current = null;
@@ -242,6 +262,9 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const onChangeState = useCallback((state: string) => {
     lastReportedStateRef.current = state;
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
+    if (state === 'unstarted') {
+      reassertPlayIfIntended();
+    }
     if (state === 'playing' || state === 'buffering') {
       setHasEmbedError(false);
     }
