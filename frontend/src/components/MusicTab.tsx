@@ -111,6 +111,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const [isPro, setIsPro] = useState(previewOverrides?.previewIsPro ?? false);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [spotifyLinked, setSpotifyLinked] = useState(false);
+  const [spotifyNeedsReconnect, setSpotifyNeedsReconnect] = useState(false);
   const [spotifyAccount, setSpotifyAccount] = useState<SpotifyAccountSummary | null>(null);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
@@ -136,6 +137,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const searchRequestIdRef = useRef(0);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
+  const localResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const getTrackArtwork = useCallback((song: Song | null): string | undefined => {
     if (!song) return undefined;
@@ -210,17 +212,28 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       (async () => {
         try {
           let songs: Song[] | null = [];
+          let suppressEmptyError = false;
           if (source === 'audius') {
             songs = await fetchAudiusTrending();
           } else if (source === 'youtube') {
             songs = await fetchYouTubeTrending();
           } else {
-            songs = await fetchSpotifyTopTracks();
-            if (songs === null) {
+            const top = await fetchSpotifyTopTracks();
+            if (top.kind === 'not_connected') {
               // Not connected: the Spotify connect card in the header is
               // the correct empty state — no substitute catalog.
               setSpotifyLinked(false);
               setSpotifyAccount(null);
+              songs = null;
+            } else if (top.kind === 'needs_reconnect') {
+              // Connected before the user-top-read scope existed: the
+              // account card offers a one-tap reconnect. Not an error.
+              setSpotifyNeedsReconnect(true);
+              suppressEmptyError = true;
+              songs = [];
+            } else {
+              setSpotifyNeedsReconnect(false);
+              songs = top.songs;
             }
           }
           if (gen !== defaultLoadGenRef.current) return;
@@ -228,7 +241,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           if (list.length > 0) {
             topHitsCache.set(source, { data: list, timestamp: Date.now() });
             setResults(list);
-          } else if (songs !== null) {
+          } else if (songs !== null && !suppressEmptyError) {
             setSearchError('Could not load trending right now — pull a search or try again.');
           }
         } catch {
@@ -609,34 +622,41 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         let resolvedYoutubeVideoId = song.youtubeVideoId;
         if (song.source === 'audius') {
           audioUrl = song.audioUrl || audioUrlCache.current[song.id] || '';
+          if (!audioUrl) {
+            // AUDIUS FAST PATH: prepare immediately against the public
+            // Audius stream URL instead of the old serial chain of up to
+            // four 30s backend round-trips (play → search → play →
+            // YouTube cross-match) that ran BEFORE prepare and made a
+            // tap take 20s+. The provider resolves this same URL, and
+            // the invite below carries it so the partner prepares the
+            // identical stream. A cached backend-resolved URL (when one
+            // exists) still wins, as it points straight at a content
+            // node.
+            audioUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(song.id)}/stream?app_name=ParallelDrive`;
+          }
+          // An Audius track must never be rerouted to the YouTube
+          // provider by a stray cross-match id.
+          resolvedYoutubeVideoId = undefined;
         }
 
-        if (!audioUrl && song.source !== 'youtube') {
+        if (!audioUrl && song.source !== 'youtube' && song.source !== 'audius') {
           const cleanTitle = cleanHtmlEntities(song.title).replace(/\([^)]*\)/g, '').trim();
           const primaryArtist = cleanHtmlEntities(song.artist || '')
             .split(/[,&]|feat\.?/i)[0]
             .trim();
           const cleanQuery = `${cleanTitle} ${primaryArtist}`.trim();
 
-          // 1. Direct stream lookup for Audius / backend IDs
-          if (song.source === 'audius') {
-            try {
-              const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`);
-              if (resp.ok) {
-                const data = await resp.json();
-                if (data.audioUrl) audioUrl = data.audioUrl;
-              }
-            } catch {}
-          }
+          // (This chain now serves Spotify-source tracks only — Audius
+          // tracks take the direct-stream fast path above.)
 
           // 2. Match full-length stream in Audius catalog
           if (!audioUrl && cleanQuery) {
             try {
-              const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=audius`);
+              const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=audius`, { timeoutMs: 8000 });
               if (searchResp.ok) {
                 const songs = await searchResp.json();
                 if (Array.isArray(songs) && songs.length > 0) {
-                  const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`);
+                  const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`, { timeoutMs: 8000 });
                   if (playResp.ok) {
                     const playData = await playResp.json();
                     if (playData.audioUrl) audioUrl = playData.audioUrl;
@@ -649,7 +669,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           // 3. Match full-length track in YouTube catalog
           if (!audioUrl && !resolvedYoutubeVideoId && cleanQuery) {
             try {
-              const ytResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=youtube`);
+              const ytResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=youtube`, { timeoutMs: 8000 });
               if (ytResp.ok) {
                 const ytSongs = await ytResp.json();
                 if (Array.isArray(ytSongs) && ytSongs.length > 0) {
@@ -687,6 +707,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         let reportedPlaybackErr = false;
         const onStatusUpdate = (status: any) => {
           if (statusGen !== trackStatusGenerationRef.current) return;
+          // Drop status events belonging to a different song: the
+          // providers share one native player + callback slot, and stale
+          // events used to leak the previous track's duration into this
+          // track's scrubber (the 4:58 → 2:55 → 2:05 artefact).
+          if (status.songId && status.songId !== song.id) return;
           if (!status.isLoaded && !status.playing) {
             dispatch({ type: 'SET_PLAYING', payload: false });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
@@ -710,7 +735,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               type: 'UPDATE_POSITION',
               payload: {
                 positionMs: status.positionMillis,
-                durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
+                // The confirmed track's own native duration wins; the
+                // metadata duration is only the pre-load placeholder.
+                durationMs:
+                  status.durationMillis && status.durationMillis > 0
+                    ? status.durationMillis
+                    : (song.duration || 0) * 1000,
               },
             });
             if (status.didJustFinish) {
@@ -725,7 +755,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         // If connected to a partner: prepare track first and broadcast invite.
         // The authoritative 3-way handshake (music_invite -> music_ready -> music_start_at) starts both devices simultaneously!
         if (partner?.isConnected) {
-          const prepared = await audioService.prepareTrack(unifiedTrack, onStatusUpdate);
+          // 10s prepare budget in the connected flow (the provider
+          // default is 25s — most of the recorded "stuck syncing" wait).
+          const prepared = await audioService.prepareTrack(unifiedTrack, onStatusUpdate, 10000);
           if (gen !== selectionGenerationRef.current) return;
 
           if (prepared) {
@@ -751,10 +783,17 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 0
               );
 
+              // The spinner tracks PREPARE, not the whole handshake —
+              // it used to spin for the entire invite wait (and the
+              // serial chain before it), reading as "stuck loading".
+              if (gen === selectionGenerationRef.current) {
+                setLoadingAudioId(null);
+              }
+
               // Invite timeout: if the partner dismisses or misses the
               // invite, no music_ready ever arrives — previously this
               // device sat in 'syncing' forever with a prepared track that
-              // never played. After 20s, fall back to playing solo.
+              // never played. After 12s, fall back to playing solo.
               const inviteSongId = song.id;
               setTimeout(async () => {
                 if (gen !== selectionGenerationRef.current) return;
@@ -781,10 +820,21 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 } else {
                   dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 }
-              }, 20000);
+              }, 12000);
             }
           } else {
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+            if (gen === selectionGenerationRef.current) {
+              setLoadingAudioId(null);
+            }
+            notify({
+              id: `music-prep-err-${Date.now()}`,
+              type: 'music',
+              priority: 'normal',
+              title: 'Couldn’t Play That Track',
+              message: 'Preparing the stream failed. Check your connection and try another song.',
+              duration: 4000,
+            });
           }
         } else {
           // Solo driving: start local playback immediately
@@ -793,6 +843,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             0,
             onStatusUpdate
           );
+          if (gen === selectionGenerationRef.current) {
+            setLoadingAudioId(null);
+          }
 
           if (gen !== selectionGenerationRef.current) return;
 
@@ -822,6 +875,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
     try {
       if (isPlaying) {
+        // A pause must also cancel this device's own pending scheduled
+        // resume — the pause branch used to leave the 600ms resume timer
+        // armed (and the generation untouched), so play-then-pause
+        // within 600ms resumed itself.
+        ++selectionGenerationRef.current;
+        if (localResumeTimerRef.current) {
+          clearTimeout(localResumeTimerRef.current);
+          localResumeTimerRef.current = null;
+        }
         await audioService.pauseAudio();
         const nextSeq = (eventSeq || 0) + 1;
         dispatch({ type: 'SET_PLAYING', payload: false });
@@ -837,7 +899,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             user.id,
             activeEventId || undefined,
             nextSeq,
-            session?.id
+            session?.id,
+            getClockOffsetMs()
           );
         }
       } else {
@@ -879,7 +942,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             clockOffset,
             startAtServerMs
           );
-          setTimeout(async () => {
+          if (localResumeTimerRef.current) {
+            clearTimeout(localResumeTimerRef.current);
+          }
+          localResumeTimerRef.current = setTimeout(async () => {
+            localResumeTimerRef.current = null;
             if (gen !== selectionGenerationRef.current) return;
             const resumed = await audioService.resumeAudio();
             if (!resumed) {
@@ -913,7 +980,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               user.id,
               eventId,
               nextSeq,
-              session?.id
+              session?.id,
+              getClockOffsetMs()
             );
           }
         }
@@ -1130,7 +1198,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               {/* 3. Persistent YouTube Host Stage (Always mounted at full dimensions for WebView stability) */}
               {isYouTubeEngine && !previewOverrides && (
                 <View
-                  pointerEvents={showVideoCanvas ? 'auto' : 'none'}
+                  // The video is a canvas, never a control surface: taps
+                  // inside the player page toggle the iframe internally
+                  // and desync it from the app (the "tap the video works
+                  // but the button doesn't" trap). The app transport is
+                  // the only control, in BOTH modes.
+                  pointerEvents="none"
                   style={
                     showVideoCanvas ? styles.videoStageContainer : styles.backgroundHostWrap
                   }
@@ -1281,11 +1354,24 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     : 'Spotify Connected'}
                 </Text>
                 <Text style={[styles.spotifyConnectSubtitle, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
-                  {spotifyAccount?.product === 'premium'
-                    ? 'Premium linked · Spotify Connect or in-app stream'
-                    : 'Account linked · Streams in-app across both cars'}
+                  {spotifyNeedsReconnect
+                    ? 'Reconnect to show your top tracks here'
+                    : spotifyAccount?.product === 'premium'
+                      ? 'Premium linked · Spotify Connect or in-app stream'
+                      : 'Account linked · Streams in-app across both cars'}
                 </Text>
               </View>
+              {spotifyNeedsReconnect ? (
+                <TouchableOpacity
+                  onPress={handleConnectSpotify}
+                  style={[styles.spotifyConnectPill, { backgroundColor: '#1DB954' }]}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reconnect Spotify account"
+                >
+                  <Text style={[styles.spotifyConnectPillText, { color: '#FFFFFF' }]}>Reconnect</Text>
+                </TouchableOpacity>
+              ) : (
               <TouchableOpacity
                 onPress={handleDisconnectSpotify}
                 style={[styles.spotifyConnectPill, { backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(10,18,48,0.08)' }]}
@@ -1295,6 +1381,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               >
                 <Text style={[styles.spotifyConnectPillText, { color: colors.onBackground }]}>Disconnect</Text>
               </TouchableOpacity>
+              )}
             </View>
           ) : (
             <TouchableOpacity
@@ -1401,7 +1488,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               : selectedSource === 'youtube'
               ? 'TRENDING ON YOUTUBE'
               : selectedSource === 'spotify'
-              ? 'TOP SPOTIFY TRACKS'
+              ? 'YOUR TOP TRACKS ON SPOTIFY'
               : 'TRENDING ON AUDIUS'}
           </Text>
         </View>

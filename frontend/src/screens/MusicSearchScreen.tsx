@@ -103,7 +103,10 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         let songs: Song[] | null = [];
         if (source === 'audius') songs = await fetchAudiusTrending();
         else if (source === 'youtube') songs = await fetchYouTubeTrending();
-        else songs = await fetchSpotifyTopTracks();
+        else {
+          const top = await fetchSpotifyTopTracks();
+          songs = top.kind === 'ok' ? top.songs : [];
+        }
         if (gen !== defaultGenRef.current) return;
         if (songs && songs.length > 0) setResults(songs.slice(0, 15));
       } catch {
@@ -213,10 +216,23 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
                 trimmed
               )}&type=track&limit=25&market=IN`;
-              const res = await fetch(url, {
+              let res = await fetch(url, {
                 headers: { Authorization: `Bearer ${token}` },
                 signal,
               });
+              // 401 retry with a force-refreshed token — this screen
+              // never got the retry MusicTab received, so a revoked-but-
+              // unexpired token silently emptied every Spotify search
+              // here and fell through to the fallback catalogs.
+              if (res.status === 401) {
+                const fresh = await getValidSpotifyAccessToken(true);
+                if (fresh) {
+                  res = await fetch(url, {
+                    headers: { Authorization: `Bearer ${fresh}` },
+                    signal,
+                  });
+                }
+              }
 
               if (reqId !== searchRequestIdRef.current) return;
               if (res.ok) {
