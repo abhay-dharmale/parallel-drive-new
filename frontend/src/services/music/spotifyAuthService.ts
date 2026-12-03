@@ -32,6 +32,10 @@ const SPOTIFY_SCOPES = [
   'user-read-currently-playing',
   'user-read-private',
   'user-read-email',
+  // Powers the Spotify tab's default list ("Your top tracks"). Tokens
+  // granted before this scope existed simply lack it — the tab detects
+  // that and offers a one-tap reconnect instead of failing.
+  'user-top-read',
 ];
 
 const discovery = {
@@ -105,6 +109,29 @@ export async function getSpotifyAccountSummary(): Promise<SpotifyAccountSummary 
     product: tokens.product,
     userEmail: tokens.userEmail,
   };
+}
+
+/**
+ * Authenticated Spotify Web API GET with one 401 retry: a stored token
+ * can be revoked (password change, access revoked in Spotify settings)
+ * while its local expiry still looks valid, and the plain getter returns
+ * it as-is. Every Spotify read should go through here so a stale token
+ * self-heals via a forced refresh instead of surfacing as "no results".
+ */
+export async function spotifyApiFetch(path: string): Promise<Response | null> {
+  let token = await getValidSpotifyAccessToken();
+  if (!token) return null;
+  let res = await fetch(`https://api.spotify.com/v1${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) {
+    token = await getValidSpotifyAccessToken(true);
+    if (!token) return null;
+    res = await fetch(`https://api.spotify.com/v1${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+  return res;
 }
 
 // ── Silent Token Refresh ──────────────────────────────────────────────────────

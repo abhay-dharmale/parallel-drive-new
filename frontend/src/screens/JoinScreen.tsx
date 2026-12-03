@@ -41,19 +41,10 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
   const [clipboardCode, setClipboardCode] = useState<string | null>(initialClip);
   const isJoiningRef = useRef(false);
 
-  // Check clipboard on mount if not explicitly seeded
-  useEffect(() => {
-    if (initialClip) return;
-    (async () => {
-      try {
-        const text = await Clipboard.getStringAsync();
-        const clean = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-        if (clean.length === 6 && clean !== initialCode) {
-          setClipboardCode(clean);
-        }
-      } catch {}
-    })();
-  }, [initialCode, initialClip]);
+  // The clipboard is read ONLY on an explicit Paste tap (see
+  // handlePasteTap) — silently reading it on every mount is a privacy
+  // smell and triggers the OS paste notification. A code seeded by a
+  // deep link (initialClip) is explicit user action and still works.
 
   // If a deep link delivered a code, prefill it (DO NOT auto-submit)
   useEffect(() => {
@@ -71,6 +62,27 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       setError(null);
     }
   }, [clipboardCode]);
+
+  // Explicit paste: read the clipboard now, fill the code if it holds
+  // one, otherwise say so (instead of the old silent mount-time read).
+  const handlePasteTap = useCallback(async () => {
+    if (clipboardCode) {
+      handlePasteClipboard();
+      return;
+    }
+    try {
+      const text = await Clipboard.getStringAsync();
+      const clean = (text || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (clean.length === 6) {
+        setCode(clean);
+        setError(null);
+      } else {
+        setError('No drive code found in your clipboard. Copy the code first, then tap Paste.');
+      }
+    } catch {
+      setError('Could not read your clipboard.');
+    }
+  }, [clipboardCode, handlePasteClipboard]);
 
   const handleJoin = useCallback(async () => {
     const cleanCode = code.trim().toUpperCase();
@@ -263,10 +275,10 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
               isError={!!error}
             />
 
-            {/* Clipboard Chip (Paste KE8VFN) */}
-            {clipboardCode && code !== clipboardCode && (
+            {/* Clipboard Chip — explicit paste only (no silent reads) */}
+            {code.length < 6 && (
               <Pressable
-                onPress={handlePasteClipboard}
+                onPress={handlePasteTap}
                 style={({ pressed }) => [
                   styles.clipboardChip,
                   {
@@ -280,11 +292,11 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={`Paste code ${clipboardCode}`}
+                accessibilityLabel={clipboardCode ? `Paste code ${clipboardCode}` : 'Paste code from clipboard'}
               >
                 <AppIcon name="copy" size={16} color={colors.cobalt} style={{ marginRight: Spacing.xs }} />
                 <Text style={[Typography.labelMd, { color: colors.cobalt, fontWeight: '600' }]}>
-                  Paste {clipboardCode}
+                  {clipboardCode ? `Paste ${clipboardCode}` : 'Paste code'}
                 </Text>
               </Pressable>
             )}

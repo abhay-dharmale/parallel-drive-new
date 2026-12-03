@@ -72,7 +72,17 @@ class UnifiedMusicService {
     onStatusUpdate?: StatusCallback,
     timeoutMs = 25000
   ): Promise<boolean> {
-    const targetSource = track.youtubeVideoId ? 'youtube' : (track.source || 'audius');
+    // An explicit 'audius' source is authoritative: an Audius track must
+    // never be rerouted to the YouTube provider by a stray cross-match
+    // video id (that detour bypassed the Audius stream entirely). Other
+    // sources keep the cross-match routing (spotify → youtube when a
+    // video was resolved for it).
+    const targetSource =
+      track.source === 'audius'
+        ? 'audius'
+        : track.youtubeVideoId
+          ? 'youtube'
+          : (track.source || 'audius');
 
     // If switching between providers, unload previous provider first
     if (this.activeSource !== targetSource) {
@@ -100,7 +110,12 @@ class UnifiedMusicService {
     positionMs?: number,
     onStatusUpdate?: StatusCallback
   ): Promise<boolean> {
-    const targetSource = track.youtubeVideoId ? 'youtube' : (track.source || 'audius');
+    const targetSource =
+      track.source === 'audius'
+        ? 'audius'
+        : track.youtubeVideoId
+          ? 'youtube'
+          : (track.source || 'audius');
 
     if (this.activeSource !== targetSource) {
       const prevProvider = this.getProvider(this.activeSource);
