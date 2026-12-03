@@ -175,7 +175,6 @@ export class AudiusProvider implements IMusicProvider {
       pollInterval = setInterval(() => {
         if (settled) return;
         pollTicks++;
-        if (isReplacement && pollTicks < 2) return;
 
         if (this.currentGeneration !== expectedGeneration) {
           settled = true;
@@ -216,23 +215,34 @@ export class AudiusProvider implements IMusicProvider {
 
   // ─── IMusicProvider Implementation ──────────────────────────────────────────
 
-  async prepare(
+  /**
+   * Shared load setup for prepare() and playImmediate(): resolves the
+   * stream URL, reuses an already-loaded identical source when
+   * possible, otherwise points the native player at the URL. Does NOT
+   * wait for readiness — callers decide how to confirm.
+   */
+  private beginLoad(
     track: UnifiedTrack,
-    onStatusUpdate?: StatusCallback,
-    timeoutMs = 25000
-  ): Promise<boolean> {
+    onStatusUpdate?: StatusCallback
+  ): {
+    gen: number;
+    audioUrl: string;
+    canonicalUrl?: string;
+    replaced: boolean;
+    reused: boolean;
+  } | null {
     const songId = track.id;
     // Direct-stream fallback: Audius stream URLs are public redirects
     // (api.audius.co/v1/tracks/<id>/stream). If the backend resolver
     // failed to supply one, construct it from the track id instead of
     // failing the whole prepare — the backend must not be a single
     // point of failure for the one free source.
-    const audioUrl =
-      track.audioUrl ||
-      (songId && !track.youtubeVideoId
+    const canonicalUrl =
+      songId && !track.youtubeVideoId
         ? `https://api.audius.co/v1/tracks/${encodeURIComponent(songId)}/stream?app_name=ParallelDrive`
-        : undefined);
-    if (!songId || !audioUrl) return false;
+        : undefined;
+    const audioUrl = track.audioUrl || canonicalUrl;
+    if (!songId || !audioUrl) return null;
 
     if (onStatusUpdate) {
       this.currentStatusCallback = onStatusUpdate;
@@ -258,7 +268,7 @@ export class AudiusProvider implements IMusicProvider {
           status: 'ready',
         };
         this.attachStatusListener(this.player, gen, songId);
-        return true;
+        return { gen, audioUrl, canonicalUrl, replaced: false, reused: true };
       } catch (err) {
         console.warn('[AudiusProvider] failed to reuse loaded player:', err);
       }
@@ -267,41 +277,82 @@ export class AudiusProvider implements IMusicProvider {
     this.confirmedTrack = null;
     this.cleanupStatusSubscription();
 
-    try {
-      let replaced = false;
-      if (this.player) {
-        try {
-          this.player.pause();
-          this.player.replace({ uri: audioUrl });
-          replaced = true;
-        } catch (replaceErr) {
-          console.warn(
-            '[AudiusProvider] player.replace failed in prepare, recreating:',
-            replaceErr
-          );
-          this.cleanupPlayer();
-        }
-      }
-
-      if (!this.player) {
-        this.player = createAudioPlayer(
-          { uri: audioUrl },
-          // 1000ms (was 500): status callbacks dispatch into global app
-          // state, so each one re-renders the drive screen + music tab.
-          // Sync math never uses these — getPosition() reads the player's
-          // exact currentTime synchronously — and the scrubber now
-          // interpolates between updates, so 1s updates stay smooth.
-          { updateInterval: 1000 }
-        );
+    let replaced = false;
+    if (this.player) {
+      try {
         this.player.pause();
+        this.player.replace({ uri: audioUrl });
+        replaced = true;
+      } catch (replaceErr) {
+        console.warn(
+          '[AudiusProvider] player.replace failed, recreating:',
+          replaceErr
+        );
+        this.cleanupPlayer();
       }
+    }
 
-      const readiness = await this.waitForPlayerReady(
+    if (!this.player) {
+      this.player = createAudioPlayer(
+        { uri: audioUrl },
+        // 1000ms (was 500): status callbacks dispatch into global app
+        // state, so each one re-renders the drive screen + music tab.
+        // Sync math never uses these — getPosition() reads the player's
+        // exact currentTime synchronously — and the scrubber now
+        // interpolates between updates, so 1s updates stay smooth.
+        { updateInterval: 1000 }
+      );
+      this.player.pause();
+    }
+
+    return { gen, audioUrl, canonicalUrl, replaced, reused: false };
+  }
+
+  async prepare(
+    track: UnifiedTrack,
+    onStatusUpdate?: StatusCallback,
+    timeoutMs = 25000
+  ): Promise<boolean> {
+    let load: ReturnType<AudiusProvider['beginLoad']>;
+    try {
+      load = this.beginLoad(track, onStatusUpdate);
+    } catch (err) {
+      console.warn('[AudiusProvider] prepare setup failed:', (err as Error)?.message);
+      return false;
+    }
+    if (!load || !this.player) return false;
+    if (load.reused) return true;
+
+    const { gen } = load;
+    try {
+      let readiness = await this.waitForPlayerReady(
         this.player,
         gen,
         timeoutMs,
-        replaced
+        load.replaced
       );
+
+      // A pre-resolved content-node URL can be stale (the backend caches
+      // resolutions for ~10 min). If it never becomes ready, retry once
+      // with the canonical redirect URL before declaring failure.
+      if (
+        !readiness.success &&
+        load.canonicalUrl &&
+        load.audioUrl !== load.canonicalUrl &&
+        this.currentGeneration === gen &&
+        this.player
+      ) {
+        try {
+          this.player.replace({ uri: load.canonicalUrl });
+          load.audioUrl = load.canonicalUrl;
+          readiness = await this.waitForPlayerReady(
+            this.player,
+            gen,
+            timeoutMs,
+            true
+          );
+        } catch {}
+      }
 
       if (this.currentGeneration !== gen || !this.player) {
         return false;
@@ -314,24 +365,124 @@ export class AudiusProvider implements IMusicProvider {
       }
 
       this.confirmedTrack = {
-        songId,
+        songId: track.id,
         source: 'audius',
-        audioUrl,
+        audioUrl: load.audioUrl,
         generation: gen,
         status: 'ready',
       };
-      this.attachStatusListener(this.player, gen, songId);
+      this.attachStatusListener(this.player, gen, track.id);
       return true;
     } catch (err) {
-      console.warn(
-        '[AudiusProvider] prepare failed:',
-        (err as Error)?.message
-      );
+      console.warn('[AudiusProvider] prepare failed:', (err as Error)?.message);
       if (this.currentGeneration === gen) {
         this.cleanupPlayer();
         this.confirmedTrack = null;
       }
       return false;
+    }
+  }
+
+  /**
+   * Solo/local fast path: command play() as soon as the player exists
+   * instead of gating on the JS-observed READY state. The native
+   * player starts output at the earliest playable buffer on its own;
+   * the old gate added a native→JS→native round-trip (plus poll
+   * quantization) after the player was already ready. Readiness is
+   * confirmed in the background: a stale pre-resolved URL gets one
+   * canonical-URL retry, and a genuine failure surfaces through the
+   * status callback as isLoaded:false so the UI can react.
+   */
+  async playImmediate(
+    track: UnifiedTrack,
+    positionMs?: number,
+    onStatusUpdate?: StatusCallback
+  ): Promise<boolean> {
+    let load: ReturnType<AudiusProvider['beginLoad']>;
+    try {
+      load = this.beginLoad(track, onStatusUpdate);
+    } catch (err) {
+      console.warn('[AudiusProvider] playImmediate setup failed:', (err as Error)?.message);
+      return false;
+    }
+    if (!load || !this.player) return false;
+    if (load.reused) return this.playPrepared(track.id, positionMs);
+
+    const { gen } = load;
+    this.confirmedTrack = {
+      songId: track.id,
+      source: 'audius',
+      audioUrl: load.audioUrl,
+      generation: gen,
+      status: 'ready',
+    };
+    this.attachStatusListener(this.player, gen, track.id);
+
+    if (positionMs !== undefined && positionMs > 0) {
+      try {
+        await this.player.seekTo(Math.max(0, positionMs / 1000));
+      } catch {}
+      if (this.currentGeneration !== gen || !this.player) return false;
+    }
+
+    try {
+      this.player.play();
+      this.confirmedTrack.status = 'playing';
+    } catch (err) {
+      console.warn('[AudiusProvider] playImmediate play failed:', (err as Error)?.message);
+      return false;
+    }
+
+    void this.confirmImmediateInBackground(load, track.id);
+    return true;
+  }
+
+  private async confirmImmediateInBackground(
+    load: { gen: number; audioUrl: string; canonicalUrl?: string; replaced: boolean },
+    songId: string
+  ): Promise<void> {
+    if (!this.player) return;
+    let readiness = await this.waitForPlayerReady(
+      this.player,
+      load.gen,
+      12000,
+      load.replaced
+    );
+    if (this.currentGeneration !== load.gen || !this.player) return;
+
+    if (
+      !readiness.success &&
+      load.canonicalUrl &&
+      load.audioUrl !== load.canonicalUrl
+    ) {
+      try {
+        this.player.replace({ uri: load.canonicalUrl });
+        if (this.confirmedTrack?.songId === songId) {
+          this.confirmedTrack.audioUrl = load.canonicalUrl;
+        }
+        this.player.play();
+        readiness = await this.waitForPlayerReady(
+          this.player,
+          load.gen,
+          12000,
+          true
+        );
+        if (this.currentGeneration !== load.gen || !this.player) return;
+      } catch {}
+    }
+
+    if (!readiness.success) {
+      const cb = this.currentStatusCallback;
+      this.cleanupPlayer();
+      this.confirmedTrack = null;
+      cb?.({
+        isLoaded: false,
+        playing: false,
+        positionMillis: 0,
+        durationMillis: 0,
+        didJustFinish: false,
+        songId,
+      });
     }
   }
 

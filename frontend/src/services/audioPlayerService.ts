@@ -69,9 +69,10 @@ export async function prepareTrack(
 export async function playTrack(
   track: UnifiedTrack,
   positionMs?: number,
-  onStatusUpdate?: StatusCallback
+  onStatusUpdate?: StatusCallback,
+  options?: { immediate?: boolean }
 ): Promise<boolean> {
-  return unifiedMusicService.play(track, positionMs, onStatusUpdate);
+  return unifiedMusicService.play(track, positionMs, onStatusUpdate, options);
 }
 
 /**
