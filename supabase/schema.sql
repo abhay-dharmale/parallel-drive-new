@@ -219,8 +219,13 @@ $$;
 -- Enable replication for: public.sessions, public.session_locations
 -- (Required for postgres_changes subscriptions in the app)
 
--- ─── Realtime Channel Authorization (Supabase Realtime v2) ───
--- Enables RLS-based auth for Broadcast channels.
--- Run this after enabling "Realtime" in your Supabase project settings.
+-- ─── Realtime publication (postgres_changes ONLY) ────────────
+-- Adding tables to this publication enables postgres_changes events.
+-- It does NOT authorize Broadcast channels — that requires RLS
+-- policies on realtime.messages, which live in
+-- supabase/migrations/20261203_security_hardening.sql. (This comment
+-- previously claimed the statements below enabled channel
+-- authorization; they never did, and broadcast channels were open to
+-- any authenticated user who knew a session UUID.)
 ALTER PUBLICATION supabase_realtime ADD TABLE public.sessions;
 ALTER PUBLICATION supabase_realtime ADD TABLE public.session_locations;

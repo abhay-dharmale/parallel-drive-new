@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { InteractionManager } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { LogBox } from 'react-native';
@@ -27,8 +28,11 @@ function ThemedApp(): React.ReactElement {
   );
 }
 
-// Force splash screen to hide as soon as the root app component mounts
-SplashScreen.hideAsync().catch(() => {});
+// Hold the native splash until the root component mounts, then hide it
+// exactly once. Previously preventAutoHideAsync was never called and
+// hideAsync fired three times (module scope, effect, 100ms timer), so
+// the splash vanished instantly and flashed the in-app loading screen.
+SplashScreen.preventAutoHideAsync().catch(() => {});
 
 // Initialize MapLibre globally with null access token to prevent Android JNI crash
 try {
@@ -49,15 +53,15 @@ try {
 export default function App(): React.ReactElement {
   useEffect(() => {
     SplashScreen.hideAsync().catch(() => {});
-    const t = setTimeout(() => {
-      SplashScreen.hideAsync().catch(() => {});
-    }, 100);
     // RevenueCat was never initialised anywhere: with real keys,
     // isProUser() would skip its live entitlement check and read only the
     // cached flag (default false), paywalling even paying Pro users out
-    // of Spotify/YouTube permanently.
-    initPurchases().catch(() => {});
-    return () => clearTimeout(t);
+    // of Spotify/YouTube permanently. It no longer competes with first
+    // paint: init runs after the first interactions settle.
+    const task = InteractionManager.runAfterInteractions(() => {
+      initPurchases().catch(() => {});
+    });
+    return () => task.cancel();
   }, []);
 
   return (

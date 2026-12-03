@@ -78,13 +78,37 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     };
   }, []);
 
-  // Sync videoId when track changes
+  // Mirror of the play prop + the player's last REPORTED state. Commands
+  // compare the two: the iframe library only acts on prop transitions,
+  // so when the prop already holds the target value while the player
+  // reports the opposite state, the command must manufacture a
+  // transition (pulse) instead of being silently dropped.
+  const playPropRef = useRef(isPlaying);
+  const lastReportedStateRef = useRef<string>('');
+  const setPlayProp = useCallback((value: boolean) => {
+    playPropRef.current = value;
+    setPlayerPlayState(value);
+  }, []);
+  const pulsePlayProp = useCallback(
+    (target: boolean) => {
+      setPlayProp(!target);
+      setTimeout(() => setPlayProp(target), 60);
+    },
+    [setPlayProp]
+  );
+
+  // Sync videoId when track changes. The play prop is reset to false
+  // first: a leftover `true` made the library AUTO-PLAY the new video on
+  // cue (including on the receiver, before the scheduled sync start) and
+  // a leftover `false` after an autoplayed predecessor did the reverse.
+  // playPrepared remains the single start trigger for every track.
   useEffect(() => {
     if (targetVideoId && targetVideoId !== activeVideoId) {
       setHasEmbedError(false);
+      setPlayProp(false);
       setActiveVideoId(targetVideoId);
     }
-  }, [targetVideoId, activeVideoId]);
+  }, [targetVideoId, activeVideoId, setPlayProp]);
 
   // NOTE: there is deliberately NO effect mirroring app isPlaying into
   // playerPlayState. That mirror was a second writer of the play prop:
@@ -99,24 +123,37 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const initialVideoIdRef = useRef(targetVideoId);
 
   // Trigger playback when iframe finishes loading or cueing a new video
-  // while play is intended (per the provider's desired state). The pulse
-  // (false → true) manufactures the prop transition the iframe needs
-  // when a play command was issued while the prop already read true.
+  // while play is intended (per the provider's desired state) — but only
+  // when the player's own last report disagrees. The old version pulsed
+  // unconditionally and always ended at `true`, which MANUFACTURED the
+  // stuck state whenever the underlying play command had been dropped.
   const reassertPlayIfIntended = useCallback(() => {
-    if (youtubeProvider.isPlayDesired()) {
-      setPlayerPlayState(false);
-      setTimeout(() => setPlayerPlayState(true), 60);
+    if (youtubeProvider.isPlayDesired() && lastReportedStateRef.current !== 'playing') {
+      pulsePlayProp(true);
     }
-  }, []);
+  }, [pulsePlayProp]);
 
   // Register bridge with YouTubeProvider
   useEffect(() => {
     const bridge: YouTubePlayerBridge = {
+      // Edge-guaranteed commands: if the prop already holds the target
+      // value but the player reports the opposite state, pulse through
+      // the opposite value so the library sees a real transition.
       play: async () => {
-        setPlayerPlayState(true);
+        const reported = lastReportedStateRef.current;
+        if (playPropRef.current && reported !== 'playing' && reported !== 'buffering') {
+          pulsePlayProp(true);
+        } else {
+          setPlayProp(true);
+        }
       },
       pause: async () => {
-        setPlayerPlayState(false);
+        const reported = lastReportedStateRef.current;
+        if (!playPropRef.current && (reported === 'playing' || reported === 'buffering')) {
+          pulsePlayProp(false);
+        } else {
+          setPlayProp(false);
+        }
       },
       seekTo: async (seconds: number) => {
         if (playerRef.current) {
@@ -142,6 +179,9 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
           return true;
         }
 
+        // Cue, never autoplay: reset the play prop before the videoId
+        // changes so the library's load uses play=false.
+        setPlayProp(false);
         setActiveVideoId(vid);
 
         if (isIframeReady) {
@@ -200,6 +240,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   }, [reassertPlayIfIntended]);
 
   const onChangeState = useCallback((state: string) => {
+    lastReportedStateRef.current = state;
     youtubeProvider.onPlayerStateChange(state as YouTubePlayerState);
     if (state === 'playing' || state === 'buffering') {
       setHasEmbedError(false);

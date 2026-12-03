@@ -105,6 +105,24 @@ export class YouTubeProvider implements IMusicProvider {
       }
       this.stateWaiters = remaining;
     }
+    // Reconcile reported state against intent. The iframe can drift from
+    // the app's desired state (a dropped postMessage, a tap inside the
+    // player page, a WebView reload). Previously that drift was permanent
+    // and poisoned every later command; now the provider corrects it and
+    // never reports a "playing" the app didn't ask for.
+    if (state === 'playing' && !this.desiredPlaying && this.bridge) {
+      void this.bridge.pause().catch(() => {});
+      return; // do not report a playing state nobody requested
+    }
+    if (
+      (state === 'paused' || state === 'cued' || (state as string) === 'video cued') &&
+      this.desiredPlaying &&
+      this.bridge &&
+      this.confirmedTrack &&
+      this.confirmedTrack.status !== 'error'
+    ) {
+      void this.bridge.play().catch(() => {});
+    }
     if (state === 'playing') {
       this.isPlayingState = true;
       if (this.confirmedTrack) this.confirmedTrack.status = 'playing';
@@ -115,6 +133,7 @@ export class YouTubeProvider implements IMusicProvider {
           positionMillis: this.lastPositionMs,
           durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
           didJustFinish: false,
+          songId: this.confirmedTrack?.songId,
         });
       }
     } else if (state === 'paused') {
@@ -127,6 +146,7 @@ export class YouTubeProvider implements IMusicProvider {
           positionMillis: this.lastPositionMs,
           durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
           didJustFinish: false,
+          songId: this.confirmedTrack?.songId,
         });
       }
     } else if (state === 'ended') {
@@ -139,6 +159,7 @@ export class YouTubeProvider implements IMusicProvider {
           positionMillis: this.lastPositionMs,
           durationMillis: this.lastPositionMs,
           didJustFinish: true,
+          songId: this.confirmedTrack?.songId,
         });
       }
     }
@@ -158,6 +179,7 @@ export class YouTubeProvider implements IMusicProvider {
         positionMillis: this.lastPositionMs,
         durationMillis: 0,
         didJustFinish: false,
+        songId: this.confirmedTrack?.songId,
       });
     }
   }
@@ -204,6 +226,7 @@ export class YouTubeProvider implements IMusicProvider {
             positionMillis: this.lastPositionMs,
             durationMillis: durationMs > 0 ? durationMs : 0,
             didJustFinish: false,
+            songId: expectedSongId,
           });
         }
       } catch {
@@ -288,6 +311,18 @@ export class YouTubeProvider implements IMusicProvider {
       return false;
     }
 
+    // Already confirmed playing this track — nothing to verify.
+    if (this.isPlayingState && this.lastKnownPlayerState === 'playing') {
+      this.startPolling(trackId, gen);
+      this.confirmedTrack.status = 'playing';
+      return true;
+    }
+    // Force verification to wait for a FRESH 'playing' event: a stale
+    // lastKnownPlayerState of 'playing' (left over from before a dropped
+    // pause) used to make waitForPlayerState pass instantly for a player
+    // that was actually silent.
+    this.lastKnownPlayerState = 'buffering';
+
     try {
       if (positionMs > 0) {
         await this.bridge.seekTo(positionMs / 1000);
@@ -326,24 +361,50 @@ export class YouTubeProvider implements IMusicProvider {
 
   async pause(): Promise<void> {
     this.desiredPlaying = false;
-    this.stopPolling();
+    let confirmed = this.lastKnownPlayerState === 'paused' || this.lastKnownPlayerState === 'ended';
     if (this.bridge) {
       try {
         await this.bridge.pause();
         // Verify: a dropped prop transition used to leave the iframe
         // playing while the app showed paused — the "pause doesn't stop
-        // it" bug. Wait briefly for the player's own confirmation.
-        await this.waitForPlayerState(['paused', 'ended'], 1500);
+        // it" bug. Polling stays alive during verification (it used to be
+        // stopped first, leaving a state event as the only witness).
+        confirmed = await this.waitForPlayerState(['paused', 'ended'], 1500);
+        if (!confirmed) {
+          // One retry — the host bridge pulses the prop, which recovers
+          // the stuck-state case.
+          await this.bridge.pause();
+          confirmed = await this.waitForPlayerState(['paused', 'ended'], 1000);
+        }
       } catch {}
     }
+    this.stopPolling();
     if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
     this.isPlayingState = false;
+    if (!confirmed && this.currentStatusCallback) {
+      // The pause could not be confirmed: report the player's REAL state
+      // so the UI stops claiming a pause that never happened.
+      this.currentStatusCallback({
+        isLoaded: true,
+        playing: this.lastKnownPlayerState === 'playing',
+        positionMillis: this.lastPositionMs,
+        durationMillis: this.currentTrackDurationSec ? this.currentTrackDurationSec * 1000 : 0,
+        didJustFinish: false,
+        songId: this.confirmedTrack?.songId,
+      });
+    }
   }
 
   async resume(): Promise<boolean> {
     if (this.bridge && this.confirmedTrack) {
       this.desiredPlaying = true;
       try {
+        if (this.isPlayingState && this.lastKnownPlayerState === 'playing') {
+          this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
+          this.confirmedTrack.status = 'playing';
+          return true;
+        }
+        this.lastKnownPlayerState = 'buffering';
         await this.bridge.play();
         this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
         const confirmed = await this.waitForPlayerState(['playing'], 2500);

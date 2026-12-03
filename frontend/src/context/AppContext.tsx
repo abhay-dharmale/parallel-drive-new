@@ -159,7 +159,7 @@ export type AppAction =
   | { type: 'PARTNER_CONNECTED'; payload: { id: string; displayName: string } }
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
-  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number } }
+  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData } }
   | {
       type: 'SET_MY_LOCATION';
       payload: {
@@ -335,7 +335,13 @@ function reducer(state: AppState, action: AppAction): AppState {
         partner: state.partner
           ? {
               ...state.partner,
-              location: action.payload,
+              location: { latitude: action.payload.latitude, longitude: action.payload.longitude },
+              // Proximity rides along when the sender handler computed
+              // it — one dispatch per partner tick instead of two (each
+              // dispatch re-renders every global-state consumer).
+              ...(action.payload.proximity
+                ? { proximity: action.payload.proximity }
+                : null),
               lastSeen: Date.now(),
               isConnected: true,
             }
@@ -492,6 +498,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Handshake and playback refs
   const pendingInviteRef = useRef<string | null>(null);
   const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduledResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Watermark of the newest transport event (pause/resume/start) applied
+  // on this device. Pause and resume broadcasts used to be ordered by
+  // arrival alone, and pending resume/start timers were never cancelled
+  // by a pause — the cross-device "pause war". Handlers now compare
+  // against this watermark (pause wins ties) and a pause cancels both
+  // scheduled timers.
+  const lastTransportRef = useRef<{ seq: number; serverTs: number; kind: 'pause' | 'resume' | 'start' }>({
+    seq: 0,
+    serverTs: 0,
+    kind: 'pause',
+  });
 
   // AppState mirror refs for stale-free asynchronous event handlers
   const userRef = useRef(state.user);
@@ -544,24 +562,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // sample of the rest, which is the least-queued, most symmetric one.
   const lastClockSyncAtRef = useRef<number>(0);
   const syncServerClock = useCallback(async (sessionId: string) => {
-    let best: { rtt: number; offset: number } | null = null;
-    for (let sample = 0; sample < 3; sample++) {
+    const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
         const t0 = Date.now();
         const res = await authFetch(`/api/sessions/${sessionId}/time`);
         const t1 = Date.now();
-        if (!res.ok) break;
+        if (!res.ok) return null;
         const data = (await res.json()) as { serverTimestamp: number };
         const rtt = Math.max(0, t1 - t0);
         const serverEstimated = data.serverTimestamp + Math.round(rtt / 2);
-        const offset = serverEstimated - t1;
-        if (sample > 0 && (!best || rtt < best.rtt)) {
-          best = { rtt, offset };
-        }
+        return { rtt, offset: serverEstimated - t1 };
       } catch (err) {
         console.warn('[MusicSync] Clock sync error:', err);
-        break;
+        return null;
       }
+    };
+    // Warm-up sample first (absorbs token fetch / cold function), then
+    // the two measured samples race in PARALLEL and the minimum-RTT one
+    // wins — the same estimate quality as the old serial loop for one
+    // round-trip less of channel-setup latency.
+    await takeSample();
+    const samples = await Promise.all([takeSample(), takeSample()]);
+    let best: { rtt: number; offset: number } | null = null;
+    for (const s of samples) {
+      if (s && (!best || s.rtt < best.rtt)) best = s;
     }
     if (best) {
       clockOffsetMsRef.current = best.offset;
@@ -673,6 +697,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     let mounted = true;
     let signingIn = false;
+    let autoRetries = 0;
+
+    // After the in-call retries are exhausted, AUTH_READY(null) used to
+    // leave the app on a permanent "Connection unavailable — retrying…"
+    // screen where nothing ever retried. Schedule real retries (bounded)
+    // so the message is true and a transient outage self-heals.
+    function scheduleAutoRetry() {
+      if (!mounted || autoRetries >= 4) return;
+      autoRetries += 1;
+      setTimeout(() => {
+        if (mounted) void signInAnon(1);
+      }, 6000);
+    }
 
     async function signInAnon(attempt = 1): Promise<void> {
       if (signingIn || !mounted) return;
@@ -687,6 +724,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             return signInAnon(attempt + 1);
           }
           dispatch({ type: 'AUTH_READY', payload: null });
+          scheduleAutoRetry();
           return;
         }
         dispatch({
@@ -700,6 +738,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return signInAnon(attempt + 1);
         }
         dispatch({ type: 'AUTH_READY', payload: null });
+        scheduleAutoRetry();
       } finally {
         signingIn = false;
       }
@@ -711,19 +750,32 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       } = await supabase.auth.getSession();
 
       if (session?.user && mounted) {
-        const { data: userData } = await supabase
-          .from('users')
-          .select('display_name')
-          .eq('id', session.user.id)
-          .maybeSingle();
-
+        // AUTH_READY fires immediately: the display name is only needed
+        // when creating/joining a drive, but this users-table query used
+        // to gate EVERY cold start on a sequential network round-trip.
+        // Fetch it in the background and patch it in when it lands.
         dispatch({
           type: 'AUTH_READY',
-          payload: {
-            id: session.user.id,
-            displayName: userData?.display_name ?? '',
-          },
+          payload: { id: session.user.id, displayName: '' },
         });
+        void (async () => {
+          try {
+            const { data: userData } = await supabase
+              .from('users')
+              .select('display_name')
+              .eq('id', session.user.id)
+              .maybeSingle();
+            const name = userData?.display_name ?? '';
+            if (mounted && name) {
+              dispatch({
+                type: 'SET_USER',
+                payload: { id: session.user.id, displayName: name },
+              });
+            }
+          } catch {
+            // Name stays blank until the user sets it at drive setup.
+          }
+        })();
         return;
       }
 
@@ -783,7 +835,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       pendingInviteRef.current = null;
 
       const channel = supabase.channel(`session:${sessionId}`, {
-        config: { broadcast: { self: false } },
+        // Private channel: Realtime Authorization (RLS policies on
+        // realtime.messages, see the 20261203 security migration)
+        // restricts subscribe/broadcast on session:* topics to the
+        // session's two participants. On a public channel anyone with
+        // the session UUID + the app's public key could read the raw
+        // GPS broadcast and inject forged partner events.
+        config: { broadcast: { self: false }, private: true },
       });
 
       activeSessionIdRef.current = sessionId;
@@ -830,21 +888,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        dispatch({
-          type: 'SET_PARTNER_LOCATION',
-          payload: { latitude: partLat, longitude: partLng },
-        });
+        // Sender must be the paired partner. Broadcast channels are not
+        // access-controlled by the backend alone, so a payload from any
+        // other user id (forged or stray) is dropped here — previously
+        // any non-self id was rendered as the partner's live position.
+        const expectedPartnerId = partnerRef.current?.id;
+        if (expectedPartnerId && senderUserId !== expectedPartnerId) {
+          return;
+        }
 
         const myLoc = myLocationRef.current;
-        if (!myLoc) return;
+        const proximity = myLoc
+          ? calculateProximity(myLoc.latitude, myLoc.longitude, partLat, partLng)
+          : undefined;
+        dispatch({
+          type: 'SET_PARTNER_LOCATION',
+          payload: { latitude: partLat, longitude: partLng, proximity },
+        });
 
-        const proximity = calculateProximity(
-          myLoc.latitude,
-          myLoc.longitude,
-          partLat,
-          partLng
-        );
-        dispatch({ type: 'UPDATE_PARTNER_PROXIMITY', payload: proximity });
+        if (!myLoc) return;
 
         if (partnerDisconnectTimerRef.current) {
           clearTimeout(partnerDisconnectTimerRef.current);
@@ -995,12 +1057,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             const onReceiverPlaybackStatus: audioService.StatusCallback = (status) => {
               if (!status.isLoaded) return;
               if (musicRef.current.currentSong?.id !== song.id) return;
+              // Drop events belonging to another track (shared player /
+              // callback slot — see MusicTab's selector callback).
+              if (status.songId && status.songId !== song.id) return;
 
               dispatch({
                 type: 'UPDATE_POSITION',
                 payload: {
                   positionMs: status.positionMillis,
-                  durationMs: Math.max(status.durationMillis ?? 0, (song.duration || 0) * 1000),
+                  durationMs:
+                    status.durationMillis && status.durationMillis > 0
+                      ? status.durationMillis
+                      : (song.duration || 0) * 1000,
                 },
               });
               // Close the feedback loop on the receiver too (MusicTab's
@@ -1017,9 +1085,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             };
 
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
+            if (!resolvedAudioUrl && (song.source === 'audius' || !song.source)) {
+              // Receiver parity with the selector's fast path: an Audius
+              // track prepares against the public stream URL directly.
+              // The old flow ran a serial backend chain here (up to
+              // ~90s) and then a three-stage prepare, so music_ready
+              // could be minutes late — the sender sat in "Syncing…"
+              // the whole time.
+              resolvedAudioUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(song.id)}/stream?app_name=ParallelDrive`;
+            }
             if (!resolvedAudioUrl && song.source !== 'youtube') {
               try {
-                const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`).catch(() => null);
+                const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`, { timeoutMs: 8000 }).catch(() => null);
                 if (resp && resp.ok) {
                   const data = await resp.json();
                   if (data.audioUrl) resolvedAudioUrl = data.audioUrl;
@@ -1029,11 +1106,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               if (!resolvedAudioUrl && song.title) {
                 try {
                   const q = `${song.title} ${song.artist || ''}`.trim();
-                  const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(q)}&source=audius`).catch(() => null);
+                  const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(q)}&source=audius`, { timeoutMs: 8000 }).catch(() => null);
                   if (searchResp && searchResp.ok) {
                     const songs = await searchResp.json();
                     if (Array.isArray(songs) && songs.length > 0) {
-                      const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`).catch(() => null);
+                      const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`, { timeoutMs: 8000 }).catch(() => null);
                       if (playResp && playResp.ok) {
                         const playData = await playResp.json();
                         if (playData.audioUrl) resolvedAudioUrl = playData.audioUrl;
@@ -1096,8 +1173,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 return; // CRITICAL: Stop immediately. Never fall through to Audius generic audio resolution!
               }
             } else if (resolvedAudioUrl) {
-              // STAGE 1: Try supplied stream URL first for Audius
-              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
+              // STAGE 1: Prepare the supplied/direct stream URL for
+              // Audius — same provider path and a 10s budget, matching
+              // the selector (prepareAudio's unbounded 25s default was
+              // half the receiver's stall).
+              loaded = await audioService.prepareTrack(
+                { ...unifiedTrack, audioUrl: resolvedAudioUrl },
+                onReceiverPlaybackStatus,
+                10000
+              );
               if (!loaded) {
                 console.warn('[music] Supplied stream URL failed or expired, requesting fresh URL with forceRefresh=true');
                 resolvedAudioUrl = '';
@@ -1109,7 +1193,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               if (pendingInviteRef.current !== eventId) return;
               try {
                 const res = await authFetch(
-                  `/api/music/play/${encodeURIComponent(song.id)}?forceRefresh=true`
+                  `/api/music/play/${encodeURIComponent(song.id)}?forceRefresh=true`,
+                  { timeoutMs: 8000 }
                 );
                 if (!res.ok) {
                   if (res.status === 429) {
@@ -1155,7 +1240,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               if (pendingInviteRef.current !== eventId) return;
 
               // STAGE 3: Try preparing with the fresh URL
-              loaded = await audioService.prepareAudio(song.id, resolvedAudioUrl, onReceiverPlaybackStatus);
+              loaded = await audioService.prepareTrack(
+                { ...unifiedTrack, audioUrl: resolvedAudioUrl },
+                onReceiverPlaybackStatus,
+                10000
+              );
               if (!loaded) {
                 console.warn('[music] Audio preparation failed on fresh URL retry for song:', song.id);
                 if (pendingInviteRef.current !== eventId) return;
@@ -1446,6 +1535,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             delay = Math.max(0, startAt - Date.now());
           }
 
+          const startSeq = typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current;
+          lastTransportRef.current = {
+            seq: startSeq,
+            serverTs: typeof startAtServerMs === 'number' ? startAtServerMs : lastTransportRef.current.serverTs,
+            kind: 'start',
+          };
+
           scheduledStartTimerRef.current = setTimeout(async () => {
             scheduledStartTimerRef.current = null;
 
@@ -1453,6 +1549,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               return;
             }
             if (musicRef.current.currentSong?.id !== songId) {
+              return;
+            }
+            // A pause that landed after this start was scheduled wins —
+            // the pause handler also clears this timer, this is the
+            // belt-and-braces check for a pause in the same tick.
+            const nowT = lastTransportRef.current;
+            if (nowT.kind === 'pause' && nowT.seq >= startSeq) {
               return;
             }
 
@@ -1609,6 +1712,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: p.eventSeq });
         }
 
+        // Transport watermark: a pause cancels any pending scheduled
+        // resume/start on this device, and records itself as the newest
+        // transport event so a stale resume timer can't resurrect
+        // playback afterwards.
+        if (scheduledResumeTimerRef.current) {
+          clearTimeout(scheduledResumeTimerRef.current);
+          scheduledResumeTimerRef.current = null;
+        }
+        if (scheduledStartTimerRef.current) {
+          clearTimeout(scheduledStartTimerRef.current);
+          scheduledStartTimerRef.current = null;
+        }
+        lastTransportRef.current = {
+          seq: typeof p.eventSeq === 'number' ? p.eventSeq : lastTransportRef.current.seq,
+          serverTs: typeof p.serverTimestamp === 'number' ? p.serverTimestamp : lastTransportRef.current.serverTs,
+          kind: 'pause',
+        };
+
         const currentSong = musicRef.current.currentSong;
         if (!currentSong || p.songId !== currentSong.id) {
           return;
@@ -1643,18 +1764,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           })();
         }
 
-        if (musicRef.current.tickAuthorityUserId === userRef.current?.id) {
-          persistAuthoritativeMusicState(sessionId, {
-            eventId: p.eventId || musicRef.current.activeEventId || 'pause',
-            eventSeq: musicEventSeqRef.current,
-            songId: p.songId,
-            songMetadata: currentSong,
-            playbackAuthorityUserId: musicRef.current.tickAuthorityUserId,
-            requestingUserId: p.requestingUserId,
-            positionMs: validPos ?? musicRef.current.positionMs,
-            isPlaying: false,
-          });
-        }
+        // Persist the pause regardless of who holds tick authority: a
+        // non-authority pause used to never reach the snapshot, so a
+        // later reconnect/reconcile resurrected the song as "playing"
+        // and resumed it on both devices.
+        persistAuthoritativeMusicState(sessionId, {
+          eventId: p.eventId || musicRef.current.activeEventId || 'pause',
+          eventSeq: musicEventSeqRef.current,
+          songId: p.songId,
+          songMetadata: currentSong,
+          playbackAuthorityUserId: musicRef.current.tickAuthorityUserId || userRef.current?.id || p.requestingUserId,
+          requestingUserId: p.requestingUserId,
+          positionMs: validPos ?? musicRef.current.positionMs,
+          isPlaying: false,
+        });
       });
 
       // ── music_resume ──────────────────────────────────────────
@@ -1688,6 +1811,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: p.eventSeq });
         }
 
+        // Transport watermark: reject a resume that is not strictly
+        // newer than the last transport event applied here. On a full
+        // tie (same seq, same server timestamp) a pause beats a resume,
+        // so two devices acting in the same instant converge instead of
+        // ending in opposite states.
+        const resumeSeq = typeof p.eventSeq === 'number' ? p.eventSeq : lastTransportRef.current.seq;
+        const resumeTs = typeof p.serverTimestamp === 'number' ? p.serverTimestamp : 0;
+        const lastT = lastTransportRef.current;
+        if (
+          resumeSeq < lastT.seq ||
+          (resumeSeq === lastT.seq && resumeTs < lastT.serverTs) ||
+          (resumeSeq === lastT.seq && resumeTs === lastT.serverTs && lastT.kind === 'pause')
+        ) {
+          return;
+        }
+        lastTransportRef.current = { seq: resumeSeq, serverTs: resumeTs, kind: 'resume' };
+        const resumeWatermark = { seq: resumeSeq, serverTs: resumeTs };
+
         const currentSong = musicRef.current.currentSong;
         if (!currentSong || p.songId !== currentSong.id) {
           return;
@@ -1710,6 +1851,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // back to immediate resume.
           const doResume = async () => {
             if (musicRef.current.currentSong?.id !== p.songId) return;
+            // Fire-time revalidation: a pause that landed after this
+            // resume was scheduled must win — the anonymous timer used
+            // to resurrect playback ~600ms after the partner paused.
+            const nowT = lastTransportRef.current;
+            if (
+              nowT.kind === 'pause' &&
+              (nowT.seq > resumeWatermark.seq ||
+                (nowT.seq === resumeWatermark.seq && nowT.serverTs >= resumeWatermark.serverTs))
+            ) {
+              return;
+            }
             await audioService.resumeAudio();
             dispatch({ type: 'SET_PLAYING', payload: true });
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
@@ -1724,7 +1876,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               p.startAtServerMs - (Date.now() + clockOffsetMsRef.current)
             );
             if (resumeDelay > 30) {
-              setTimeout(() => void doResume(), resumeDelay);
+              if (scheduledResumeTimerRef.current) {
+                clearTimeout(scheduledResumeTimerRef.current);
+              }
+              scheduledResumeTimerRef.current = setTimeout(() => {
+                scheduledResumeTimerRef.current = null;
+                void doResume();
+              }, resumeDelay);
             } else {
               await doResume();
             }
@@ -2071,6 +2229,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ── Authoritative Session Reconciliation ──────────────────
       const reconcileSession = async () => {
         if (channelRef.current !== channel) return;
+        // Music-state and route-proposal catch-ups are independent of the
+        // session response — fire them NOW, in parallel with it. They
+        // used to run strictly after (three sequential round-trips
+        // before partner/destination/music state settled on every
+        // subscribe and reconnect); their results are consumed below in
+        // the original order.
+        const musicResPromise = authFetch(`/api/sessions/${sessionId}/music-state`).catch(() => null);
+        const routeResPromise = authFetch(`/api/sessions/${sessionId}/route-proposals/active`).catch(() => null);
         try {
           const res = await authFetch(`/api/sessions/${sessionId}`);
           if (channelRef.current !== channel || !res.ok) return;
@@ -2232,8 +2398,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
           // Authoritative Music State Reconnection Catch-up
           try {
-            const musicRes = await authFetch(`/api/sessions/${sessionId}/music-state`);
-            if (musicRes.ok) {
+            const musicRes = await musicResPromise;
+            if (musicRes && musicRes.ok) {
               const musicSnap = await musicRes.json();
               if (musicSnap.active && musicSnap.state) {
                 const s = musicSnap.state;
@@ -2324,8 +2490,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
           // Authoritative Active Route Proposal Reconnection Catch-up
           try {
-            const routeRes = await authFetch(`/api/sessions/${sessionId}/route-proposals/active`);
-            if (routeRes.ok) {
+            const routeRes = await routeResPromise;
+            if (routeRes && routeRes.ok) {
               const routeSnap = await routeRes.json();
               if (routeSnap.proposal) {
                 const p = routeSnap.proposal;

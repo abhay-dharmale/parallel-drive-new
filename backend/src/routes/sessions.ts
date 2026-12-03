@@ -60,8 +60,8 @@ async function upsertUser(userId: string, displayName: string): Promise<void> {
 // ─── POST /api/sessions/create ────────────────────────────────────────────────
 router.post(
   '/create',
-  sessionLimiter,
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
     const rawName = (req.body as { displayName?: string }).displayName ?? '';
@@ -103,7 +103,9 @@ router.post(
         return;
       }
 
-      console.log(`[sessions/create][${reqId}] Session created: ${session.id} (${session.code}) for user: ${userId}`);
+      // Codes are bearer credentials while live: log only a 2-char
+      // prefix (enough to correlate a user's report) + the session id.
+      console.log(`[sessions/create][${reqId}] Session created: ${session.id} (code ${session.code.slice(0, 2)}••) for user: ${userId}`);
 
       res.status(201).json({
         sessionId: session.id,
@@ -125,8 +127,8 @@ router.post(
 // ─── POST /api/sessions/join ──────────────────────────────────────────────────
 router.post(
   '/join',
-  sessionLimiter,
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
     const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
@@ -238,7 +240,7 @@ router.post(
       const creatorRecord = (session.creator as unknown as { display_name: string }[] | null)?.[0] ?? (session.creator as any) ?? null;
       const creatorDisplayName = creatorRecord?.display_name ?? 'Driver';
 
-      console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (${code})`);
+      console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (code ${code.slice(0, 2)}••)`);
 
       res.status(200).json({
         sessionId: session.id,
@@ -267,6 +269,7 @@ router.post(
 router.get(
   '/:id',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
@@ -376,6 +379,7 @@ router.get(
 router.post(
   '/:id/heartbeat',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
@@ -476,6 +480,7 @@ router.post(
 router.post(
   '/:id/decision',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
@@ -624,6 +629,7 @@ router.post(
 router.patch(
   '/:id/end',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
@@ -699,6 +705,7 @@ async function getActiveSessionParticipant(
 router.get(
   '/:id/time',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -791,6 +798,35 @@ export interface RouteProposalResponse {
 
 // ─── Serialization & Mapping Helpers ──────────────────────────────────────────
 
+/**
+ * Partner-supplied media URLs are forwarded to the other participant's
+ * phone, which loads them in its image component / media player. Only
+ * allow public https URLs: no http (tracking pixels), no localhost or
+ * private/loopback IP literals (the partner's phone must never be made
+ * to fetch addresses on its own LAN — client-side SSRF).
+ */
+export function safeMediaUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:') return null;
+  const host = url.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local')) return null;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) {
+      return null;
+    }
+  }
+  if (host === '::1' || host.startsWith('fe80:')) return null;
+  return value;
+}
+
 export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {
   const metadata = typeof row.song_metadata === 'object' && row.song_metadata !== null
     ? row.song_metadata
@@ -804,9 +840,9 @@ export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {
     songMetadata: {
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
-      artworkUrl: metadata.artworkUrl || metadata.thumbnail || null,
+      artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
       durationMs: Number(metadata.durationMs ?? (metadata.duration ? metadata.duration * 1000 : 0)),
-      streamUrl: metadata.streamUrl || metadata.audioUrl || null,
+      streamUrl: safeMediaUrl(metadata.streamUrl || metadata.audioUrl),
     },
     playbackAuthorityUserId: row.playback_authority_user_id,
     lastRequestedByUserId: row.last_requested_by_user_id || row.requesting_user_id || row.playback_authority_user_id,
@@ -831,9 +867,9 @@ export function normalizeMusicSnapshot(cached: any): MusicStateSnapshot {
     songMetadata: {
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
-      artworkUrl: metadata.artworkUrl || metadata.thumbnail || null,
+      artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
       durationMs: Number(metadata.durationMs ?? (metadata.duration ? metadata.duration * 1000 : 0)),
-      streamUrl: metadata.streamUrl || metadata.audioUrl || null,
+      streamUrl: safeMediaUrl(metadata.streamUrl || metadata.audioUrl),
     },
     playbackAuthorityUserId: cached.playbackAuthorityUserId,
     lastRequestedByUserId: cached.lastRequestedByUserId || cached.requestingUserId || cached.playbackAuthorityUserId,
@@ -1100,6 +1136,7 @@ export function validateRouteProposalBody(body: unknown): {
 router.post(
   '/:id/music-state',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1198,8 +1235,14 @@ router.post(
             return;
           }
 
+          // Log the RPC's raw error server-side; clients get a generic
+          // message (raw Postgres/RPC text leaks internal function and
+          // schema detail to any participant who triggers it).
+          if (rpcRes.error) {
+            console.error('[sessions/music-state] RPC refused:', rpcRes.error, rpcRes.code || '');
+          }
           res.status(400).json({
-            error: rpcRes.error || 'Failed to save music state',
+            error: 'Failed to save music state',
             code: rpcRes.code || 'SAVE_FAILED',
           });
           return;
@@ -1229,6 +1272,7 @@ router.post(
 router.get(
   '/:id/music-state',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1278,6 +1322,7 @@ router.get(
 router.post(
   '/:id/destination',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1296,9 +1341,23 @@ router.post(
       res.status(400).json({ error: 'Valid destinationName is required' });
       return;
     }
+    if (!clearing && destinationName.length > 200) {
+      res.status(400).json({ error: 'destinationName is too long' });
+      return;
+    }
     if (!clearing && (destinationLat === null || destinationLng === null)) {
       // Coordinates are required so join/recovery never have to guess them by re-geocoding the name.
       res.status(400).json({ error: 'destinationLat and destinationLng are required' });
+      return;
+    }
+    if (
+      !clearing &&
+      ((destinationLat as number) < -90 ||
+        (destinationLat as number) > 90 ||
+        (destinationLng as number) < -180 ||
+        (destinationLng as number) > 180)
+    ) {
+      res.status(400).json({ error: 'destination coordinates out of range' });
       return;
     }
 
@@ -1359,6 +1418,7 @@ router.post(
 router.post(
   ['/:id/route-proposal', '/:id/route-proposals'],
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1475,6 +1535,7 @@ router.post(
 router.post(
   ['/:id/route-proposal/:proposalId/decision', '/:id/route-proposals/:proposalId/decision'],
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const proposalId = req.params.proposalId as string;
@@ -1504,27 +1565,27 @@ router.post(
       if (rpcRes.success === false) {
         switch (rpcRes.code) {
           case 'NOT_FOUND':
-            res.status(404).json({ error: rpcRes.error || 'Route proposal not found' });
+            res.status(404).json({ error: 'Route proposal not found' });
             return;
           case 'SELF_DECISION':
-            res.status(403).json({ error: rpcRes.error || 'Proposer cannot decide on their own route proposal' });
+            res.status(403).json({ error: 'Proposer cannot decide on their own route proposal' });
             return;
           case 'EXPIRED':
-            res.status(410).json({ error: rpcRes.error || 'Route proposal has expired' });
+            res.status(410).json({ error: 'Route proposal has expired' });
             return;
           case 'ALREADY_DECIDED':
-            res.status(409).json({ error: rpcRes.error || 'Route proposal is already decided' });
+            res.status(409).json({ error: 'Route proposal is already decided' });
             return;
           case 'DESTINATION_OBSOLETE':
             res.status(409).json({
-              error: rpcRes.error || 'Route proposal destination version does not match current session destination',
+              error: 'Route proposal destination version does not match current session destination',
               code: 'DESTINATION_OBSOLETE',
               sessionDestinationVersion: rpcRes.sessionDestinationVersion,
               proposalDestinationVersion: rpcRes.proposalDestinationVersion,
             });
             return;
           default:
-            res.status(400).json({ error: rpcRes.error || 'Could not record route decision' });
+            res.status(400).json({ error: 'Could not record route decision' });
             return;
         }
       }
@@ -1555,6 +1616,7 @@ router.post(
 router.get(
   '/:id/route-proposals/active',
   requireAuth,
+  sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;

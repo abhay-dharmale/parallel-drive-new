@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 
 const supabaseUrl: string = process.env.EXPO_PUBLIC_SUPABASE_URL ?? '';
 const supabaseAnonKey: string =
@@ -12,9 +13,75 @@ if (!supabaseUrl || !supabaseAnonKey) {
   );
 }
 
+/**
+ * Supabase auth storage backed by the OS keystore (expo-secure-store)
+ * instead of plaintext AsyncStorage: the stored value includes the
+ * refresh token, and AsyncStorage is readable on rooted/extracted
+ * devices. SecureStore caps values at ~2KB, so the session JSON is
+ * chunked. Reads fall back to the legacy AsyncStorage copy once and
+ * migrate it, so existing installs are not signed out by the switch.
+ */
+const SECURE_CHUNK_SIZE = 1600;
+const secureAuthStorage = {
+  getItem: async (key: string): Promise<string | null> => {
+    try {
+      const countRaw = await SecureStore.getItemAsync(`${key}__chunks`);
+      if (countRaw) {
+        const count = parseInt(countRaw, 10);
+        let out = '';
+        for (let i = 0; i < count; i++) {
+          const part = await SecureStore.getItemAsync(`${key}__${i}`);
+          if (part == null) return null;
+          out += part;
+        }
+        return out;
+      }
+      const legacy = await AsyncStorage.getItem(key);
+      if (legacy) {
+        await secureAuthStorage.setItem(key, legacy);
+        await AsyncStorage.removeItem(key).catch(() => {});
+        return legacy;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+  setItem: async (key: string, value: string): Promise<void> => {
+    try {
+      const prevRaw = await SecureStore.getItemAsync(`${key}__chunks`);
+      const prevCount = prevRaw ? parseInt(prevRaw, 10) : 0;
+      const chunks: string[] = [];
+      for (let i = 0; i < value.length; i += SECURE_CHUNK_SIZE) {
+        chunks.push(value.slice(i, i + SECURE_CHUNK_SIZE));
+      }
+      for (let i = 0; i < chunks.length; i++) {
+        await SecureStore.setItemAsync(`${key}__${i}`, chunks[i]);
+      }
+      await SecureStore.setItemAsync(`${key}__chunks`, String(chunks.length));
+      for (let i = chunks.length; i < prevCount; i++) {
+        await SecureStore.deleteItemAsync(`${key}__${i}`);
+      }
+    } catch (err) {
+      console.warn('[supabase] secure storage write failed:', err);
+    }
+  },
+  removeItem: async (key: string): Promise<void> => {
+    try {
+      const countRaw = await SecureStore.getItemAsync(`${key}__chunks`);
+      const count = countRaw ? parseInt(countRaw, 10) : 0;
+      for (let i = 0; i < count; i++) {
+        await SecureStore.deleteItemAsync(`${key}__${i}`);
+      }
+      await SecureStore.deleteItemAsync(`${key}__chunks`);
+    } catch {}
+    await AsyncStorage.removeItem(key).catch(() => {});
+  },
+};
+
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
-    storage: AsyncStorage,
+    storage: secureAuthStorage,
     autoRefreshToken: true,
     persistSession: true,
     detectSessionInUrl: false, // Required for React Native — no URL scheme
@@ -87,8 +154,10 @@ export async function getAccessToken(): Promise<string | null> {
  */
 export async function authFetch(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<Response> {
+  const { timeoutMs: callerTimeoutMs, ...fetchOptions } = options as RequestInit & { timeoutMs?: number };
+  options = fetchOptions;
   let token = await getAccessToken();
 
   // If no token, provision an anonymous session immediately with timeout protection
@@ -112,8 +181,10 @@ export async function authFetch(
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const controller = new AbortController();
-  // 30-second total timeout for resilient mobile & cold-start requests
-  const timeout = setTimeout(() => controller.abort(), 30_000);
+  // 30-second default for resilient mobile & cold-start requests; callers
+  // on a latency-critical path (music resolution) pass a shorter budget
+  // so one slow upstream can't stall playback for half a minute.
+  const timeout = setTimeout(() => controller.abort(), callerTimeoutMs ?? 30_000);
 
   try {
     const res = await fetch(`${API_URL}${path}`, {

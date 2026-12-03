@@ -79,6 +79,23 @@ export default function RootNavigator(): React.ReactElement {
   const { notify } = useNotification();
   const { colors, isDark } = useTheme();
   const lastProcessedUrlRef = useRef<string | null>(null);
+  const recoveryNavDoneRef = useRef(false);
+
+  // Background session recovery (see the auth gate below): when it
+  // completes after the navigator already mounted at Home and finds a
+  // live session, route into the drive.
+  useEffect(() => {
+    if (!sessionRecoveryReady || recoveryNavDoneRef.current) return;
+    if (session?.status === 'active' || session?.status === 'waiting') {
+      recoveryNavDoneRef.current = true;
+      if (navigationRef.isReady()) {
+        const current = navigationRef.getCurrentRoute()?.name;
+        if (current !== 'ActiveDrive') {
+          navigationRef.navigate('ActiveDrive' as never);
+        }
+      }
+    }
+  }, [sessionRecoveryReady, session?.status]);
 
   // Handle incoming deep link URLs (cold start and warm/background state)
   useEffect(() => {
@@ -165,7 +182,12 @@ export default function RootNavigator(): React.ReactElement {
     };
   }, [authReady, user, session?.status, notify]);
 
-  if (!authReady || !sessionRecoveryReady) {
+  // First paint is gated on AUTH ONLY. Session recovery (a backend
+  // round-trip whenever a stored session exists) used to block the
+  // whole app behind this loading screen; it now completes in the
+  // background and the effect below routes into the drive when it
+  // finds a live one.
+  if (!authReady) {
     return <LoadingScreen message="Connecting securely…" />;
   }
 

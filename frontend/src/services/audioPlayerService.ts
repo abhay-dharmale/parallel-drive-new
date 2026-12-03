@@ -57,9 +57,10 @@ export async function prepareAudio(
  */
 export async function prepareTrack(
   track: UnifiedTrack,
-  onStatusUpdate?: StatusCallback
+  onStatusUpdate?: StatusCallback,
+  timeoutMs?: number
 ): Promise<boolean> {
-  return unifiedMusicService.prepare(track, onStatusUpdate);
+  return unifiedMusicService.prepare(track, onStatusUpdate, timeoutMs);
 }
 
 /**

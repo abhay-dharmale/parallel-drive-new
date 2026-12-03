@@ -35,6 +35,11 @@ export type StatusCallback = (status: {
   positionMillis: number;
   durationMillis: number;
   didJustFinish: boolean;
+  /** The track this status belongs to. Providers share a single native
+   * player/callback slot, so consumers MUST drop events for a song that
+   * is no longer current (stale events used to leak the previous track's
+   * duration/position into the scrubber). */
+  songId?: string;
 }) => void;
 
 export interface ActiveTrackInfo {
