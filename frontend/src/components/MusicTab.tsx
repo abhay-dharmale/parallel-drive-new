@@ -37,6 +37,7 @@ import SongRow, { SONG_ROW_HEIGHT } from './SongRow';
 import { formatDuration } from '../utils/proximity';
 import YouTubePlayerHost from './YouTubePlayerHost';
 import WaveformSyncVisual from './WaveformSyncVisual';
+import { youtubeProvider } from '../services/music/YouTubeProvider';
 import ProPaywallModal from './ProPaywallModal';
 import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
@@ -49,6 +50,7 @@ import {
 import {
   isSpotifyConnected,
   getSpotifyAccountSummary,
+  getSpotifyClientIdHint,
   SpotifyAccountSummary,
   connectSpotify,
   getValidSpotifyAccessToken,
@@ -68,6 +70,62 @@ interface CacheEntry {
 }
 const topHitsCache = new Map<MusicSource, CacheEntry>();
 const TOP_HITS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+// Persistent copy of the trending lists (metadata only). The in-memory
+// cache dies with the app process, so the first Music-tab open of
+// every drive used to wait on the network; the persisted list renders
+// instantly and the fresh fetch replaces it in the background.
+const TOP_HITS_STORE_PREFIX = 'pd:tophits:';
+
+async function readPersistedTopHits(source: MusicSource): Promise<Song[] | null> {
+  try {
+    const raw = await AsyncStorage.getItem(`${TOP_HITS_STORE_PREFIX}${source}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.data) || parsed.data.length === 0) return null;
+    if (Date.now() - (parsed.timestamp || 0) > 30 * 60 * 1000) return null;
+    return parsed.data as Song[];
+  } catch {
+    return null;
+  }
+}
+
+async function persistTopHits(source: MusicSource, list: Song[]): Promise<void> {
+  try {
+    // audioUrl is stripped on purpose: stream URLs expire in ~10
+    // minutes, and a stale one is worse than none — the selection
+    // path falls back to the canonical redirect URL.
+    const data = list.map((song) => ({ ...song, audioUrl: undefined }));
+    await AsyncStorage.setItem(
+      `${TOP_HITS_STORE_PREFIX}${source}`,
+      JSON.stringify({ timestamp: Date.now(), data })
+    );
+  } catch {}
+}
+
+/**
+ * Warm the trending caches while a drive is already on screen, so the
+ * first Music-tab open renders from cache instead of fetching.
+ * Called by ActiveDriveScreen on mount.
+ */
+export async function prefetchTopHits(): Promise<void> {
+  try {
+    const [audius, youtube] = await Promise.all([
+      fetchAudiusTrending().catch(() => [] as Song[]),
+      fetchYouTubeTrending().catch(() => [] as Song[]),
+    ]);
+    if (audius && audius.length > 0) {
+      const list = audius.slice(0, 15);
+      topHitsCache.set('audius', { data: list, timestamp: Date.now() });
+      void persistTopHits('audius', list);
+    }
+    if (youtube && youtube.length > 0) {
+      const list = youtube.slice(0, 15);
+      topHitsCache.set('youtube', { data: list, timestamp: Date.now() });
+      void persistTopHits('youtube', list);
+    }
+  } catch {}
+}
 
 function cleanHtmlEntities(str: string): string {
   return str
@@ -112,6 +170,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [spotifyLinked, setSpotifyLinked] = useState(false);
   const [spotifyNeedsReconnect, setSpotifyNeedsReconnect] = useState(false);
+  // Spotify's refusal (403 with the scope present) is its own state,
+  // carrying Spotify's own error message — deliberately NOT the
+  // generic searchError banner, whose tap target re-runs the connect
+  // flow (the one action this state exists to declare useless).
+  const [spotifyForbidden, setSpotifyForbidden] = useState<string | null>(null);
+  const [showStallHint, setShowStallHint] = useState(false);
   const [spotifyAccount, setSpotifyAccount] = useState<SpotifyAccountSummary | null>(null);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
@@ -208,9 +272,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       const source = selectedSource;
       setSearching(true);
       setSearchError(null);
+      setSpotifyForbidden(null);
 
       (async () => {
         try {
+          // Instant paint from the persisted list (previous drives),
+          // replaced by the fresh fetch below when it lands.
+          if (source === 'audius' || source === 'youtube') {
+            const persisted = await readPersistedTopHits(source);
+            if (persisted && gen === defaultLoadGenRef.current) {
+              setResults(persisted.slice(0, 15));
+              setSearching(false);
+            }
+          }
           let songs: Song[] | null = [];
           let suppressEmptyError = false;
           if (source === 'audius') {
@@ -234,12 +308,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               songs = [];
             } else if (top.kind === 'forbidden') {
               // The token HAS the scope but Spotify still refused
-              // (403): re-consenting cannot fix this — it's the
-              // Development Mode allowlist. Show a real explanation
-              // instead of looping the Reconnect pill forever.
+              // (403): re-consenting cannot change that answer. Show
+              // Spotify's OWN error message in the dedicated box (with
+              // the build's client hint) so the cause is checkable
+              // against the dashboard instead of guessed.
               setSpotifyNeedsReconnect(false);
-              setSearchError(
-                'Spotify refused to share your top tracks (403). This usually means this Spotify account is not on the app’s allowlist in the Spotify developer dashboard (Users and Access), which only the app owner can change.'
+              setSpotifyForbidden(
+                top.spotifyMessage ||
+                  'Spotify refused the request (403) without an explanation.'
               );
               suppressEmptyError = true;
               songs = [];
@@ -253,6 +329,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           if (list.length > 0) {
             topHitsCache.set(source, { data: list, timestamp: Date.now() });
             setResults(list);
+            if (source === 'audius' || source === 'youtube') {
+              void persistTopHits(source, list);
+            }
             if (source === 'audius') {
               // Warm the stream-URL cache for the top rows while the
               // user is still deciding — a tap then hands the native
@@ -292,6 +371,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       })();
     }
   }, [selectedSource, results.length, query, spotifyLinked]);
+
+  // Stall hint: 'syncing' that outlasts a few seconds stops being a
+  // loading state and starts being a mystery — the player card then
+  // names what the player is actually doing, so a stuck start
+  // explains itself on screen instead of sitting on grey dots.
+  useEffect(() => {
+    if (syncStatus !== 'syncing') {
+      setShowStallHint(false);
+      return;
+    }
+    const t = setTimeout(() => setShowStallHint(true), 6000);
+    return () => clearTimeout(t);
+  }, [syncStatus]);
 
   // Debounced Search Handler
   const handleQueryChange = useCallback(
@@ -594,6 +686,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const handleSelectSourceTab = useCallback(
     async (source: MusicSource) => {
       setSearchError(null);
+      setSpotifyForbidden(null);
 
       if (source === 'audius') {
         setSelectedSource('audius');
@@ -900,12 +993,44 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           // the native player exists instead of after the JS readiness
           // gate (readiness is confirmed in the background and failures
           // still surface via onStatusUpdate).
-          const success = await audioService.playTrack(
+          //
+          // Hard 12s deadline: the chain underneath is bounded step by
+          // step, but the UI must NEVER sit in silent 'syncing' again
+          // — if the deadline passes, settle the UI as an error with a
+          // toast. If the player does start later, its status events
+          // (gated by track generation, not this one) still land and
+          // flip the card to playing on their own.
+          const playPromise = audioService.playTrack(
             unifiedTrack,
             0,
             onStatusUpdate,
             unifiedTrack.source === 'audius' ? { immediate: true } : undefined
           );
+          const outcome = await Promise.race([
+            playPromise.then((ok) => ({ settled: true as const, ok })),
+            new Promise<{ settled: false }>((resolve) =>
+              setTimeout(() => resolve({ settled: false }), 12000)
+            ),
+          ]);
+          if (!outcome.settled) {
+            if (gen === selectionGenerationRef.current) {
+              setLoadingAudioId(null);
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+              notify({
+                id: `music-start-timeout-${Date.now()}`,
+                type: 'music',
+                priority: 'normal',
+                title: 'Taking Too Long to Start',
+                message:
+                  unifiedTrack.source === 'youtube'
+                    ? 'The video did not start in time. Check your connection and tap the track again.'
+                    : 'That track did not start in time. Check your connection and try again.',
+                duration: 4500,
+              });
+            }
+            return;
+          }
+          const success = outcome.ok;
           if (gen === selectionGenerationRef.current) {
             setLoadingAudioId(null);
           }
@@ -924,9 +1049,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         console.warn('[music] track load error:', err);
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
       } finally {
-        if (gen === selectionGenerationRef.current) {
-          setLoadingAudioId(null);
-        }
+        // Clear THIS song's spinner regardless of generation: the old
+        // generation gate meant one interleaved tap (play/pause, a
+        // row re-tap) orphaned the spinner and the syncing state
+        // forever, with no code path left that would ever settle them.
+        setLoadingAudioId((cur) => (cur === song.id ? null : cur));
       }
     },
     [channel, user, session?.id, eventSeq, partner?.isConnected, dispatch]
@@ -1316,6 +1443,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     syncStatus={syncStatus === 'idle' ? undefined : syncStatus}
                     color="#FFFFFF"
                   />
+                  {showStallHint && currentSong?.source === 'youtube' && (
+                    <Text style={styles.stallHintText}>
+                      Still starting — the player says “{youtubeProvider.getPlayerState()}”. If it
+                      stays stuck, tap pause, then play.
+                    </Text>
+                  )}
                 </View>
               )}
 
@@ -1421,7 +1554,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     ? 'Reconnect to show your top tracks here'
                     : spotifyAccount?.product === 'premium'
                       ? 'Premium linked · Spotify Connect or in-app stream'
-                      : 'Account linked · Streams in-app across both cars'}
+                      : spotifyAccount?.product === 'free' || spotifyAccount?.product === 'open'
+                        ? 'Account linked · Streams in-app across both cars'
+                        : 'Account linked · Plan unknown — Spotify profile unavailable'}
                 </Text>
               </View>
               {spotifyNeedsReconnect ? (
@@ -1516,6 +1651,36 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 thumbColor="#FFFFFF"
               />
             </View>
+          </View>
+        )}
+
+        {/* ── Spotify refusal box: Spotify's own words + the build's
+            client fingerprint + the connected identity, so the cause
+            is checkable against the dashboard in one glance. Not a
+            tap target: reconnecting cannot change this answer. ── */}
+        {selectedSource === 'spotify' && spotifyForbidden && (
+          <View
+            style={[
+              styles.errorBanner,
+              {
+                backgroundColor: isDark ? 'rgba(239, 68, 68, 0.12)' : 'rgba(239, 68, 68, 0.08)',
+                borderColor: colors.error,
+              },
+            ]}
+          >
+            <Text style={[styles.errorText, { color: colors.error }]}>
+              Spotify said: “{spotifyForbidden}” (403)
+            </Text>
+            <Text style={[styles.forbiddenMeta, { color: colors.onSurfaceVariant }]}>
+              This build talks to Spotify app {getSpotifyClientIdHint()}
+              {spotifyAccount?.userEmail
+                ? ` · Connected as ${spotifyAccount.userEmail}`
+                : spotifyAccount?.displayName
+                  ? ` · Connected as ${spotifyAccount.displayName}`
+                  : ' · Spotify also refused the profile call, so the connected account can’t be shown'}
+              . The account must be allowed on that exact app under Users and Access in the Spotify
+              developer dashboard.
+            </Text>
           </View>
         )}
 
@@ -1743,10 +1908,42 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         )}
         ListEmptyComponent={
           searching ? (
-            <View style={styles.emptyBox}>
-              <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: 8 }} />
-              <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
-                Loading tracks...
+            <View style={styles.skeletonBox}>
+              {[0, 1, 2, 3, 4].map((i) => (
+                <View key={i} style={styles.skeletonRow}>
+                  <View
+                    style={[
+                      styles.skeletonArt,
+                      { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(10,18,48,0.07)' },
+                    ]}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <View
+                      style={[
+                        styles.skeletonBar,
+                        {
+                          width: '62%',
+                          backgroundColor: isDark ? 'rgba(255,255,255,0.10)' : 'rgba(10,18,48,0.09)',
+                        },
+                      ]}
+                    />
+                    <View
+                      style={[
+                        styles.skeletonBar,
+                        {
+                          width: '38%',
+                          marginTop: 7,
+                          backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(10,18,48,0.05)',
+                        },
+                      ]}
+                    />
+                  </View>
+                </View>
+              ))}
+              <Text
+                style={[styles.emptyText, { color: colors.onSurfaceVariant, textAlign: 'center' }]}
+              >
+                Loading tracks…
               </Text>
             </View>
           ) : query.length >= 2 ? (
@@ -2244,6 +2441,39 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
     flex: 1,
+  },
+  forbiddenMeta: {
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 5,
+  },
+  stallHintText: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontSize: 12,
+    lineHeight: 16,
+    marginTop: 6,
+    textAlign: 'center',
+    paddingHorizontal: 12,
+  },
+  skeletonBox: {
+    paddingTop: 6,
+    gap: 8,
+  },
+  skeletonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+  },
+  skeletonArt: {
+    width: 46,
+    height: 46,
+    borderRadius: 10,
+  },
+  skeletonBar: {
+    height: 11,
+    borderRadius: 6,
   },
   errorBanner: {
     paddingVertical: 10,

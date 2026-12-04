@@ -28,13 +28,18 @@ const secureAuthStorage = {
       const countRaw = await SecureStore.getItemAsync(`${key}__chunks`);
       if (countRaw) {
         const count = parseInt(countRaw, 10);
-        let out = '';
-        for (let i = 0; i < count; i++) {
-          const part = await SecureStore.getItemAsync(`${key}__${i}`);
-          if (part == null) return null;
-          out += part;
-        }
-        return out;
+        // Chunks are independent keystore reads — fetch them in
+        // parallel. The old sequential loop paid one native round-trip
+        // per ~1600 chars on EVERY getSession() (app start, and every
+        // authFetch via getAccessToken), stacking up to a visible
+        // slice of the startup wait.
+        const parts = await Promise.all(
+          Array.from({ length: count }, (_, i) =>
+            SecureStore.getItemAsync(`${key}__${i}`)
+          )
+        );
+        if (parts.some((part) => part == null)) return null;
+        return parts.join('');
       }
       const legacy = await AsyncStorage.getItem(key);
       if (legacy) {
@@ -110,11 +115,37 @@ function resolveApiUrl(raw?: string): string {
 export const API_URL: string = resolveApiUrl(process.env.EXPO_PUBLIC_API_URL);
 
 /**
+ * In-memory access-token memo. getAccessToken() used to reassemble the
+ * whole session from the keystore on EVERY call — and authFetch calls
+ * it for every backend request (create drive, trending, heartbeats…),
+ * so the keystore tax was paid again and again inside user-visible
+ * waits. A memoised token with >90s of life left is returned as-is;
+ * anything fresher-needed falls through to the real session read.
+ */
+let tokenMemo: { token: string; expiresAtMs: number } | null = null;
+
+export function clearAccessTokenMemo(): void {
+  tokenMemo = null;
+}
+
+function memoizeToken(token: string | null | undefined, expiresAtSec?: number): string | null {
+  if (!token) return null;
+  tokenMemo = {
+    token,
+    expiresAtMs: expiresAtSec ? expiresAtSec * 1000 : Date.now() + 10 * 60 * 1000,
+  };
+  return token;
+}
+
+/**
  * Get the current Supabase access token for backend API auth.
  * Protected with a 4-second timeout to prevent deadlocks from stale AsyncStorage locks.
  * Returns null if not authenticated or if getSession hangs.
  */
 export async function getAccessToken(): Promise<string | null> {
+  if (tokenMemo && tokenMemo.expiresAtMs > Date.now() + 90_000) {
+    return tokenMemo.token;
+  }
   try {
     const sessionPromise = supabase.auth.getSession();
     const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
@@ -129,16 +160,22 @@ export async function getAccessToken(): Promise<string | null> {
       try {
         const refreshRes = await supabase.auth.refreshSession();
         if (refreshRes.data?.session?.access_token) {
-          return refreshRes.data.session.access_token;
+          return memoizeToken(
+            refreshRes.data.session.access_token,
+            refreshRes.data.session.expires_at
+          );
         }
       } catch {}
       try {
         const anonRes = await supabase.auth.signInAnonymously();
-        return anonRes.data?.session?.access_token ?? null;
+        return memoizeToken(
+          anonRes.data?.session?.access_token,
+          anonRes.data?.session?.expires_at
+        );
       } catch {}
     }
 
-    return session.access_token ?? null;
+    return memoizeToken(session.access_token, session.expires_at);
   } catch (err) {
     console.warn('[supabaseClient] getAccessToken error:', err);
     return null;
@@ -196,6 +233,7 @@ export async function authFetch(
     // If 401 Unauthorized, token is expired/invalid. Re-authenticate anonymously and retry once with fresh timeout.
     if (res.status === 401 && !path.includes('/auth/')) {
       console.warn('[authFetch] 401 received. Provisioning fresh anonymous session and retrying...');
+      clearAccessTokenMemo();
       try {
         await supabase.auth.signOut();
         const { data } = await supabase.auth.signInAnonymously();
@@ -231,13 +269,21 @@ export async function authFetch(
 }
 
 let warmUpPromise: Promise<void> | null = null;
+let lastWarmUpAt = 0;
+const WARM_UP_FRESH_MS = 75_000;
 
 /**
- * Non-blocking warm-up for Supabase anonymous auth & Vercel backend edge lambda.
- * Calling on Home/Setup avoids cold-start + sequential auth stalls when tapping Start driving.
+ * Non-blocking warm-up for Supabase anonymous auth & the Vercel
+ * backend function. Called on Home/Setup/Destination mounts so the
+ * function is awake when the user taps "Start driving". Freshness-
+ * windowed, not one-shot: the old version warmed once per app process
+ * (potentially minutes before the tap), and Vercel recycles idle
+ * instances in that gap — the warm-up now re-fires if the last one is
+ * older than ~75s.
  */
 export function warmUpBackendAndAuth(): void {
   if (warmUpPromise) return;
+  if (Date.now() - lastWarmUpAt < WARM_UP_FRESH_MS) return;
   warmUpPromise = (async () => {
     try {
       const existing = await getAccessToken();
@@ -245,8 +291,11 @@ export function warmUpBackendAndAuth(): void {
         await supabase.auth.signInAnonymously();
       }
       await fetch(`${API_URL}/health`).catch(() => {});
+      lastWarmUpAt = Date.now();
     } catch {
-      // Allow future warm-up retry if network was temporarily unavailable
+      // A failed warm-up simply leaves lastWarmUpAt stale, so the next
+      // call retries.
+    } finally {
       warmUpPromise = null;
     }
   })();
