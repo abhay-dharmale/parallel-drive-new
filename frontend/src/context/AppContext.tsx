@@ -745,9 +745,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     }
 
     async function initAuth() {
+      // getSession() reads the keystore (and, for an expired stored
+      // token, performs a network refresh inside the call). It had NO
+      // timeout here: a hung keystore read hung the startup screen
+      // forever. Race it at 6s — a timeout is treated as "no stored
+      // session" and falls through to anonymous sign-in, whose own
+      // retry loop reports honestly if that also fails.
+      const sessionResult = await Promise.race([
+        supabase.auth.getSession(),
+        new Promise<{ data: { session: null } }>((resolve) =>
+          setTimeout(() => resolve({ data: { session: null } }), 6000)
+        ),
+      ]).catch(() => ({ data: { session: null } }));
       const {
         data: { session },
-      } = await supabase.auth.getSession();
+      } = sessionResult;
 
       if (session?.user && mounted) {
         // AUTH_READY fires immediately: the display name is only needed
