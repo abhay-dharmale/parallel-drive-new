@@ -111,7 +111,7 @@ export type SpotifyTopResult =
   | { kind: 'ok'; songs: Song[] }
   | { kind: 'not_connected' }
   | { kind: 'needs_reconnect' }
-  | { kind: 'forbidden' };
+  | { kind: 'forbidden'; spotifyMessage?: string };
 
 /**
  * Spotify default content for a connected account: the user's OWN top
@@ -143,10 +143,17 @@ export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
     // refused: re-consenting cannot change that answer. This is the
     // Development Mode allowlist pattern (account not listed under
     // the app's "Users and Access" in the Spotify dashboard). Report
-    // it as its own state instead of looping the Reconnect pill.
+    // it as its own state instead of looping the Reconnect pill —
+    // carrying Spotify's OWN error message, which names the actual
+    // reason and ends the guesswork.
     const body = await res.text().catch(() => '');
-    console.warn('[spotify] /me/top/tracks 403 with scope present:', body.slice(0, 300));
-    return { kind: 'forbidden' };
+    let spotifyMessage: string | undefined;
+    try {
+      spotifyMessage = JSON.parse(body)?.error?.message || undefined;
+    } catch {}
+    if (!spotifyMessage && body) spotifyMessage = body.slice(0, 200);
+    console.warn('[spotify] /me/top/tracks 403 with scope present:', spotifyMessage || body.slice(0, 300));
+    return { kind: 'forbidden', spotifyMessage };
   }
   if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
   const data = await res.json();

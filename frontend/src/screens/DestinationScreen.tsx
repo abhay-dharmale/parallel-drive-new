@@ -19,7 +19,7 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
-import { authFetch } from '../services/supabaseClient';
+import { authFetch, warmUpBackendAndAuth } from '../services/supabaseClient';
 import { saveActiveSession } from '../services/sessionStorage';
 import {
   getDistanceMeters,
@@ -74,6 +74,13 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [previewRoute, setPreviewRoute] = useState<RouteResult | null>(null);
   const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+
+  // This is the last screen before the "Start driving" tap: re-warm
+  // the backend function here (freshness-windowed in the helper) so
+  // the create POST doesn't pay a Vercel cold start.
+  useEffect(() => {
+    warmUpBackendAndAuth();
+  }, []);
 
   // Warm up GPS coordinates in the background while user searches so ActiveDrive opens with instant map & ETA
   useEffect(() => {

@@ -78,9 +78,15 @@ router.post(
     }
 
     try {
-      await upsertUser(userId, displayName.trim());
-
-      const code = await getUniqueCode();
+      // Independent round-trips in parallel: the user upsert and the
+      // unique-code lookup used to run sequentially, and every serial
+      // Supabase call inside this function is a full network RTT —
+      // together they were a visible slice of the ~4s "Start driving"
+      // spinner.
+      const [, code] = await Promise.all([
+        upsertUser(userId, displayName.trim()),
+        getUniqueCode(),
+      ]);
       const nowIso = new Date().toISOString();
 
       const { data: session, error: sessionError } = await supabase

@@ -22,6 +22,22 @@ import {
 import { getValidSpotifyAccessToken, getStoredSpotifyTokens } from './spotifyAuthService';
 import { audiusProvider } from './AudiusProvider';
 
+/**
+ * Every Spotify Web API call from this provider goes through here with
+ * an 8s abort bound: these fetches previously had NO timeout, and
+ * pause() sits on the provider-switch unload path — one stalled
+ * request there wedged every subsequent track selection.
+ */
+async function spotifyFetch(url: string, init?: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export class SpotifyProvider implements IMusicProvider {
   readonly source: MusicSource = 'spotify';
   readonly name: string = 'Spotify';
@@ -67,7 +83,7 @@ export class SpotifyProvider implements IMusicProvider {
         const token = await getValidSpotifyAccessToken();
         if (!token) return;
 
-        const res = await fetch('https://api.spotify.com/v1/me/player', {
+        const res = await spotifyFetch('https://api.spotify.com/v1/me/player', {
           headers: { Authorization: `Bearer ${token}` },
         });
 
@@ -99,7 +115,7 @@ export class SpotifyProvider implements IMusicProvider {
 
   private async getActiveDeviceId(token: string): Promise<string | null> {
     try {
-      const res = await fetch('https://api.spotify.com/v1/me/player/devices', {
+      const res = await spotifyFetch('https://api.spotify.com/v1/me/player/devices', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) return null;
@@ -209,7 +225,7 @@ export class SpotifyProvider implements IMusicProvider {
         const deviceId = this.connectDeviceId || (await this.getActiveDeviceId(token));
         if (deviceId) {
           const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
-          const res = await fetch(url, {
+          const res = await spotifyFetch(url, {
             method: 'PUT',
             headers: {
               Authorization: `Bearer ${token}`,
@@ -273,7 +289,7 @@ export class SpotifyProvider implements IMusicProvider {
     if (!token) return;
 
     try {
-      await fetch('https://api.spotify.com/v1/me/player/pause', {
+      await spotifyFetch('https://api.spotify.com/v1/me/player/pause', {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -295,7 +311,7 @@ export class SpotifyProvider implements IMusicProvider {
     if (!token) return false;
 
     try {
-      const res = await fetch('https://api.spotify.com/v1/me/player/play', {
+      const res = await spotifyFetch('https://api.spotify.com/v1/me/player/play', {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -323,7 +339,7 @@ export class SpotifyProvider implements IMusicProvider {
     if (!token) return;
 
     try {
-      await fetch(
+      await spotifyFetch(
         `https://api.spotify.com/v1/me/player/seek?position_ms=${Math.max(0, Math.round(positionMs))}`,
         {
           method: 'PUT',

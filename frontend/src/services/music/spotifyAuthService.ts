@@ -43,6 +43,18 @@ const discovery = {
   tokenEndpoint: 'https://accounts.spotify.com/api/token',
 };
 
+/**
+ * Non-sensitive fingerprint of the Spotify app this BUILD talks to
+ * (last 4 of the effective client ID, which may come from the build
+ * environment rather than the hardcoded fallback). Shown in the
+ * Spotify tab's refusal box so the user can compare it against the
+ * Client ID of the dashboard app they allowlisted accounts on — a
+ * mismatch there makes every API call 403 while looking identical.
+ */
+export function getSpotifyClientIdHint(): string {
+  return `…${SPOTIFY_CLIENT_ID.slice(-4)}`;
+}
+
 export interface SpotifyTokens {
   accessToken: string;
   refreshToken: string;
@@ -131,7 +143,15 @@ export async function refreshSpotifyProfile(): Promise<SpotifyAccountSummary | n
     const res = await spotifyApiFetch('/me');
     if (!res) return null;
     if (!res.ok) {
-      console.warn('[spotifyAuth] /me refresh refused:', res.status);
+      // Log Spotify's own words, not just the status: the message is
+      // what distinguishes "account not on the dashboard allowlist"
+      // from every other 403.
+      const bodyText = await res.text().catch(() => '');
+      let serverMessage = bodyText.slice(0, 200);
+      try {
+        serverMessage = JSON.parse(bodyText)?.error?.message || serverMessage;
+      } catch {}
+      console.warn('[spotifyAuth] /me refresh refused:', res.status, serverMessage);
       return null;
     }
     const profile = await res.json();
@@ -196,30 +216,58 @@ export async function getValidSpotifyAccessToken(forceRefresh = false): Promise<
   }
 
   refreshPromise = (async () => {
+    // Race guard: this refresh belongs to the tokens it started with.
+    // A reconnect can replace the stored tokens while the network call
+    // is in flight; the completion must then be a NO-OP instead of
+    // overwriting the fresh tokens with the old account's (or wiping
+    // them via the revoked-token clear below).
+    const startRefreshToken = tokens.refreshToken;
+    const tokensStillCurrent = async (): Promise<boolean> => {
+      const now = await getStoredSpotifyTokens();
+      return now?.refreshToken === startRefreshToken;
+    };
     try {
-      const response = await fetch(discovery.tokenEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          grant_type: 'refresh_token',
-          refresh_token: tokens.refreshToken,
-          client_id: SPOTIFY_CLIENT_ID,
-        }).toString(),
-      });
+      // Bounded: this fetch previously had no timeout at all, and the
+      // shared refreshPromise meant one stalled refresh wedged every
+      // later Spotify call on the same zombie promise.
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      let response: Response;
+      try {
+        response = await fetch(discovery.tokenEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: tokens.refreshToken,
+            client_id: SPOTIFY_CLIENT_ID,
+          }).toString(),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
 
       if (!response.ok) {
         console.warn(`[spotifyAuth] token refresh failed with status ${response.status}`);
         if (response.status === 400 || response.status === 401) {
-          // Token revoked or invalid
-          await clearSpotifyTokens();
+          // Token revoked or invalid — clear only if these are still
+          // the stored tokens (see the race guard above).
+          if (await tokensStillCurrent()) {
+            await clearSpotifyTokens();
+          }
           return null;
         }
         return tokens.accessToken; // Fallback to current token if temporary network glitch
       }
 
       const data = await response.json();
+      if (!(await tokensStillCurrent())) {
+        const now = await getStoredSpotifyTokens();
+        return now?.accessToken ?? null;
+      }
       const updated: SpotifyTokens = {
         ...tokens,
         accessToken: data.access_token,

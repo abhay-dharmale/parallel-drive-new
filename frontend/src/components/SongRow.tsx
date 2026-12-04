@@ -46,7 +46,12 @@ function SongRow({ song, isPlaying, isLoading, onPress }: SongRowProps): React.R
           borderColor: isPlaying ? colors.cobalt : colors.line,
         },
       ]}
-      onPress={() => onPress(song)}
+      onPress={() => {
+        // A re-tap of the row that is already loading used to bump
+        // the selection generation and orphan the in-flight load
+        // (spinner + syncing state that never settled). Ignore it.
+        if (!isLoading) onPress(song);
+      }}
       activeOpacity={0.7}
       accessibilityRole="button"
       accessibilityLabel={`Play ${song.title} by ${song.artist}`}

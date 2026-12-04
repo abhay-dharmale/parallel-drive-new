@@ -29,8 +29,19 @@ export interface SongResult {
  */
 async function attachStreamUrls(results: SongResult[]): Promise<SongResult[]> {
   if (results.length === 0) return results;
+  // Per-URL deadline: a resolution is a Redis hit (~ms) or one manual-
+  // redirect fetch (~150ms), but getAudioUrl's own timeout is the
+  // shared 15s — one dead track could previously hold the WHOLE list
+  // response for ~15s. At 700ms the URL is simply omitted (the client
+  // falls back to the canonical redirect URL, and the still-running
+  // resolution populates the cache for the next request).
   const urls = await Promise.all(
-    results.map((t) => getAudioUrl(t.id).catch(() => null))
+    results.map((t) =>
+      Promise.race<string | null>([
+        getAudioUrl(t.id).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 700)),
+      ])
+    )
   );
   return results.map((t, i) => (urls[i] ? { ...t, audioUrl: urls[i] as string } : t));
 }

@@ -40,6 +40,22 @@ const YOUTUBE_PLAYER_PARAMS = Object.freeze({
   playsinline: 1,
 });
 
+/**
+ * The library's ref getters (getCurrentTime/getDuration) return
+ * promises that resolve ONLY via a WebView postMessage reply — if the
+ * injected script runs before the player object exists in the page,
+ * nothing is ever posted back and the promise pends FOREVER. Every
+ * consumer (position poll, getPosition, seek) inherited that hang.
+ * All bridge reads therefore race a short timeout and fall back to
+ * the last value the player actually reported.
+ */
+function withReadTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
+
 function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props): React.ReactElement | null {
   const playerRef = useRef<YoutubeIframeRef>(null);
   const { isDark } = useTheme();
@@ -98,6 +114,8 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // transition (pulse) instead of being silently dropped.
   const playPropRef = useRef(isPlaying);
   const lastReportedStateRef = useRef<string>('');
+  const lastTimeRef = useRef(0);
+  const lastDurationRef = useRef(0);
   const setPlayProp = useCallback((value: boolean) => {
     playPropRef.current = value;
     setPlayerPlayState(value);
@@ -180,20 +198,48 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
       },
       getCurrentTime: async () => {
         if (playerRef.current) {
-          return playerRef.current.getCurrentTime();
+          const v = await withReadTimeout(
+            playerRef.current.getCurrentTime(),
+            1500,
+            lastTimeRef.current
+          );
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            lastTimeRef.current = v;
+          }
         }
-        return 0;
+        return lastTimeRef.current;
       },
       getDuration: async () => {
         if (playerRef.current) {
-          return playerRef.current.getDuration();
+          const v = await withReadTimeout(
+            playerRef.current.getDuration(),
+            1500,
+            lastDurationRef.current
+          );
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            lastDurationRef.current = v;
+          }
         }
-        return 0;
+        return lastDurationRef.current;
       },
       cueVideo: async (vid: string, gen = 0) => {
         if (!vid) return false;
 
         if (activeVideoIdRef.current === vid && isIframeReadyRef.current) {
+          return true;
+        }
+
+        // Already-cued fast path: if the player has ALREADY reported
+        // 'video cued' for this video (host pre-mounted, or prepare
+        // was delayed behind a provider switch), no second cued event
+        // will ever fire for a play=false video — waiting for one
+        // burned the full timeout and then declared a cued video
+        // "failed". The last reported state is the truth; use it.
+        if (
+          activeVideoIdRef.current === vid &&
+          (lastReportedStateRef.current === 'video cued' ||
+            lastReportedStateRef.current === 'cued')
+        ) {
           return true;
         }
 
@@ -215,20 +261,23 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
             pendingCueRef.current.resolve(true);
           }
 
-          const timeoutId = setTimeout(() => {
-            if (pendingCueRef.current?.generation === gen) {
-              pendingCueRef.current = null;
-              resolve(false);
-            }
-          }, isIframeReadyRef.current ? 5000 : 8000);
-
-          pendingCueRef.current = {
+          // The timeout resolves THIS entry, identified by object
+          // identity — the old generation comparison could strand the
+          // promise forever if the entry was displaced without being
+          // resolved, parking prepare() on it indefinitely.
+          const entry: PendingCue = {
             videoId: vid,
             generation: gen,
             resolve,
             reject: () => {},
-            timeoutId,
+            timeoutId: setTimeout(() => {
+              if (pendingCueRef.current === entry) {
+                pendingCueRef.current = null;
+                resolve(false);
+              }
+            }, isIframeReadyRef.current ? 5000 : 8000),
           };
+          pendingCueRef.current = entry;
         });
       },
       isReady: () => isIframeReady,
@@ -243,6 +292,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
 
   const onReady = useCallback(() => {
     setIsIframeReady(true);
+    isIframeReadyRef.current = true;
     setHasEmbedError(false);
     // The video actually loaded at onReady is the one fed to the
     // player (activeVideoIdRef) — resolving a pending cue for any
@@ -273,7 +323,9 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
       // Only a genuine 'cued' state confirms a pending cue — previously
       // ANY state change (including buffering of the previous video)
       // resolved it, so readiness was declared before the video existed.
-      if (pendingCueRef.current) {
+      // The state describes the video currently fed to the player, so
+      // only a pending cue FOR that video may resolve here.
+      if (pendingCueRef.current && pendingCueRef.current.videoId === activeVideoIdRef.current) {
         clearTimeout(pendingCueRef.current.timeoutId);
         pendingCueRef.current.resolve(true);
         pendingCueRef.current = null;

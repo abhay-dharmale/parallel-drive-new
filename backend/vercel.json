@@ -1,8 +1,1 @@
-{
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api/index"
-    }
-  ]
-}
+{"regions":["bom1"],"rewrites":[{"destination":"/api/index","source":"/(.*)"}]}
