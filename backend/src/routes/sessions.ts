@@ -467,12 +467,32 @@ router.post(
 
       await supabase.from('sessions').update(updateData).eq('id', id).eq('status', 'active');
 
+      // Partner presence rides the heartbeat: presence otherwise
+      // depends entirely on the realtime PARTNER_JOINED broadcast,
+      // and if that channel never subscribes (or the broadcast is
+      // missed), the other driver's UI sits on "Waiting for partner"
+      // forever even though the server knows the partner is there.
+      // The 45s heartbeat now converges the UI to the server's truth.
+      const otherId = isCreator ? session.partner_id : session.creator_id;
+      let partnerName: string | null = null;
+      if (session.partner_id) {
+        const { data: otherUser } = await supabase
+          .from('users')
+          .select('display_name')
+          .eq('id', otherId)
+          .maybeSingle();
+        partnerName = otherUser?.display_name ?? null;
+      }
+
       res.json({
         status: session.status,
         leaseExpiresAt: session.lease_expires_at,
         maxExpiresAt: session.max_expires_at,
         scheduledEndAt: session.scheduled_end_at,
         checkinId: session.checkin_id,
+        partnerId: session.partner_id ? otherId : null,
+        partnerName: session.partner_id ? partnerName : null,
+        partnerConnected: Boolean(session.partner_id) && session.status === 'active',
       });
     } catch (err) {
       console.error('[sessions/heartbeat] error:', (err as Error).message);

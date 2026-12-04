@@ -2677,7 +2677,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             maxExpiresAt?: string;
             scheduledEndAt?: string | null;
             checkinId?: string;
+            partnerId?: string | null;
+            partnerName?: string | null;
+            partnerConnected?: boolean;
           };
+
+          // Presence self-heal: partner connection normally arrives
+          // via the realtime PARTNER_JOINED broadcast. If the channel
+          // never subscribed (e.g. its authorization policies are
+          // missing server-side) that broadcast can never land, and
+          // the UI would sit on "Waiting for partner" / "Solo
+          // Session" while the server knows otherwise. The heartbeat
+          // response now carries the server's truth; converge to it.
+          if (data.partnerConnected && data.partnerId) {
+            const currentPartner = partnerRef.current;
+            if (!currentPartner?.isConnected || currentPartner.id !== data.partnerId) {
+              dispatch({
+                type: 'PARTNER_CONNECTED',
+                payload: {
+                  id: data.partnerId,
+                  displayName: data.partnerName ?? 'Driver',
+                },
+              });
+            }
+          }
 
           if (data.status === 'ended') {
             clearInterval(heartbeatInterval);
