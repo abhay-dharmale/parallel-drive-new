@@ -112,9 +112,14 @@ function mapTrack(track: AudiusTrack): SongResult {
     title: track.title ?? 'Unknown Title',
     artist: track.user?.name ?? track.user?.handle ?? 'Unknown Artist',
     thumbnail:
-      track.artwork?.['150x150'] ??
+      // 480 first: device testing caught a track whose 150x150 file
+      // was dead on its content node while the larger sizes existed —
+      // the smallest size is the one most likely to be a stale
+      // rendition, and 480 downscales cleanly into both the list rows
+      // and the hero card.
       track.artwork?.['480x480'] ??
       track.artwork?.['1000x1000'] ??
+      track.artwork?.['150x150'] ??
       '',
     duration: track.duration ?? 0,
     source: 'audius',

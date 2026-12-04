@@ -369,6 +369,18 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
           height={playerHeight}
           width={playerWidth}
           play={playerPlayState}
+          // useLocalHTML is LOAD-BEARING, not a preference. Without it
+          // the library loads its REMOTE player page
+          // (lonelycpp.github.io/.../iframe_v2.html), whose message
+          // handler switches on the raw string — case "playVideo" —
+          // while the library's JS sends JSON.stringify({eventName:
+          // "playVideo"}). The two never match, so EVERY play/pause/
+          // seek command was silently dropped: the player reported
+          // its states faithfully (cued, unstarted) but could never
+          // be told to play. That was the root cause of every YouTube
+          // failure across the device tests. The local page built
+          // from PlayerScripts.js JSON.parses commands correctly.
+          useLocalHTML={true}
           videoId={activeVideoId}
           onReady={onReady}
           onChangeState={onChangeState}
