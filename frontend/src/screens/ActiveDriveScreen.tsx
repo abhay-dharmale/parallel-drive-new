@@ -46,7 +46,7 @@ import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 
 import DestinationModal from '../components/DestinationModal';
-import MusicTab from '../components/MusicTab';
+import MusicTab, { prefetchTopHits } from '../components/MusicTab';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
 import DriveMap from '../components/DriveMap';
 import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
@@ -257,6 +257,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const offRouteSamplesRef = useRef(0);
   const navArrivedRef = useRef(false);
   const rerouteCooldownRef = useRef(0);
+
+  // Warm the music trending caches as soon as the drive screen opens:
+  // the Music tab mounts lazily on first visit, and its first open
+  // used to pay the whole trending fetch then. Prefetching here (and
+  // persisting the lists) means the tab usually renders instantly.
+  useEffect(() => {
+    void prefetchTopHits();
+  }, []);
 
   // Latest location in a ref so mount-only effects can read it without
   // subscribing to every GPS tick.

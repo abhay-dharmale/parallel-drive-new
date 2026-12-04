@@ -69,6 +69,13 @@ export class YouTubeProvider implements IMusicProvider {
     return this.desiredPlaying;
   }
 
+  /** The iframe's last reported state — surfaced in the player card
+   * when a start stalls, so a stuck start is self-diagnosing ("video
+   * cued — tap play") instead of indistinguishable grey dots. */
+  getPlayerState(): YouTubePlayerState {
+    return this.lastKnownPlayerState;
+  }
+
   /** Resolves true when the player reports one of `states`, false on timeout. */
   private waitForPlayerState(
     states: YouTubePlayerState[],
