@@ -196,11 +196,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     resultsRef.current = results;
   }, [results]);
   const skipContextRef = useRef<Song[]>([]);
+  // Latest partner-connection truth for closures created at selection
+  // time (the status callback below must not auto-advance a track the
+  // connected sync flow owns, even if the partner joined mid-track).
+  const partnerConnectedRef = useRef(false);
+  partnerConnectedRef.current = !!partner?.isConnected;
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
+  // Always-latest handleSelectSong for deferred callbacks (track-end
+  // auto-advance) that live inside a selection-time closure.
+  const handleSelectSongRef = useRef<((song: Song) => Promise<void>) | null>(null);
   const localResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const getTrackArtwork = useCallback((song: Song | null): string | undefined => {
@@ -897,6 +905,25 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             if (status.didJustFinish) {
               dispatch({ type: 'SET_PLAYING', payload: false });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
+              // Solo auto-advance: a finished track used to just stop,
+              // leaving the driver to reach for the phone at the end
+              // of every song. In solo mode, move to the next track
+              // of the list this one was picked from (no wrap-around:
+              // the end of the list is the end). Connected mode is
+              // owned by the sync flow and never advances locally.
+              if (!partnerConnectedRef.current) {
+                const list =
+                  skipContextRef.current.length > 0
+                    ? skipContextRef.current
+                    : resultsRef.current;
+                const idx = list.findIndex((t) => t.id === song.id);
+                const next = idx >= 0 ? list[idx + 1] : undefined;
+                if (next) {
+                  setTimeout(() => {
+                    void handleSelectSongRef.current?.(next);
+                  }, 400);
+                }
+              }
             } else if (typeof status.playing === 'boolean' && unifiedTrack.youtubeVideoId) {
               dispatch({ type: 'SET_PLAYING', payload: status.playing });
             }
@@ -1043,6 +1070,21 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
           } else {
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+            // A failed start must SAY something: this branch used to
+            // stop at red dots, and device testing read that as "no
+            // explanation" — the 12s-deadline toast only fires when
+            // the promise never settles at all.
+            notify({
+              id: `music-start-failed-${Date.now()}`,
+              type: 'music',
+              priority: 'normal',
+              title: 'Couldn’t Start That Track',
+              message:
+                unifiedTrack.source === 'youtube'
+                  ? 'The video did not start. Check your connection and tap it again.'
+                  : 'That track did not start. Check your connection and try again.',
+              duration: 4000,
+            });
           }
         }
       } catch (err) {
@@ -1058,6 +1100,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     },
     [channel, user, session?.id, eventSeq, partner?.isConnected, dispatch]
   );
+  handleSelectSongRef.current = handleSelectSong;
 
   // Play / Pause Toggle
   const handlePlayPause = useCallback(async () => {
@@ -1305,7 +1348,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                         {cleanHtmlEntities(currentSong.title)}
                       </Text>
                       <Text style={styles.miniBarSubtitleLight} numberOfLines={1}>
-                        Playing on{' '}
+                        {isPlaying ? 'Playing on' : 'Paused on'}{' '}
                         {currentSong.source === 'youtube'
                           ? 'YouTube Music'
                           : currentSong.source === 'spotify'
