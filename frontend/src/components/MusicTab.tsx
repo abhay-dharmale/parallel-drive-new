@@ -11,6 +11,7 @@ import {
   Platform,
   BackHandler,
   Keyboard,
+  AppState,
 } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
 import MusicScrubber from './MusicScrubber';
@@ -681,6 +682,29 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       setConnectingSpotify(false);
     }
   }, [notify]);
+
+  // Abandoned-OAuth watchdog: closing the Spotify Custom Tab with its
+  // X delivers no redirect and, on Android, the auth-session promise
+  // can stay pending long after the user is back in the app — the
+  // "Connecting to Spotify..." pill kept spinning with nobody home.
+  // When the app returns to the foreground mid-connect, give the
+  // redirect a short grace window to land, then clear the spinner.
+  // The connect attempt itself is untouched: if it later resolves,
+  // its own finally + state updates still apply.
+  useEffect(() => {
+    if (!connectingSpotify) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => setConnectingSpotify(false), 3000);
+      }
+    });
+    return () => {
+      sub.remove();
+      if (timer) clearTimeout(timer);
+    };
+  }, [connectingSpotify]);
 
   const handleDisconnectSpotify = useCallback(async () => {
     await clearSpotifyTokens();
