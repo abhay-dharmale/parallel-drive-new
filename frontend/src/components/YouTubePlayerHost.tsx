@@ -13,7 +13,7 @@
  */
 
 import React, { useRef, useEffect, useState, useCallback, memo } from 'react';
-import { View, Text, StyleSheet, Dimensions, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, Dimensions, ActivityIndicator, Platform } from 'react-native';
 import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
 import { useAppState } from '../context/AppContext';
@@ -39,6 +39,46 @@ const YOUTUBE_PLAYER_PARAMS = Object.freeze({
   iv_load_policy: 3,
   playsinline: 1,
 });
+
+/**
+ * Android command bridge, injected before the player page's own
+ * scripts run. Verified against the installed libraries:
+ *
+ * - The player page (PlayerScripts.js) receives commands through
+ *   `window.addEventListener('message', …)`.
+ * - The library sends play/pause/mute/volume ONLY via
+ *   WebView.postMessage (cue/seek/getters use injectJavaScript, which
+ *   is why those always worked).
+ * - react-native-webview's Android postMessage evaluates
+ *   `document.dispatchEvent(new MessageEvent('message', data))` with
+ *   bubbles left at its default FALSE (RNCWebViewManagerImpl.kt), so
+ *   the event dies at document and never reaches the window listener.
+ *   Every transport command was silently dropped on Android — the
+ *   player loaded, cued and reported its duration, but could never be
+ *   told to play.
+ *
+ * This bridge listens at document (where the event actually lands)
+ * and re-dispatches the same payload on window (where the player
+ * listens). Events dispatched on window do not propagate back down to
+ * document, so there is no forwarding loop; genuine iframe→parent
+ * messages arrive at window natively and are untouched.
+ */
+const MESSAGE_BRIDGE_SCRIPT = `
+(function () {
+  if (window.__pdMessageBridgeInstalled) return;
+  window.__pdMessageBridgeInstalled = true;
+  document.addEventListener('message', function (event) {
+    try {
+      window.dispatchEvent(new MessageEvent('message', { data: event.data }));
+    } catch (e) {
+      var evt = document.createEvent('MessageEvent');
+      evt.initMessageEvent('message', true, true, event.data, '', '', window, null);
+      window.dispatchEvent(evt);
+    }
+  });
+})();
+true;
+`;
 
 /**
  * The library's ref getters (getCurrentTime/getDuration) return
@@ -422,6 +462,11 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
             androidLayerType: 'hardware',
             mediaPlaybackRequiresUserAction: false,
             allowsInlineMediaPlayback: true,
+            // Android only: repairs the library→player command path
+            // (see MESSAGE_BRIDGE_SCRIPT). iOS delivers postMessage
+            // to window correctly and needs no bridge.
+            injectedJavaScriptBeforeContentLoaded:
+              Platform.OS === 'android' ? MESSAGE_BRIDGE_SCRIPT : undefined,
           }}
         />
         {!collapsed && (hasEmbedError || !isIframeReady) && (
