@@ -824,6 +824,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, []);
 
   // ── Setup Realtime Channel ────────────────────────────────────
+  // Self-reference so the stale-channel recovery path inside
+  // setupChannel can retry once the poisoned channel has been removed
+  // (setupChannel cannot name itself inside its own useCallback body).
+  const setupChannelRef = useRef<
+    ((sessionId: string, userId: string) => RealtimeChannel | null) | null
+  >(null);
+
   const setupChannel = useCallback(
     (sessionId: string, userId: string) => {
       // Same session already has a live channel: reuse it. Recreating the
@@ -837,6 +844,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
         setActiveChannel(null);
+      }
+
+      // Drop any channel supabase still holds for this session's topic
+      // that is not ours (left behind by a provider remount or a fast
+      // recovery re-entry whose removeChannel had not finished).
+      // supabase.channel() returns the EXISTING instance for a topic,
+      // and a still-subscribed instance throws when postgres_changes
+      // callbacks are added to it — the containment below handles the
+      // case where this removal has not landed yet.
+      for (const existing of supabase.getChannels()) {
+        if (existing.topic === `realtime:session:${sessionId}`) {
+          void supabase.removeChannel(existing);
+        }
       }
 
       // Cancel any pending start timers on channel reset
@@ -2556,6 +2576,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       };
 
       // ── Sessions DB changes (partner joined / session ended / lifecycle updated) ──
+      // realtime-js THROWS when postgres_changes callbacks are added to
+      // a channel that is already joined/joining. If supabase.channel()
+      // handed back such a stale instance (see the pre-clean above),
+      // this registration is where it surfaces — contain it here so it
+      // can never escape into callers (session recovery used to read
+      // that throw as a network failure and block the app behind a
+      // "Connection Error" screen).
+      let channelPoisoned = false;
+      try {
       channel.on(
         'postgres_changes',
         {
@@ -2652,6 +2681,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         }
       );
+      } catch (err) {
+        channelPoisoned = true;
+        console.warn('[setupChannel] postgres_changes registration failed:', err);
+      }
+
+      if (channelPoisoned) {
+        // Recycle the stale channel and retry once its removal has
+        // landed. Session state and partner presence do not depend on
+        // this succeeding — REST state + the heartbeat converge them —
+        // so returning null here is safe for every caller.
+        void supabase.removeChannel(channel);
+        if (channelRef.current === channel) {
+          channelRef.current = null;
+          setActiveChannel(null);
+        }
+        setTimeout(() => {
+          if (!channelRef.current && activeSessionIdRef.current === sessionId) {
+            setupChannelRef.current?.(sessionId, userId);
+          }
+        }, 1200);
+        return null;
+      }
 
       // ── Heartbeat and Lifecycle Monitor (every 45s) ───────────
       const heartbeatInterval = setInterval(async () => {
@@ -2691,12 +2742,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // response now carries the server's truth; converge to it.
           if (data.partnerConnected && data.partnerId) {
             const currentPartner = partnerRef.current;
-            if (!currentPartner?.isConnected || currentPartner.id !== data.partnerId) {
+            // Converge the NAME as well as the connection: an early
+            // reconcile could label the partner with the 'Driver'
+            // fallback before the real name was resolvable, and the
+            // old condition (not-connected / different-id only) could
+            // never correct it afterwards — the creator saw their own
+            // fallback name as the partner's for the whole drive.
+            const nameDiffers =
+              typeof data.partnerName === 'string' &&
+              data.partnerName.length > 0 &&
+              currentPartner?.displayName !== data.partnerName;
+            if (!currentPartner?.isConnected || currentPartner.id !== data.partnerId || nameDiffers) {
               dispatch({
                 type: 'PARTNER_CONNECTED',
                 payload: {
                   id: data.partnerId,
-                  displayName: data.partnerName ?? 'Driver',
+                  displayName: data.partnerName ?? currentPartner?.displayName ?? 'Driver',
                 },
               });
             }
@@ -2772,6 +2833,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     },
     [notify, openDestinationModal]
   );
+
+  useEffect(() => {
+    setupChannelRef.current = setupChannel;
+  }, [setupChannel]);
 
   // Keep the clock offset fresh for the whole session (offsets drift as
   // network conditions change; start/tick math is only as good as this).
@@ -2858,6 +2923,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // ── Active Session Recovery Engine ────────────────────────────
   const runSessionRecovery = useCallback(
     async (currentUserId: string) => {
+      // Tracks whether the server's session state has already been
+      // restored into React state. The catch at the bottom uses it to
+      // tell a genuine network failure (fetch never answered — the
+      // ONLY case that may block the app with a connection error) from
+      // a local failure after a successful restore, which must not.
+      let restored = false;
       try {
         const stored = await getActiveSession();
         if (!stored) {
@@ -2873,8 +2944,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        // Query backend for authoritative state
-        const res = await authFetch(`/api/sessions/${stored.sessionId}`);
+        // Query backend for authoritative state. A throw from THIS
+        // call is a genuine network failure; it is classified here, at
+        // the call site, so nothing downstream (realtime setup, state
+        // restore) can be misread as one.
+        let res: Awaited<ReturnType<typeof authFetch>>;
+        try {
+          res = await authFetch(`/api/sessions/${stored.sessionId}`);
+        } catch (fetchErr) {
+          console.warn('[SessionRecovery] Network error during recovery:', fetchErr);
+          // Do NOT destroy stored session on network error
+          dispatch({
+            type: 'SESSION_RECOVERY_ERROR',
+            payload: 'Network connection error while recovering active drive.',
+          });
+          return;
+        }
         if (!res.ok) {
           // If session expired, deleted, or access denied -> purge storage and proceed to Home
           if (res.status === 403 || res.status === 404 || res.status === 410) {
@@ -2937,6 +3022,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             status: serverSession.status,
           },
         });
+        restored = true;
 
         if (serverSession.leaseExpiresAt) {
           dispatch({
@@ -3009,12 +3095,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: true } });
       } catch (err) {
-        console.warn('[SessionRecovery] Network error during recovery:', err);
-        // Do NOT destroy stored session on network error
-        dispatch({
-          type: 'SESSION_RECOVERY_ERROR',
-          payload: 'Network connection error while recovering active drive.',
-        });
+        // NOT a network error — the fetch stage classifies and handles
+        // its own failures above. Anything landing here is a local
+        // failure (storage read, realtime setup, state restore). If
+        // the session was already restored, recovery has effectively
+        // succeeded: complete it and let the heartbeat + channel
+        // retry converge the rest, instead of blocking the app behind
+        // a "Connection Error" screen for a non-network cause.
+        console.warn('[SessionRecovery] Recovery failed after restore stage:', err);
+        dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: restored } });
       }
     },
     [setupChannel]

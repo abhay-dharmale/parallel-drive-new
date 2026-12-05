@@ -49,6 +49,21 @@ async function getUniqueCode(): Promise<string> {
   throw new Error('Could not generate unique session code');
 }
 
+/**
+ * Extract the display_name from an embedded users join. PostgREST
+ * returns a many-to-one embed as a single OBJECT, not an array —
+ * reading it as `embed[0]` silently yields undefined and every name
+ * downstream collapses to the 'Driver' fallback (the creator saw
+ * their own fallback name as the partner's name). Accept both shapes.
+ */
+function embeddedDisplayName(embed: unknown): string | null {
+  if (!embed) return null;
+  const record = (Array.isArray(embed) ? embed[0] : embed) as
+    | { display_name?: string | null }
+    | undefined;
+  return record?.display_name ?? null;
+}
+
 async function upsertUser(userId: string, displayName: string): Promise<void> {
   const { error } = await supabase.from('users').upsert(
     { id: userId, display_name: displayName },
@@ -243,8 +258,7 @@ router.post(
       }
 
       // Extract eager-loaded creator display name (no extra query)
-      const creatorRecord = (session.creator as unknown as { display_name: string }[] | null)?.[0] ?? (session.creator as any) ?? null;
-      const creatorDisplayName = creatorRecord?.display_name ?? 'Driver';
+      const creatorDisplayName = embeddedDisplayName(session.creator) ?? 'Driver';
 
       console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (code ${code.slice(0, 2)}••)`);
 
@@ -350,17 +364,14 @@ router.get(
         }
       }
 
-      const creator = (session.creator as unknown as { display_name: string }[] | null)?.[0] ?? null;
-      const partner = (session.partner as unknown as { display_name: string }[] | null)?.[0] ?? null;
-
       res.json({
         id: session.id,
         code: session.code,
         status: session.status,
         creatorId: session.creator_id,
         partnerId: session.partner_id,
-        creatorName: creator?.display_name ?? 'Driver',
-        partnerName: partner?.display_name ?? null,
+        creatorName: embeddedDisplayName(session.creator) ?? 'Driver',
+        partnerName: embeddedDisplayName(session.partner),
         destinationVersion: Number(session.destination_version ?? 0),
         destinationName: session.destination_name ?? null,
         destinationLat: (session as any).destination_lat ?? null,
