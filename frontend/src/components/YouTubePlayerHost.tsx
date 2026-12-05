@@ -345,6 +345,24 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     }
   }, []);
 
+  // Ready watchdog: if the iframe never reports ready, neither
+  // onReady nor onError fires (the null-origin initialisation failure
+  // was exactly that silent), and the overlay would spin on "Loading
+  // video stream..." forever with an unresponsive play button. Bound
+  // the wait and route the failure through the normal error path so
+  // the user gets the toast + fallback overlay and can pick another
+  // track. If the player does become ready later, onReady clears the
+  // error state again.
+  useEffect(() => {
+    if (!targetVideoId || isIframeReady) return;
+    const timer = setTimeout(() => {
+      if (!isIframeReadyRef.current) {
+        onError('player_not_ready');
+      }
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [targetVideoId, isIframeReady, onError]);
+
   if (!isYouTubeActive || !activeVideoId) {
     return null;
   }
@@ -381,6 +399,16 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
           // failure across the device tests. The local page built
           // from PlayerScripts.js JSON.parses commands correctly.
           useLocalHTML={true}
+          // baseUrlOverride is equally load-bearing. With
+          // useLocalHTML and NO baseUrl, the WebView loads the inline
+          // HTML from about:blank — a null origin with no Referer —
+          // and YouTube refuses embeds from null origins: embeddable
+          // videos came back 101/150 (surfaced as embed_restricted)
+          // and others failed initialisation silently (no onReady, no
+          // onError, an eternal "Loading video stream..."). Serving
+          // the page from our own backend origin gives the embed the
+          // valid https origin/Referer YouTube requires.
+          baseUrlOverride="https://parallel-drive-new.vercel.app"
           videoId={activeVideoId}
           onReady={onReady}
           onChangeState={onChangeState}
