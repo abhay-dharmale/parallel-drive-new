@@ -22,7 +22,9 @@ router.get(
       } else if (source === 'youtube') {
         res.json(await getTrendingYouTube());
       } else {
-        res.status(400).json({ error: `Trending is not available for source: ${source}` });
+        // Generic message: the caller-supplied source is never echoed
+        // back into the response.
+        res.status(400).json({ error: 'Trending is not available for that source' });
       }
     } catch (err) {
       console.error(`[music/trending] [source=${source}]`, (err as Error).message);
@@ -38,8 +40,16 @@ router.get(
   requireAuth,
   searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
-    const query = typeof req.query.q === 'string' ? req.query.q : undefined;
+    // Cap the query before it reaches the upstream search APIs: a
+    // multi-KB "song name" is abuse, not a search, and it used to be
+    // forwarded verbatim. 200 chars covers every real title + artist.
+    const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 200) : undefined;
     const source = typeof req.query.source === 'string' ? req.query.source : 'audius';
+
+    if (source !== 'audius' && source !== 'youtube') {
+      res.status(400).json({ error: 'Unsupported music source' });
+      return;
+    }
 
     if (!query || query.trim().length < 2) {
       res.json([]);

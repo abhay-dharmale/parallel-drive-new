@@ -1,7 +1,8 @@
 import { Router, Request, Response } from 'express';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
-import { sessionLimiter } from '../middleware/rateLimit';
+import { sessionLimiter, joinLimiter } from '../middleware/rateLimit';
+import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
 const router = Router();
@@ -27,10 +28,14 @@ function sanitizeDisplayName(name: string): string {
 }
 
 function generateCode(): string {
+  // Session codes are bearer secrets (anyone with the code can join),
+  // so they are drawn from the CSPRNG, not Math.random — predictable
+  // codes would let an attacker enumerate likely-valid codes instead
+  // of searching the full ~1-billion space.
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   for (let i = 0; i < 6; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
+    code += chars[randomInt(chars.length)];
   }
   return code;
 }
@@ -150,6 +155,7 @@ router.post(
   '/join',
   requireAuth,
   sessionLimiter,
+  joinLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
     const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
@@ -483,7 +489,7 @@ router.post(
       // and if that channel never subscribes (or the broadcast is
       // missed), the other driver's UI sits on "Waiting for partner"
       // forever even though the server knows the partner is there.
-      // The 45s heartbeat now converges the UI to the server's truth.
+      // The 20s heartbeat now converges the UI to the server's truth.
       const otherId = isCreator ? session.partner_id : session.creator_id;
       let partnerName: string | null = null;
       if (session.partner_id) {

@@ -48,6 +48,12 @@ export class YouTubeProvider implements IMusicProvider {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private isPollingQuerying = false;
   private lastPositionMs = 0;
+  // When lastPositionMs was sampled from the player. Position reads
+  // cross the WebView bridge and can lag or time out; projecting the
+  // last sample forward while the player reports 'playing' keeps the
+  // sync engine's position estimates (outgoing ticks and the local
+  // side of drift checks) fresh instead of up to a poll-cycle stale.
+  private lastPositionReadAtMs = 0;
   private isPlayingState = false;
   private lastKnownPlayerState: YouTubePlayerState = 'unstarted';
   private currentTrackDurationSec?: number;
@@ -221,6 +227,7 @@ export class YouTubeProvider implements IMusicProvider {
         ]);
 
         this.lastPositionMs = Math.round(currSec * 1000);
+        this.lastPositionReadAtMs = Date.now();
         const durationMs = Math.round(durSec * 1000);
 
         if (this.currentStatusCallback) {
@@ -345,6 +352,7 @@ export class YouTubeProvider implements IMusicProvider {
 
     const gen = this.currentGeneration;
     this.lastPositionMs = positionMs;
+    this.lastPositionReadAtMs = Date.now();
     this.desiredPlaying = true;
 
     if (!this.bridge) {
@@ -499,22 +507,42 @@ export class YouTubeProvider implements IMusicProvider {
         }
         await this.bridge.seekTo(positionMs / 1000);
         this.lastPositionMs = positionMs;
+        this.lastPositionReadAtMs = Date.now();
       } catch (err) {
         console.warn('[YouTubeProvider] seek error:', err);
       }
     }
   }
 
+  /**
+   * The last sampled position projected forward to "now" while the
+   * player is playing. The projection is capped at 3s: if the player
+   * silently stalled, the next real poll read (≤1s away) corrects the
+   * sample, and the cap bounds how far a stale sample can run ahead.
+   */
+  private projectedPositionMs(): number {
+    if (this.lastKnownPlayerState === 'playing' && this.lastPositionReadAtMs > 0) {
+      const elapsed = Date.now() - this.lastPositionReadAtMs;
+      return this.lastPositionMs + Math.min(Math.max(elapsed, 0), 3000);
+    }
+    return this.lastPositionMs;
+  }
+
   async getPosition(): Promise<number> {
     if (this.bridge) {
       try {
         const sec = await this.bridge.getCurrentTime();
-        return Math.round(sec * 1000);
-      } catch {
+        this.lastPositionMs = Math.round(sec * 1000);
+        this.lastPositionReadAtMs = Date.now();
         return this.lastPositionMs;
+      } catch {
+        // Read timed out / bridge busy: fall back to the projected
+        // sample instead of the raw last value, which could be a
+        // full poll cycle old and read as phantom drift.
+        return this.projectedPositionMs();
       }
     }
-    return this.lastPositionMs;
+    return this.projectedPositionMs();
   }
 
   async getDuration(): Promise<number | null> {

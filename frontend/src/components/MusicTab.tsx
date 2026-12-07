@@ -1745,8 +1745,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 : spotifyAccount?.displayName
                   ? ` · Connected as ${spotifyAccount.displayName}`
                   : ' · Spotify also refused the profile call, so the connected account can’t be shown'}
-              . The account must be allowed on that exact app under Users and Access in the Spotify
-              developer dashboard.
+              {spotifyForbidden.toLowerCase().includes('owner of the app')
+                ? '. This refusal is about the app’s OWNER, not your account: Spotify requires the account that owns this app in the developer dashboard to have active Premium (changes can take a few hours to register). Adding users under Users and Access does not affect it.'
+                : '. The account must be allowed on that exact app under Users and Access in the Spotify developer dashboard.'}
             </Text>
           </View>
         )}
