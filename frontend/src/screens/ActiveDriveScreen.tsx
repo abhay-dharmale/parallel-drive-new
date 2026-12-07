@@ -30,7 +30,7 @@ import {
   useChannel,
   broadcastDestinationSet,
   broadcastDestinationClear,
-  broadcastSessionDecision,
+  broadcastSessionDecisionAcked,
   broadcastRouteProposal,
   broadcastRouteDecision,
   broadcastNavigationStarted,
@@ -427,8 +427,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [appState.lastVibe, previewOverrides?.partnerName, appState.partner?.displayName]);
 
   // Ergonomic driver quick-vibe send handler
+  const lastVibeSentAtRef = useRef(0);
   const handleSendDriverVibe = useCallback(
     (emoji: string, label: string) => {
+      // Send-side cooldown: rapid-fire vibe taps used to broadcast —
+      // and buzz/sound the partner's phone — once per tap. One vibe
+      // per 2s is plenty for a human signal and immune to tap spam.
+      const nowMs = Date.now();
+      if (nowMs - lastVibeSentAtRef.current < 2000) return;
+      lastVibeSentAtRef.current = nowMs;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — the vibe cue plays only on the receiving
       // device (AppContext vibe handlers). Haptics remain as send feedback.
@@ -545,19 +552,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
 
     // The partner gets the end decision FIRST (they should learn
-    // immediately), then we leave. Everything else — the end PATCH,
-    // storage clear, tracking/audio teardown — used to be awaited in
-    // sequence while the user stared at the drive screen; none of it
-    // depends on its result (the PATCH was already fire-and-forget
-    // guarded), so it finishes in the background.
+    // immediately), then we leave. The send is ACKED with one retry:
+    // the old fire-and-forget send could be dropped silently while
+    // the socket was reconnecting, and the partner then stayed in
+    // the ended drive until their next heartbeat. Everything else —
+    // the end PATCH, storage clear, tracking/audio teardown — still
+    // finishes in the background, as before.
     if (channel) {
-      broadcastSessionDecision(
+      await broadcastSessionDecisionAcked(
         channel,
         'end_now',
         new Date().toISOString(),
         new Date().toISOString(),
-        new Date().toISOString()
-      );
+        new Date().toISOString(),
+        undefined,
+        appState.user?.displayName || 'Driver'
+      ).catch(() => false);
     }
 
     const endingSessionId = appState.session?.id;
@@ -578,7 +588,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         // Teardown is best-effort; the user has already left the drive.
       }
     })();
-  }, [channel, appState.session?.id, dispatch, navigation]);
+  }, [channel, appState.session?.id, appState.user?.displayName, dispatch, navigation]);
 
   // Route calculation to destination
   const { myLocation, myDestination, partner } = appState;
