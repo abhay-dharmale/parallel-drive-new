@@ -28,13 +28,23 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
   const { colors, isDark, toggleTheme } = useTheme();
   const state = useAppState();
   const { mode } = route.params;
-  const rawInitial = (route.params as any)?.initialName ?? state.user?.displayName ?? '';
-  // When starting a drive, ensure we never default to a stale or opposite role name (like 'Joiner')
+  const rawInitial = ((route.params as any)?.initialName ??
+    state.user?.displayName ??
+    '') as string;
+  // Role defaults: the create flow starts from "Driver", the join
+  // flow from "Partner". A stored name that is itself just a role
+  // word (Driver / Partner / Joiner, any casing) counts as "no real
+  // name yet" and is replaced by the current flow's default — the old
+  // logic only converted some pairings, so a user who last joined as
+  // "Partner" saw "Partner" pre-filled when creating a drive. A
+  // genuine custom name is always kept.
+  const ROLE_WORDS = ['driver', 'partner', 'joiner'];
+  const isRoleWord = ROLE_WORDS.includes(rawInitial.trim().toLowerCase());
   const initialName =
-    mode === 'start' && (rawInitial === 'Joiner' || rawInitial === 'joiner' || !rawInitial)
-      ? 'Driver'
-      : mode === 'join' && (rawInitial === 'Driver' || rawInitial === 'driver' || !rawInitial)
-      ? 'Partner'
+    !rawInitial.trim() || isRoleWord
+      ? mode === 'start'
+        ? 'Driver'
+        : 'Partner'
       : rawInitial;
   const shouldAutoFocus = (route.params as any)?.autoFocus ?? false;
   const [displayName, setDisplayName] = useState(initialName);

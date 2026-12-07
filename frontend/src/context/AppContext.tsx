@@ -1170,6 +1170,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
             if (unifiedTrack.source === 'spotify' || unifiedTrack.source === 'youtube') {
               loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+              if (!loaded && pendingInviteRef.current === eventId) {
+                // One silent retry before any error is surfaced. The
+                // first attempt can lose transient races when the
+                // provider has just switched (the previous provider is
+                // still unloading, or the YouTube host has only just
+                // mounted for the new song) — the observed symptom was
+                // an error toast on the receiving device, after which
+                // everything worked on the manual retry. Absorb that
+                // first failure; only a second failure is a real error.
+                await new Promise((r) => setTimeout(r, 1200));
+                if (pendingInviteRef.current === eventId) {
+                  loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+                }
+              }
               if (!loaded) {
                 console.warn(`[music] ${unifiedTrack.source} track preparation failed for song:`, song.id);
                 if (pendingInviteRef.current !== eventId) return;
@@ -1700,12 +1714,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // dead-zone meant a stable, clearly audible ~1s offset was NEVER
         // corrected for a whole song. Native players (Audius, and Spotify
         // tracks delegated to the native player) seek in tens of ms, so
-        // they correct at 350ms; bridge/API players (YouTube iframe,
-        // Spotify Connect) seek slowly, so they keep a wider 900ms band.
+        // they correct at 350ms. Spotify Connect seeks slowly over its
+        // API, so it keeps a wider 900ms band. YouTube sits between:
+        // its iframe seeks are fast, and since the provider started
+        // projecting positions forward between bridge reads, both
+        // sides of this comparison are fresh — a 600ms band now
+        // corrects real offsets without chasing read noise.
         const threshold =
-          activeTrack.source === 'youtube' || activeTrack.source === 'spotify'
-            ? 900
-            : 350;
+          activeTrack.source === 'youtube'
+            ? 600
+            : activeTrack.source === 'spotify'
+              ? 900
+              : 350;
         const nowMs = Date.now();
         if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 4000) {
           lastTickCorrectionAtRef.current = nowMs;
@@ -2704,7 +2724,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         return null;
       }
 
-      // ── Heartbeat and Lifecycle Monitor (every 45s) ───────────
+      // ── Heartbeat and Lifecycle Monitor (every 20s) ───────────
+      // 20s (was 45s): the heartbeat is the backstop that converges
+      // every piece of server truth — partner join, partner name, and
+      // above all session end — whenever a realtime event is missed.
+      // At 45s a missed end broadcast left the partner sitting in a
+      // dead drive for the better part of a minute; 20s bounds that
+      // worst case while staying trivially inside the rate limits.
       const heartbeatInterval = setInterval(async () => {
         if (channelRef.current !== channel) {
           clearInterval(heartbeatInterval);
@@ -2802,7 +2828,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         } catch {
           // Safe ignore transient heartbeat network error
         }
-      }, 45000);
+      }, 20000);
 
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
@@ -3332,6 +3358,54 @@ export function broadcastSessionDecision(
       userName,
     },
   }).catch(() => {});
+}
+
+/**
+ * broadcastSessionDecision with delivery confirmation, for the one
+ * decision that must not be lost: end_now. channel.send resolves 'ok'
+ * only when the server accepted the broadcast; the fire-and-forget
+ * version swallowed every failure, so a send dropped while the
+ * socket was reconnecting left the partner sitting in a dead drive
+ * until their next heartbeat. This awaits the first ack with a hard
+ * cap and retries once — bounded at ~2.2s worst case, typically
+ * <200ms — and reports whether delivery was confirmed. The
+ * PATCH /end row update (postgres_changes) and the 20s heartbeat
+ * remain as backstops when even this fails.
+ */
+export async function broadcastSessionDecisionAcked(
+  channel: RealtimeChannel,
+  action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now',
+  leaseExpiresAt?: string,
+  maxExpiresAt?: string,
+  scheduledEndAt?: string | null,
+  checkinId?: string,
+  userName?: string
+): Promise<boolean> {
+  const sendOnce = async (): Promise<string> => {
+    try {
+      const result: unknown = await Promise.race([
+        channel.send({
+          type: 'broadcast',
+          event: 'session_decision',
+          payload: {
+            action,
+            leaseExpiresAt,
+            maxExpiresAt,
+            scheduledEndAt,
+            checkinId,
+            userName,
+          },
+        }),
+        new Promise<string>((resolve) => setTimeout(() => resolve('cap'), 900)),
+      ]);
+      return typeof result === 'string' ? result : 'error';
+    } catch {
+      return 'error';
+    }
+  };
+  if ((await sendOnce()) === 'ok') return true;
+  await new Promise((r) => setTimeout(r, 400));
+  return (await sendOnce()) === 'ok';
 }
 
 export function broadcastMusicPause(
