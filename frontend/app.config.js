@@ -6,7 +6,7 @@
 module.exports = {
   name: 'Parallel Drive',
   slug: 'parallel-drive',
-  version: '1.0.7',
+  version: '1.0.20',
   orientation: 'portrait',
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
@@ -29,7 +29,7 @@ module.exports = {
     },
   },
   android: {
-    versionCode: 30,
+    versionCode: 43,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#FAF8FF',

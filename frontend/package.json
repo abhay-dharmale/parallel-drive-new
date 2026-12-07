@@ -1,6 +1,6 @@
 {
   "name": "parallel-drive",
-  "version": "1.0.7",
+  "version": "1.0.20",
   "main": "index.js",
   "scripts": {
     "start": "expo start",
