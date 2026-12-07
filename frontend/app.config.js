@@ -55,6 +55,11 @@ module.exports = {
       'ACCESS_COARSE_LOCATION',
       'ACCESS_BACKGROUND_LOCATION',
       'FOREGROUND_SERVICE',
+      // Android 14+: a location-type foreground service (what keeps
+      // location sharing — and the app process, hence music — alive
+      // while the app is minimised during a drive) may only start
+      // when this typed permission is declared.
+      'FOREGROUND_SERVICE_LOCATION',
     ],
   },
   plugins: [
@@ -67,6 +72,13 @@ module.exports = {
       {
         locationAlwaysAndWhenInUsePermission:
           'Allow Parallel Drive to access your location to calculate distance from your driving partner.',
+        // Background location: a drive must keep sharing while the
+        // app is minimised or the phone is locked. The Android
+        // foreground service also keeps the process alive, which is
+        // what lets music keep playing in the background.
+        isAndroidBackgroundLocationEnabled: true,
+        isAndroidForegroundServiceEnabled: true,
+        isIosBackgroundLocationEnabled: true,
       },
     ],
     [
