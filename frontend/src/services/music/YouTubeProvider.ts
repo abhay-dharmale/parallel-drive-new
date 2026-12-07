@@ -559,7 +559,18 @@ export class YouTubeProvider implements IMusicProvider {
 
   async unload(): Promise<void> {
     this.desiredPlaying = false;
+    this.isPlayingState = false;
+    this.lastKnownPlayerState = 'unstarted';
+    this.lastPositionMs = 0;
+    this.lastPositionReadAtMs = 0;
     this.stopPolling();
+    if (this.stateWaiters.length > 0) {
+      for (const waiter of this.stateWaiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(false);
+      }
+      this.stateWaiters = [];
+    }
     await this.pause().catch(() => {});
     this.confirmedTrack = null;
     this.currentTrackDurationSec = undefined;

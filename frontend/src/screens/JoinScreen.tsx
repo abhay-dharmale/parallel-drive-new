@@ -194,7 +194,10 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
             version: data.destinationVersion,
           },
         });
-        navigation.replace('ActiveDrive');
+        navigation.reset({
+          index: 0,
+          routes: [{ name: 'ActiveDrive' }],
+        });
         return;
       }
 

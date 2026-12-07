@@ -12,6 +12,7 @@ import {
   Animated,
   LayoutAnimation,
   StatusBar,
+  BackHandler,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -39,6 +40,7 @@ import {
   broadcastMessage,
   broadcastMusicPause,
   broadcastMusicResume,
+  getClockOffsetMs,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
@@ -218,12 +220,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const { notify, registerNavigationHandler } = useNotification();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(previewOverrides?.initialTab ?? 'drive');
-  const [hasVisitedMusicTab, setHasVisitedMusicTab] = useState(
-    (previewOverrides?.initialTab ?? 'drive') === 'music'
+  const isYouTubeSongActive = Boolean(
+    appState.music.currentSong &&
+      (appState.music.currentSong.source === 'youtube' || appState.music.currentSong.youtubeVideoId)
   );
+  const [hasVisitedMusicTab, setHasVisitedMusicTab] = useState(
+    (previewOverrides?.initialTab ?? 'drive') === 'music' || isYouTubeSongActive
+  );
+  // Keep MusicTab (and thus YouTubePlayerHost) mounted whenever the user visits Music OR
+  // a YouTube track becomes current (e.g. partner invite received while still on Drive tab),
+  // so YouTubeProvider always has a registered WebView bridge before prepare() runs.
   useEffect(() => {
-    if (activeTab === 'music') setHasVisitedMusicTab(true);
-  }, [activeTab]);
+    if (activeTab === 'music' || isYouTubeSongActive) {
+      setHasVisitedMusicTab(true);
+    }
+  }, [activeTab, isYouTubeSongActive]);
   const tabAnim = useRef(new Animated.Value(previewOverrides?.initialTab === 'music' ? 1 : 0)).current;
 
   useEffect(() => {
@@ -241,6 +252,41 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const [navMinimized, setNavMinimized] = useState(false);
   const [endConfirmOpen, setEndConfirmOpen] = useState(false);
   const [ending, setEnding] = useState(false);
+  const endingRef = useRef(false);
+  const hadSessionRef = useRef(Boolean(appState.session));
+  useEffect(() => {
+    if (appState.session) {
+      hadSessionRef.current = true;
+    } else if (hadSessionRef.current && !previewOverrides && !endingRef.current) {
+      // Session was ended remotely (partner end_now, heartbeat ended/404/410, or timeout):
+      // exit ActiveDrive cleanly instead of stranding the partner on "Drive code: ------".
+      hadSessionRef.current = false;
+      navigation.reset({
+        index: 0,
+        routes: [{ name: 'Home' }],
+      });
+    }
+  }, [appState.session, previewOverrides, navigation]);
+
+  // Prevent Android hardware Back from popping out of an active drive silently.
+  // Child modals/sheets/MusicTab search focus register their own higher-priority
+  // listeners that run before this screen-level handler when open.
+  useEffect(() => {
+    if (previewOverrides) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (endConfirmOpen) {
+        if (!endingRef.current) setEndConfirmOpen(false);
+        return true;
+      }
+      if (activeTab === 'music') {
+        setActiveTab('drive');
+        return true;
+      }
+      setEndConfirmOpen(true);
+      return true;
+    });
+    return () => sub.remove();
+  }, [previewOverrides, endConfirmOpen, activeTab]);
   const [copiedCodeToast, setCopiedCodeToast] = useState(false);
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
@@ -472,12 +518,25 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   );
 
   // Quick Play/Pause control from the Drive Tab Live Audio Capsule
+  const driveResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (driveResumeTimerRef.current) {
+        clearTimeout(driveResumeTimerRef.current);
+        driveResumeTimerRef.current = null;
+      }
+    };
+  }, []);
   const handleToggleDriveMusicPlayPause = useCallback(async () => {
     const song = appState.music.currentSong;
     if (!song) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       if (appState.music.isPlaying) {
+        if (driveResumeTimerRef.current) {
+          clearTimeout(driveResumeTimerRef.current);
+          driveResumeTimerRef.current = null;
+        }
         await audioService.pauseAudio();
         const nextSeq = (appState.music.eventSeq || 0) + 1;
         dispatch({ type: 'SET_PLAYING', payload: false });
@@ -493,22 +552,30 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             appState.user.id,
             appState.music.activeEventId || undefined,
             nextSeq,
-            appState.session?.id
+            appState.session?.id,
+            getClockOffsetMs()
           );
         }
       } else {
-        const resumed = await audioService.resumeAudio();
-        if (!resumed) {
+        const activeTrack = audioService.getActiveTrack();
+        if (!activeTrack || activeTrack.songId !== song.id || activeTrack.status === 'error') {
           setActiveTab('music');
           return;
         }
         const nextSeq = (appState.music.eventSeq || 0) + 1;
-        dispatch({ type: 'SET_PLAYING', payload: true });
-        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         const pos = await audioService.getPosition();
-        if (channel && appState.user) {
-          const eventId = `music-res-${Date.now()}`;
+        const eventId = `music-res-${Date.now()}`;
+        const clockOffset = getClockOffsetMs();
+
+        if (channel && appState.user && appState.partner?.isConnected) {
+          const startAtServerMs = Date.now() + clockOffset + 600;
+          dispatch({
+            type: 'SET_TICK_AUTHORITY',
+            payload: appState.music.tickAuthorityUserId || appState.user.id,
+          });
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
           broadcastMusicResume(
             channel,
             pos,
@@ -518,14 +585,49 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             appState.user.id,
             eventId,
             nextSeq,
-            appState.session?.id
+            appState.session?.id,
+            clockOffset,
+            startAtServerMs
           );
+          if (driveResumeTimerRef.current) clearTimeout(driveResumeTimerRef.current);
+          driveResumeTimerRef.current = setTimeout(async () => {
+            driveResumeTimerRef.current = null;
+            const resumed = await audioService.resumeAudio();
+            if (!resumed) {
+              setActiveTab('music');
+              return;
+            }
+            dispatch({ type: 'SET_PLAYING', payload: true });
+          }, 600);
+        } else {
+          const resumed = await audioService.resumeAudio();
+          if (!resumed) {
+            setActiveTab('music');
+            return;
+          }
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+          if (channel && appState.user) {
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+            broadcastMusicResume(
+              channel,
+              pos,
+              appState.user.displayName || 'Driver',
+              song.id,
+              appState.music.tickAuthorityUserId || appState.user.id,
+              appState.user.id,
+              eventId,
+              nextSeq,
+              appState.session?.id,
+              clockOffset
+            );
+          }
         }
       }
     } catch {
       setActiveTab('music');
     }
-  }, [appState.music, appState.user, appState.session?.id, channel, dispatch]);
+  }, [appState.music, appState.user, appState.session?.id, appState.partner?.isConnected, channel, dispatch]);
 
   // Copy drive code handler
   const handleCopyCode = useCallback(async () => {
@@ -548,16 +650,23 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   // End drive confirmed handler
   const handleConfirmEndDrive = useCallback(async () => {
+    if (endingRef.current) return;
+    endingRef.current = true;
+    setEnding(true);
     setEndConfirmOpen(false);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
 
+    // Stop local tracking/audio and clear persisted session IMMEDIATELY (never behind
+    // network I/O) so killing/reopening right after ending never recovers an ended drive
+    // or leaves the background location foreground service running.
+    locationService.stopLocationTracking();
+    const localCleanup = Promise.allSettled([
+      clearActiveSession(),
+      audioService.unloadAudio(),
+    ]);
+
     // The partner gets the end decision FIRST (they should learn
-    // immediately), then we leave. The send is ACKED with one retry:
-    // the old fire-and-forget send could be dropped silently while
-    // the socket was reconnecting, and the partner then stayed in
-    // the ended drive until their next heartbeat. Everything else —
-    // the end PATCH, storage clear, tracking/audio teardown — still
-    // finishes in the background, as before.
+    // immediately), then we leave. The send is ACKED with one retry.
     if (channel) {
       await broadcastSessionDecisionAcked(
         channel,
@@ -571,23 +680,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
 
     const endingSessionId = appState.session?.id;
+    await localCleanup;
     dispatch({ type: 'CLEAR_SESSION' });
-    navigation.replace('Home');
+    navigation.reset({
+      index: 0,
+      routes: [{ name: 'Home' }],
+    });
 
-    void (async () => {
-      try {
-        if (endingSessionId) {
-          await authFetch(`/api/sessions/${endingSessionId}/end`, {
-            method: 'PATCH',
-          }).catch(() => {});
-        }
-        await clearActiveSession().catch(() => {});
-        locationService.stopLocationTracking();
-        await audioService.unloadAudio().catch(() => {});
-      } catch {
-        // Teardown is best-effort; the user has already left the drive.
-      }
-    })();
+    if (endingSessionId) {
+      void authFetch(`/api/sessions/${endingSessionId}/end`, {
+        method: 'PATCH',
+      }).catch(() => {});
+    }
   }, [channel, appState.session?.id, appState.user?.displayName, dispatch, navigation]);
 
   // Route calculation to destination

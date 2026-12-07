@@ -83,19 +83,35 @@ export default function RootNavigator(): React.ReactElement {
 
   // Background session recovery (see the auth gate below): when it
   // completes after the navigator already mounted at Home and finds a
-  // live session, route into the drive.
+  // live session, reset the stack cleanly onto ActiveDrive (no Home under it).
   useEffect(() => {
-    if (!sessionRecoveryReady || recoveryNavDoneRef.current) return;
-    if (session?.status === 'active' || session?.status === 'waiting') {
-      recoveryNavDoneRef.current = true;
-      if (navigationRef.isReady()) {
-        const current = navigationRef.getCurrentRoute()?.name;
-        if (current !== 'ActiveDrive') {
-          navigationRef.navigate('ActiveDrive' as never);
-        }
-      }
+    if (!session) {
+      recoveryNavDoneRef.current = false;
+      return;
     }
-  }, [sessionRecoveryReady, session?.status]);
+    if (!sessionRecoveryReady || recoveryNavDoneRef.current) return;
+    if (session.status !== 'active' && session.status !== 'waiting') return;
+
+    const tryResetToDrive = (): boolean => {
+      if (!navigationRef.isReady()) return false;
+      recoveryNavDoneRef.current = true;
+      const current = navigationRef.getCurrentRoute()?.name;
+      if (current !== 'ActiveDrive') {
+        navigationRef.reset({
+          index: 0,
+          routes: [{ name: 'ActiveDrive' }],
+        });
+      }
+      return true;
+    };
+
+    if (!tryResetToDrive()) {
+      const interval = setInterval(() => {
+        if (tryResetToDrive()) clearInterval(interval);
+      }, 100);
+      return () => clearInterval(interval);
+    }
+  }, [sessionRecoveryReady, session]);
 
   // Handle incoming deep link URLs (cold start and warm/background state)
   useEffect(() => {
@@ -272,7 +288,11 @@ export default function RootNavigator(): React.ReactElement {
         <Stack.Screen name="Setup" component={SetupScreen} />
         <Stack.Screen name="Join" component={JoinScreen} />
         <Stack.Screen name="Destination" component={DestinationScreen} />
-        <Stack.Screen name="ActiveDrive" component={ActiveDriveScreen} />
+        <Stack.Screen
+          name="ActiveDrive"
+          component={ActiveDriveScreen}
+          options={{ gestureEnabled: false }}
+        />
         <Stack.Screen
           name="MusicSearch"
           component={MusicSearchScreen}

@@ -632,9 +632,13 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     [selectedSource]
   );
 
+  const connectingSpotifyRef = useRef(false);
   const handleConnectSpotify = useCallback(async () => {
+    if (connectingSpotifyRef.current) return;
+    connectingSpotifyRef.current = true;
     setConnectingSpotify(true);
     setSearchError(null);
+    setSpotifyForbidden(null);
     try {
       await clearSpotifyTokens();
       setSpotifyLinked(false);
@@ -650,6 +654,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         // with healthy fresh tokens.
         setSpotifyNeedsReconnect(false);
         setSearchError(null);
+        setSpotifyForbidden(null);
         if (ok.product && ok.product !== 'premium') {
           notify({
             id: `spotify-free-${Date.now()}`,
@@ -679,9 +684,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     } catch (err: any) {
       setSearchError(err?.message || 'Spotify login failed. Tap to retry.');
     } finally {
+      connectingSpotifyRef.current = false;
       setConnectingSpotify(false);
     }
-  }, [notify]);
+  }, [notify, selectedSource, query]);
 
   // Abandoned-OAuth watchdog: closing the Spotify Custom Tab with its
   // X delivers no redirect and, on Android, the auth-session promise
@@ -697,7 +703,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     const sub = AppState.addEventListener('change', (next) => {
       if (next === 'active') {
         if (timer) clearTimeout(timer);
-        timer = setTimeout(() => setConnectingSpotify(false), 3000);
+        timer = setTimeout(() => {
+          connectingSpotifyRef.current = false;
+          setConnectingSpotify(false);
+        }, 3000);
       }
     });
     return () => {

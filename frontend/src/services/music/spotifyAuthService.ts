@@ -60,6 +60,7 @@ export interface SpotifyTokens {
   refreshToken: string;
   expiresAt: number; // Unix timestamp in ms
   scope: string;
+  clientId?: string;
   userEmail?: string;
   displayName?: string;
   product?: string; // 'premium' | 'free' | 'open'
@@ -71,11 +72,23 @@ let refreshPromise: Promise<string | null> | null = null;
 // ── Secure Storage Operations ─────────────────────────────────────────────────
 
 export async function getStoredSpotifyTokens(): Promise<SpotifyTokens | null> {
-  if (memoryTokens) return memoryTokens;
+  if (memoryTokens) {
+    if (memoryTokens.clientId && memoryTokens.clientId === SPOTIFY_CLIENT_ID) {
+      return memoryTokens;
+    }
+    memoryTokens = null;
+  }
   try {
     const raw = await SecureStore.getItemAsync(SPOTIFY_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SpotifyTokens;
+    // Invalidate tokens linked under a previous Spotify app Client ID (or pre-migration
+    // tokens without clientId) so users cleanly re-auth against the current app instead of
+    // hitting 403/invalid_grant against a different developer app.
+    if (parsed.clientId !== SPOTIFY_CLIENT_ID) {
+      await clearSpotifyTokens();
+      return null;
+    }
     memoryTokens = parsed;
     return parsed;
   } catch (err) {
@@ -85,9 +98,10 @@ export async function getStoredSpotifyTokens(): Promise<SpotifyTokens | null> {
 }
 
 export async function saveSpotifyTokens(tokens: SpotifyTokens): Promise<void> {
-  memoryTokens = tokens;
+  const stamped: SpotifyTokens = { ...tokens, clientId: SPOTIFY_CLIENT_ID };
+  memoryTokens = stamped;
   try {
-    await SecureStore.setItemAsync(SPOTIFY_STORAGE_KEY, JSON.stringify(tokens));
+    await SecureStore.setItemAsync(SPOTIFY_STORAGE_KEY, JSON.stringify(stamped));
   } catch (err) {
     console.warn('[spotifyAuth] failed to save tokens to secure store:', err);
   }
@@ -339,6 +353,7 @@ export async function connectSpotify(): Promise<{
       refreshToken: tokenResult.refreshToken || '',
       expiresAt: Date.now() + (tokenResult.expiresIn ?? 3600) * 1000,
       scope: tokenResult.scope || SPOTIFY_SCOPES.join(' '),
+      clientId: SPOTIFY_CLIENT_ID,
     };
 
     await saveSpotifyTokens(tokens);

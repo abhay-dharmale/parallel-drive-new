@@ -1,0 +1,100 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const repoRoot = path.join(__dirname, '..');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+
+test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
+  await t.test('1. Spotify tokens validate owning clientId before reuse', () => {
+    const src = readSrc('frontend/src/services/music/spotifyAuthService.ts');
+    assert.ok(src.includes('clientId?: string;'), 'SpotifyTokens carries clientId');
+    assert.ok(
+      src.includes('parsed.clientId !== SPOTIFY_CLIENT_ID'),
+      'Mismatched or legacy tokens from old client ID are cleared'
+    );
+    assert.ok(
+      src.includes('clientId: SPOTIFY_CLIENT_ID'),
+      'Saved tokens stamp current SPOTIFY_CLIENT_ID'
+    );
+
+    const tab = readSrc('frontend/src/components/MusicTab.tsx');
+    assert.ok(
+      tab.includes('connectingSpotifyRef.current'),
+      'Double-tap connect attempts are guarded'
+    );
+    assert.ok(
+      tab.includes('[notify, selectedSource, query]'),
+      'handleConnectSpotify includes selectedSource and query dependencies'
+    );
+  });
+
+  await t.test('2. Background location FGS start guards against concurrent stop/session switch', () => {
+    const loc = readSrc('frontend/src/services/locationService.ts');
+    assert.ok(loc.includes('let bgTrackingGen = 0;'), 'Generation counter exists');
+    assert.ok(loc.includes('bgTrackingGen !== gen'), 'Async permission/start steps verify generation');
+    assert.ok(loc.includes('lastBackgroundPersistAt = 0;'), 'Full stop resets background persist throttle');
+
+    // Simulate race where stop runs while background permission dialog is open
+    let active = true;
+    let gen = 1;
+    let startedNative = false;
+    const ensure = async (myGen) => {
+      await Promise.resolve(); // yields for permission dialog
+      if (!active || gen !== myGen) return 'aborted_before_start';
+      startedNative = true;
+      return 'started';
+    };
+    const p = ensure(1);
+    active = false;
+    gen++;
+    return p.then((res) => {
+      assert.equal(res, 'aborted_before_start');
+      assert.equal(startedNative, false, 'Must not start FGS after stopLocationTracking');
+    });
+  });
+
+  await t.test('3. YouTube host auto-mounts on Drive tab when YouTube track becomes current', () => {
+    const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    assert.ok(drive.includes('isYouTubeSongActive'), 'Detects incoming YouTube song on Drive tab');
+    assert.ok(
+      drive.includes('if (activeTab === \'music\' || isYouTubeSongActive)'),
+      'Auto-mounts MusicTab/YouTubePlayerHost when YouTube track is active'
+    );
+  });
+
+  await t.test('4. ActiveDrive resets stack, handles hardware Back, and exits cleanly when session clears', () => {
+    const rootNav = readSrc('frontend/src/navigation/RootNavigator.tsx');
+    const dest = readSrc('frontend/src/screens/DestinationScreen.tsx');
+    const join = readSrc('frontend/src/screens/JoinScreen.tsx');
+    const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    const ctx = readSrc('frontend/src/context/AppContext.tsx');
+
+    assert.ok(rootNav.includes('gestureEnabled: false'), 'Swipe back disabled on ActiveDrive');
+    assert.ok(dest.includes("routes: [{ name: 'ActiveDrive' }]"), 'Destination resets stack to ActiveDrive');
+    assert.ok(join.includes("routes: [{ name: 'ActiveDrive' }]"), 'Join resets stack to ActiveDrive');
+    assert.ok(drive.includes("BackHandler.addEventListener('hardwareBackPress'"), 'ActiveDrive intercepts Android hardware Back');
+    assert.ok(drive.includes('hadSessionRef'), 'Remote session end resets partner back to Home');
+    assert.ok(
+      /clearActiveSession\(\),\s+audioService\.unloadAudio\(\)/.test(drive),
+      'End Drive cleans storage/audio immediately without waiting on network PATCH'
+    );
+
+    const hb404Slice = ctx.slice(ctx.indexOf('res.status === 404 || res.status === 410'), ctx.indexOf('res.status === 404 || res.status === 410') + 380);
+    assert.ok(hb404Slice.includes('stopLocationTracking()'), 'Heartbeat 404/410 stops location tracking');
+    assert.ok(hb404Slice.includes('unloadAudio()'), 'Heartbeat 404/410 unloads audio');
+  });
+
+  await t.test('5. YouTubeProvider.unload resets state & cold WebView watchdog uses 22s', () => {
+    const yt = readSrc('frontend/src/services/music/YouTubeProvider.ts');
+    const unloadBody = yt.slice(yt.indexOf('async unload()'), yt.indexOf('isPlayerActive()'));
+    assert.ok(unloadBody.includes('this.lastPositionMs = 0'), 'unload resets lastPositionMs');
+    assert.ok(unloadBody.includes('this.lastPositionReadAtMs = 0'), 'unload resets lastPositionReadAtMs');
+    assert.ok(unloadBody.includes("this.lastKnownPlayerState = 'unstarted'"), 'unload resets lastKnownPlayerState');
+    assert.ok(unloadBody.includes('this.stateWaiters = []'), 'unload settles and clears pending waiters');
+
+    const host = readSrc('frontend/src/components/YouTubePlayerHost.tsx');
+    assert.ok(host.includes('hasEverBeenReadyRef.current ? 12000 : 22000'), 'Cold WebView ready watchdog allows 22s');
+  });
+});

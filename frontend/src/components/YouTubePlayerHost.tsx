@@ -129,6 +129,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // one source of cues resolving for the wrong video or not at all.
   const activeVideoIdRef = useRef(targetVideoId);
   const isIframeReadyRef = useRef(false);
+  const hasEverBeenReadyRef = useRef(false);
   useEffect(() => {
     activeVideoIdRef.current = activeVideoId;
   }, [activeVideoId]);
@@ -331,6 +332,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   }, [isIframeReady, activeVideoId]);
 
   const onReady = useCallback(() => {
+    hasEverBeenReadyRef.current = true;
     setIsIframeReady(true);
     isIframeReadyRef.current = true;
     setHasEmbedError(false);
@@ -395,11 +397,14 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // error state again.
   useEffect(() => {
     if (!targetVideoId || isIframeReady) return;
+    // Cold WebView sandbox startup on Android can take >12s on first load; allow 22s
+    // before flagging player_not_ready on the initial boot, and 12s on warm reloads.
+    const timeoutMs = hasEverBeenReadyRef.current ? 12000 : 22000;
     const timer = setTimeout(() => {
       if (!isIframeReadyRef.current) {
         onError('player_not_ready');
       }
-    }, 12000);
+    }, timeoutMs);
     return () => clearTimeout(timer);
   }, [targetVideoId, isIframeReady, onError]);
 

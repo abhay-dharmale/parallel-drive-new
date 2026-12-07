@@ -274,7 +274,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
         }
 
-        navigation.replace('ActiveDrive');
+        navigation.reset({
+          index: 0,
+          routes: [{ name: 'ActiveDrive' }],
+        });
       } catch (err: any) {
         const rawMsg = err?.message || 'Something went wrong. Please try again.';
         const cleanMsg =

@@ -2743,6 +2743,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!res.ok) {
             if (res.status === 404 || res.status === 410) {
               clearInterval(heartbeatInterval);
+              locationService.stopLocationTracking();
+              audioService.unloadAudio();
+              if (channelRef.current) {
+                supabase.removeChannel(channelRef.current);
+                channelRef.current = null;
+                setActiveChannel(null);
+              }
               dispatch({ type: 'CLEAR_SESSION' });
             }
             return;

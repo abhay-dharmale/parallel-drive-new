@@ -67,6 +67,7 @@ export const BACKGROUND_LOCATION_TASK = 'parallel-drive-background-location';
 const BG_SESSION_KEY = 'pd.bg.sessionId';
 const BG_USER_KEY = 'pd.bg.userId';
 let lastBackgroundPersistAt = 0;
+let bgTrackingGen = 0;
 
 try {
   TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async (body: any) => {
@@ -121,23 +122,54 @@ try {
  * moment the user expects it. If the user declines, tracking simply
  * stays foreground-only; nothing nags and nothing throws.
  */
-async function ensureBackgroundUpdates(sessionId: string, userId: string): Promise<void> {
+async function ensureBackgroundUpdates(
+  sessionId: string,
+  userId: string,
+  gen = ++bgTrackingGen
+): Promise<void> {
+  const isStale = (): boolean =>
+    !isTrackingActive ||
+    bgTrackingGen !== gen ||
+    activeTrackingArgs?.sessionId !== sessionId ||
+    activeTrackingArgs?.userId !== userId;
+
   try {
+    if (isStale()) return;
+
     await AsyncStorage.multiSet([
       [BG_SESSION_KEY, sessionId],
       [BG_USER_KEY, userId],
     ]);
+    if (isStale()) {
+      await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+      return;
+    }
 
     let { status } = await Location.getBackgroundPermissionsAsync();
+    if (isStale()) {
+      await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+      return;
+    }
     if (status !== 'granted') {
       const requested = await Location.requestBackgroundPermissionsAsync().catch(() => null);
       status = requested?.status ?? status;
+    }
+    if (isStale()) {
+      await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+      return;
     }
     if (status !== 'granted') return;
 
     const alreadyStarted = await Location.hasStartedLocationUpdatesAsync(
       BACKGROUND_LOCATION_TASK
     ).catch(() => false);
+    if (isStale()) {
+      if (alreadyStarted) {
+        await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
+      }
+      await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+      return;
+    }
     if (alreadyStarted) return;
 
     await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
@@ -154,6 +186,9 @@ async function ensureBackgroundUpdates(sessionId: string, userId: string): Promi
         notificationColor: '#1B46F5',
       },
     });
+    if (isStale()) {
+      await stopBackgroundUpdates();
+    }
   } catch (err) {
     console.warn('[location] background updates unavailable:', (err as Error).message);
   }
@@ -380,6 +415,8 @@ export function stopLocationTracking(clearCallback = true): void {
   isTrackingActive = false;
   lastPersistedAt = 0;
   if (clearCallback) {
+    bgTrackingGen++;
+    lastBackgroundPersistAt = 0;
     // Full stop: background updates end with the drive. The internal
     // restart path (clearCallback=false) must NOT stop them — the
     // drive is still running, only the watcher is being recreated.
