@@ -1,4 +1,6 @@
 import * as Location from 'expo-location';
+import * as TaskManager from 'expo-task-manager';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from './supabaseClient';
 
@@ -44,6 +46,132 @@ function resolveChannel(): RealtimeChannel | null {
   } catch {
     return activeTrackingArgs?.fallbackChannel ?? null;
   }
+}
+
+// ─── Background location ─────────────────────────────────────────────────────
+// watchPositionAsync only delivers while the app is in the foreground.
+// During a real drive the phone is locked or the app is minimised, so
+// tracking ALSO runs through expo-location's background updates with a
+// location foreground service (Android) / background location mode
+// (iOS). The service keeps the whole process alive, which is also
+// what lets music keep playing while the app is minimised — every
+// music provider in this app only runs inside a drive.
+//
+// The task below fires both in the main JS context (app alive: the
+// realtime broadcast goes out live) and in a headless context (app
+// swiped away / UI asleep: module state is empty, so the session is
+// recovered from AsyncStorage and the durable session_locations row
+// is written — the partner's REST poll reads that row, so proximity
+// keeps updating either way).
+export const BACKGROUND_LOCATION_TASK = 'parallel-drive-background-location';
+const BG_SESSION_KEY = 'pd.bg.sessionId';
+const BG_USER_KEY = 'pd.bg.userId';
+let lastBackgroundPersistAt = 0;
+
+try {
+  TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async (body: any) => {
+    try {
+      if (!body || body.error || !body.data) return;
+      const locations = (body.data as { locations?: Location.LocationObject[] }).locations;
+      if (!locations || locations.length === 0) return;
+      const latest = locations[locations.length - 1];
+      const { latitude, longitude } = latest.coords;
+
+      const sessionId =
+        activeTrackingArgs?.sessionId ?? (await AsyncStorage.getItem(BG_SESSION_KEY));
+      const userId = activeTrackingArgs?.userId ?? (await AsyncStorage.getItem(BG_USER_KEY));
+      if (!sessionId || !userId) return;
+
+      const liveChannel = resolveChannel();
+      if (liveChannel) {
+        await Promise.resolve(
+          liveChannel.send({
+            type: 'broadcast',
+            event: 'location_update',
+            payload: { userId, latitude, longitude, timestamp: Date.now() },
+          })
+        ).catch(() => {});
+      }
+
+      if (Date.now() - lastBackgroundPersistAt >= 15_000) {
+        lastBackgroundPersistAt = Date.now();
+        await supabase.from('session_locations').upsert(
+          {
+            session_id: sessionId,
+            user_id: userId,
+            latitude,
+            longitude,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'session_id,user_id' }
+        );
+      }
+    } catch {
+      // Background writes are best-effort; the foreground watcher and
+      // the partner's polling reconcile anything missed here.
+    }
+  });
+} catch {
+  // TaskManager unavailable (e.g. web): foreground tracking still works.
+}
+
+/**
+ * Start (or confirm) background location updates for the active
+ * drive. Requests the background permission at drive start — the one
+ * moment the user expects it. If the user declines, tracking simply
+ * stays foreground-only; nothing nags and nothing throws.
+ */
+async function ensureBackgroundUpdates(sessionId: string, userId: string): Promise<void> {
+  try {
+    await AsyncStorage.multiSet([
+      [BG_SESSION_KEY, sessionId],
+      [BG_USER_KEY, userId],
+    ]);
+
+    let { status } = await Location.getBackgroundPermissionsAsync();
+    if (status !== 'granted') {
+      const requested = await Location.requestBackgroundPermissionsAsync().catch(() => null);
+      status = requested?.status ?? status;
+    }
+    if (status !== 'granted') return;
+
+    const alreadyStarted = await Location.hasStartedLocationUpdatesAsync(
+      BACKGROUND_LOCATION_TASK
+    ).catch(() => false);
+    if (alreadyStarted) return;
+
+    await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
+      accuracy: Location.Accuracy.High,
+      timeInterval: 10000,
+      distanceInterval: 25,
+      deferredUpdatesInterval: 10000,
+      pausesUpdatesAutomatically: false,
+      activityType: Location.ActivityType.AutomotiveNavigation,
+      showsBackgroundLocationIndicator: true,
+      foregroundService: {
+        notificationTitle: 'Parallel Drive',
+        notificationBody: 'Sharing your location with your drive partner while you drive.',
+        notificationColor: '#1B46F5',
+      },
+    });
+  } catch (err) {
+    console.warn('[location] background updates unavailable:', (err as Error).message);
+  }
+}
+
+/** Stop background updates and forget the persisted drive identity. */
+async function stopBackgroundUpdates(): Promise<void> {
+  try {
+    const started = await Location.hasStartedLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(
+      () => false
+    );
+    if (started) {
+      await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
+    }
+  } catch {
+    // best-effort
+  }
+  await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
 }
 
 /**
@@ -103,6 +231,11 @@ export function startLocationTracking(
 
   stopLocationTracking(false); // clear any stale subscription but preserve callback
   isTrackingActive = true;
+
+  // Background layer: keeps sharing (and the process, hence music)
+  // alive when the app is minimised or the phone is locked. Guarded
+  // internally — declining the permission just skips it.
+  void ensureBackgroundUpdates(sessionId, userId);
 
   // Start watching — High accuracy engages GPS provider for real driving & emulators.
   // During turn-by-turn navigation we switch to BestForNavigation at a 1s / 5m cadence:
@@ -247,6 +380,10 @@ export function stopLocationTracking(clearCallback = true): void {
   isTrackingActive = false;
   lastPersistedAt = 0;
   if (clearCallback) {
+    // Full stop: background updates end with the drive. The internal
+    // restart path (clearCallback=false) must NOT stop them — the
+    // drive is still running, only the watcher is being recreated.
+    void stopBackgroundUpdates();
     // Full stop only — the internal restart path (clearCallback=false) must preserve
     // navigation mode so setNavigationMode() can re-create the watcher with it applied.
     navigationMode = false;
