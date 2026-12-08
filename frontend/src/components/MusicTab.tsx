@@ -36,6 +36,7 @@ import {
 } from '../context/AppContext';
 import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
+import { registerDriveTransportHandlers } from '../services/driveNotificationService';
 import SongRow, { SONG_ROW_HEIGHT } from './SongRow';
 import { formatDuration } from '../utils/proximity';
 import YouTubePlayerHost from './YouTubePlayerHost';
@@ -1339,6 +1340,26 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     },
     [results, currentSong, handleSelectSong]
   );
+
+  // Drive-notification transport: while this tab is mounted, the
+  // persistent drive notification's Previous / Play-Pause / Next
+  // actions run THESE handlers — the exact functions the on-screen
+  // buttons call — so a shade/lock-screen tap can never diverge from
+  // in-app transport behaviour (sync broadcasts included). The tab
+  // lazy-mounts on first visit and then stays mounted for the whole
+  // drive, and playback can only start from here, so the handlers are
+  // registered before any song exists; the service no-ops safely if
+  // they are ever absent.
+  useEffect(() => {
+    registerDriveTransportHandlers({
+      togglePlayPause: () => {
+        void handlePlayPause();
+      },
+      next: () => handleSkipTrack(1),
+      previous: () => handleSkipTrack(-1),
+    });
+    return () => registerDriveTransportHandlers(null);
+  }, [handlePlayPause, handleSkipTrack]);
 
   const handleToggleAlwaysAllow = useCallback(
     async (value: boolean) => {

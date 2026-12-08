@@ -60,6 +60,14 @@ module.exports = {
       // while the app is minimised during a drive) may only start
       // when this typed permission is declared.
       'FOREGROUND_SERVICE_LOCATION',
+      // Lets the app ask (once, at drive start) to be exempt from
+      // battery optimisation. Aggressive OEM builds (Vivo especially)
+      // kill the process — and the YouTube WebView with it — in the
+      // background despite the location foreground service; the
+      // exemption is the user-consented fix. The permission only
+      // allows ASKING via the system settings intent; the user
+      // decides. See services/batteryExemption.ts.
+      'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
     ],
   },
   plugins: [
@@ -87,6 +95,12 @@ module.exports = {
         microphonePermission: false,
       },
     ],
+    // Drive session notification: the persistent "drive running"
+    // surface with music transport controls (Previous / Play-Pause /
+    // Next) shown while a drive is active. No sounds are bundled —
+    // it is a control surface, never an alert. See
+    // services/driveNotificationService.ts.
+    'expo-notifications',
   ],
   extra: {
     eas: {

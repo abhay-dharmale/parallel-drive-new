@@ -81,6 +81,86 @@ true;
 `;
 
 /**
+ * Media Session wiring for the player page, injected on both
+ * platforms (best-effort: every step is feature-checked and wrapped
+ * so an unsupported WebView simply never gains a media session —
+ * playback is never affected).
+ *
+ * Publishing a media session with metadata is what lets Android treat
+ * the WebView's playback as a real media session (lock-screen / shade
+ * presence, less eager background throttling of the playing page).
+ * Metadata comes from the player itself — player.getVideoData() for
+ * the currently cued video — so it is always the track actually in
+ * the iframe, refreshed by a light poll keyed on the video id.
+ *
+ * The play/pause action handlers forward through the player's OWN
+ * command path: a window 'message' event carrying
+ * {eventName: 'playVideo' | 'pauseVideo'}, exactly what the library
+ * sends for its play/pause bridge controls.
+ *
+ * Previous/next are deliberately NOT registered: the queue lives in
+ * the app (MusicTab), and the installed library routes unknown
+ * postMessage event types to an internal emitter the app cannot
+ * subscribe to, so an in-page skip handler would be a button that
+ * does nothing. The drive notification covers skip controls instead.
+ */
+const MEDIA_SESSION_SCRIPT = `
+(function () {
+  try {
+    if (!('mediaSession' in navigator)) return;
+    if (window.__pdMediaSessionInstalled) return;
+    window.__pdMediaSessionInstalled = true;
+
+    var sendPlayerCommand = function (eventName) {
+      try {
+        var data = JSON.stringify({ eventName: eventName });
+        var evt;
+        try {
+          evt = new MessageEvent('message', { data: data });
+        } catch (e) {
+          evt = document.createEvent('MessageEvent');
+          evt.initMessageEvent('message', true, true, data, '', '', window, null);
+        }
+        window.dispatchEvent(evt);
+      } catch (e) {}
+    };
+
+    try {
+      navigator.mediaSession.setActionHandler('play', function () {
+        sendPlayerCommand('playVideo');
+      });
+      navigator.mediaSession.setActionHandler('pause', function () {
+        sendPlayerCommand('pauseVideo');
+      });
+    } catch (e) {}
+
+    var lastVideoId = null;
+    setInterval(function () {
+      try {
+        if (typeof player === 'undefined' || !player) return;
+        if (player.getVideoData) {
+          var data = player.getVideoData() || {};
+          if (data.video_id && data.video_id !== lastVideoId && data.title) {
+            lastVideoId = data.video_id;
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: data.title,
+              artist: data.author || '',
+            });
+          }
+        }
+        if (player.getPlayerState) {
+          var state = player.getPlayerState();
+          navigator.mediaSession.playbackState =
+            state === 1 ? 'playing' : state === 2 ? 'paused' : 'none';
+        }
+      } catch (e) {}
+    }, 1500);
+  } catch (e) {}
+})();
+true;
+`;
+
+/**
  * The library's ref getters (getCurrentTime/getDuration) return
  * promises that resolve ONLY via a WebView postMessage reply — if the
  * injected script runs before the player object exists in the page,
@@ -462,11 +542,16 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
             androidLayerType: 'hardware',
             mediaPlaybackRequiresUserAction: false,
             allowsInlineMediaPlayback: true,
-            // Android only: repairs the library→player command path
-            // (see MESSAGE_BRIDGE_SCRIPT). iOS delivers postMessage
-            // to window correctly and needs no bridge.
+            // The message bridge is Android only: it repairs the
+            // library→player command path (see MESSAGE_BRIDGE_SCRIPT);
+            // iOS delivers postMessage to window correctly and needs
+            // no bridge. The media-session script runs on both
+            // platforms and is inert where unsupported (see
+            // MEDIA_SESSION_SCRIPT).
             injectedJavaScriptBeforeContentLoaded:
-              Platform.OS === 'android' ? MESSAGE_BRIDGE_SCRIPT : undefined,
+              Platform.OS === 'android'
+                ? MESSAGE_BRIDGE_SCRIPT + MEDIA_SESSION_SCRIPT
+                : MEDIA_SESSION_SCRIPT,
           }}
         />
         {!collapsed && (hasEmbedError || !isIframeReady) && (

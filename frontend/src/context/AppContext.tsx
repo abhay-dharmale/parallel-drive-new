@@ -27,6 +27,14 @@ import {
   clearActiveSession,
   PersistedSessionContext,
 } from '../services/sessionStorage';
+import { maybeRequestBatteryExemption } from '../services/batteryExemption';
+import {
+  ensureDriveNotificationSetup,
+  registerDriveNotificationResponseListener,
+  requestDriveNotificationPermission,
+  showOrUpdateDriveNotification,
+  dismissDriveNotification,
+} from '../services/driveNotificationService';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -95,6 +103,14 @@ export interface AppState {
   user: { id: string; displayName: string } | null;
   authReady: boolean;
   sessionRecoveryReady: boolean;
+  // True once session recovery has confirmed a stored session belongs
+  // to the signed-in user and a backend restore is under way. The
+  // navigator holds its first paint on a "Reconnecting…" screen while
+  // this is true and recovery hasn't settled, instead of mounting at
+  // Home and visibly jumping into the drive seconds later (the resume
+  // flash). Users with no stored session never set it, so their first
+  // paint is exactly as fast as before.
+  recoveryTargetLive: boolean;
   recoveryError: string | null;
   session: {
     id: string;
@@ -210,6 +226,7 @@ export type AppAction =
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
+  | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
   | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
   | { type: 'SESSION_RECOVERY_ERROR'; payload: string }
   | { type: 'CLEAR_RECOVERY_ERROR' };
@@ -235,6 +252,7 @@ const initialState: AppState = {
   user: null,
   authReady: false,
   sessionRecoveryReady: false,
+  recoveryTargetLive: false,
   recoveryError: null,
   session: null,
   partner: null,
@@ -260,11 +278,18 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'AUTH_READY':
       return { ...state, authReady: true, user: action.payload };
 
+    case 'SESSION_RECOVERY_TARGET_LIVE':
+      return { ...state, recoveryTargetLive: true };
+
     case 'SESSION_RECOVERY_COMPLETE':
       return {
         ...state,
         sessionRecoveryReady: true,
         recoveryError: null,
+        // Recovery has settled either way; the restore gate (if it
+        // engaged) releases on sessionRecoveryReady regardless, and
+        // the flag must not leak into a later cold start's logic.
+        recoveryTargetLive: false,
       };
 
     case 'SESSION_RECOVERY_ERROR':
@@ -299,6 +324,7 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'CLEAR_SESSION':
       return {
         ...state,
+        recoveryTargetLive: false,
         session: null,
         partner: null,
         myLocation: null,
@@ -3059,6 +3085,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
+        // A stored session for THIS user exists, so there is a live
+        // drive to restore. Flag it BEFORE the backend round-trip so
+        // the navigator's restore gate can hold first paint on the
+        // reconnecting screen for exactly this window — instead of
+        // painting Home and jumping into the drive when the fetch
+        // lands (the resume flash). No stored session → this never
+        // dispatches → no gate, no added delay.
+        dispatch({ type: 'SESSION_RECOVERY_TARGET_LIVE' });
+
         // Query backend for authoritative state. A throw from THIS
         // call is a genuine network failure; it is classified here, at
         // the call site, so nothing downstream (realtime setup, state
@@ -3255,6 +3290,75 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       clearActiveSession().catch(console.warn);
     }
   }, [state.authReady, state.session, state.sessionRecoveryReady]);
+
+  // ─── Drive notification (session surface with music controls) ─────
+  // The single notification-response listener lives for the provider's
+  // whole lifetime; the service routes its Previous / Play-Pause /
+  // Next actions to whatever transport handlers the Music tab has
+  // registered.
+  useEffect(() => {
+    ensureDriveNotificationSetup().catch(() => {});
+    const subscription = registerDriveNotificationResponseListener();
+    return () => subscription.remove();
+  }, []);
+
+  // Drive-start / drive-end transitions for the notification surface
+  // and the battery-optimisation ask. Keyed on the session id so
+  // lifecycle updates (lease renewals etc.) never re-fire it, and so
+  // EVERY session-end path (partner ended it, heartbeat found it
+  // ended, user left) converges here via session → null — the dismiss
+  // is idempotent, so overlapping end paths are harmless.
+  const driveSurfaceSessionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const session = state.session;
+    const inDrive =
+      !!session && (session.status === 'waiting' || session.status === 'active');
+
+    if (inDrive && session && driveSurfaceSessionIdRef.current !== session.id) {
+      driveSurfaceSessionIdRef.current = session.id;
+      // Fire-and-forget, never blocking drive start: the battery
+      // exemption ask (once per install) and the notification
+      // permission ask both belong to this moment — the user just
+      // started (or rejoined) a drive and expects system prompts.
+      void maybeRequestBatteryExemption();
+      void (async () => {
+        const granted = await requestDriveNotificationPermission();
+        if (granted) {
+          const song = musicRef.current.currentSong;
+          showOrUpdateDriveNotification({
+            songTitle: song?.title,
+            songArtist: song?.artist,
+            isPlaying: musicRef.current.isPlaying,
+          });
+        }
+      })();
+    }
+
+    if (!session && driveSurfaceSessionIdRef.current) {
+      driveSurfaceSessionIdRef.current = null;
+      dismissDriveNotification();
+    }
+  }, [state.session]);
+
+  // Keep the notification's song line current. The service dedupes by
+  // content signature, so mirrors re-firing this effect with identical
+  // content cost nothing, and callers racing the permission request
+  // no-op inside the service until permission exists.
+  useEffect(() => {
+    if (!state.session) return;
+    if (state.session.status !== 'waiting' && state.session.status !== 'active') return;
+    const song = state.music.currentSong;
+    showOrUpdateDriveNotification({
+      songTitle: song?.title,
+      songArtist: song?.artist,
+      isPlaying: state.music.isPlaying,
+    });
+  }, [
+    state.session?.id,
+    state.session?.status,
+    state.music.currentSong,
+    state.music.isPlaying,
+  ]);
 
   return (
     <AppStateContext.Provider value={state}>
