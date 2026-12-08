@@ -29,11 +29,14 @@ import {
   broadcastMusicPause,
   broadcastMusicSeek,
   getClockOffsetMs,
+  acceptPendingMusicInvite,
+  dismissPendingMusicInvite,
   ALWAYS_ALLOW_MUSIC_KEY,
   Song,
 } from '../context/AppContext';
 import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
+import { registerDriveTransportHandlers } from '../services/driveNotificationService';
 import SongRow, { SONG_ROW_HEIGHT } from './SongRow';
 import { formatDuration } from '../utils/proximity';
 import YouTubePlayerHost from './YouTubePlayerHost';
@@ -177,6 +180,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // flow (the one action this state exists to declare useless).
   const [spotifyForbidden, setSpotifyForbidden] = useState<string | null>(null);
   const [showStallHint, setShowStallHint] = useState(false);
+  // Neutral empty-state note for a default list that loaded fine but
+  // is genuinely empty (e.g. a Spotify account with no top tracks in
+  // any time window). Deliberately separate from searchError: an empty
+  // result is not a failure and must not render as the red banner.
+  const [emptyNote, setEmptyNote] = useState<string | null>(null);
   const [spotifyAccount, setSpotifyAccount] = useState<SpotifyAccountSummary | null>(null);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
@@ -210,6 +218,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // Always-latest handleSelectSong for deferred callbacks (track-end
   // auto-advance) that live inside a selection-time closure.
   const handleSelectSongRef = useRef<((song: Song) => Promise<void>) | null>(null);
+  // Solo-start escape hatch for a pending invite: assigned by the
+  // selection flow when it broadcasts an invite, invoked either by the
+  // invite timeout or immediately by the player card's "Play now"
+  // button — the sender never sits in 'syncing' with no way out.
+  const startSoloFromInviteRef = useRef<(() => void) | null>(null);
   const localResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const getTrackArtwork = useCallback((song: Song | null): string | undefined => {
@@ -281,6 +294,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       const source = selectedSource;
       setSearching(true);
       setSearchError(null);
+      setEmptyNote(null);
       setSpotifyForbidden(null);
 
       (async () => {
@@ -367,7 +381,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               }
             }
           } else if (songs !== null && !suppressEmptyError) {
-            setSearchError('Could not load trending right now — pull a search or try again.');
+            if (source === 'spotify') {
+              // Loaded fine, genuinely empty (no top tracks in ANY
+              // time window after the fallback chain): a neutral empty
+              // state, not the red failure banner.
+              setEmptyNote('No top tracks yet on this account — search to play something');
+            } else {
+              setSearchError('Could not load trending right now — pull a search or try again.');
+            }
           }
         } catch {
           if (gen !== defaultLoadGenRef.current) return;
@@ -399,6 +420,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     (text: string) => {
       setQuery(text);
       setSearchError(null);
+      setEmptyNote(null);
 
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
       if (abortControllerRef.current) abortControllerRef.current.abort();
@@ -654,6 +676,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         // with healthy fresh tokens.
         setSpotifyNeedsReconnect(false);
         setSearchError(null);
+        setEmptyNote(null);
         setSpotifyForbidden(null);
         if (ok.product && ok.product !== 'premium') {
           notify({
@@ -721,12 +744,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     setSpotifyAccount(null);
     setSpotifyNeedsReconnect(false);
     setSearchError(null);
+    setEmptyNote(null);
     topHitsCache.delete('spotify');
   }, []);
 
   const handleSelectSourceTab = useCallback(
     async (source: MusicSource) => {
       setSearchError(null);
+      setEmptyNote(null);
       setSpotifyForbidden(null);
 
       if (source === 'audius') {
@@ -1001,12 +1026,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 setLoadingAudioId(null);
               }
 
-              // Invite timeout: if the partner dismisses or misses the
-              // invite, no music_ready ever arrives — previously this
-              // device sat in 'syncing' forever with a prepared track that
-              // never played. After 12s, fall back to playing solo.
+              // Solo-start escape hatch, shared by two paths so the
+              // sender NEVER hangs in 'syncing': the invite timeout
+              // below, and the player card's "Play now" button (via
+              // startSoloFromInviteRef) for a sender who doesn't want
+              // to wait at all. Guards are identical either way: same
+              // selection generation, same song, still syncing, not
+              // already playing (a music_ready may have landed first).
               const inviteSongId = song.id;
-              setTimeout(async () => {
+              const startSoloFromInvite = async (announce: boolean) => {
                 if (gen !== selectionGenerationRef.current) return;
                 const m = musicStateRef.current;
                 if (
@@ -1016,14 +1044,18 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 ) {
                   return;
                 }
-                notify({
-                  id: `music-invite-timeout-${Date.now()}`,
-                  type: 'music',
-                  priority: 'normal',
-                  title: 'Partner Didn’t Respond',
-                  message: 'Playing on your device only. They can join in from the next track.',
-                  duration: 5000,
-                });
+                if (announce) {
+                  notify({
+                    id: `music-invite-timeout-${Date.now()}`,
+                    type: 'music',
+                    priority: 'normal',
+                    title: 'Partner Didn’t Respond',
+                    message: `Playing on your device — ${
+                      partner?.displayName || 'your partner'
+                    } can still join in from their Music tab.`,
+                    duration: 5000,
+                  });
+                }
                 const started = await audioService.playPreparedAudio(inviteSongId, 0);
                 if (started) {
                   dispatch({ type: 'SET_PLAYING', payload: true });
@@ -1031,7 +1063,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 } else {
                   dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 }
-              }, 12000);
+              };
+              startSoloFromInviteRef.current = () => {
+                void startSoloFromInvite(false);
+              };
+
+              // Invite timeout: if the partner dismisses or misses the
+              // invite, no music_ready ever arrives — previously this
+              // device sat in 'syncing' forever with a prepared track
+              // that never played. After 8s, fall back to playing solo;
+              // the partner can still join late from their Music tab.
+              setTimeout(() => {
+                void startSoloFromInvite(true);
+              }, 8000);
             }
           } else {
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
@@ -1310,6 +1354,26 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     [results, currentSong, handleSelectSong]
   );
 
+  // Drive-notification transport: while this tab is mounted, the
+  // persistent drive notification's Previous / Play-Pause / Next
+  // actions run THESE handlers — the exact functions the on-screen
+  // buttons call — so a shade/lock-screen tap can never diverge from
+  // in-app transport behaviour (sync broadcasts included). The tab
+  // lazy-mounts on first visit and then stays mounted for the whole
+  // drive, and playback can only start from here, so the handlers are
+  // registered before any song exists; the service no-ops safely if
+  // they are ever absent.
+  useEffect(() => {
+    registerDriveTransportHandlers({
+      togglePlayPause: () => {
+        void handlePlayPause();
+      },
+      next: () => handleSkipTrack(1),
+      previous: () => handleSkipTrack(-1),
+    });
+    return () => registerDriveTransportHandlers(null);
+  }, [handlePlayPause, handleSkipTrack]);
+
   const handleToggleAlwaysAllow = useCallback(
     async (value: boolean) => {
       const prev = alwaysAllowMusic;
@@ -1345,6 +1409,44 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // header views in place without unmounting images/WebView/touchables every 500ms tick.
   const listHeaderElement = (
       <View style={styles.listHeaderContainer}>
+        {/* ── Late-join card: a partner invite that outlives its 9s
+            notification. Rendered while music.pendingInvite is parked
+            in AppContext; JOIN runs the same accept handshake the
+            notification's SYNC button would have. ── */}
+        {music.pendingInvite && (
+          <View style={[styles.joinInviteCard, { backgroundColor: colors.cobalt }]}>
+            <View style={{ flex: 1, marginRight: 10 }}>
+              <Text style={styles.joinInviteTitle} numberOfLines={1}>
+                {music.pendingInvite.partnerName} is playing
+              </Text>
+              <Text style={styles.joinInviteSong} numberOfLines={1}>
+                {cleanHtmlEntities(music.pendingInvite.songTitle)}
+                {music.pendingInvite.songArtist
+                  ? ` · ${cleanHtmlEntities(music.pendingInvite.songArtist)}`
+                  : ''}
+              </Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => acceptPendingMusicInvite()}
+              style={styles.joinInviteBtn}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel={`Join ${music.pendingInvite.partnerName}'s song`}
+            >
+              <Text style={styles.joinInviteBtnText}>JOIN</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => dismissPendingMusicInvite()}
+              style={styles.joinInviteDismiss}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss music invite"
+            >
+              <AppIcon name="close" size={15} color="#FFFFFF" />
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* ── Unified Persistent Now Playing Stage (Never unmounts WebView across tabs or Audio/Video modes) ── */}
         {currentSong && (
           <View style={styles.playerWrapper}>
@@ -1460,6 +1562,28 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   )}
                 </View>
               )}
+
+              {/* 2b. Play-now escape hatch: while an invite is still
+                  unanswered the sender can start solo immediately
+                  instead of waiting out the invite timeout. The
+                  partner's invite stays open — they can still join
+                  late from their own Music tab. */}
+              {isCurrentSourceActive &&
+                !previewOverrides &&
+                syncStatus === 'syncing' &&
+                currentSong &&
+                !isPlaying && (
+                  <TouchableOpacity
+                    onPress={() => startSoloFromInviteRef.current?.()}
+                    style={styles.playNowBtn}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                    accessibilityLabel="Play now without waiting for your partner"
+                  >
+                    <AppIcon name="play" size={13} color="#0A122A" />
+                    <Text style={styles.playNowBtnText}>Play now</Text>
+                  </TouchableOpacity>
+                )}
 
               {/* 3. Persistent YouTube Host Stage (Always mounted at full dimensions for WebView stability) */}
               {isYouTubeEngine && !previewOverrides && (
@@ -1632,7 +1756,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                       ? 'Premium linked · Spotify Connect or in-app stream'
                       : spotifyAccount?.product === 'free' || spotifyAccount?.product === 'open'
                         ? 'Account linked · Streams in-app across both cars'
-                        : 'Account linked · Plan unknown — Spotify profile unavailable'}
+                        : spotifyAccount?.product
+                          ? `Account linked · ${spotifyAccount.product} plan`
+                          : spotifyAccount?.displayName
+                            ? // Profile loaded (the name above came from
+                              // it) but Spotify strips the product field
+                              // from /me for Development Mode apps — the
+                              // plan is hidden, not unavailable.
+                              'Account linked · Plan hidden by Spotify in Development Mode'
+                            : 'Account linked · Plan unknown — Spotify profile unavailable'}
                 </Text>
               </View>
               {spotifyNeedsReconnect ? (
@@ -2027,6 +2159,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             <View style={styles.emptyBox}>
               <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
                 No tracks found for "{query}". Try another title or artist.
+              </Text>
+            </View>
+          ) : emptyNote ? (
+            <View style={styles.emptyBox}>
+              <Text style={[styles.emptyText, { color: colors.onSurfaceVariant }]}>
+                {emptyNote}
               </Text>
             </View>
           ) : null
@@ -2565,6 +2703,57 @@ const styles = StyleSheet.create({
   },
   listHeaderContainer: {
     paddingBottom: 4,
+  },
+  joinInviteCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 18,
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+    marginBottom: 12,
+  },
+  joinInviteTitle: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  joinInviteSong: {
+    color: 'rgba(255, 255, 255, 0.82)',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  joinInviteBtn: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  joinInviteBtnText: {
+    color: '#0A122A',
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  joinInviteDismiss: {
+    marginLeft: 10,
+    padding: 2,
+  },
+  playNowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    marginTop: 10,
+  },
+  playNowBtnText: {
+    color: '#0A122A',
+    fontSize: 12.5,
+    fontWeight: '800',
   },
   sectionHeaderBox: {
     paddingVertical: 10,

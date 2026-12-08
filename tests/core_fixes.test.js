@@ -59,8 +59,8 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
     const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     assert.ok(drive.includes('isYouTubeSongActive'), 'Detects incoming YouTube song on Drive tab');
     assert.ok(
-      drive.includes('if (activeTab === \'music\' || isYouTubeSongActive)'),
-      'Auto-mounts MusicTab/YouTubePlayerHost when YouTube track is active'
+      drive.includes('if (activeTab === \'music\' || isYouTubeSongActive || hasActiveSong)'),
+      'Auto-mounts MusicTab/YouTubePlayerHost when any track becomes active'
     );
   });
 
@@ -96,5 +96,23 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
 
     const host = readSrc('frontend/src/components/YouTubePlayerHost.tsx');
     assert.ok(host.includes('hasEverBeenReadyRef.current ? 12000 : 22000'), 'Cold WebView ready watchdog allows 22s');
+  });
+
+  await t.test('6. PR #19/#20 hardening: silent Android channel, stale banner cleanup, partner route error, emptyNote reset', () => {
+    const notif = readSrc('frontend/src/services/driveNotificationService.ts');
+    assert.ok(notif.includes("DRIVE_NOTIFICATION_CHANNEL_ID = 'drive-session'"), 'Uses dedicated silent Android channel');
+    assert.ok(notif.includes('setNotificationChannelAsync'), 'Configures silent Android notification channel');
+    assert.ok(notif.includes('channelId: DRIVE_NOTIFICATION_CHANNEL_ID'), 'Schedules notification onto silent channel');
+
+    const ctx = readSrc('frontend/src/context/AppContext.tsx');
+    assert.ok(ctx.includes('staleNotificationDismissedRef'), 'Dismisses leftover sticky drive notification on clean startup');
+
+    const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    assert.ok(drive.includes('hasActiveSong'), 'Mounts MusicTab/notification controls for any active track');
+    assert.ok(drive.includes('partnerRouteError'), 'Partner route chip handles fetch failure without spinning forever');
+
+    const tab = readSrc('frontend/src/components/MusicTab.tsx');
+    const disconn = tab.slice(tab.indexOf('handleDisconnectSpotify'), tab.indexOf('handleSelectSourceTab'));
+    assert.ok(disconn.includes('setEmptyNote(null)'), 'Disconnect Spotify clears emptyNote');
   });
 });

@@ -27,6 +27,14 @@ import {
   clearActiveSession,
   PersistedSessionContext,
 } from '../services/sessionStorage';
+import { maybeRequestBatteryExemption } from '../services/batteryExemption';
+import {
+  ensureDriveNotificationSetup,
+  registerDriveNotificationResponseListener,
+  requestDriveNotificationPermission,
+  showOrUpdateDriveNotification,
+  dismissDriveNotification,
+} from '../services/driveNotificationService';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -95,6 +103,14 @@ export interface AppState {
   user: { id: string; displayName: string } | null;
   authReady: boolean;
   sessionRecoveryReady: boolean;
+  // True once session recovery has confirmed a stored session belongs
+  // to the signed-in user and a backend restore is under way. The
+  // navigator holds its first paint on a "Reconnecting…" screen while
+  // this is true and recovery hasn't settled, instead of mounting at
+  // Home and visibly jumping into the drive seconds later (the resume
+  // flash). Users with no stored session never set it, so their first
+  // paint is exactly as fast as before.
+  recoveryTargetLive: boolean;
   recoveryError: string | null;
   session: {
     id: string;
@@ -114,6 +130,11 @@ export interface AppState {
     proximity: ProximityData | null;
     lastSeen: number | null;
     location?: { latitude: number; longitude: number } | null;
+    // True when the partner's latest fix was flagged by their OS as a
+    // mock/test location. Surfaced as a neutral "Test location" chip —
+    // flagged, never blocked (emulators and test devices report this
+    // legitimately).
+    locationMocked?: boolean;
   } | null;
   myLocation: {
     latitude: number;
@@ -137,6 +158,17 @@ export interface AppState {
     revision: number;
     eventSeq: number;
     partnerSyncRequest: { song: Song; fromName: string; positionMs: number } | null;
+    // A music invite the partner sent that is still acceptable. The
+    // actionable notification lives only 9s, but the invite itself
+    // stays joinable until it is accepted, dismissed, or superseded —
+    // this is what the Music tab's join card renders, so a receiver
+    // who missed the notification is never locked out of the song.
+    pendingInvite: {
+      eventId: string;
+      songTitle: string;
+      songArtist?: string;
+      partnerName: string;
+    } | null;
   };
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
@@ -159,7 +191,7 @@ export type AppAction =
   | { type: 'PARTNER_CONNECTED'; payload: { id: string; displayName: string } }
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
-  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData } }
+  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData; mocked?: boolean } }
   | {
       type: 'SET_MY_LOCATION';
       payload: {
@@ -189,10 +221,12 @@ export type AppAction =
   | { type: 'UPDATE_POSITION'; payload: { positionMs: number; durationMs?: number } }
   | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
+  | { type: 'SET_PENDING_INVITE'; payload: AppState['music']['pendingInvite'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
+  | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
   | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
   | { type: 'SESSION_RECOVERY_ERROR'; payload: string }
   | { type: 'CLEAR_RECOVERY_ERROR' };
@@ -211,12 +245,14 @@ const initialMusic: AppState['music'] = {
   revision: 1,
   eventSeq: 1,
   partnerSyncRequest: null,
+  pendingInvite: null,
 };
 
 const initialState: AppState = {
   user: null,
   authReady: false,
   sessionRecoveryReady: false,
+  recoveryTargetLive: false,
   recoveryError: null,
   session: null,
   partner: null,
@@ -242,11 +278,18 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'AUTH_READY':
       return { ...state, authReady: true, user: action.payload };
 
+    case 'SESSION_RECOVERY_TARGET_LIVE':
+      return { ...state, recoveryTargetLive: true };
+
     case 'SESSION_RECOVERY_COMPLETE':
       return {
         ...state,
         sessionRecoveryReady: true,
         recoveryError: null,
+        // Recovery has settled either way; the restore gate (if it
+        // engaged) releases on sessionRecoveryReady regardless, and
+        // the flag must not leak into a later cold start's logic.
+        recoveryTargetLive: false,
       };
 
     case 'SESSION_RECOVERY_ERROR':
@@ -281,6 +324,7 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'CLEAR_SESSION':
       return {
         ...state,
+        recoveryTargetLive: false,
         session: null,
         partner: null,
         myLocation: null,
@@ -341,6 +385,12 @@ function reducer(state: AppState, action: AppAction): AppState {
               // dispatch re-renders every global-state consumer).
               ...(action.payload.proximity
                 ? { proximity: action.payload.proximity }
+                : null),
+              // Mock flag rides along only when the sender reported
+              // one, so a source that never sends it (the persisted-row
+              // catch-up) doesn't clear a known flag.
+              ...(typeof action.payload.mocked === 'boolean'
+                ? { locationMocked: action.payload.mocked }
                 : null),
               lastSeen: Date.now(),
               isConnected: true,
@@ -468,6 +518,12 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: { ...state.music, partnerSyncRequest: action.payload },
       };
 
+    case 'SET_PENDING_INVITE':
+      return {
+        ...state,
+        music: { ...state.music, pendingInvite: action.payload },
+      };
+
     case 'SET_LAST_VIBE':
       return { ...state, lastVibe: action.payload };
 
@@ -497,6 +553,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // Handshake and playback refs
   const pendingInviteRef = useRef<string | null>(null);
+  // The live executeAccept closure for the currently pending invite, so
+  // the Music tab's join card can accept long after the 9s notification
+  // has expired (see registerPendingInviteHandlers below).
+  const pendingAcceptRef = useRef<(() => void) | null>(null);
   const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduledResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Watermark of the newest transport event (pause/resume/start) applied
@@ -549,6 +609,27 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const logMusicSync = useCallback((event: string, meta: Record<string, unknown>) => {
     // Sanitized: no tokens, no stream URLs, no coordinates
     console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
+  }, []);
+
+  // Expose the pending invite's accept/dismiss to components. Accept is
+  // one-shot: the closure is consumed when invoked so a double-tap on
+  // the join card can't run the prepare handshake twice (executeAccept
+  // also re-checks pendingInviteRef). Dismiss invalidates the invite
+  // exactly like the notification's DISMISS action.
+  useEffect(() => {
+    registerPendingInviteHandlers({
+      accept: () => {
+        const accept = pendingAcceptRef.current;
+        pendingAcceptRef.current = null;
+        if (accept) accept();
+      },
+      dismiss: () => {
+        pendingInviteRef.current = null;
+        pendingAcceptRef.current = null;
+        dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+      },
+    });
+    return () => registerPendingInviteHandlers(null);
   }, []);
 
   // (sharedClockOffsetMs mirror lives at module level below the provider —
@@ -865,6 +946,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         scheduledStartTimerRef.current = null;
       }
       pendingInviteRef.current = null;
+      pendingAcceptRef.current = null;
+      dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
       const channel = supabase.channel(`session:${sessionId}`, {
         // Private channel: Realtime Authorization (RLS policies on
@@ -903,7 +986,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           latitude?: number;
           longitude?: number;
           timestamp?: number;
+          mocked?: boolean;
         };
+        // Strictly boolean: only an explicit true marks the fix as a
+        // mock/test location; anything else (absent, malformed) is a
+        // normal fix.
+        const partnerMocked = (payload as { mocked?: unknown }).mocked === true;
 
         // Coordinates must be finite and within legal bounds
         if (
@@ -935,7 +1023,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           : undefined;
         dispatch({
           type: 'SET_PARTNER_LOCATION',
-          payload: { latitude: partLat, longitude: partLng, proximity },
+          payload: { latitude: partLat, longitude: partLng, proximity, mocked: partnerMocked },
         });
 
         if (!myLoc) return;
@@ -1078,6 +1166,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
           const executeAccept = async () => {
             if (pendingInviteRef.current !== eventId) return;
+
+            // Accepting consumes the invite: the join card clears the
+            // moment acceptance starts, whichever surface triggered it
+            // (notification SYNC, ALWAYS ALLOW, or the Music tab card).
+            dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
             // Immediately set current song so player hosts (YouTubePlayerHost, etc.) mount and register their bridge
             dispatch({ type: 'SET_CURRENT_SONG', payload: song });
@@ -1346,8 +1439,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               .catch(() => {});
           };
 
-          // If Always Allow enabled, auto-accept immediately and notify user
+          // If Always Allow enabled, auto-accept immediately and notify user.
+          // This path never parks the invite: no pending state, no stored
+          // accept closure (any stale one from an earlier invite is dropped).
           if (alwaysAllowRef.current) {
+            pendingAcceptRef.current = null;
             notify({
               id: `sync-notice-${eventId}`,
               type: 'music',
@@ -1359,6 +1455,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             await executeAccept();
             return;
           }
+
+          // Manual-accept path: park the invite so it stays joinable
+          // from the Music tab long after the notification below expires.
+          pendingAcceptRef.current = executeAccept;
+          dispatch({
+            type: 'SET_PENDING_INVITE',
+            payload: {
+              eventId,
+              songTitle: song.title || 'Unknown track',
+              songArtist: song.artist || undefined,
+              partnerName: userName || 'Partner',
+            },
+          });
 
           // Otherwise show actionable notification
           notify({
@@ -1391,6 +1500,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 onPress: () => {
                   if (pendingInviteRef.current === eventId) {
                     pendingInviteRef.current = null;
+                    pendingAcceptRef.current = null;
+                    dispatch({ type: 'SET_PENDING_INVITE', payload: null });
                   }
                 },
               },
@@ -1637,6 +1748,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               dispatch({ type: 'SET_PLAYING', payload: true });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
               pendingInviteRef.current = null;
+              // Playback started: the invite is fully consumed, so the
+              // late-join surface clears too.
+              pendingAcceptRef.current = null;
+              dispatch({ type: 'SET_PENDING_INVITE', payload: null });
             }
           }, delay);
         }
@@ -2977,6 +3092,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
+        // A stored session for THIS user exists, so there is a live
+        // drive to restore. Flag it BEFORE the backend round-trip so
+        // the navigator's restore gate can hold first paint on the
+        // reconnecting screen for exactly this window — instead of
+        // painting Home and jumping into the drive when the fetch
+        // lands (the resume flash). No stored session → this never
+        // dispatches → no gate, no added delay.
+        dispatch({ type: 'SESSION_RECOVERY_TARGET_LIVE' });
+
         // Query backend for authoritative state. A throw from THIS
         // call is a genuine network failure; it is classified here, at
         // the call site, so nothing downstream (realtime setup, state
@@ -3173,6 +3297,81 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       clearActiveSession().catch(console.warn);
     }
   }, [state.authReady, state.session, state.sessionRecoveryReady]);
+
+  // ─── Drive notification (session surface with music controls) ─────
+  // The single notification-response listener lives for the provider's
+  // whole lifetime; the service routes its Previous / Play-Pause /
+  // Next actions to whatever transport handlers the Music tab has
+  // registered.
+  useEffect(() => {
+    ensureDriveNotificationSetup().catch(() => {});
+    const subscription = registerDriveNotificationResponseListener();
+    return () => subscription.remove();
+  }, []);
+
+  // Drive-start / drive-end transitions for the notification surface
+  // and the battery-optimisation ask. Keyed on the session id so
+  // lifecycle updates (lease renewals etc.) never re-fire it, and so
+  // EVERY session-end path (partner ended it, heartbeat found it
+  // ended, user left) converges here via session → null — the dismiss
+  // is idempotent, so overlapping end paths are harmless.
+  const driveSurfaceSessionIdRef = useRef<string | null>(null);
+  const staleNotificationDismissedRef = useRef(false);
+  useEffect(() => {
+    const session = state.session;
+    const inDrive =
+      !!session && (session.status === 'waiting' || session.status === 'active');
+
+    if (inDrive && session && driveSurfaceSessionIdRef.current !== session.id) {
+      staleNotificationDismissedRef.current = false;
+      driveSurfaceSessionIdRef.current = session.id;
+      // Fire-and-forget, never blocking drive start: the battery
+      // exemption ask (once per install) and the notification
+      // permission ask both belong to this moment — the user just
+      // started (or rejoined) a drive and expects system prompts.
+      void maybeRequestBatteryExemption();
+      void (async () => {
+        const granted = await requestDriveNotificationPermission();
+        if (granted) {
+          const song = musicRef.current.currentSong;
+          showOrUpdateDriveNotification({
+            songTitle: song?.title,
+            songArtist: song?.artist,
+            isPlaying: musicRef.current.isPlaying,
+          });
+        }
+      })();
+    }
+
+    if (!session && driveSurfaceSessionIdRef.current) {
+      driveSurfaceSessionIdRef.current = null;
+      dismissDriveNotification();
+    } else if (state.sessionRecoveryReady && !session && !staleNotificationDismissedRef.current) {
+      // Clear any leftover sticky notification from a prior force-killed/expired drive.
+      staleNotificationDismissedRef.current = true;
+      dismissDriveNotification();
+    }
+  }, [state.session, state.sessionRecoveryReady]);
+
+  // Keep the notification's song line current. The service dedupes by
+  // content signature, so mirrors re-firing this effect with identical
+  // content cost nothing, and callers racing the permission request
+  // no-op inside the service until permission exists.
+  useEffect(() => {
+    if (!state.session) return;
+    if (state.session.status !== 'waiting' && state.session.status !== 'active') return;
+    const song = state.music.currentSong;
+    showOrUpdateDriveNotification({
+      songTitle: song?.title,
+      songArtist: song?.artist,
+      isPlaying: state.music.isPlaying,
+    });
+  }, [
+    state.session?.id,
+    state.session?.status,
+    state.music.currentSong,
+    state.music.isPlaying,
+  ]);
 
   return (
     <AppStateContext.Provider value={state}>
@@ -3682,6 +3881,28 @@ export async function broadcastRouteDecision(
 let sharedClockOffsetMs = 0;
 export function getClockOffsetMs(): number {
   return sharedClockOffsetMs;
+}
+
+// ─── Pending music invite (late join) ─────────────────────────────────────
+// Same registration pattern as locationService's setChannelProvider: the
+// provider registers the live accept/dismiss closures for the currently
+// pending invite, and components (the Music tab's join card) invoke them
+// through these module-level functions. Both no-op safely when nothing
+// is pending, so callers never need to know whether an invite is live.
+let pendingInviteHandlers: { accept: () => void; dismiss: () => void } | null = null;
+
+export function registerPendingInviteHandlers(
+  handlers: { accept: () => void; dismiss: () => void } | null
+): void {
+  pendingInviteHandlers = handlers;
+}
+
+export function acceptPendingMusicInvite(): void {
+  pendingInviteHandlers?.accept();
+}
+
+export function dismissPendingMusicInvite(): void {
+  pendingInviteHandlers?.dismiss();
 }
 
 // ─── Custom Hooks ─────────────────────────────────────────────────────────────

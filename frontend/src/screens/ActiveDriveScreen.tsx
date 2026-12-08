@@ -42,6 +42,7 @@ import {
   broadcastMusicResume,
   getClockOffsetMs,
 } from '../context/AppContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
@@ -109,6 +110,17 @@ type Props = {
 };
 
 type ActiveTab = 'drive' | 'music';
+
+// Basemap style filter options (OpenFreeMap styles). The pick persists
+// across drives; until the user picks one, the theme decides (dark map
+// in dark theme, light "liberty" map otherwise).
+const MAP_STYLE_OPTIONS = [
+  { id: 'dark', label: 'Dark' },
+  { id: 'liberty', label: 'Light' },
+  { id: 'positron', label: 'Mono' },
+  { id: 'bright', label: 'Bright' },
+] as const;
+const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';
 
 /**
  * Self-ticking elapsed-drive clock. Isolated in its own component so the
@@ -224,17 +236,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     appState.music.currentSong &&
       (appState.music.currentSong.source === 'youtube' || appState.music.currentSong.youtubeVideoId)
   );
+  const hasActiveSong = Boolean(appState.music.currentSong);
   const [hasVisitedMusicTab, setHasVisitedMusicTab] = useState(
-    (previewOverrides?.initialTab ?? 'drive') === 'music' || isYouTubeSongActive
+    (previewOverrides?.initialTab ?? 'drive') === 'music' || isYouTubeSongActive || hasActiveSong
   );
-  // Keep MusicTab (and thus YouTubePlayerHost) mounted whenever the user visits Music OR
-  // a YouTube track becomes current (e.g. partner invite received while still on Drive tab),
-  // so YouTubeProvider always has a registered WebView bridge before prepare() runs.
+  // Keep MusicTab (and thus YouTubePlayerHost + drive notification transport handlers)
+  // mounted whenever the user visits Music OR any track becomes current (e.g. invite
+  // accepted while on Drive tab), so playback and shade controls always work immediately.
   useEffect(() => {
-    if (activeTab === 'music' || isYouTubeSongActive) {
+    if (activeTab === 'music' || isYouTubeSongActive || hasActiveSong) {
       setHasVisitedMusicTab(true);
     }
-  }, [activeTab, isYouTubeSongActive]);
+  }, [activeTab, isYouTubeSongActive, hasActiveSong]);
   const tabAnim = useRef(new Animated.Value(previewOverrides?.initialTab === 'music' ? 1 : 0)).current;
 
   useEffect(() => {
@@ -936,6 +949,120 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // mine. Show nothing rather than a wrong number until a partner route exists.
   const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? null;
 
+  // ── Partner route overlay (tap the partner puck) ──────────────────
+  const [showPartnerRoute, setShowPartnerRoute] = useState(false);
+  const [partnerRoute, setPartnerRoute] = useState<RouteResult | null>(null);
+  const [partnerRouteLoading, setPartnerRouteLoading] = useState(false);
+  const [partnerRouteError, setPartnerRouteError] = useState(false);
+  // What the cached partner route was fetched FOR (origin + destination),
+  // so the effect below can distinguish "partner barely moved" from a
+  // genuinely new journey instead of refetching per GPS tick.
+  const partnerRouteFetchRef = useRef<{
+    lat: number;
+    lng: number;
+    destLat: number;
+    destLng: number;
+    key: string;
+  } | null>(null);
+
+  const handlePartnerPress = useCallback(() => {
+    if (!myDestination) {
+      notify({
+        id: `partner-route-nodest-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: 'No Destination Yet',
+        message: `Set a destination first to see ${activePartnerName}'s route to it.`,
+        duration: 4000,
+      });
+      return;
+    }
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setShowPartnerRoute((v) => !v);
+  }, [myDestination, activePartnerName, notify]);
+
+  useEffect(() => {
+    if (!showPartnerRoute || !myDestination || !partnerMapLocation || !isConnected) {
+      setPartnerRoute(null);
+      setPartnerRouteError(false);
+      setPartnerRouteLoading(false);
+      partnerRouteFetchRef.current = null;
+      return;
+    }
+    const pLoc = partnerMapLocation;
+    const dest = myDestination;
+    const last = partnerRouteFetchRef.current;
+    const destChanged = !last || last.destLat !== dest.lat || last.destLng !== dest.lng;
+    // Cache key: partner position rounded to ~100m plus the destination.
+    // Inside that cell the fetched route is still honest; beyond it we
+    // refetch only once the partner has moved >150m from the fetched
+    // origin, so the dashed line tracks their drive without a routing
+    // request on every GPS tick.
+    const cacheKey = `${pLoc.latitude.toFixed(3)},${pLoc.longitude.toFixed(3)}`;
+    if (
+      last &&
+      !destChanged &&
+      last.key === cacheKey &&
+      !hasMovedMaterially(
+        { latitude: last.lat, longitude: last.lng },
+        { latitude: pLoc.latitude, longitude: pLoc.longitude },
+        150
+      )
+    ) {
+      return;
+    }
+    partnerRouteFetchRef.current = {
+      lat: pLoc.latitude,
+      lng: pLoc.longitude,
+      destLat: dest.lat,
+      destLng: dest.lng,
+      key: cacheKey,
+    };
+    setPartnerRouteError(false);
+    setPartnerRouteLoading(true);
+    fetchDrivingRoute(
+      { latitude: pLoc.latitude, longitude: pLoc.longitude },
+      { latitude: dest.lat, longitude: dest.lng },
+      { purpose: 'partner' }
+    )
+      .then((res) => {
+        if (res) {
+          setPartnerRoute(res);
+          setPartnerRouteError(false);
+        } else {
+          setPartnerRouteError(true);
+        }
+      })
+      .catch(() => {
+        setPartnerRouteError(true);
+      })
+      .finally(() => setPartnerRouteLoading(false));
+  }, [showPartnerRoute, partnerMapLocation, myDestination, isConnected]);
+
+  // ── Map style filter ──────────────────────────────────────────────
+  const [mapStyleId, setMapStyleId] = useState<string | null>(null);
+  useEffect(() => {
+    AsyncStorage.getItem(MAP_STYLE_STORAGE_KEY)
+      .then((saved) => {
+        if (saved && MAP_STYLE_OPTIONS.some((s) => s.id === saved)) {
+          setMapStyleId(saved);
+        }
+      })
+      .catch(() => {});
+  }, []);
+  const activeMapStyle =
+    MAP_STYLE_OPTIONS.find((s) => s.id === (mapStyleId ?? (isDark ? 'dark' : 'liberty'))) ??
+    MAP_STYLE_OPTIONS[0];
+  const activeMapStyleUrl = `https://tiles.openfreemap.org/styles/${activeMapStyle.id}`;
+  const cycleMapStyle = useCallback(() => {
+    const currentId = mapStyleId ?? (isDark ? 'dark' : 'liberty');
+    const idx = MAP_STYLE_OPTIONS.findIndex((s) => s.id === currentId);
+    const next = MAP_STYLE_OPTIONS[(idx + 1) % MAP_STYLE_OPTIONS.length];
+    setMapStyleId(next.id);
+    AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, next.id).catch(() => {});
+    Haptics.selectionAsync().catch(() => {});
+  }, [mapStyleId, isDark]);
+
   const handleSelectRoute = useCallback((route: RouteOption) => {
     setSelectedRouteId(route.id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -1280,8 +1407,77 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               onSelectRoute={handleSelectRoute}
               isNavigating={isNavigating && !navMinimized}
               focusedTarget={myDestination ? 'destination' : isConnected ? 'partner' : 'user'}
+              partnerRouteGeometry={
+                showPartnerRoute && myDestination ? partnerRoute?.geometry ?? null : null
+              }
+              onPartnerPress={handlePartnerPress}
+              mapStyleUrl={activeMapStyleUrl}
               style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
             />
+            {/* Partner-route overlay chip (top-left): names whose route
+                the dashed line is, with its time/distance and a hide ✕. */}
+            {showPartnerRoute && myDestination && (!isNavigating || navMinimized) && (
+              <View
+                style={[
+                  styles.partnerRouteChip,
+                  {
+                    backgroundColor: isDark
+                      ? 'rgba(15, 23, 42, 0.94)'
+                      : 'rgba(255, 255, 255, 0.96)',
+                    borderColor: colors.line,
+                  },
+                ]}
+              >
+                <View style={styles.partnerRouteChipDot} />
+                <Text
+                  style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
+                  numberOfLines={1}
+                >
+                  {partnerRouteLoading
+                    ? `Loading ${activePartnerName}'s route…`
+                    : partnerRouteError || !partnerRoute
+                      ? `${activePartnerName}'s route unavailable`
+                      : `${activePartnerName}'s route · ${Math.max(
+                          1,
+                          Math.round(partnerRoute.durationSeconds / 60)
+                        )} min · ${(partnerRoute.distanceMeters / 1000).toFixed(1)} km`}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => setShowPartnerRoute(false)}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Hide ${activePartnerName}'s route`}
+                >
+                  <AppIcon name="close" size={13} color={colors.onSurfaceVariant} />
+                </TouchableOpacity>
+              </View>
+            )}
+            {/* Map style filter: one pill, tap cycles the basemap style.
+                Sits left of DriveMap's own top-right toolbar. Hidden in
+                full-screen navigation, where the maneuver HUD owns the
+                top of the map. */}
+            {(!isNavigating || navMinimized) && (
+            <TouchableOpacity
+              onPress={cycleMapStyle}
+              activeOpacity={0.85}
+              style={[
+                styles.mapStylePill,
+                {
+                  backgroundColor: isDark
+                    ? 'rgba(15, 23, 42, 0.90)'
+                    : 'rgba(255, 255, 255, 0.92)',
+                  borderColor: colors.line,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Map style: ${activeMapStyle.label}. Tap to change.`}
+            >
+              <AppIcon name="more" size={14} color={colors.onSurface} />
+              <Text style={[styles.mapStylePillText, { color: colors.onSurface }]}>
+                {activeMapStyle.label}
+              </Text>
+            </TouchableOpacity>
+            )}
             {!myLocation && (
               <View style={[styles.locPendingCard, styles.locPendingOverlay, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
                 <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: Spacing.xs }} />
@@ -1461,6 +1657,29 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       PARTNER · LIVE
                     </Text>
                   </View>
+                  {/* Neutral info chip when the partner's OS flags their
+                      fix as a mock/test location — informational only,
+                      proximity keeps working exactly as before. */}
+                  {partner?.locationMocked && (
+                    <View
+                      style={[
+                        styles.testLocationChip,
+                        {
+                          backgroundColor: isDark
+                            ? 'rgba(255, 255, 255, 0.08)'
+                            : 'rgba(10, 18, 48, 0.06)',
+                          borderColor: colors.line,
+                        },
+                      ]}
+                    >
+                      <AppIcon name="info" size={12} color={colors.onSurfaceVariant} />
+                      <Text
+                        style={[styles.testLocationChipText, { color: colors.onSurfaceVariant }]}
+                      >
+                        Test location
+                      </Text>
+                    </View>
+                  )}
                   <View style={styles.partnerBoxBody}>
                     <View style={{ flex: 1 }}>
                       <View style={styles.heroDistanceRow}>
@@ -2274,9 +2493,68 @@ const styles = StyleSheet.create({
   },
   driveMapBox: {
     width: '100%',
-    height: 320,
+    height: 352,
     borderRadius: BorderRadius.xl,
     overflow: 'hidden',
+  },
+  partnerRouteChip: {
+    position: 'absolute',
+    top: 14,
+    left: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 20,
+    borderWidth: 1,
+    maxWidth: '72%',
+    zIndex: 30,
+    elevation: 8,
+  },
+  partnerRouteChipDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#2DD4A7',
+  },
+  partnerRouteChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  mapStylePill: {
+    position: 'absolute',
+    top: 14,
+    right: 66,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 20,
+    borderWidth: 1,
+    zIndex: 30,
+    elevation: 8,
+  },
+  mapStylePillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  testLocationChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginTop: 8,
+  },
+  testLocationChipText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   locPendingCard: {
     height: 220,

@@ -14,6 +14,12 @@ export interface RichCoords {
   heading?: number | null;
   speed?: number | null;
   accuracy?: number | null;
+  // True when the OS flags this fix as coming from a mock/fake location
+  // provider (Developer options → mock location app, emulators). Carried
+  // through so the partner can be told the position is a test location —
+  // flagged, never blocked: test devices and emulators legitimately
+  // report mocked fixes.
+  mocked?: boolean;
 }
 
 let currentLocationCallback: ((coords: RichCoords) => void) | null = null;
@@ -89,7 +95,13 @@ try {
           liveChannel.send({
             type: 'broadcast',
             event: 'location_update',
-            payload: { userId, latitude, longitude, timestamp: Date.now() },
+            payload: {
+              userId,
+              latitude,
+              longitude,
+              timestamp: Date.now(),
+              mocked: latest.mocked === true,
+            },
           })
         ).catch(() => {});
       }
@@ -295,6 +307,7 @@ export function startLocationTracking(
             heading: heading != null && heading >= 0 ? heading : null,
             speed: speed != null && speed >= 0 ? speed : null,
             accuracy: accuracy ?? null,
+            mocked: location.mocked,
           });
         } catch (updateErr) {
           console.warn('[location] onLocationUpdate callback error:', updateErr);
@@ -312,7 +325,13 @@ export function startLocationTracking(
             liveChannel.send({
               type: 'broadcast',
               event: 'location_update',
-              payload: { userId, latitude, longitude, timestamp: Date.now() },
+              payload: {
+                userId,
+                latitude,
+                longitude,
+                timestamp: Date.now(),
+                mocked: location.mocked === true,
+              },
             })
           );
         }
@@ -367,6 +386,7 @@ export function startLocationTracking(
             heading: heading != null && heading >= 0 ? heading : null,
             speed: speed != null && speed >= 0 ? speed : null,
             accuracy: accuracy ?? null,
+            mocked: loc.mocked,
           });
         } catch {
           // callback errors are logged inside the watch path; ignore here
@@ -379,7 +399,13 @@ export function startLocationTracking(
             liveChannel.send({
               type: 'broadcast',
               event: 'location_update',
-              payload: { userId, latitude, longitude, timestamp: Date.now() },
+              payload: {
+                userId,
+                latitude,
+                longitude,
+                timestamp: Date.now(),
+                mocked: loc.mocked === true,
+              },
             })
           ).catch(() => {});
         }
