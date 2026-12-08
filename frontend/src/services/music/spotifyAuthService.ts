@@ -23,7 +23,7 @@ import {
 WebBrowser.maybeCompleteAuthSession();
 
 const SPOTIFY_CLIENT_ID =
-  process.env.EXPO_PUBLIC_SPOTIFY_CLIENT_ID || '1c4013cac9c04378885a4ed358b79dec';
+  process.env.EXPO_PUBLIC_SPOTIFY_CLIENT_ID || '3d50a6b243dd4c11a99b426273044a80';
 const SPOTIFY_STORAGE_KEY = 'parallel_drive_spotify_tokens';
 
 const SPOTIFY_SCOPES = [
