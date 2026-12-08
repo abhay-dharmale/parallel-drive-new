@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Linking } from 'react-native';
 import {
   NavigationContainer,
@@ -73,13 +73,38 @@ export function extractSessionCodeFromUrl(url: string | null): string | null {
 }
 
 export default function RootNavigator(): React.ReactElement {
-  const { authReady, user, session, sessionRecoveryReady, recoveryError } = useAppState();
+  const { authReady, user, session, sessionRecoveryReady, recoveryTargetLive, recoveryError } =
+    useAppState();
   const dispatch = useAppDispatch();
   const retryRecovery = useRetrySessionRecovery();
   const { notify } = useNotification();
   const { colors, isDark } = useTheme();
   const lastProcessedUrlRef = useRef<string | null>(null);
   const recoveryNavDoneRef = useRef(false);
+
+  // ─── Restore gate ─────────────────────────────────────────────────
+  // When a stored session exists for this user, session recovery sets
+  // recoveryTargetLive before its backend round-trip. Holding first
+  // paint on the reconnecting screen for just that window removes the
+  // resume flash (logo → Home/start-drive → drive) a returning driver
+  // used to see on every reopen. The gate can never strand the user:
+  // a 6s safety valve falls back to the previous behaviour (mount at
+  // Home; the recoveryNavDone effect below routes in when ready), and
+  // with no stored session the gate never engages at all.
+  const restoreGateActive = authReady && recoveryTargetLive && !sessionRecoveryReady;
+  const [restoreGateExpired, setRestoreGateExpired] = useState(false);
+  const restoreGateEngagedAtRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!restoreGateActive) {
+      restoreGateEngagedAtRef.current = null;
+      setRestoreGateExpired(false);
+      return;
+    }
+    if (restoreGateEngagedAtRef.current !== null) return;
+    restoreGateEngagedAtRef.current = Date.now();
+    const timer = setTimeout(() => setRestoreGateExpired(true), 6000);
+    return () => clearTimeout(timer);
+  }, [restoreGateActive]);
 
   // Background session recovery (see the auth gate below): when it
   // completes after the navigator already mounted at Home and finds a
@@ -182,11 +207,12 @@ export default function RootNavigator(): React.ReactElement {
     };
   }, [authReady, user, session?.status, notify]);
 
-  // First paint is gated on AUTH ONLY. Session recovery (a backend
-  // round-trip whenever a stored session exists) used to block the
-  // whole app behind this loading screen; it now completes in the
-  // background and the effect below routes into the drive when it
-  // finds a live one.
+  // First paint is gated on AUTH ONLY — with one narrow exception:
+  // the restore gate below. Session recovery (a backend round-trip
+  // whenever a stored session exists) used to block the whole app
+  // behind this loading screen; it now completes in the background
+  // and the effect below routes into the drive when it finds a live
+  // one.
   if (!authReady) {
     return <LoadingScreen message="Connecting securely…" />;
   }
@@ -233,6 +259,16 @@ export default function RootNavigator(): React.ReactElement {
         </TouchableOpacity>
       </View>
     );
+  }
+
+  // Restore gate: a live recovery target exists and recovery hasn't
+  // settled — keep the branded loading screen up instead of mounting
+  // the navigator at Home, so a returning driver never sees the
+  // start-drive screen flash before landing back in their drive.
+  // (The recoveryError screen above still pre-empts: a failed restore
+  // settles recovery and shows its own screen.)
+  if (restoreGateActive && !restoreGateExpired) {
+    return <LoadingScreen message="Reconnecting to your drive…" />;
   }
 
   if (!user) return <LoadingScreen message="Connection unavailable — retrying…" />;
