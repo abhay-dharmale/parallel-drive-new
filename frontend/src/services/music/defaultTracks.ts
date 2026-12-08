@@ -132,31 +132,45 @@ export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
   // token exists, and the 403 branch below splits on the hint.
   const scopeKnownMissing = !tokens.scope?.includes('user-top-read');
 
-  const res = await spotifyApiFetch('/me/top/tracks?limit=15&time_range=medium_term');
-  if (!res) return { kind: 'not_connected' };
-  if (res.status === 403) {
-    if (scopeKnownMissing) {
-      // Token genuinely predates the scope: re-consent is the cure.
-      return { kind: 'needs_reconnect' };
+  // Time-range fallback chain: an account with a thin listening history
+  // legitimately gets 200 with ZERO items for one window (a new or
+  // light account has no medium_term top tracks at all) — that is an
+  // empty result, not a failure. Only empty 200s fall through to the
+  // next window; refusals and errors keep their exact meaning below.
+  for (const timeRange of ['medium_term', 'long_term', 'short_term'] as const) {
+    const res = await spotifyApiFetch(
+      `/me/top/tracks?limit=15&time_range=${timeRange}`
+    );
+    if (!res) return { kind: 'not_connected' };
+    if (res.status === 403) {
+      if (scopeKnownMissing) {
+        // Token genuinely predates the scope: re-consent is the cure.
+        return { kind: 'needs_reconnect' };
+      }
+      // The stored scope SAYS user-top-read is granted, yet Spotify
+      // refused: re-consenting cannot change that answer. This is the
+      // Development Mode allowlist pattern (account not listed under
+      // the app's "Users and Access" in the Spotify dashboard). Report
+      // it as its own state instead of looping the Reconnect pill —
+      // carrying Spotify's OWN error message, which names the actual
+      // reason and ends the guesswork.
+      const body = await res.text().catch(() => '');
+      let spotifyMessage: string | undefined;
+      try {
+        spotifyMessage = JSON.parse(body)?.error?.message || undefined;
+      } catch {}
+      if (!spotifyMessage && body) spotifyMessage = body.slice(0, 200);
+      console.warn('[spotify] /me/top/tracks 403 with scope present:', spotifyMessage || body.slice(0, 300));
+      return { kind: 'forbidden', spotifyMessage };
     }
-    // The stored scope SAYS user-top-read is granted, yet Spotify
-    // refused: re-consenting cannot change that answer. This is the
-    // Development Mode allowlist pattern (account not listed under
-    // the app's "Users and Access" in the Spotify dashboard). Report
-    // it as its own state instead of looping the Reconnect pill —
-    // carrying Spotify's OWN error message, which names the actual
-    // reason and ends the guesswork.
-    const body = await res.text().catch(() => '');
-    let spotifyMessage: string | undefined;
-    try {
-      spotifyMessage = JSON.parse(body)?.error?.message || undefined;
-    } catch {}
-    if (!spotifyMessage && body) spotifyMessage = body.slice(0, 200);
-    console.warn('[spotify] /me/top/tracks 403 with scope present:', spotifyMessage || body.slice(0, 300));
-    return { kind: 'forbidden', spotifyMessage };
+    if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
+    const data = await res.json();
+    const items: any[] = data.items || [];
+    if (items.length > 0) {
+      return { kind: 'ok', songs: items.filter((t: any) => t && t.id).map(mapSpotifyTrack) };
+    }
+    // Empty 200: try the next time window before concluding the
+    // account simply has no top tracks anywhere.
   }
-  if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
-  const data = await res.json();
-  const items: any[] = data.items || [];
-  return { kind: 'ok', songs: items.filter((t: any) => t && t.id).map(mapSpotifyTrack) };
+  return { kind: 'ok', songs: [] };
 }
