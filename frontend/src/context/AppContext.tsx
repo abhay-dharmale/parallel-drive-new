@@ -114,6 +114,11 @@ export interface AppState {
     proximity: ProximityData | null;
     lastSeen: number | null;
     location?: { latitude: number; longitude: number } | null;
+    // True when the partner's latest fix was flagged by their OS as a
+    // mock/test location. Surfaced as a neutral "Test location" chip —
+    // flagged, never blocked (emulators and test devices report this
+    // legitimately).
+    locationMocked?: boolean;
   } | null;
   myLocation: {
     latitude: number;
@@ -137,6 +142,17 @@ export interface AppState {
     revision: number;
     eventSeq: number;
     partnerSyncRequest: { song: Song; fromName: string; positionMs: number } | null;
+    // A music invite the partner sent that is still acceptable. The
+    // actionable notification lives only 9s, but the invite itself
+    // stays joinable until it is accepted, dismissed, or superseded —
+    // this is what the Music tab's join card renders, so a receiver
+    // who missed the notification is never locked out of the song.
+    pendingInvite: {
+      eventId: string;
+      songTitle: string;
+      songArtist?: string;
+      partnerName: string;
+    } | null;
   };
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
@@ -159,7 +175,7 @@ export type AppAction =
   | { type: 'PARTNER_CONNECTED'; payload: { id: string; displayName: string } }
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
-  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData } }
+  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData; mocked?: boolean } }
   | {
       type: 'SET_MY_LOCATION';
       payload: {
@@ -189,6 +205,7 @@ export type AppAction =
   | { type: 'UPDATE_POSITION'; payload: { positionMs: number; durationMs?: number } }
   | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
+  | { type: 'SET_PENDING_INVITE'; payload: AppState['music']['pendingInvite'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
@@ -211,6 +228,7 @@ const initialMusic: AppState['music'] = {
   revision: 1,
   eventSeq: 1,
   partnerSyncRequest: null,
+  pendingInvite: null,
 };
 
 const initialState: AppState = {
@@ -342,6 +360,12 @@ function reducer(state: AppState, action: AppAction): AppState {
               ...(action.payload.proximity
                 ? { proximity: action.payload.proximity }
                 : null),
+              // Mock flag rides along only when the sender reported
+              // one, so a source that never sends it (the persisted-row
+              // catch-up) doesn't clear a known flag.
+              ...(typeof action.payload.mocked === 'boolean'
+                ? { locationMocked: action.payload.mocked }
+                : null),
               lastSeen: Date.now(),
               isConnected: true,
             }
@@ -468,6 +492,12 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: { ...state.music, partnerSyncRequest: action.payload },
       };
 
+    case 'SET_PENDING_INVITE':
+      return {
+        ...state,
+        music: { ...state.music, pendingInvite: action.payload },
+      };
+
     case 'SET_LAST_VIBE':
       return { ...state, lastVibe: action.payload };
 
@@ -497,6 +527,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // Handshake and playback refs
   const pendingInviteRef = useRef<string | null>(null);
+  // The live executeAccept closure for the currently pending invite, so
+  // the Music tab's join card can accept long after the 9s notification
+  // has expired (see registerPendingInviteHandlers below).
+  const pendingAcceptRef = useRef<(() => void) | null>(null);
   const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduledResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Watermark of the newest transport event (pause/resume/start) applied
@@ -549,6 +583,27 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const logMusicSync = useCallback((event: string, meta: Record<string, unknown>) => {
     // Sanitized: no tokens, no stream URLs, no coordinates
     console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
+  }, []);
+
+  // Expose the pending invite's accept/dismiss to components. Accept is
+  // one-shot: the closure is consumed when invoked so a double-tap on
+  // the join card can't run the prepare handshake twice (executeAccept
+  // also re-checks pendingInviteRef). Dismiss invalidates the invite
+  // exactly like the notification's DISMISS action.
+  useEffect(() => {
+    registerPendingInviteHandlers({
+      accept: () => {
+        const accept = pendingAcceptRef.current;
+        pendingAcceptRef.current = null;
+        if (accept) accept();
+      },
+      dismiss: () => {
+        pendingInviteRef.current = null;
+        pendingAcceptRef.current = null;
+        dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+      },
+    });
+    return () => registerPendingInviteHandlers(null);
   }, []);
 
   // (sharedClockOffsetMs mirror lives at module level below the provider —
@@ -865,6 +920,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         scheduledStartTimerRef.current = null;
       }
       pendingInviteRef.current = null;
+      pendingAcceptRef.current = null;
+      dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
       const channel = supabase.channel(`session:${sessionId}`, {
         // Private channel: Realtime Authorization (RLS policies on
@@ -903,7 +960,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           latitude?: number;
           longitude?: number;
           timestamp?: number;
+          mocked?: boolean;
         };
+        // Strictly boolean: only an explicit true marks the fix as a
+        // mock/test location; anything else (absent, malformed) is a
+        // normal fix.
+        const partnerMocked = (payload as { mocked?: unknown }).mocked === true;
 
         // Coordinates must be finite and within legal bounds
         if (
@@ -935,7 +997,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           : undefined;
         dispatch({
           type: 'SET_PARTNER_LOCATION',
-          payload: { latitude: partLat, longitude: partLng, proximity },
+          payload: { latitude: partLat, longitude: partLng, proximity, mocked: partnerMocked },
         });
 
         if (!myLoc) return;
@@ -1078,6 +1140,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
           const executeAccept = async () => {
             if (pendingInviteRef.current !== eventId) return;
+
+            // Accepting consumes the invite: the join card clears the
+            // moment acceptance starts, whichever surface triggered it
+            // (notification SYNC, ALWAYS ALLOW, or the Music tab card).
+            dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
             // Immediately set current song so player hosts (YouTubePlayerHost, etc.) mount and register their bridge
             dispatch({ type: 'SET_CURRENT_SONG', payload: song });
@@ -1346,8 +1413,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               .catch(() => {});
           };
 
-          // If Always Allow enabled, auto-accept immediately and notify user
+          // If Always Allow enabled, auto-accept immediately and notify user.
+          // This path never parks the invite: no pending state, no stored
+          // accept closure (any stale one from an earlier invite is dropped).
           if (alwaysAllowRef.current) {
+            pendingAcceptRef.current = null;
             notify({
               id: `sync-notice-${eventId}`,
               type: 'music',
@@ -1359,6 +1429,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             await executeAccept();
             return;
           }
+
+          // Manual-accept path: park the invite so it stays joinable
+          // from the Music tab long after the notification below expires.
+          pendingAcceptRef.current = executeAccept;
+          dispatch({
+            type: 'SET_PENDING_INVITE',
+            payload: {
+              eventId,
+              songTitle: song.title || 'Unknown track',
+              songArtist: song.artist || undefined,
+              partnerName: userName || 'Partner',
+            },
+          });
 
           // Otherwise show actionable notification
           notify({
@@ -1391,6 +1474,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 onPress: () => {
                   if (pendingInviteRef.current === eventId) {
                     pendingInviteRef.current = null;
+                    pendingAcceptRef.current = null;
+                    dispatch({ type: 'SET_PENDING_INVITE', payload: null });
                   }
                 },
               },
@@ -1637,6 +1722,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               dispatch({ type: 'SET_PLAYING', payload: true });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
               pendingInviteRef.current = null;
+              // Playback started: the invite is fully consumed, so the
+              // late-join surface clears too.
+              pendingAcceptRef.current = null;
+              dispatch({ type: 'SET_PENDING_INVITE', payload: null });
             }
           }, delay);
         }
@@ -3675,6 +3764,28 @@ export async function broadcastRouteDecision(
 let sharedClockOffsetMs = 0;
 export function getClockOffsetMs(): number {
   return sharedClockOffsetMs;
+}
+
+// ─── Pending music invite (late join) ─────────────────────────────────────
+// Same registration pattern as locationService's setChannelProvider: the
+// provider registers the live accept/dismiss closures for the currently
+// pending invite, and components (the Music tab's join card) invoke them
+// through these module-level functions. Both no-op safely when nothing
+// is pending, so callers never need to know whether an invite is live.
+let pendingInviteHandlers: { accept: () => void; dismiss: () => void } | null = null;
+
+export function registerPendingInviteHandlers(
+  handlers: { accept: () => void; dismiss: () => void } | null
+): void {
+  pendingInviteHandlers = handlers;
+}
+
+export function acceptPendingMusicInvite(): void {
+  pendingInviteHandlers?.accept();
+}
+
+export function dismissPendingMusicInvite(): void {
+  pendingInviteHandlers?.dismiss();
 }
 
 // ─── Custom Hooks ─────────────────────────────────────────────────────────────

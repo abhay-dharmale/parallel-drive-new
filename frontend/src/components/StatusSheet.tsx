@@ -4,12 +4,10 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Pressable,
   TextInput,
   Keyboard,
   BackHandler,
   Platform,
-  ScrollView,
   Animated,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -39,7 +37,67 @@ export const STATUS_TILES: StatusItem[] = [
   { id: 'heart', label: 'Love It', icon: 'heart', emoji: '❤️' },
 ];
 
-const QUICK_EMOJIS = ['💬', '⚠️', '📍', '⛽', '🛑', '☕', '🎵', '👋', '❤️', '🏁'];
+// Per-vibe tint language, matching the quick-vibe bar on the drive
+// screen: a soft tinted pill behind the icon, the tint's strong colour
+// on the icon itself. The emoji is NOT rendered any more — it is only
+// the value sent to the partner (their overlay renders it big).
+const VIBE_TINTS: Record<
+  string,
+  { darkBg: string; lightBg: string; darkColor: string; lightColor: string }
+> = {
+  jamming: {
+    darkBg: 'rgba(99, 102, 241, 0.18)',
+    lightBg: 'rgba(27, 70, 245, 0.10)',
+    darkColor: '#A5B4FC',
+    lightColor: '#1B46F5',
+  },
+  low_fuel: {
+    darkBg: 'rgba(245, 158, 11, 0.16)',
+    lightBg: 'rgba(245, 158, 11, 0.12)',
+    darkColor: '#FBBF24',
+    lightColor: '#D97706',
+  },
+  pit_stop: {
+    darkBg: 'rgba(239, 68, 68, 0.16)',
+    lightBg: 'rgba(239, 68, 68, 0.10)',
+    darkColor: '#F87171',
+    lightColor: '#DC2626',
+  },
+  coffee: {
+    darkBg: 'rgba(16, 185, 129, 0.16)',
+    lightBg: 'rgba(15, 77, 56, 0.10)',
+    darkColor: '#5CE0A8',
+    lightColor: '#0F4D38',
+  },
+  food_stop: {
+    darkBg: 'rgba(249, 115, 22, 0.16)',
+    lightBg: 'rgba(249, 115, 22, 0.12)',
+    darkColor: '#FB923C',
+    lightColor: '#EA580C',
+  },
+  need_break: {
+    darkBg: 'rgba(139, 92, 246, 0.18)',
+    lightBg: 'rgba(139, 92, 246, 0.12)',
+    darkColor: '#C4B5FD',
+    lightColor: '#7C3AED',
+  },
+  wave: {
+    darkBg: 'rgba(56, 189, 248, 0.16)',
+    lightBg: 'rgba(56, 189, 248, 0.12)',
+    darkColor: '#7DD3FC',
+    lightColor: '#0284C7',
+  },
+  heart: {
+    darkBg: 'rgba(236, 72, 153, 0.16)',
+    lightBg: 'rgba(236, 72, 153, 0.12)',
+    darkColor: '#F9A8D4',
+    lightColor: '#DB2777',
+  },
+};
+
+// Custom notes always travel with the speech-balloon emoji — the note
+// text is the content, a per-note emoji picker was clutter.
+const NOTE_EMOJI = '💬';
 
 interface Props {
   visible: boolean;
@@ -65,13 +123,11 @@ export default function StatusSheet({
 
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? null);
   const [customText, setCustomText] = useState('');
-  const [selectedEmoji, setSelectedEmoji] = useState('💬');
   const [sentToast, setSentToast] = useState<string | null>(null);
   const insets = useSafeAreaInsets();
 
   const isMountedRef = useRef(true);
   const fadeAnim = useRef(new Animated.Value(0)).current;
-  const textInputRef = useRef<TextInput>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -96,7 +152,6 @@ export default function StatusSheet({
     if (visible) {
       setSelectedId(null);
       setCustomText('');
-      setSelectedEmoji('💬');
       setSentToast(null);
       Animated.timing(fadeAnim, {
         toValue: 1,
@@ -122,7 +177,8 @@ export default function StatusSheet({
         broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver');
       }
 
-      setSentToast(`${item.emoji} ${item.label} sent!`);
+      // Feedback is the header subtitle swap only — no banner.
+      setSentToast(`✓ ${item.label} sent`);
 
       setTimeout(() => {
         if (isMountedRef.current) {
@@ -145,12 +201,12 @@ export default function StatusSheet({
     // No sound on send — receiver-only cue (see handleSelectStatus).
 
     if (onSendMessage) {
-      onSendMessage(trimmed, selectedEmoji);
+      onSendMessage(trimmed, NOTE_EMOJI);
     } else if (channel) {
-      broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', selectedEmoji);
+      broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI);
     }
 
-    setSentToast(`Note sent to ${partnerName}!`);
+    setSentToast(`✓ Note sent to ${partnerName}`);
 
     setTimeout(() => {
       if (isMountedRef.current) {
@@ -159,7 +215,7 @@ export default function StatusSheet({
         onClose();
       }
     }, 700);
-  }, [customText, selectedEmoji, partnerName, onSendMessage, channel, appState.user?.displayName, onClose]);
+  }, [customText, partnerName, onSendMessage, channel, appState.user?.displayName, onClose]);
 
   const canSend = customText.trim().length > 0;
 
@@ -194,267 +250,158 @@ export default function StatusSheet({
             },
           ]}
         >
-              {/* Drag Handle */}
-              <View style={styles.handleContainer}>
-                <View
-                  style={[
-                    styles.handle,
-                    { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.25)' : 'rgba(10, 18, 48, 0.2)' },
-                  ]}
-                />
-              </View>
+          {/* Drag Handle */}
+          <View style={styles.handleContainer}>
+            <View
+              style={[
+                styles.handle,
+                { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.25)' : 'rgba(10, 18, 48, 0.2)' },
+              ]}
+            />
+          </View>
 
-              {/* Header */}
-              <View style={styles.header}>
-                <View style={styles.headerTextContainer}>
-                  <Text style={[styles.title, { color: colors.onBackground }]}>
-                    Status & Quick Vibes
-                  </Text>
-                  <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-                    {sentToast ? sentToast : `Send 1-tap vibe or note to ${partnerName}`}
-                  </Text>
-                </View>
+          {/* Header — the subtitle doubles as the sent confirmation */}
+          <View style={styles.header}>
+            <View style={styles.headerTextContainer}>
+              <Text style={[styles.title, { color: colors.onBackground }]}>Send a vibe</Text>
+              <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
+                {sentToast ? sentToast : `To ${partnerName}`}
+              </Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => {
+                Keyboard.dismiss();
+                onClose();
+              }}
+              style={[
+                styles.closeBtn,
+                {
+                  backgroundColor: isDark
+                    ? 'rgba(255, 255, 255, 0.08)'
+                    : 'rgba(10, 18, 48, 0.05)',
+                },
+              ]}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="Close status sheet"
+            >
+              <AppIcon name="close" size={16} color={colors.onBackground} />
+            </TouchableOpacity>
+          </View>
+
+          {/* ── Quick Vibes (first — the 1-tap path is the point) ── */}
+          <View style={styles.grid}>
+            {STATUS_TILES.map((item) => {
+              const isSelected = selectedId === item.id;
+              const tint = VIBE_TINTS[item.id];
+              return (
                 <TouchableOpacity
-                  onPress={() => {
-                    Keyboard.dismiss();
-                    onClose();
-                  }}
+                  key={item.id}
+                  onPress={() => handleSelectStatus(item)}
+                  activeOpacity={0.75}
                   style={[
-                    styles.closeBtn,
+                    styles.tile,
                     {
-                      backgroundColor: isDark
+                      backgroundColor: isSelected
+                        ? colors.cobalt
+                        : isDark
+                        ? 'rgba(255, 255, 255, 0.05)'
+                        : '#F4F6FC',
+                      borderColor: isSelected
+                        ? colors.cobalt
+                        : isDark
                         ? 'rgba(255, 255, 255, 0.08)'
-                        : 'rgba(10, 18, 48, 0.05)',
-                    },
-                  ]}
-                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close status sheet"
-                >
-                  <AppIcon name="close" size={16} color={colors.onBackground} />
-                </TouchableOpacity>
-              </View>
-
-              {/* Toast banner when sent */}
-              {sentToast && (
-                <View style={[styles.toastBanner, { backgroundColor: colors.cobalt }]}>
-                  <Text style={styles.toastText}>✓ {sentToast}</Text>
-                </View>
-              )}
-
-              <ScrollView
-                showsVerticalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                style={styles.scrollContent}
-              >
-                {/* ── Section: Custom Message (At top so keyboard never covers input or Send) ── */}
-                <View style={styles.sectionHeader}>
-                  <Text style={[styles.sectionTitle, { color: colors.onSurfaceVariant }]}>
-                    CUSTOM MESSAGE
-                  </Text>
-                </View>
-
-                {/* Quick Emoji Picker Pills */}
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  keyboardShouldPersistTaps="handled"
-                  contentContainerStyle={styles.emojiRow}
-                >
-                  {QUICK_EMOJIS.map((emoji) => {
-                    const isPicked = selectedEmoji === emoji;
-                    return (
-                      <TouchableOpacity
-                        key={emoji}
-                        onPress={() => {
-                          setSelectedEmoji(emoji);
-                          Haptics.selectionAsync().catch(() => {});
-                        }}
-                        style={[
-                          styles.emojiPill,
-                          {
-                            backgroundColor: isPicked
-                              ? isDark
-                                ? 'rgba(77, 116, 255, 0.25)'
-                                : 'rgba(27, 70, 245, 0.12)'
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.06)'
-                              : '#F0F3FA',
-                            borderColor: isPicked
-                              ? colors.cobalt
-                              : 'transparent',
-                          },
-                        ]}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Select emoji ${emoji}`}
-                      >
-                        <Text style={styles.emojiPillText}>{emoji}</Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-
-                {/* Custom Message Input Card */}
-                <View
-                  style={[
-                    styles.inputCard,
-                    {
-                      backgroundColor: isDark
-                        ? 'rgba(255, 255, 255, 0.04)'
-                        : '#F6F8FD',
-                      borderColor: isDark
-                        ? 'rgba(255, 255, 255, 0.1)'
                         : 'rgba(10, 18, 48, 0.08)',
                     },
                   ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Send status ${item.label}`}
                 >
-                  <Pressable
-                    onPress={() => textInputRef.current?.focus()}
-                    style={styles.inputRow}
-                    accessible={false}
+                  <View
+                    style={[
+                      styles.tileIconPill,
+                      {
+                        backgroundColor: isSelected
+                          ? 'rgba(255, 255, 255, 0.22)'
+                          : isDark
+                          ? tint.darkBg
+                          : tint.lightBg,
+                      },
+                    ]}
                   >
-                    <Text style={styles.inputLeadingEmoji}>{selectedEmoji}</Text>
-                    <TextInput
-                      ref={textInputRef}
-                      style={[styles.textInput, { color: colors.onBackground }]}
-                      placeholder={`Type a note to ${partnerName}...`}
-                      placeholderTextColor={
-                        isDark ? 'rgba(255, 255, 255, 0.38)' : 'rgba(10, 18, 48, 0.4)'
-                      }
-                      value={customText}
-                      onChangeText={setCustomText}
-                      maxLength={80}
-                      autoCorrect
-                      autoCapitalize="sentences"
-                      returnKeyType="send"
-                      showSoftInputOnFocus
-                      onSubmitEditing={handleSendCustomMessage}
+                    <AppIcon
+                      name={item.icon}
+                      size={18}
+                      color={isSelected ? '#FFFFFF' : isDark ? tint.darkColor : tint.lightColor}
                     />
-                    {customText.length > 0 && (
-                      <TouchableOpacity
-                        onPress={() => setCustomText('')}
-                        style={styles.clearBtn}
-                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                      >
-                        <AppIcon name="close" size={14} color={colors.onSurfaceVariant} />
-                      </TouchableOpacity>
-                    )}
-                  </Pressable>
-
-                  {/* Input Footer: Character Count & Send Button */}
-                  <View style={styles.inputFooter}>
-                    <Text
-                      style={[
-                        styles.charCount,
-                        { color: colors.onSurfaceVariant },
-                      ]}
-                    >
-                      {customText.length}/80
-                    </Text>
-
-                    <TouchableOpacity
-                      onPress={handleSendCustomMessage}
-                      disabled={!canSend}
-                      style={[
-                        styles.sendBtn,
-                        {
-                          backgroundColor: canSend
-                            ? colors.cobalt
-                            : isDark
-                            ? 'rgba(255, 255, 255, 0.1)'
-                            : 'rgba(10, 18, 48, 0.1)',
-                        },
-                      ]}
-                      activeOpacity={0.8}
-                      accessibilityRole="button"
-                      accessibilityLabel="Send custom note"
-                    >
-                      <Text
-                        style={[
-                          styles.sendBtnText,
-                          {
-                            color: canSend
-                              ? '#FFFFFF'
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.4)'
-                              : 'rgba(10, 18, 48, 0.4)',
-                          },
-                        ]}
-                      >
-                        Send Note
-                      </Text>
-                      <AppIcon
-                        name="drive"
-                        size={15}
-                        color={
-                          canSend
-                            ? '#FFFFFF'
-                            : isDark
-                            ? 'rgba(255, 255, 255, 0.4)'
-                            : 'rgba(10, 18, 48, 0.4)'
-                        }
-                      />
-                    </TouchableOpacity>
                   </View>
-                </View>
-
-                {/* ── Section: Quick Vibes ──────────────────────────────── */}
-                <View style={[styles.sectionHeader, { marginTop: Spacing.xs }]}>
-                  <Text style={[styles.sectionTitle, { color: colors.onSurfaceVariant }]}>
-                    QUICK VIBES
+                  <Text
+                    style={[
+                      styles.tileLabel,
+                      { color: isSelected ? '#FFFFFF' : colors.onBackground },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {item.label}
                   </Text>
-                </View>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
 
-                <View style={styles.grid}>
-                  {STATUS_TILES.map((item) => {
-                    const isSelected = selectedId === item.id;
-                    return (
-                      <TouchableOpacity
-                        key={item.id}
-                        onPress={() => handleSelectStatus(item)}
-                        activeOpacity={0.75}
-                        style={[
-                          styles.tile,
-                          {
-                            backgroundColor: isSelected
-                              ? colors.cobalt
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.05)'
-                              : '#F4F6FC',
-                            borderColor: isSelected
-                              ? colors.cobalt
-                              : isDark
-                              ? 'rgba(255, 255, 255, 0.08)'
-                              : 'rgba(10, 18, 48, 0.08)',
-                          },
-                        ]}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Send status ${item.label}`}
-                      >
-                        <View style={styles.tileLeft}>
-                          <Text style={styles.tileEmoji}>{item.emoji}</Text>
-                          <Text
-                            style={[
-                              styles.tileLabel,
-                              {
-                                color: isSelected ? '#FFFFFF' : colors.onBackground,
-                              },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {item.label}
-                          </Text>
-                        </View>
-                        <AppIcon
-                          name={item.icon}
-                          size={18}
-                          color={isSelected ? '#FFFFFF' : colors.cobalt}
-                        />
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-              </ScrollView>
+          {/* ── Custom note: one slim row, send inline ── */}
+          <View
+            style={[
+              styles.noteRow,
+              {
+                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.04)' : '#F6F8FD',
+                borderColor: isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(10, 18, 48, 0.08)',
+              },
+            ]}
+          >
+            <TextInput
+              style={[styles.noteInput, { color: colors.onBackground }]}
+              placeholder={`Type a note to ${partnerName}...`}
+              placeholderTextColor={isDark ? 'rgba(255, 255, 255, 0.38)' : 'rgba(10, 18, 48, 0.4)'}
+              value={customText}
+              onChangeText={setCustomText}
+              maxLength={80}
+              autoCorrect
+              autoCapitalize="sentences"
+              returnKeyType="send"
+              showSoftInputOnFocus
+              onSubmitEditing={handleSendCustomMessage}
+            />
+            <TouchableOpacity
+              onPress={handleSendCustomMessage}
+              disabled={!canSend}
+              style={[
+                styles.noteSendBtn,
+                {
+                  backgroundColor: canSend
+                    ? colors.cobalt
+                    : isDark
+                    ? 'rgba(255, 255, 255, 0.1)'
+                    : 'rgba(10, 18, 48, 0.1)',
+                },
+              ]}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="Send custom note"
+            >
+              <AppIcon
+                name="drive"
+                size={16}
+                color={
+                  canSend
+                    ? '#FFFFFF'
+                    : isDark
+                    ? 'rgba(255, 255, 255, 0.4)'
+                    : 'rgba(10, 18, 48, 0.4)'
+                }
+              />
+            </TouchableOpacity>
+          </View>
         </Animated.View>
       </View>
     </View>
@@ -498,7 +445,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginTop: 4,
-    marginBottom: Spacing.sm,
+    marginBottom: Spacing.md,
   },
   headerTextContainer: {
     flex: 1,
@@ -522,30 +469,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  toastBanner: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    alignSelf: 'center',
-    marginBottom: Spacing.sm,
-  },
-  toastText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  scrollContent: {
-    flexGrow: 0,
-  },
-  sectionHeader: {
-    marginBottom: 8,
-  },
-  sectionTitle: {
-    ...Typography.labelMd,
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1.0,
-  },
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -559,18 +482,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     borderWidth: 1,
+    gap: 10,
   },
-  tileLeft: {
-    flexDirection: 'row',
+  tileIconPill: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
-    flex: 1,
-    gap: 8,
-    marginRight: 4,
-  },
-  tileEmoji: {
-    fontSize: 18,
+    justifyContent: 'center',
   },
   tileLabel: {
     ...Typography.bodyMd,
@@ -578,70 +498,29 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     flex: 1,
   },
-  emojiRow: {
+  noteRow: {
     flexDirection: 'row',
-    gap: 8,
-    paddingVertical: 4,
-    marginBottom: Spacing.sm,
-  },
-  emojiPill: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
     alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1.5,
-  },
-  emojiPillText: {
-    fontSize: 20,
-  },
-  inputCard: {
-    borderRadius: 18,
+    borderRadius: 26,
     borderWidth: 1,
-    padding: Spacing.md,
-    marginBottom: Spacing.md,
-  },
-  inputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    paddingLeft: 16,
+    paddingRight: 6,
+    paddingVertical: 6,
+    marginTop: Spacing.md,
     gap: 8,
-    minHeight: 48,
   },
-  inputLeadingEmoji: {
-    fontSize: 22,
-  },
-  textInput: {
+  noteInput: {
     flex: 1,
     ...Typography.bodyMd,
     fontSize: 15,
-    minHeight: 48,
-    paddingVertical: Platform.OS === 'ios' ? 10 : 8,
+    minHeight: 36,
+    paddingVertical: Platform.OS === 'ios' ? 8 : 6,
   },
-  clearBtn: {
-    padding: 4,
-  },
-  inputFooter: {
-    flexDirection: 'row',
+  noteSendBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: Spacing.sm,
-    paddingTop: Spacing.xs,
-  },
-  charCount: {
-    ...Typography.labelMd,
-    fontSize: 11,
-  },
-  sendBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 20,
-  },
-  sendBtnText: {
-    ...Typography.labelMd,
-    fontWeight: '700',
-    fontSize: 13,
+    justifyContent: 'center',
   },
 });
