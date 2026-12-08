@@ -100,6 +100,15 @@ export interface DriveMapProps {
   isNavigating?: boolean;
   onRecenterPress?: () => void;
   style?: object;
+  // Partner's own route to the shared destination, drawn dashed in
+  // mint under the user's solid route when provided.
+  partnerRouteGeometry?: RouteGeometry | null;
+  // Fired when the partner puck is tapped (the screen toggles the
+  // partner route overlay).
+  onPartnerPress?: () => void;
+  // Basemap style override (the screen's style-filter pick). Defaults
+  // to the theme-derived style when absent.
+  mapStyleUrl?: string;
 }
 
 /**
@@ -171,6 +180,9 @@ function DriveMapComponent({
   focusedTarget = 'destination',
   isNavigating = false,
   style,
+  partnerRouteGeometry,
+  onPartnerPress,
+  mapStyleUrl,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -194,9 +206,11 @@ function DriveMapComponent({
   const effectiveHeading = heading ?? (myLocation as any)?.heading ?? null;
   const hasHeading = typeof effectiveHeading === 'number' && !isNaN(effectiveHeading);
 
-  const styleUrl = isDark
-    ? 'https://tiles.openfreemap.org/styles/dark'
-    : 'https://tiles.openfreemap.org/styles/liberty';
+  const styleUrl =
+    mapStyleUrl ??
+    (isDark
+      ? 'https://tiles.openfreemap.org/styles/dark'
+      : 'https://tiles.openfreemap.org/styles/liberty');
 
   // ── Open external navigation ──────────────────────────────────
   const openExternalMaps = useCallback(() => {
@@ -439,6 +453,23 @@ function DriveMapComponent({
     };
   }, [routeGeometry]);
 
+  // Prepare GeoJSON for the partner's route line (dashed mint, drawn
+  // before the main route so the user's solid route stays on top).
+  const partnerRouteGeoJSON = useMemo(() => {
+    if (
+      !partnerRouteGeometry ||
+      !partnerRouteGeometry.coordinates ||
+      partnerRouteGeometry.coordinates.length < 2
+    ) {
+      return null;
+    }
+    return {
+      type: 'Feature' as const,
+      geometry: partnerRouteGeometry,
+      properties: {},
+    };
+  }, [partnerRouteGeometry]);
+
   // Prepare GeoJSON for alternative road-route options.
   // ALL alternatives get a permanently mounted native source; the selected
   // one is hidden via layer visibility (see render). Previously the selected
@@ -659,13 +690,22 @@ function DriveMapComponent({
             </Marker>
           )}
 
-          {/* Partner Location Marker — avatar puck with sonar pulse */}
+          {/* Partner Location Marker — avatar puck with sonar pulse.
+              Tappable: toggles the partner's route to the destination. */}
           {partnerLocation && (
             <Marker
               id="partner-location-marker"
               lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
             >
-              <PartnerPuck name={partnerName} isDark={isDark} />
+              <TouchableOpacity
+                onPress={onPartnerPress}
+                activeOpacity={0.85}
+                hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+                accessibilityRole="button"
+                accessibilityLabel={`Show ${partnerName || 'partner'}'s route to the destination`}
+              >
+                <PartnerPuck name={partnerName} isDark={isDark} />
+              </TouchableOpacity>
             </Marker>
           )}
 
@@ -737,6 +777,36 @@ function DriveMapComponent({
               </GeoJSONSource>
             );
           })}
+
+          {/* Partner's Route Line (dashed mint — reads as "theirs"
+              against the user's solid route below) */}
+          {partnerRouteGeoJSON && (
+            <GeoJSONSource id="partner-route-source" data={partnerRouteGeoJSON}>
+              <Layer
+                id="partner-route-line-casing"
+                type="line"
+                paint={{
+                  'line-color': isDark ? '#0A1E4A' : '#FFFFFF',
+                  'line-width': 7,
+                  'line-opacity': 0.85,
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+              <Layer
+                id="partner-route-line"
+                type="line"
+                paint={{
+                  'line-color': '#2DD4A7',
+                  'line-width': 5,
+                  'line-opacity': 1.0,
+                  'line-dasharray': [1.5, 1.5],
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+            </GeoJSONSource>
+          )}
 
           {/* Road-Following Route Line (Vibrant Blue, Selected Route) */}
           {routeGeoJSON && (
