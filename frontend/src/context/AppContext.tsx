@@ -34,6 +34,11 @@ import {
 } from '../services/sessionStorage';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
 import {
+  getEffectivePlaybackPath,
+  resolveBackgroundSafeCandidates,
+  SafeTrackCandidate,
+} from '../services/music/backgroundSafeRouting';
+import {
   ensureDriveNotificationSetup,
   registerDriveNotificationResponseListener,
   requestDriveNotificationPermission,
@@ -201,6 +206,18 @@ export interface AppState {
       songArtist?: string;
       partnerName: string;
     } | null;
+    // The background-safe copy currently standing in for the user's
+    // pick (PR #23): after a backgrounding migration, the PLAYING
+    // instance of currentSong lives on Spotify Connect or native
+    // Audius while currentSong itself stays the user's pick. Keyed
+    // by song id — the reducer drops it the moment a different song
+    // becomes current, and the track-end handlers clear it
+    // explicitly. The player renders one subtle line from this.
+    pathOverride: {
+      songId: string;
+      path: 'spotify-connect' | 'audius-native';
+      label: string;
+    } | null;
   };
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
@@ -257,6 +274,7 @@ export type AppAction =
   | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
   | { type: 'SET_PENDING_INVITE'; payload: AppState['music']['pendingInvite'] }
+  | { type: 'SET_PATH_OVERRIDE'; payload: AppState['music']['pathOverride'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
@@ -281,6 +299,7 @@ const initialMusic: AppState['music'] = {
   eventSeq: 1,
   partnerSyncRequest: null,
   pendingInvite: null,
+  pathOverride: null,
 };
 
 const initialState: AppState = {
@@ -524,7 +543,24 @@ function reducer(state: AppState, action: AppAction): AppState {
           durationMs: action.payload?.duration ? action.payload.duration * 1000 : 0,
           partnerSyncRequest: null,
           playbackState: action.payload ? 'loading' : 'idle',
+          // A background-safe override belongs to ONE song: it
+          // survives the same-song re-dispatches the migration
+          // handshake itself performs, and dies the moment a
+          // different song becomes current (next selection, skip,
+          // auto-advance, a partner's fresh pick).
+          pathOverride:
+            state.music.pathOverride &&
+            action.payload &&
+            state.music.pathOverride.songId === action.payload.id
+              ? state.music.pathOverride
+              : null,
         },
+      };
+
+    case 'SET_PATH_OVERRIDE':
+      return {
+        ...state,
+        music: { ...state.music, pathOverride: action.payload },
       };
 
     case 'SET_PLAYBACK_STATE':
@@ -644,6 +680,29 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // the Music tab's join card can accept long after the 9s notification
   // has expired (see registerPendingInviteHandlers below).
   const pendingAcceptRef = useRef<(() => void) | null>(null);
+
+  // ── Background-safe migration refs (PR #23) ──────────────────────
+  // The debounce between AppState 'background' and the migration
+  // attempt (transient backgroundings must not churn the player).
+  const migrationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // "Once per track per backgrounding": the last attempted
+  // (songId, backgrounding instant) pair. A new backgrounding — or a
+  // new track — earns a fresh attempt; the same one never retries.
+  const migrationAttemptRef = useRef<{ songId: string; backgroundedAt: number } | null>(null);
+  // A paired migration in flight: the position captured from the
+  // fragile player BEFORE the safe copy replaced it. The music_ready
+  // handler reads the target position from here — its own
+  // getPosition() would read the freshly prepared safe player,
+  // still sitting at 0.
+  const migrationStartRef = useRef<{ eventId: string; positionMs: number } | null>(null);
+  // Solo-start fallback for a paired migration whose partner never
+  // readies (old build, dismissed prompt): mirrors the invite
+  // timeout in MusicTab's selection flow.
+  const migrationFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Song id with no safe path, owed a notice when the user next
+  // returns to the foreground (notifying into the background would
+  // be invisible anyway).
+  const pendingSafePathNoticeRef = useRef<string | null>(null);
   const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduledResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Watermark of the newest transport event (pause/resume/start) applied
@@ -1390,8 +1449,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_invite' },
         async ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
-          const { eventId, song, userName, sourceUserId, audioUrl: suppliedUrl, eventSeq } = payload;
+          const {
+            eventId,
+            song,
+            userName,
+            sourceUserId,
+            audioUrl: suppliedUrl,
+            eventSeq,
+            pathSwitch,
+            forcedSafePath,
+          } = payload;
           if (sourceUserId === userRef.current?.id || !song || !song.id) return;
+          // A background-safe migration invite (PR #23): the sender
+          // is keeping THIS song alive across a backgrounding, not
+          // proposing a new one. Both flags must be present — a lone
+          // or malformed flag is treated as a normal invite.
+          const isPathSwitch = pathSwitch === true && forcedSafePath === true;
 
           if (typeof eventSeq === 'number') {
             if (eventSeq < musicEventSeqRef.current) {
@@ -1412,7 +1485,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
           pendingInviteRef.current = eventId;
 
-          const executeAccept = async () => {
+          const executeAccept = async (opts?: { forcedSafePath?: boolean }) => {
             if (pendingInviteRef.current !== eventId) return;
 
             // Accepting consumes the invite: the join card clears the
@@ -1454,8 +1527,62 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               }
               if (status.didJustFinish) {
                 dispatch({ type: 'SET_PLAYING', payload: false });
+                // The track ended: the safe copy's job is done, and
+                // whatever plays next routes normally.
+                dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
               }
             };
+
+            // ── Background-safe migration accept (PR #23) ────────
+            // The sender backgrounded mid-song; this device resolves
+            // ITS OWN safe copy of the same song (Connect is
+            // per-device — the two cars may land on different safe
+            // providers, and the tick thresholds already adapt per
+            // provider on this side). Identity is preserved: the
+            // candidate carries the pick's id, so the music_ready /
+            // music_start_at guards below the handshake see the song
+            // they expect.
+            if (opts?.forcedSafePath) {
+              const candidates = await resolveBackgroundSafeCandidates(song);
+              let safeAccepted = false;
+              for (const candidate of candidates) {
+                if (pendingInviteRef.current !== eventId) return;
+                const preparedSafe = await audioService.prepareTrack(
+                  candidate.track,
+                  onReceiverPlaybackStatus,
+                  10000
+                );
+                if (!preparedSafe) continue;
+                if (pendingInviteRef.current !== eventId) return;
+                dispatch({ type: 'SET_CURRENT_SONG', payload: song });
+                dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'ready' });
+                dispatch({
+                  type: 'SET_PATH_OVERRIDE',
+                  payload: { songId: song.id, path: candidate.path, label: candidate.label },
+                });
+                channel
+                  .send({
+                    type: 'broadcast',
+                    event: 'music_ready',
+                    payload: {
+                      eventId,
+                      eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
+                      songId: song.id,
+                      receiverUserId: userRef.current?.id,
+                      serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                    },
+                  })
+                  .catch(() => {});
+                safeAccepted = true;
+                break;
+              }
+              if (safeAccepted) return;
+              // No safe copy on THIS device (or every safe prepare
+              // failed): fall through to the normal resolution below.
+              // The device keeps its current path and stays in the
+              // sync via ticks — a migration it never asked for must
+              // not become its error.
+            }
 
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
             if (!resolvedAudioUrl && (song.source === 'audius' || !song.source)) {
@@ -1687,6 +1814,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               .catch(() => {});
           };
 
+          // Path migrations auto-accept — no prompt, no parked
+          // invite. This is not a new song: the user already accepted
+          // THIS song, and interrupting them to ask permission to
+          // keep it playing while the partner's phone is in their
+          // pocket would be wrong (the prompt would likely expire
+          // unanswered and the migration would die with it). The
+          // identity guard stays strict: the shortcut applies only
+          // when the invite's song is the song this device is
+          // currently playing; anything else falls through to the
+          // normal invite handling below.
+          if (isPathSwitch && musicRef.current.currentSong?.id === song.id) {
+            await executeAccept({ forcedSafePath: true });
+            return;
+          }
+
           // If Always Allow enabled, auto-accept immediately and notify user.
           // This path never parks the invite: no pending state, no stored
           // accept closure (any stale one from an earlier invite is dropped).
@@ -1808,7 +1950,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // position, silently skipping the first 350ms of every song.
           const startDelay = 1000;
           const startAtServerMs = nowServerMs + startDelay;
-          const currentPos = await audioService.getPosition();
+          // A paired background-safe migration (PR #23) stashes the
+          // position the fragile player had reached before the safe
+          // copy replaced it; getPosition() here would read the fresh
+          // safe player (still at 0) and restart the song. Normal
+          // selections keep the live read — their prepared position
+          // IS the target.
+          const migrationStash = migrationStartRef.current;
+          const isMigrationStart =
+            !!migrationStash && migrationStash.eventId === eventId;
+          if (isMigrationStart) {
+            migrationStartRef.current = null;
+            if (migrationFallbackTimerRef.current) {
+              clearTimeout(migrationFallbackTimerRef.current);
+              migrationFallbackTimerRef.current = null;
+            }
+          }
+          const currentPos = isMigrationStart
+            ? migrationStash.positionMs
+            : await audioService.getPosition();
           const targetPositionMs = currentPos;
           const newSeq = (musicEventSeqRef.current || 0) + 1;
           musicEventSeqRef.current = newSeq;
@@ -3444,6 +3604,231 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     return () => subscription.remove();
   }, []);
 
+  // ── Background-safe music routing (PR #23) ───────────────────────
+  // When the app backgrounds with a song playing through the YouTube
+  // WebView, aggressive OEMs freeze the WebView's renderer process
+  // and the music dies (2026-12-09 audit — nothing in our code or in
+  // react-native-webview pauses it; the renderer simply has no
+  // foreground-service protection). The two paths that survive are
+  // native Audius and true Spotify Connect, so a backgrounding
+  // migrates the playing instance onto one of them. The user's pick
+  // (currentSong) never changes — only the playing instance moves,
+  // tracked by music.pathOverride.
+
+  // Solo migration: purely local. Candidates are resolved BEFORE
+  // anything is prepared — resolution is network reads only, so a
+  // song with no safe copy leaves the fragile player untouched.
+  const migrateSoloToSafePath = useCallback(
+    async (song: Song, positionMs: number): Promise<boolean> => {
+      const candidates = await resolveBackgroundSafeCandidates(song);
+      for (const candidate of candidates) {
+        if (musicRef.current.currentSong?.id !== song.id) return false;
+        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
+        if (!prepared) continue;
+        const started = await audioService.playPreparedAudio(song.id, positionMs);
+        if (!started) continue;
+        dispatch({
+          type: 'SET_PATH_OVERRIDE',
+          payload: { songId: song.id, path: candidate.path, label: candidate.label },
+        });
+        dispatch({ type: 'SET_PLAYING', payload: true });
+        return true;
+      }
+      return false;
+    },
+    []
+  );
+
+  // Paired migration: a fresh music_invite for the SAME song, flagged
+  // pathSwitch/forcedSafePath so receivers auto-accept and resolve
+  // THEIR OWN safe copy (devices may legitimately land on different
+  // safe providers — Connect is per-device, and the tick system
+  // already applies per-provider thresholds on the receiving side).
+  // This device prepares its own safe copy first, exactly like a
+  // fresh selection, and becomes the event's sender/authority.
+  const initiatePairedMigration = useCallback(
+    async (song: Song, positionMs: number): Promise<boolean> => {
+      const channel = channelRef.current;
+      const user = userRef.current;
+      if (!channel || !user) return false;
+
+      const candidates = await resolveBackgroundSafeCandidates(song);
+      let chosen: SafeTrackCandidate | null = null;
+      for (const candidate of candidates) {
+        if (musicRef.current.currentSong?.id !== song.id) return false;
+        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
+        if (prepared) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (!chosen) return false;
+
+      const eventId = `music-mig-${Date.now()}`;
+      const nextSeq = musicEventSeqRef.current + 1;
+      // Stash the fragile player's position for the music_ready
+      // handler (see migrationStartRef) before the state resets
+      // below make this device look like a fresh selection at 0.
+      migrationStartRef.current = { eventId, positionMs };
+      dispatch({ type: 'SET_CURRENT_SONG', payload: song });
+      dispatch({ type: 'SET_PLAYING', payload: false });
+      dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+      dispatch({ type: 'SET_TICK_AUTHORITY', payload: user.id });
+      dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+      dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+      dispatch({
+        type: 'SET_PATH_OVERRIDE',
+        payload: { songId: song.id, path: chosen.path, label: chosen.label },
+      });
+      broadcastMusicInvite(
+        channel,
+        song,
+        positionMs,
+        user.displayName || 'Driver',
+        user.id,
+        eventId,
+        nextSeq,
+        clockOffsetMsRef.current,
+        { pathSwitch: true, forcedSafePath: true }
+      );
+
+      // If the partner never readies (an old build treats the
+      // migration as a normal invite and its prompt goes unanswered),
+      // start the safe copy solo at the stashed position instead of
+      // sitting in 'syncing' — the same escape hatch the selection
+      // flow's invite timeout provides.
+      if (migrationFallbackTimerRef.current) {
+        clearTimeout(migrationFallbackTimerRef.current);
+      }
+      migrationFallbackTimerRef.current = setTimeout(async () => {
+        migrationFallbackTimerRef.current = null;
+        const m = musicRef.current;
+        if (m.activeEventId !== eventId || m.isPlaying || m.syncStatus !== 'syncing') {
+          return;
+        }
+        const stash = migrationStartRef.current;
+        migrationStartRef.current = null;
+        const started = await audioService.playPreparedAudio(
+          song.id,
+          stash?.positionMs ?? positionMs
+        );
+        if (started) {
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+        } else {
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+        }
+      }, 10000);
+      return true;
+    },
+    []
+  );
+
+  const runBackgroundMigration = useCallback(
+    async (backgroundedAt: number): Promise<void> => {
+      // The debounce fired, but the app may have come back already
+      // (an 'active' event cancels the timer; this is the
+      // belt-and-braces check for races between the two).
+      if (RNAppState.currentState === 'active') return;
+      const music = musicRef.current;
+      const song = music.currentSong;
+      // Playing only: a paused track has nothing to rescue, and
+      // migrating it would restart audio the user deliberately
+      // stopped.
+      if (!song || !music.isPlaying) return;
+
+      const lastAttempt = migrationAttemptRef.current;
+      if (
+        lastAttempt &&
+        lastAttempt.songId === song.id &&
+        lastAttempt.backgroundedAt === backgroundedAt
+      ) {
+        return;
+      }
+      migrationAttemptRef.current = { songId: song.id, backgroundedAt };
+
+      // Only the fragile WebView path needs rescuing. If a safe copy
+      // is already the playing instance this returns a safe path and
+      // we stop here — a migration never re-fires for its own track.
+      const active = audioService.getActiveTrack();
+      if (!active || active.songId !== song.id) return;
+      if (getEffectivePlaybackPath() !== 'youtube-webview') return;
+      if (music.pathOverride?.songId === song.id) return;
+
+      // Capture the position BEFORE any prepare: preparing the safe
+      // copy replaces the fragile player, whose position is the
+      // continuity the migration exists to preserve.
+      const positionMs = await audioService.getPosition().catch(() => 0);
+      if (musicRef.current.currentSong?.id !== song.id) return;
+
+      const paired =
+        !!partnerRef.current?.isConnected && !!channelRef.current && !!userRef.current;
+      const migrated = paired
+        ? await initiatePairedMigration(song, positionMs)
+        : await migrateSoloToSafePath(song, positionMs);
+      if (!migrated) {
+        // No safe copy on this device. Nothing else to do now — the
+        // fragile path keeps playing for as long as the OS lets it —
+        // but the user is owed the explanation when they return.
+        pendingSafePathNoticeRef.current = song.id;
+      }
+    },
+    [initiatePairedMigration, migrateSoloToSafePath]
+  );
+
+  useEffect(() => {
+    const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background') {
+        const backgroundedAt = Date.now();
+        if (migrationDebounceRef.current) {
+          clearTimeout(migrationDebounceRef.current);
+        }
+        // 2s debounce: transient backgroundings — permission dialogs,
+        // the battery-exemption intent, a quick peek at another app —
+        // must not churn the player. Only a real stay in the
+        // background migrates, and only if we're still there when
+        // the timer fires (runBackgroundMigration re-reads live
+        // state, and 'active' below cancels the timer outright).
+        migrationDebounceRef.current = setTimeout(() => {
+          migrationDebounceRef.current = null;
+          void runBackgroundMigration(backgroundedAt);
+        }, 2000);
+      } else if (nextState === 'active') {
+        if (migrationDebounceRef.current) {
+          clearTimeout(migrationDebounceRef.current);
+          migrationDebounceRef.current = null;
+        }
+        // NO switch-back: returning to the foreground never migrates
+        // back to the WebView path mid-track. The safe copy plays to
+        // the end of the track; the next user selection routes
+        // normally again. The only foreground work is the deferred
+        // no-safe-path notice.
+        const noticeSongId = pendingSafePathNoticeRef.current;
+        if (noticeSongId) {
+          pendingSafePathNoticeRef.current = null;
+          if (musicRef.current.currentSong?.id === noticeSongId) {
+            notify({
+              id: `music-no-safe-path-${noticeSongId}`,
+              type: 'music',
+              priority: 'normal',
+              title: 'No Background-Safe Version',
+              message:
+                'This track has no background-safe version — it may stop when the app is minimised.',
+              duration: 5000,
+            });
+          }
+        }
+      }
+    });
+    return () => {
+      subscription.remove();
+      if (migrationDebounceRef.current) {
+        clearTimeout(migrationDebounceRef.current);
+        migrationDebounceRef.current = null;
+      }
+    };
+  }, [runBackgroundMigration, notify]);
+
   // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
     if (
@@ -3996,7 +4381,8 @@ export function broadcastMusicInvite(
   userId: string,
   eventId?: string,
   eventSeq?: number,
-  clockOffsetMs: number = 0
+  clockOffsetMs: number = 0,
+  options?: { pathSwitch?: boolean; forcedSafePath?: boolean }
 ): void {
   const actualEventId = eventId || `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   channel.send({
@@ -4012,6 +4398,11 @@ export function broadcastMusicInvite(
       sourceUserId: userId,
       positionMs,
       serverTimestamp: Date.now() + clockOffsetMs,
+      // Background-safe migration flags (PR #23). Spread in ONLY
+      // when set, so a normal selection invite stays byte-identical
+      // to what older builds send and receive.
+      ...(options?.pathSwitch ? { pathSwitch: true } : null),
+      ...(options?.forcedSafePath ? { forcedSafePath: true } : null),
     },
   });
 }
