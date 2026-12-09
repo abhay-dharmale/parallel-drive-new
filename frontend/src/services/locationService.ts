@@ -54,6 +54,52 @@ function resolveChannel(): RealtimeChannel | null {
   }
 }
 
+// ─── Durable session_locations writes ─────────────────────────────
+// The partner's heartbeat poll reads this row when realtime
+// broadcasts are lost, so a silently failed write disables the
+// fallback exactly when it is needed. Supabase reports write
+// failures in the result's error field (it does not throw), so
+// success is checked explicitly. A failed write gets exactly ONE
+// retry ~3s later — enough to ride out a transient network blip,
+// never a retry loop: in a genuine dead zone the next throttled
+// write follows within 15s anyway.
+const WRITE_RETRY_DELAY_MS = 3000;
+
+async function upsertSessionLocationOnce(
+  sessionId: string,
+  userId: string,
+  latitude: number,
+  longitude: number
+): Promise<boolean> {
+  try {
+    const { error } = await supabase.from('session_locations').upsert(
+      {
+        session_id: sessionId,
+        user_id: userId,
+        latitude,
+        longitude,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'session_id,user_id' }
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function persistSessionLocation(
+  sessionId: string,
+  userId: string,
+  latitude: number,
+  longitude: number
+): Promise<void> {
+  if (await upsertSessionLocationOnce(sessionId, userId, latitude, longitude)) return;
+  setTimeout(() => {
+    void upsertSessionLocationOnce(sessionId, userId, latitude, longitude);
+  }, WRITE_RETRY_DELAY_MS);
+}
+
 // ─── Background location ─────────────────────────────────────────────────────
 // watchPositionAsync only delivers while the app is in the foreground.
 // During a real drive the phone is locked or the app is minimised, so
@@ -108,16 +154,7 @@ try {
 
       if (Date.now() - lastBackgroundPersistAt >= 15_000) {
         lastBackgroundPersistAt = Date.now();
-        await supabase.from('session_locations').upsert(
-          {
-            session_id: sessionId,
-            user_id: userId,
-            latitude,
-            longitude,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'session_id,user_id' }
-        );
+        await persistSessionLocation(sessionId, userId, latitude, longitude);
       }
     } catch {
       // Background writes are best-effort; the foreground watcher and
@@ -260,7 +297,6 @@ export function startLocationTracking(
     async (location) => {
       if (!isTrackingActive) return;
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
-      const now = new Date().toISOString();
 
       if (currentLocationCallback) {
         try {
@@ -312,14 +348,10 @@ export function startLocationTracking(
 
       if (Date.now() - lastPersistedAt >= 15_000) {
         lastPersistedAt = Date.now();
-        writes.push(
-          Promise.resolve(
-            supabase.from('session_locations').upsert(
-              { session_id: sessionId, user_id: userId, latitude, longitude, updated_at: now },
-              { onConflict: 'session_id,user_id' }
-            )
-          )
-        );
+        // Durable write goes through the shared writer (one retry
+        // on failure) and is NOT part of the broadcast batch: a
+        // slow database must never delay the realtime send.
+        void persistSessionLocation(sessionId, userId, latitude, longitude);
       }
 
       await Promise.allSettled(writes);
