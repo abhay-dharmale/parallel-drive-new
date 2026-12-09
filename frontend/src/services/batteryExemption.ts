@@ -1,7 +1,7 @@
 /**
  * batteryExemption.ts
  *
- * One-time ask for a battery-optimisation exemption (Android).
+ * State-aware ask for a battery-optimisation exemption (Android).
  *
  * Why: on aggressive OEM builds (Vivo especially) the system kills the
  * app process — and with it the YouTube WebView — shortly after the
@@ -11,29 +11,51 @@
  * optimisation is the standard, user-consented way to keep a drive
  * (and its music) alive in the background.
  *
- * The ask happens at drive start — the one moment the user expects
- * system prompts — and at most once per install: the flag is written
- * BEFORE the settings intent fires, so a failed or interrupted intent
- * can never turn into a nag on every drive.
+ * State-aware, not one-shot: the first version of this service asked
+ * once per install and recorded that it HAD asked — but holding the
+ * runtime permission is not the same as landing on the deviceidle
+ * whitelist (a CPH2401 diagnostic had the permission granted, the app
+ * still not whitelisted, and the once-per-install flag meant it was
+ * never asked again). Now the actual state is checked with
+ * expo-battery on every drive start: if optimisation is already off
+ * for us, nothing happens; if it is still on, the ask repeats —
+ * throttled to at most once per 24h so it can never become a nag. The
+ * storage key is unchanged from the first version; its VALUE changed
+ * from a boolean flag to the last-asked timestamp (a legacy 'true'
+ * parses as NaN and is treated as "never asked", so upgraded installs
+ * get exactly one fresh ask under the new rules). The timestamp is
+ * written BEFORE the settings intent fires, so a failed or
+ * interrupted intent still counts against the 24h budget.
  */
 
 import { Linking, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
+import * as Battery from 'expo-battery';
 
 const BATTERY_EXEMPTION_ASKED_KEY = 'pd.batteryExemptionAsked.v1';
+const ASK_THROTTLE_MS = 24 * 60 * 60 * 1000;
 
 export async function maybeRequestBatteryExemption(): Promise<void> {
   try {
     if (Platform.OS !== 'android') return;
 
-    const alreadyAsked = await AsyncStorage.getItem(BATTERY_EXEMPTION_ASKED_KEY);
-    if (alreadyAsked) return;
+    // Ask only when optimisation is ACTUALLY still enabled for us.
+    // (expo-battery resolves true when the app is NOT on the
+    // deviceidle whitelist.)
+    const optimizationEnabled = await Battery.isBatteryOptimizationEnabledAsync();
+    if (!optimizationEnabled) return;
 
-    // Flag first, intent second: if the settings screen fails to open
-    // (some OEM builds route this action oddly), the user is still
-    // never asked twice.
-    await AsyncStorage.setItem(BATTERY_EXEMPTION_ASKED_KEY, 'true');
+    const lastAskedRaw = await AsyncStorage.getItem(BATTERY_EXEMPTION_ASKED_KEY);
+    const lastAskedAt = lastAskedRaw ? Number(lastAskedRaw) : NaN;
+    if (isFinite(lastAskedAt) && Date.now() - lastAskedAt < ASK_THROTTLE_MS) {
+      return;
+    }
+
+    // Timestamp first, intent second: if the settings screen fails to
+    // open (some OEM builds route this action oddly), the attempt
+    // still counts, so the user is never re-asked inside 24h.
+    await AsyncStorage.setItem(BATTERY_EXEMPTION_ASKED_KEY, String(Date.now()));
 
     // Let foreground location + notification permission prompts settle before
     // opening Android's System Settings over the app on first drive start.

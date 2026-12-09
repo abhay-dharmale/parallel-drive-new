@@ -32,7 +32,11 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
       upsertIdx.push(i);
       from = i + 1;
     }
-    assert.ok(upsertIdx.length >= 2, 'session_locations upserts exist');
+    // PR #22 consolidated the foreground + background write sites
+    // into one shared writer (persistSessionLocation, single retry),
+    // so exactly one raw upsert remains — the per-site mocked check
+    // below still applies to it.
+    assert.ok(upsertIdx.length >= 1, 'session_locations upserts exist');
     for (const i of upsertIdx) {
       const block = loc.slice(i, i + 320);
       assert.ok(!block.includes('mocked'), 'no mocked field in any session_locations write');

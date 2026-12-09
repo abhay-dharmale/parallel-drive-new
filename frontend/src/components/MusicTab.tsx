@@ -802,6 +802,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       const gen = ++selectionGenerationRef.current;
       const statusGen = ++trackStatusGenerationRef.current;
       setLoadingAudioId(song.id);
+      // A fresh user selection always routes normally (PR #23): any
+      // background-safe override left over from the previous track
+      // dies here — even when the same song is re-tapped, since the
+      // reducer's same-song survival rule exists for the migration
+      // handshake's own re-dispatches, not for user picks.
+      dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
       dispatch({ type: 'SET_CURRENT_SONG', payload: song });
       dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
@@ -963,6 +969,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             if (status.didJustFinish) {
               dispatch({ type: 'SET_PLAYING', payload: false });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
+              // The track ended: the background-safe copy's job is
+              // done (auto-advance below would clear the override
+              // via the song change anyway; this covers the
+              // end-of-list stop).
+              dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
               // Solo auto-advance: a finished track used to just stop,
               // leaving the driver to reach for the phone at the end
               // of every song. In solo mode, move to the next track
@@ -1707,6 +1718,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                       </TouchableOpacity>
                     </View>
                   </View>
+
+                  {/* 5b. Background-safe copy line (PR #23): shown
+                      only while a backgrounding migration has the
+                      playing instance on a safe provider. The pick
+                      above is unchanged — this one subtle line is the
+                      entire visual difference. */}
+                  {music.pathOverride &&
+                    music.pathOverride.songId === currentSong.id &&
+                    !previewOverrides && (
+                      <Text style={styles.pathOverrideText}>
+                        Background-safe version · {music.pathOverride.label}
+                      </Text>
+                    )}
 
                   {/* 6. Zero-Jitter Scrub Slider */}
                   <MusicScrubber
@@ -2559,6 +2583,12 @@ const styles = StyleSheet.create({
     color: 'rgba(255, 255, 255, 0.75)',
     fontSize: 14,
     fontWeight: '500',
+  },
+  pathOverrideText: {
+    color: 'rgba(255, 255, 255, 0.55)',
+    fontSize: 11,
+    fontWeight: '500',
+    marginTop: 8,
   },
   heroPlayButton: {
     width: 52,

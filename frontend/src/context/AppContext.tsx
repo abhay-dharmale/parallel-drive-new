@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 import { RealtimeChannel } from '@supabase/supabase-js';
+import { AppState as RNAppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, authFetch } from '../services/supabaseClient';
@@ -16,6 +17,10 @@ import {
   calculateProximity,
   ProximityResult,
 } from '../utils/proximity';
+import {
+  createPositionSmoother,
+  PositionSmoother,
+} from '../utils/proximitySmoothing';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
@@ -28,6 +33,11 @@ import {
   PersistedSessionContext,
 } from '../services/sessionStorage';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
+import {
+  getEffectivePlaybackPath,
+  resolveBackgroundSafeCandidates,
+  SafeTrackCandidate,
+} from '../services/music/backgroundSafeRouting';
 import {
   ensureDriveNotificationSetup,
   registerDriveNotificationResponseListener,
@@ -136,6 +146,33 @@ export interface AppState {
     // legitimately).
     locationMocked?: boolean;
   } | null;
+  // The partner's latest position, held independently of the partner
+  // record itself. Broadcasts can arrive before PARTNER_CONNECTED has
+  // landed (join converges via heartbeat, up to 20s later); keying the
+  // position off the partner record silently discarded those early
+  // fixes and the partner stayed invisible for that whole window.
+  // PARTNER_CONNECTED adopts this buffered value when it lands.
+  partnerLocation: {
+    latitude: number;
+    longitude: number;
+    proximity: ProximityData | null;
+    mocked: boolean;
+    updatedAt: number;
+  } | null;
+  // Epoch ms of the newest partner fix, mirroring lastPartnerFixAtRef
+  // into state so the drive screen can render staleness honestly:
+  // past ~15s without a fix the partner card shows "Last seen …" and
+  // the map puck dims, instead of the partner looking perfectly live
+  // until the 2-minute marker hide removes them without a word.
+  partnerLastFixAt: number | null;
+  // Connection quality derived from the realtime channel status and
+  // the heartbeat's failure streak (see deriveConnectionQuality).
+  // Drives the drive screen's status pill; 'live' renders nothing.
+  connectionQuality: 'live' | 'weak' | 'offline';
+  // True while my own fixes stay coarse (>50m for ~15s): weak
+  // satellite geometry — cloud cover, urban canyon, indoors. An
+  // honesty flag for the UI, never a blocker.
+  gpsWeak: boolean;
   myLocation: {
     latitude: number;
     longitude: number;
@@ -169,6 +206,18 @@ export interface AppState {
       songArtist?: string;
       partnerName: string;
     } | null;
+    // The background-safe copy currently standing in for the user's
+    // pick (PR #23): after a backgrounding migration, the PLAYING
+    // instance of currentSong lives on Spotify Connect or native
+    // Audius while currentSong itself stays the user's pick. Keyed
+    // by song id — the reducer drops it the moment a different song
+    // becomes current, and the track-end handlers clear it
+    // explicitly. The player renders one subtle line from this.
+    pathOverride: {
+      songId: string;
+      path: 'spotify-connect' | 'audius-native';
+      label: string;
+    } | null;
   };
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
@@ -192,6 +241,9 @@ export type AppAction =
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
   | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData; mocked?: boolean } }
+  | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
+  | { type: 'SET_CONNECTION_QUALITY'; payload: AppState['connectionQuality'] }
+  | { type: 'SET_GPS_WEAK'; payload: boolean }
   | {
       type: 'SET_MY_LOCATION';
       payload: {
@@ -222,6 +274,7 @@ export type AppAction =
   | { type: 'SET_SYNC_STATUS'; payload: 'idle' | 'syncing' | 'synced' | 'error' }
   | { type: 'SET_PARTNER_SYNC_REQUEST'; payload: AppState['music']['partnerSyncRequest'] }
   | { type: 'SET_PENDING_INVITE'; payload: AppState['music']['pendingInvite'] }
+  | { type: 'SET_PATH_OVERRIDE'; payload: AppState['music']['pathOverride'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
@@ -246,6 +299,7 @@ const initialMusic: AppState['music'] = {
   eventSeq: 1,
   partnerSyncRequest: null,
   pendingInvite: null,
+  pathOverride: null,
 };
 
 const initialState: AppState = {
@@ -256,6 +310,10 @@ const initialState: AppState = {
   recoveryError: null,
   session: null,
   partner: null,
+  partnerLocation: null,
+  partnerLastFixAt: null,
+  connectionQuality: 'live',
+  gpsWeak: false,
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
@@ -270,6 +328,13 @@ const initialState: AppState = {
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 
 export const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
+
+// GPS-weak detection (PR #22): my own fix accuracy staying above
+// 50m continuously for ~15s means weak satellite geometry. The
+// watcher already requests the best profile it can — this only
+// labels the result honestly for the UI.
+const GPS_WEAK_ACCURACY_METERS = 50;
+const GPS_WEAK_SUSTAIN_MS = 15_000;
 
 // ─── Reducer ──────────────────────────────────────────────────────────────────
 
@@ -327,6 +392,10 @@ function reducer(state: AppState, action: AppAction): AppState {
         recoveryTargetLive: false,
         session: null,
         partner: null,
+        partnerLocation: null,
+        partnerLastFixAt: null,
+        connectionQuality: 'live',
+        gpsWeak: false,
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
@@ -347,9 +416,20 @@ function reducer(state: AppState, action: AppAction): AppState {
           id: action.payload.id,
           displayName: action.payload.displayName,
           isConnected: true,
-          proximity: state.partner?.proximity ?? null,
-          lastSeen: Date.now(),
-          location: state.partner?.location ?? null,
+          // Adopt the buffered standalone fix (received before the
+          // partner record existed) so the marker and distance are
+          // already correct the moment the partner "connects".
+          proximity: state.partner?.proximity ?? state.partnerLocation?.proximity ?? null,
+          lastSeen: state.partnerLocation?.updatedAt ?? Date.now(),
+          location:
+            state.partner?.location ??
+            (state.partnerLocation
+              ? {
+                  latitude: state.partnerLocation.latitude,
+                  longitude: state.partnerLocation.longitude,
+                }
+              : null),
+          locationMocked: state.partnerLocation?.mocked ?? state.partner?.locationMocked,
         },
         session: state.session ? { ...state.session, status: 'active' } : null,
       };
@@ -373,9 +453,25 @@ function reducer(state: AppState, action: AppAction): AppState {
           : null,
       };
 
-    case 'SET_PARTNER_LOCATION':
+    case 'SET_PARTNER_LOCATION': {
+      // The standalone buffer is written UNCONDITIONALLY: fixes that
+      // arrive while the partner record is still null (join not yet
+      // converged) used to be discarded by the `state.partner ? … :
+      // null` shape below, and the partner stayed invisible until the
+      // next broadcast happened to land after PARTNER_CONNECTED.
+      const buffered = {
+        latitude: action.payload.latitude,
+        longitude: action.payload.longitude,
+        proximity: action.payload.proximity ?? state.partnerLocation?.proximity ?? null,
+        mocked:
+          typeof action.payload.mocked === 'boolean'
+            ? action.payload.mocked
+            : state.partnerLocation?.mocked ?? false,
+        updatedAt: Date.now(),
+      };
       return {
         ...state,
+        partnerLocation: buffered,
         partner: state.partner
           ? {
               ...state.partner,
@@ -397,6 +493,16 @@ function reducer(state: AppState, action: AppAction): AppState {
             }
           : null,
       };
+    }
+
+    case 'SET_PARTNER_LAST_FIX_AT':
+      return { ...state, partnerLastFixAt: action.payload };
+
+    case 'SET_CONNECTION_QUALITY':
+      return { ...state, connectionQuality: action.payload };
+
+    case 'SET_GPS_WEAK':
+      return { ...state, gpsWeak: action.payload };
 
     case 'SET_MY_LOCATION':
       return { ...state, myLocation: action.payload };
@@ -437,7 +543,24 @@ function reducer(state: AppState, action: AppAction): AppState {
           durationMs: action.payload?.duration ? action.payload.duration * 1000 : 0,
           partnerSyncRequest: null,
           playbackState: action.payload ? 'loading' : 'idle',
+          // A background-safe override belongs to ONE song: it
+          // survives the same-song re-dispatches the migration
+          // handshake itself performs, and dies the moment a
+          // different song becomes current (next selection, skip,
+          // auto-advance, a partner's fresh pick).
+          pathOverride:
+            state.music.pathOverride &&
+            action.payload &&
+            state.music.pathOverride.songId === action.payload.id
+              ? state.music.pathOverride
+              : null,
         },
+      };
+
+    case 'SET_PATH_OVERRIDE':
+      return {
+        ...state,
+        music: { ...state.music, pathOverride: action.payload },
       };
 
     case 'SET_PLAYBACK_STATE':
@@ -557,6 +680,29 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // the Music tab's join card can accept long after the 9s notification
   // has expired (see registerPendingInviteHandlers below).
   const pendingAcceptRef = useRef<(() => void) | null>(null);
+
+  // ── Background-safe migration refs (PR #23) ──────────────────────
+  // The debounce between AppState 'background' and the migration
+  // attempt (transient backgroundings must not churn the player).
+  const migrationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // "Once per track per backgrounding": the last attempted
+  // (songId, backgrounding instant) pair. A new backgrounding — or a
+  // new track — earns a fresh attempt; the same one never retries.
+  const migrationAttemptRef = useRef<{ songId: string; backgroundedAt: number } | null>(null);
+  // A paired migration in flight: the position captured from the
+  // fragile player BEFORE the safe copy replaced it. The music_ready
+  // handler reads the target position from here — its own
+  // getPosition() would read the freshly prepared safe player,
+  // still sitting at 0.
+  const migrationStartRef = useRef<{ eventId: string; positionMs: number } | null>(null);
+  // Solo-start fallback for a paired migration whose partner never
+  // readies (old build, dismissed prompt): mirrors the invite
+  // timeout in MusicTab's selection flow.
+  const migrationFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Song id with no safe path, owed a notice when the user next
+  // returns to the foreground (notifying into the background would
+  // be invisible anyway).
+  const pendingSafePathNoticeRef = useRef<string | null>(null);
   const scheduledStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduledResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Watermark of the newest transport event (pause/resume/start) applied
@@ -610,6 +756,164 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // Sanitized: no tokens, no stream URLs, no coordinates
     console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
   }, []);
+
+  // ── Partner-fix plumbing (broadcast handler + heartbeat poll) ────
+  // Watermark of the newest partner fix received over the realtime
+  // broadcast. The heartbeat's session_locations poll (the fallback
+  // for total broadcast loss) only dispatches when the persisted row
+  // is NEWER than this, so the two paths can never fight or rewind
+  // the partner marker.
+  const lastPartnerFixAtRef = useRef<number>(0);
+
+  // Advance the partner-fix watermark and mirror it into state
+  // (partnerLastFixAt) wherever the watermark moves — live broadcast,
+  // heartbeat poll, reconcile catch-up — so the drive screen's
+  // staleness UI ("Last seen …", dimmed puck) reads one truth.
+  const advancePartnerFixWatermark = useCallback((ts: number) => {
+    if (!isFinite(ts)) return;
+    if (ts > lastPartnerFixAtRef.current) {
+      lastPartnerFixAtRef.current = ts;
+    }
+    dispatch({
+      type: 'SET_PARTNER_LAST_FIX_AT',
+      payload: lastPartnerFixAtRef.current,
+    });
+  }, []);
+
+  // ── Connection quality (PR #22) ───────────────────────────────
+  // Derived in ONE place from signals that already exist: the
+  // realtime channel's subscribe status, the heartbeat's failure
+  // streak, and the partner-fix age as a one-way-trouble detector
+  // (my socket claims SUBSCRIBED yet nothing has arrived from the
+  // partner in >30s — the classic half-dead connection on 4G).
+  // Dispatched only when the derived value changes, so a healthy
+  // drive pays nothing for this.
+  const channelSubscribedRef = useRef(false);
+  const heartbeatFailuresRef = useRef(0);
+  const connectionQualityRef = useRef<AppState['connectionQuality']>('live');
+  const deriveConnectionQuality = useCallback(() => {
+    const subscribed = channelSubscribedRef.current;
+    const failures = heartbeatFailuresRef.current;
+    let quality: AppState['connectionQuality'] = 'live';
+    if (!subscribed && failures >= 2) {
+      quality = 'offline';
+    } else if (!subscribed || failures >= 1) {
+      quality = 'weak';
+    } else if (
+      partnerRef.current &&
+      lastPartnerFixAtRef.current > 0 &&
+      Date.now() - lastPartnerFixAtRef.current > 30_000
+    ) {
+      quality = 'weak';
+    }
+    if (quality !== connectionQualityRef.current) {
+      connectionQualityRef.current = quality;
+      dispatch({ type: 'SET_CONNECTION_QUALITY', payload: quality });
+    }
+  }, []);
+
+  // GPS-weak tracking: when the current coarse streak began, and
+  // whether the weak state has already been published to state.
+  const gpsWeakSinceRef = useRef<number | null>(null);
+  const gpsWeakRef = useRef(false);
+  // Accuracy-aware smoothers feeding ONLY the proximity computation
+  // (see utils/proximitySmoothing): raw fixes still drive the map
+  // markers and navigation; the quoted distance stops swinging
+  // 60m → 10m while both phones sit on the same table.
+  const myProximitySmootherRef = useRef<PositionSmoother | null>(null);
+  if (!myProximitySmootherRef.current) {
+    myProximitySmootherRef.current = createPositionSmoother();
+  }
+  const partnerProximitySmootherRef = useRef<PositionSmoother | null>(null);
+  if (!partnerProximitySmootherRef.current) {
+    partnerProximitySmootherRef.current = createPositionSmoother();
+  }
+  // Session id location tracking was started for by the reactive
+  // lifecycle effect below — its "already running" marker, so state
+  // churn (partner rename convergence, lifecycle updates) never
+  // re-starts the watcher.
+  const trackingSessionRef = useRef<string | null>(null);
+
+  // Own fixes feed the proximity smoother on their way into state.
+  // The map/navigation keep consuming the raw state value; only the
+  // distance math reads the smoothed copy.
+  const handleMyLocationUpdate = useCallback((coords: locationService.RichCoords) => {
+    // GPS honesty (PR #22): this callback is the single observation
+    // point every own fix flows through (watcher + one-shot). A fix
+    // that stays coarse (>50m) for ~15s means weak satellite
+    // geometry — publish gpsWeak so the drive screen can label my
+    // position approximate. One good fix (≤50m) clears it at once;
+    // a fix with unknown accuracy leaves the state untouched so it
+    // can't flap on missing data.
+    const acc = coords.accuracy;
+    if (typeof acc === 'number' && isFinite(acc)) {
+      if (acc > GPS_WEAK_ACCURACY_METERS) {
+        if (gpsWeakSinceRef.current == null) gpsWeakSinceRef.current = Date.now();
+        if (
+          !gpsWeakRef.current &&
+          Date.now() - gpsWeakSinceRef.current >= GPS_WEAK_SUSTAIN_MS
+        ) {
+          gpsWeakRef.current = true;
+          dispatch({ type: 'SET_GPS_WEAK', payload: true });
+        }
+      } else {
+        gpsWeakSinceRef.current = null;
+        if (gpsWeakRef.current) {
+          gpsWeakRef.current = false;
+          dispatch({ type: 'SET_GPS_WEAK', payload: false });
+        }
+      }
+    }
+    myProximitySmootherRef.current?.push({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      accuracy: coords.accuracy,
+    });
+    dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+  }, []);
+
+  // Single entry point for an incoming partner fix (live broadcast or
+  // heartbeat poll): smooth both ends, compute proximity from the
+  // smoothed positions, and dispatch once. Falls back to raw positions
+  // whenever a smoother has nothing yet.
+  const applyPartnerFix = useCallback(
+    (
+      latitude: number,
+      longitude: number,
+      opts?: { mocked?: boolean; accuracy?: number | null }
+    ) => {
+      const smoothedPartner = partnerProximitySmootherRef.current?.push({
+        latitude,
+        longitude,
+        accuracy: opts?.accuracy,
+      });
+      const partnerPoint = smoothedPartner ?? { latitude, longitude };
+      const smoothedMine = myProximitySmootherRef.current?.current();
+      const myPoint = smoothedMine ?? myLocationRef.current;
+      const proximity = myPoint
+        ? calculateProximity(
+            myPoint.latitude,
+            myPoint.longitude,
+            partnerPoint.latitude,
+            partnerPoint.longitude
+          )
+        : undefined;
+      dispatch({
+        type: 'SET_PARTNER_LOCATION',
+        payload: {
+          latitude,
+          longitude,
+          proximity,
+          ...(typeof opts?.mocked === 'boolean' ? { mocked: opts.mocked } : null),
+        },
+      });
+      // A fresh partner fix is positive evidence the pipe works —
+      // it can clear the fix-age flavour of 'weak' immediately
+      // instead of waiting for the next heartbeat to notice.
+      deriveConnectionQuality();
+    },
+    [deriveConnectionQuality]
+  );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
   // one-shot: the closure is consumed when invoked so a double-tap on
@@ -1017,16 +1321,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        const myLoc = myLocationRef.current;
-        const proximity = myLoc
-          ? calculateProximity(myLoc.latitude, myLoc.longitude, partLat, partLng)
-          : undefined;
-        dispatch({
-          type: 'SET_PARTNER_LOCATION',
-          payload: { latitude: partLat, longitude: partLng, proximity, mocked: partnerMocked },
+        // Advance the broadcast watermark first: the heartbeat poll
+        // compares the persisted row against this and stays out of
+        // the way while broadcasts are flowing. The helper also
+        // mirrors the watermark into state for the staleness UI.
+        const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
+        if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
+          advancePartnerFixWatermark(fixTimestamp);
+        }
+        const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        applyPartnerFix(partLat, partLng, {
+          mocked: partnerMocked,
+          accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
         });
-
-        if (!myLoc) return;
 
         if (partnerDisconnectTimerRef.current) {
           clearTimeout(partnerDisconnectTimerRef.current);
@@ -1142,8 +1449,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_invite' },
         async ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
-          const { eventId, song, userName, sourceUserId, audioUrl: suppliedUrl, eventSeq } = payload;
+          const {
+            eventId,
+            song,
+            userName,
+            sourceUserId,
+            audioUrl: suppliedUrl,
+            eventSeq,
+            pathSwitch,
+            forcedSafePath,
+          } = payload;
           if (sourceUserId === userRef.current?.id || !song || !song.id) return;
+          // A background-safe migration invite (PR #23): the sender
+          // is keeping THIS song alive across a backgrounding, not
+          // proposing a new one. Both flags must be present — a lone
+          // or malformed flag is treated as a normal invite.
+          const isPathSwitch = pathSwitch === true && forcedSafePath === true;
 
           if (typeof eventSeq === 'number') {
             if (eventSeq < musicEventSeqRef.current) {
@@ -1164,7 +1485,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
           pendingInviteRef.current = eventId;
 
-          const executeAccept = async () => {
+          const executeAccept = async (opts?: { forcedSafePath?: boolean }) => {
             if (pendingInviteRef.current !== eventId) return;
 
             // Accepting consumes the invite: the join card clears the
@@ -1206,8 +1527,62 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               }
               if (status.didJustFinish) {
                 dispatch({ type: 'SET_PLAYING', payload: false });
+                // The track ended: the safe copy's job is done, and
+                // whatever plays next routes normally.
+                dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
               }
             };
+
+            // ── Background-safe migration accept (PR #23) ────────
+            // The sender backgrounded mid-song; this device resolves
+            // ITS OWN safe copy of the same song (Connect is
+            // per-device — the two cars may land on different safe
+            // providers, and the tick thresholds already adapt per
+            // provider on this side). Identity is preserved: the
+            // candidate carries the pick's id, so the music_ready /
+            // music_start_at guards below the handshake see the song
+            // they expect.
+            if (opts?.forcedSafePath) {
+              const candidates = await resolveBackgroundSafeCandidates(song);
+              let safeAccepted = false;
+              for (const candidate of candidates) {
+                if (pendingInviteRef.current !== eventId) return;
+                const preparedSafe = await audioService.prepareTrack(
+                  candidate.track,
+                  onReceiverPlaybackStatus,
+                  10000
+                );
+                if (!preparedSafe) continue;
+                if (pendingInviteRef.current !== eventId) return;
+                dispatch({ type: 'SET_CURRENT_SONG', payload: song });
+                dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'ready' });
+                dispatch({
+                  type: 'SET_PATH_OVERRIDE',
+                  payload: { songId: song.id, path: candidate.path, label: candidate.label },
+                });
+                channel
+                  .send({
+                    type: 'broadcast',
+                    event: 'music_ready',
+                    payload: {
+                      eventId,
+                      eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
+                      songId: song.id,
+                      receiverUserId: userRef.current?.id,
+                      serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                    },
+                  })
+                  .catch(() => {});
+                safeAccepted = true;
+                break;
+              }
+              if (safeAccepted) return;
+              // No safe copy on THIS device (or every safe prepare
+              // failed): fall through to the normal resolution below.
+              // The device keeps its current path and stays in the
+              // sync via ticks — a migration it never asked for must
+              // not become its error.
+            }
 
             let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
             if (!resolvedAudioUrl && (song.source === 'audius' || !song.source)) {
@@ -1439,6 +1814,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               .catch(() => {});
           };
 
+          // Path migrations auto-accept — no prompt, no parked
+          // invite. This is not a new song: the user already accepted
+          // THIS song, and interrupting them to ask permission to
+          // keep it playing while the partner's phone is in their
+          // pocket would be wrong (the prompt would likely expire
+          // unanswered and the migration would die with it). The
+          // identity guard stays strict: the shortcut applies only
+          // when the invite's song is the song this device is
+          // currently playing; anything else falls through to the
+          // normal invite handling below.
+          if (isPathSwitch && musicRef.current.currentSong?.id === song.id) {
+            await executeAccept({ forcedSafePath: true });
+            return;
+          }
+
           // If Always Allow enabled, auto-accept immediately and notify user.
           // This path never parks the invite: no pending state, no stored
           // accept closure (any stale one from an earlier invite is dropped).
@@ -1560,7 +1950,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // position, silently skipping the first 350ms of every song.
           const startDelay = 1000;
           const startAtServerMs = nowServerMs + startDelay;
-          const currentPos = await audioService.getPosition();
+          // A paired background-safe migration (PR #23) stashes the
+          // position the fragile player had reached before the safe
+          // copy replaced it; getPosition() here would read the fresh
+          // safe player (still at 0) and restart the song. Normal
+          // selections keep the live read — their prepared position
+          // IS the target.
+          const migrationStash = migrationStartRef.current;
+          const isMigrationStart =
+            !!migrationStash && migrationStash.eventId === eventId;
+          if (isMigrationStart) {
+            migrationStartRef.current = null;
+            if (migrationFallbackTimerRef.current) {
+              clearTimeout(migrationFallbackTimerRef.current);
+              migrationFallbackTimerRef.current = null;
+            }
+          }
+          const currentPos = isMigrationStart
+            ? migrationStash.positionMs
+            : await audioService.getPosition();
           const targetPositionMs = currentPos;
           const newSeq = (musicEventSeqRef.current || 0) + 1;
           musicEventSeqRef.current = newSeq;
@@ -1827,22 +2235,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         // Provider-aware correction threshold. The old single 1200ms
         // dead-zone meant a stable, clearly audible ~1s offset was NEVER
-        // corrected for a whole song. Native players (Audius, and Spotify
-        // tracks delegated to the native player) seek in tens of ms, so
-        // they correct at 350ms. Spotify Connect seeks slowly over its
-        // API, so it keeps a wider 900ms band. YouTube sits between:
+        // corrected for a whole song. The bands were tightened again
+        // (400/600/250, with a 1s tick and a 2s correction cooldown)
+        // after the remaining steady-state offset stayed recognisable
+        // on device: native players (Audius, and Spotify tracks
+        // delegated to the native player) seek in tens of ms, so they
+        // correct at 250ms. Spotify Connect seeks slowly over its API,
+        // so it keeps the widest band at 600ms. YouTube sits between:
         // its iframe seeks are fast, and since the provider started
         // projecting positions forward between bridge reads, both
-        // sides of this comparison are fresh — a 600ms band now
-        // corrects real offsets without chasing read noise.
+        // sides of this comparison are fresh — a 400ms band corrects
+        // real offsets without chasing read noise.
         const threshold =
           activeTrack.source === 'youtube'
-            ? 600
+            ? 400
             : activeTrack.source === 'spotify'
-              ? 900
-              : 350;
+              ? 600
+              : 250;
         const nowMs = Date.now();
-        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 4000) {
+        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 2000) {
           lastTickCorrectionAtRef.current = nowMs;
           await audioService.seekAudio(target);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
@@ -2299,6 +2710,51 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
       });
 
+      // ── Partner joined (fast path) ──────────────────────────────
+      // The joiner broadcasts this the moment its join succeeds. The
+      // creator's wake-up otherwise depends on a postgres_changes
+      // UPDATE on public.sessions — which never fires on databases
+      // built before sessions joined the realtime publication — or on
+      // the 20s heartbeat. Running reconcile immediately starts
+      // location tracking (via the reactive lifecycle) and seeds the
+      // partner state in ~a second instead. Idempotent: reconcile is
+      // the same convergence the subscribe callback already runs.
+      channel.on('broadcast', { event: 'partner_joined' }, ({ payload }: { payload: any }) => {
+        if (!payload) return;
+        if (payload.sourceUserId === userRef.current?.id) return;
+        reconcileSession().catch(console.warn);
+      });
+
+      // ── Navigation ended (partner arrived or stopped) ───────────
+      // Notification only: the receiver's own navigation is theirs to
+      // end. Own broadcasts are ignored by sender id (the channel is
+      // also configured self: false, this is belt-and-braces like the
+      // other handlers).
+      channel.on('broadcast', { event: 'navigation_ended' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        const { reason, byUserId, byName, destinationName } = payload as {
+          reason?: string;
+          byUserId?: string;
+          byName?: string;
+          destinationName?: string;
+        };
+        if (!byUserId || byUserId === userRef.current?.id) return;
+        const name = byName || partnerRef.current?.displayName || 'Partner';
+        notify({
+          id: payload.eventId || `nav-ended-${Date.now()}`,
+          type: 'session',
+          priority: 'high',
+          title: 'Navigation Ended',
+          message:
+            reason === 'arrived'
+              ? destinationName
+                ? `${name} arrived at ${destinationName}`
+                : `${name} arrived at the destination`
+              : `${name} ended navigation`,
+          duration: 6000,
+        });
+      });
+
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
         const { vibeEmoji, userName, message } = payload as {
@@ -2522,9 +2978,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 sessionId,
                 userId,
                 channelRef.current,
-                (coords) => {
-                  dispatch({ type: 'SET_MY_LOCATION', payload: coords });
-                }
+                handleMyLocationUpdate
               );
               // Catch-up: partner location used to depend entirely on live
               // broadcasts arriving while subscribed — miss that window and
@@ -2543,6 +2997,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     typeof data.latitude === 'number' &&
                     typeof data.longitude === 'number'
                   ) {
+                    // This seeded fix counts for staleness too —
+                    // advance the watermark from the row's age so
+                    // "Last seen" starts from the truth, not from 0.
+                    const rowTs = data.updated_at ? Date.parse(data.updated_at) : NaN;
+                    advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
                     dispatch({
                       type: 'SET_PARTNER_LOCATION',
                       payload: { latitude: data.latitude, longitude: data.longitude },
@@ -2866,9 +3325,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 setActiveChannel(null);
               }
               dispatch({ type: 'CLEAR_SESSION' });
+              return;
             }
+            // A answered-but-failed heartbeat still counts toward
+            // the connection-quality failure streak (PR #22).
+            heartbeatFailuresRef.current += 1;
+            deriveConnectionQuality();
             return;
           }
+          // Success clears the failure streak (PR #22).
+          heartbeatFailuresRef.current = 0;
+          deriveConnectionQuality();
           const data = (await res.json()) as {
             status: string;
             terminationReason?: string;
@@ -2911,6 +3378,43 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
           }
 
+          // Persisted-location poll: the durable fallback for total
+          // realtime-broadcast loss (dropped socket, carrier switch).
+          // session_locations is written by the partner's device every
+          // ~15s; reconcileSession used to be the ONLY reader, so a
+          // socket that died mid-drive froze the partner marker for
+          // the rest of the drive. The poll runs on the heartbeat's
+          // existing 20s cadence and dispatches only when the row is
+          // newer than the last broadcast fix — while broadcasts flow,
+          // this is a single cheap SELECT that changes nothing.
+          const pollPartnerId = data.partnerId ?? partnerRef.current?.id;
+          if (data.status === 'active' && pollPartnerId) {
+            try {
+              const { data: locRow } = await supabase
+                .from('session_locations')
+                .select('latitude, longitude, updated_at')
+                .eq('session_id', sessionId)
+                .eq('user_id', pollPartnerId)
+                .maybeSingle();
+              if (
+                locRow &&
+                typeof locRow.latitude === 'number' &&
+                typeof locRow.longitude === 'number'
+              ) {
+                const rowTs = locRow.updated_at ? Date.parse(locRow.updated_at) : NaN;
+                if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
+                  // An unparseable updated_at still proves a fix
+                  // arrived just now — receipt time stands in for
+                  // the row's timestamp in the watermark.
+                  advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
+                  applyPartnerFix(locRow.latitude, locRow.longitude, {});
+                }
+              }
+            } catch {
+              // Poll is best-effort; the next heartbeat retries.
+            }
+          }
+
           if (data.status === 'ended') {
             clearInterval(heartbeatInterval);
             notify({
@@ -2948,7 +3452,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
           }
         } catch {
-          // Safe ignore transient heartbeat network error
+          // Safe ignore transient heartbeat network error — but do
+          // count it: two in a row with a dead socket is exactly
+          // the 'offline' the status pill exists to say out loud.
+          heartbeatFailuresRef.current += 1;
+          deriveConnectionQuality();
         }
       }, 20000);
 
@@ -2958,6 +3466,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           clearInterval(heartbeatInterval);
           return;
         }
+
+        // Socket truth enters the connection-quality derivation
+        // here (PR #22) — SUBSCRIBED is the only healthy state;
+        // CHANNEL_ERROR / TIMED_OUT / CLOSED all read as not live.
+        channelSubscribedRef.current = status === 'SUBSCRIBED';
+        deriveConnectionQuality();
 
         if (status === 'SUBSCRIBED') {
           reconcileSession().catch(console.warn);
@@ -2997,7 +3511,332 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     return () => clearInterval(timer);
   }, [state.session?.id, syncServerClock]);
 
-  // ── Authoritative Sync Playback Tick (every 2s ONLY when local user is authority) ─
+  // ── Reactive location-tracking lifecycle ────────────────────────
+  // Tracking follows STATE, not reconcileSession's timing. The old
+  // arrangement started the watcher from exactly one call site —
+  // reconcileSession, only when it happened to observe
+  // partnerId && status==='active'. A creator sits in 'waiting' when
+  // reconcile first runs, and if the partner-join wake-up event was
+  // missed (sessions missing from the realtime publication meant the
+  // postgres_changes UPDATE never fired), reconcile never re-ran and
+  // tracking NEVER started — the creator broadcast nothing for the
+  // whole drive while their own one-shot marker hid the failure.
+  // Here, ANY path that lands the partner in state (join broadcast,
+  // heartbeat convergence, recovery) starts tracking within that same
+  // state change, and session clear stops it. locationService is
+  // idempotent per session+user and trackingSessionRef marks the
+  // session already started, so this and reconcile's call can never
+  // double-start the watcher.
+  useEffect(() => {
+    const session = state.session;
+    const userId = state.user?.id;
+    const partnerId = state.partner?.id;
+    const inDrive =
+      !!session &&
+      !!userId &&
+      !!partnerId &&
+      (session.status === 'active' || session.status === 'waiting');
+
+    if (inDrive && session && userId) {
+      if (trackingSessionRef.current !== session.id && channelRef.current) {
+        trackingSessionRef.current = session.id;
+        locationService.startLocationTracking(
+          session.id,
+          userId,
+          channelRef.current,
+          handleMyLocationUpdate
+        );
+      }
+    }
+
+    if (!session && trackingSessionRef.current) {
+      trackingSessionRef.current = null;
+      myProximitySmootherRef.current?.reset();
+      partnerProximitySmootherRef.current?.reset();
+      lastPartnerFixAtRef.current = 0;
+      // Freshness/quality bookkeeping resets with the drive, so a
+      // stale "Last seen" or a dead-zone 'offline' can never leak
+      // into the next session. (CLEAR_SESSION also resets the state
+      // fields; these refs are the derivation's memory.)
+      dispatch({ type: 'SET_PARTNER_LAST_FIX_AT', payload: null });
+      channelSubscribedRef.current = false;
+      heartbeatFailuresRef.current = 0;
+      connectionQualityRef.current = 'live';
+      gpsWeakSinceRef.current = null;
+      gpsWeakRef.current = false;
+      locationService.stopLocationTracking();
+    }
+  }, [
+    state.session,
+    state.partner?.id,
+    state.user?.id,
+    activeChannel,
+    handleMyLocationUpdate,
+  ]);
+
+  // ── Foreground channel recovery ─────────────────────────────────
+  // A realtime socket that drops while the app is backgrounded
+  // (carrier switching, OEM process freezes) had no recovery path:
+  // the app returned to the foreground still holding a dead channel
+  // and silently stopped receiving the partner. On return to
+  // 'active', verify the channel; if it is closed/errored/gone,
+  // remove the corpse (setupChannel refuses to replace a channel it
+  // still holds) and rebuild — the fresh channel's SUBSCRIBED
+  // callback reconciles everything, including location state.
+  useEffect(() => {
+    const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+      const sessionId = activeSessionIdRef.current;
+      const userId = userRef.current?.id;
+      if (!sessionId || !userId) return;
+      const channel = channelRef.current as
+        | (RealtimeChannel & { state?: string })
+        | null;
+      const channelState = channel?.state;
+      if (
+        channel &&
+        channelState !== 'closed' &&
+        channelState !== 'errored' &&
+        channelState !== 'leaving'
+      ) {
+        return; // Socket healthy — nothing to recover.
+      }
+      if (channel) {
+        supabase.removeChannel(channel);
+        channelRef.current = null;
+        setActiveChannel(null);
+      }
+      setupChannelRef.current?.(sessionId, userId);
+    });
+    return () => subscription.remove();
+  }, []);
+
+  // ── Background-safe music routing (PR #23) ───────────────────────
+  // When the app backgrounds with a song playing through the YouTube
+  // WebView, aggressive OEMs freeze the WebView's renderer process
+  // and the music dies (2026-12-09 audit — nothing in our code or in
+  // react-native-webview pauses it; the renderer simply has no
+  // foreground-service protection). The two paths that survive are
+  // native Audius and true Spotify Connect, so a backgrounding
+  // migrates the playing instance onto one of them. The user's pick
+  // (currentSong) never changes — only the playing instance moves,
+  // tracked by music.pathOverride.
+
+  // Solo migration: purely local. Candidates are resolved BEFORE
+  // anything is prepared — resolution is network reads only, so a
+  // song with no safe copy leaves the fragile player untouched.
+  const migrateSoloToSafePath = useCallback(
+    async (song: Song, positionMs: number): Promise<boolean> => {
+      const candidates = await resolveBackgroundSafeCandidates(song);
+      for (const candidate of candidates) {
+        if (musicRef.current.currentSong?.id !== song.id) return false;
+        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
+        if (!prepared) continue;
+        const started = await audioService.playPreparedAudio(song.id, positionMs);
+        if (!started) continue;
+        dispatch({
+          type: 'SET_PATH_OVERRIDE',
+          payload: { songId: song.id, path: candidate.path, label: candidate.label },
+        });
+        dispatch({ type: 'SET_PLAYING', payload: true });
+        return true;
+      }
+      return false;
+    },
+    []
+  );
+
+  // Paired migration: a fresh music_invite for the SAME song, flagged
+  // pathSwitch/forcedSafePath so receivers auto-accept and resolve
+  // THEIR OWN safe copy (devices may legitimately land on different
+  // safe providers — Connect is per-device, and the tick system
+  // already applies per-provider thresholds on the receiving side).
+  // This device prepares its own safe copy first, exactly like a
+  // fresh selection, and becomes the event's sender/authority.
+  const initiatePairedMigration = useCallback(
+    async (song: Song, positionMs: number): Promise<boolean> => {
+      const channel = channelRef.current;
+      const user = userRef.current;
+      if (!channel || !user) return false;
+
+      const candidates = await resolveBackgroundSafeCandidates(song);
+      let chosen: SafeTrackCandidate | null = null;
+      for (const candidate of candidates) {
+        if (musicRef.current.currentSong?.id !== song.id) return false;
+        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
+        if (prepared) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (!chosen) return false;
+
+      const eventId = `music-mig-${Date.now()}`;
+      const nextSeq = musicEventSeqRef.current + 1;
+      // Stash the fragile player's position for the music_ready
+      // handler (see migrationStartRef) before the state resets
+      // below make this device look like a fresh selection at 0.
+      migrationStartRef.current = { eventId, positionMs };
+      dispatch({ type: 'SET_CURRENT_SONG', payload: song });
+      dispatch({ type: 'SET_PLAYING', payload: false });
+      dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+      dispatch({ type: 'SET_TICK_AUTHORITY', payload: user.id });
+      dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+      dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+      dispatch({
+        type: 'SET_PATH_OVERRIDE',
+        payload: { songId: song.id, path: chosen.path, label: chosen.label },
+      });
+      broadcastMusicInvite(
+        channel,
+        song,
+        positionMs,
+        user.displayName || 'Driver',
+        user.id,
+        eventId,
+        nextSeq,
+        clockOffsetMsRef.current,
+        { pathSwitch: true, forcedSafePath: true }
+      );
+
+      // If the partner never readies (an old build treats the
+      // migration as a normal invite and its prompt goes unanswered),
+      // start the safe copy solo at the stashed position instead of
+      // sitting in 'syncing' — the same escape hatch the selection
+      // flow's invite timeout provides.
+      if (migrationFallbackTimerRef.current) {
+        clearTimeout(migrationFallbackTimerRef.current);
+      }
+      migrationFallbackTimerRef.current = setTimeout(async () => {
+        migrationFallbackTimerRef.current = null;
+        const m = musicRef.current;
+        if (m.activeEventId !== eventId || m.isPlaying || m.syncStatus !== 'syncing') {
+          return;
+        }
+        const stash = migrationStartRef.current;
+        migrationStartRef.current = null;
+        const started = await audioService.playPreparedAudio(
+          song.id,
+          stash?.positionMs ?? positionMs
+        );
+        if (started) {
+          dispatch({ type: 'SET_PLAYING', payload: true });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+        } else {
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+        }
+      }, 10000);
+      return true;
+    },
+    []
+  );
+
+  const runBackgroundMigration = useCallback(
+    async (backgroundedAt: number): Promise<void> => {
+      // The debounce fired, but the app may have come back already
+      // (an 'active' event cancels the timer; this is the
+      // belt-and-braces check for races between the two).
+      if (RNAppState.currentState === 'active') return;
+      const music = musicRef.current;
+      const song = music.currentSong;
+      // Playing only: a paused track has nothing to rescue, and
+      // migrating it would restart audio the user deliberately
+      // stopped.
+      if (!song || !music.isPlaying) return;
+
+      const lastAttempt = migrationAttemptRef.current;
+      if (
+        lastAttempt &&
+        lastAttempt.songId === song.id &&
+        lastAttempt.backgroundedAt === backgroundedAt
+      ) {
+        return;
+      }
+      migrationAttemptRef.current = { songId: song.id, backgroundedAt };
+
+      // Only the fragile WebView path needs rescuing. If a safe copy
+      // is already the playing instance this returns a safe path and
+      // we stop here — a migration never re-fires for its own track.
+      const active = audioService.getActiveTrack();
+      if (!active || active.songId !== song.id) return;
+      if (getEffectivePlaybackPath() !== 'youtube-webview') return;
+      if (music.pathOverride?.songId === song.id) return;
+
+      // Capture the position BEFORE any prepare: preparing the safe
+      // copy replaces the fragile player, whose position is the
+      // continuity the migration exists to preserve.
+      const positionMs = await audioService.getPosition().catch(() => 0);
+      if (musicRef.current.currentSong?.id !== song.id) return;
+
+      const paired =
+        !!partnerRef.current?.isConnected && !!channelRef.current && !!userRef.current;
+      const migrated = paired
+        ? await initiatePairedMigration(song, positionMs)
+        : await migrateSoloToSafePath(song, positionMs);
+      if (!migrated) {
+        // No safe copy on this device. Nothing else to do now — the
+        // fragile path keeps playing for as long as the OS lets it —
+        // but the user is owed the explanation when they return.
+        pendingSafePathNoticeRef.current = song.id;
+      }
+    },
+    [initiatePairedMigration, migrateSoloToSafePath]
+  );
+
+  useEffect(() => {
+    const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background') {
+        const backgroundedAt = Date.now();
+        if (migrationDebounceRef.current) {
+          clearTimeout(migrationDebounceRef.current);
+        }
+        // 2s debounce: transient backgroundings — permission dialogs,
+        // the battery-exemption intent, a quick peek at another app —
+        // must not churn the player. Only a real stay in the
+        // background migrates, and only if we're still there when
+        // the timer fires (runBackgroundMigration re-reads live
+        // state, and 'active' below cancels the timer outright).
+        migrationDebounceRef.current = setTimeout(() => {
+          migrationDebounceRef.current = null;
+          void runBackgroundMigration(backgroundedAt);
+        }, 2000);
+      } else if (nextState === 'active') {
+        if (migrationDebounceRef.current) {
+          clearTimeout(migrationDebounceRef.current);
+          migrationDebounceRef.current = null;
+        }
+        // NO switch-back: returning to the foreground never migrates
+        // back to the WebView path mid-track. The safe copy plays to
+        // the end of the track; the next user selection routes
+        // normally again. The only foreground work is the deferred
+        // no-safe-path notice.
+        const noticeSongId = pendingSafePathNoticeRef.current;
+        if (noticeSongId) {
+          pendingSafePathNoticeRef.current = null;
+          if (musicRef.current.currentSong?.id === noticeSongId) {
+            notify({
+              id: `music-no-safe-path-${noticeSongId}`,
+              type: 'music',
+              priority: 'normal',
+              title: 'No Background-Safe Version',
+              message:
+                'This track has no background-safe version — it may stop when the app is minimised.',
+              duration: 5000,
+            });
+          }
+        }
+      }
+    });
+    return () => {
+      subscription.remove();
+      if (migrationDebounceRef.current) {
+        clearTimeout(migrationDebounceRef.current);
+        migrationDebounceRef.current = null;
+      }
+    };
+  }, [runBackgroundMigration, notify]);
+
+  // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
     if (
       !state.music.isPlaying ||
@@ -3035,9 +3874,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     };
 
     // Immediate first tick (a fresh start/resume shouldn't wait a full
-    // interval for its first correction), then every 2s (was 3s).
+    // interval for its first correction), then every 1s (was 2s — at
+    // 2s the authority's position could be a full tick stale before a
+    // drift was even measurable, and the offset stayed recognisable).
     void sendTick();
-    const timer = setInterval(() => void sendTick(), 2000);
+    const timer = setInterval(() => void sendTick(), 1000);
 
     return () => {
       cancelled = true;
@@ -3515,6 +4356,36 @@ export function broadcastNavigationStopped(
   });
 }
 
+/**
+ * Navigation ENDED (arrived or manually stopped), as distinct from
+ * navigation_stopped's invite-clearing semantics: the partner gets a
+ * "Navigation Ended" notification naming the outcome. Sent only from
+ * genuine user-facing end points in ActiveDriveScreen (arrival, the
+ * stop control, destination clear while navigating) — never from
+ * internal state resets.
+ */
+export function broadcastNavigationEnded(
+  channel: RealtimeChannel,
+  reason: 'arrived' | 'stopped',
+  userName: string,
+  userId: string,
+  destinationName?: string
+): void {
+  channel.send({
+    type: 'broadcast',
+    event: 'navigation_ended',
+    payload: {
+      eventId: `nav-ended-${Date.now()}`,
+      reason,
+      byUserId: userId,
+      byName: userName,
+      destinationName,
+      sourceUserId: userId,
+      version: Date.now(),
+    },
+  });
+}
+
 export function broadcastMusicInvite(
   channel: RealtimeChannel,
   song: Song,
@@ -3523,7 +4394,8 @@ export function broadcastMusicInvite(
   userId: string,
   eventId?: string,
   eventSeq?: number,
-  clockOffsetMs: number = 0
+  clockOffsetMs: number = 0,
+  options?: { pathSwitch?: boolean; forcedSafePath?: boolean }
 ): void {
   const actualEventId = eventId || `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   channel.send({
@@ -3539,6 +4411,11 @@ export function broadcastMusicInvite(
       sourceUserId: userId,
       positionMs,
       serverTimestamp: Date.now() + clockOffsetMs,
+      // Background-safe migration flags (PR #23). Spread in ONLY
+      // when set, so a normal selection invite stays byte-identical
+      // to what older builds send and receive.
+      ...(options?.pathSwitch ? { pathSwitch: true } : null),
+      ...(options?.forcedSafePath ? { forcedSafePath: true } : null),
     },
   });
 }

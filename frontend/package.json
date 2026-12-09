@@ -1,6 +1,6 @@
 {
   "name": "parallel-drive",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "main": "index.js",
   "scripts": {
     "start": "expo start",
@@ -24,6 +24,7 @@
     "expo-asset": "~55.0.16",
     "expo-audio": "~55.0.14",
     "expo-auth-session": "~55.0.19",
+    "expo-battery": "~55.0.17",
     "expo-clipboard": "~55.0.17",
     "expo-constants": "~55.0.17",
     "expo-crypto": "~55.0.19",
