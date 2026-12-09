@@ -233,6 +233,14 @@ export type RoutePurpose = 'destination' | 'partner' | string;
 export interface FetchRouteOptions {
   purpose?: RoutePurpose;
   signal?: AbortSignal;
+  /**
+   * Optional intermediate stop: the route runs origin → via →
+   * destination (used by "meet my partner", where the partner is an
+   * added stop on the way to the shared destination). Both engines
+   * thread it through (OSRM coordinate list, Valhalla locations
+   * array); totals in the result cover the whole journey.
+   */
+  via?: Coordinate;
 }
 
 const ROUTING_BASE_URL =
@@ -308,14 +316,38 @@ function parseValhallaTrip(
   title: string,
   isPrimary: boolean
 ): RouteOption | null {
-  const leg = trip?.legs?.[0];
-  if (!leg?.shape) return null;
+  // A via journey comes back as MULTIPLE legs (one per hop). Join
+  // their shapes into one polyline and concatenate the maneuvers with
+  // their shape indices re-based onto the joined line; trip.summary
+  // already totals the whole journey.
+  const legs: any[] = Array.isArray(trip?.legs) ? trip.legs : [];
+  if (legs.length === 0 || !legs[0]?.shape) return null;
 
-  const coords = decodePolyline6(leg.shape);
+  const coords: [number, number][] = [];
+  const rawManeuvers: any[] = [];
+  for (const leg of legs) {
+    if (!leg?.shape) return null;
+    const legCoords = decodePolyline6(leg.shape);
+    if (legCoords.length < 2) return null;
+    // Leg-local shape index 0 of legs 2..n is the previous leg's last
+    // point (the via stop itself): it maps onto the joined line's
+    // current last index, and its duplicate coordinate is not
+    // appended again (no zero-length segment at the stop).
+    const base = coords.length === 0 ? 0 : coords.length - 1;
+    for (const m of (leg.maneuvers || []) as any[]) {
+      rawManeuvers.push({ ...m, begin_shape_index: base + (m.begin_shape_index ?? 0) });
+    }
+    coords.push(...(coords.length === 0 ? legCoords : legCoords.slice(1)));
+  }
   if (coords.length < 2) return null;
 
-  const distanceMeters = Math.round((trip.summary?.length ?? leg.summary?.length ?? 0) * 1000);
-  const rawDurationSeconds = Math.round(trip.summary?.time ?? leg.summary?.time ?? 0);
+  const totalLengthKm =
+    trip.summary?.length ??
+    legs.reduce((sum: number, l: any) => sum + (l.summary?.length ?? 0), 0);
+  const totalTimeSec =
+    trip.summary?.time ?? legs.reduce((sum: number, l: any) => sum + (l.summary?.time ?? 0), 0);
+  const distanceMeters = Math.round(totalLengthKm * 1000);
+  const rawDurationSeconds = Math.round(totalTimeSec);
   if (distanceMeters <= 0 || rawDurationSeconds <= 0) return null;
   // Apply the SAME real-world duration calibration used for OSRM routes.
   // Previously Valhalla durations were used raw while OSRM durations were inflated
@@ -323,7 +355,6 @@ function parseValhallaTrip(
   const durationSeconds = calibrateDrivingDurationSeconds(rawDurationSeconds, distanceMeters);
   const durationScale = rawDurationSeconds > 0 ? durationSeconds / rawDurationSeconds : 1;
 
-  const rawManeuvers: any[] = leg.maneuvers || [];
   const steps: RouteStep[] = rawManeuvers.map((m) => {
     const instr = (m.instruction || 'Proceed along route').replace(/\.$/, '');
     const street = Array.isArray(m.street_names) && m.street_names.length > 0 ? m.street_names[0] : '';
@@ -383,12 +414,15 @@ const requestCounterByPurpose = new Map<string, number>();
  * Generates a stable cache key rounded to ~11m precision to maximize cache hits
  * while maintaining navigation fidelity.
  */
-function makeCacheKey(start: Coordinate, dest: Coordinate): string {
+function makeCacheKey(start: Coordinate, dest: Coordinate, via?: Coordinate): string {
   const sLng = start.longitude.toFixed(4);
   const sLat = start.latitude.toFixed(4);
   const dLng = dest.longitude.toFixed(4);
   const dLat = dest.latitude.toFixed(4);
-  return `${sLng},${sLat};${dLng},${dLat}`;
+  // A via route is a different journey from the direct one — it must
+  // never be served the direct route's cache entry.
+  const viaPart = via ? `${via.longitude.toFixed(4)},${via.latitude.toFixed(4)};` : '';
+  return `${sLng},${sLat};${viaPart}${dLng},${dLat}`;
 }
 
 /**
@@ -621,6 +655,12 @@ export async function fetchDrivingRoute(
 ): Promise<RouteResult | null> {
   const purpose = typeof options === 'string' ? options : options?.purpose || 'default';
   const callerSignal = typeof options === 'object' ? options?.signal : undefined;
+  const via =
+    typeof options === 'object' && options?.via &&
+    isFinite(options.via.latitude) &&
+    isFinite(options.via.longitude)
+      ? options.via
+      : undefined;
 
   // Validate coordinates
   if (
@@ -632,8 +672,10 @@ export async function fetchDrivingRoute(
     return null;
   }
 
-  // Same coordinates guard (< 15 meters)
-  if (getDistanceMeters(origin, destination) < 15) {
+  // Same coordinates guard (< 15 meters). Skipped for via journeys:
+  // origin ≈ destination says nothing about the trip when a stop sits
+  // between them.
+  if (!via && getDistanceMeters(origin, destination) < 15) {
     const geo: RouteGeometry = {
       type: 'LineString',
       coordinates: [
@@ -661,7 +703,7 @@ export async function fetchDrivingRoute(
     };
   }
 
-  const cacheKey = makeCacheKey(origin, destination);
+  const cacheKey = makeCacheKey(origin, destination, via);
   const cached = routeCache.get(cacheKey);
   // Re-use cached route if less than 60 seconds old
   if (cached && Date.now() - cached.fetchedAt < 60000) {
@@ -695,8 +737,11 @@ export async function fetchDrivingRoute(
 
   try {
     const spanMeters = getDistanceMeters(origin, destination);
+    // The via stop rides in the middle of the locations array; both
+    // engines then return the full origin → via → destination journey.
     const locationsPayload = [
       { lat: origin.latitude, lon: origin.longitude },
+      ...(via ? [{ lat: via.latitude, lon: via.longitude }] : []),
       { lat: destination.latitude, lon: destination.longitude },
     ];
 
@@ -727,7 +772,14 @@ export async function fetchDrivingRoute(
     };
 
     const fetchOsrm = async (): Promise<RouteOption[]> => {
-      const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=geojson&steps=true&alternatives=3`;
+      // OSRM takes the via as a middle coordinate in the path list.
+      // (alternatives are only meaningful for direct journeys — OSRM
+      // rejects alternatives combined with waypoints on some builds —
+      // so via requests ask for the single route.)
+      const coordList = via
+        ? `${origin.longitude},${origin.latitude};${via.longitude},${via.latitude};${destination.longitude},${destination.latitude}`
+        : `${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}`;
+      const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${coordList}?overview=full&geometries=geojson&steps=true${via ? '' : '&alternatives=3'}`;
       try {
         const res = await fetch(osrmUrl, {
           signal: controller.signal,
@@ -746,7 +798,12 @@ export async function fetchDrivingRoute(
               [destination.longitude, destination.latitude],
             ],
           };
-          const rawSteps: any[] = r.legs?.[0]?.steps || [];
+          // A via journey has one leg per hop; the steps of the whole
+          // trip are the legs' steps concatenated (totals on the route
+          // object already cover every leg).
+          const rawSteps: any[] = Array.isArray(r.legs)
+            ? r.legs.flatMap((leg: any) => leg?.steps || [])
+            : [];
           const parsedSteps: RouteStep[] = rawSteps.map((st) => {
             const stepName = st.name || '';
             const mType = st.maneuver?.type || 'turn';
