@@ -1,0 +1,134 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const repoRoot = path.join(__dirname, '..');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+
+test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
+  await t.test('A. Partner staleness: watermark mirrored to state, 15s stale threshold, last-seen copy, dimmed puck', () => {
+    const ctx = readSrc('frontend/src/context/AppContext.tsx');
+    assert.ok(ctx.includes('partnerLastFixAt: number | null'), 'partnerLastFixAt lives in state');
+    assert.ok(ctx.includes('SET_PARTNER_LAST_FIX_AT'), 'watermark mirror action exists');
+    assert.ok(ctx.includes('advancePartnerFixWatermark'), 'single watermark helper exists');
+    assert.ok(
+      ctx.includes('advancePartnerFixWatermark(fixTimestamp)'),
+      'live broadcast advances the watermark'
+    );
+    const rowAdvances = ctx.split('advancePartnerFixWatermark(isFinite(rowTs)').length - 1;
+    assert.ok(rowAdvances >= 2, 'reconcile catch-up AND heartbeat poll advance the watermark');
+
+    const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    assert.ok(
+      screen.includes('Date.now() - partnerLastFixAt > 15_000'),
+      'stale threshold is 15s of fix age'
+    );
+    assert.ok(screen.includes('Last seen ${ageSecs}s ago'), 'seconds last-seen copy');
+    assert.ok(
+      screen.includes('Last seen ${Math.floor(ageSecs / 60)}m ago'),
+      'minutes last-seen copy past 60s'
+    );
+    assert.ok(screen.includes('PartnerLastSeenText'), 'self-ticking last-seen component renders it');
+    assert.ok(screen.includes('partnerStale={partnerStale}'), 'staleness reaches the map');
+    assert.ok(screen.includes('PARTNER · LAST SEEN'), 'card stops claiming LIVE when stale');
+    assert.ok(
+      screen.includes('partner.lastSeen < 120_000'),
+      'the existing 2-minute marker hide is untouched'
+    );
+
+    const map = readSrc('frontend/src/components/DriveMap.tsx');
+    assert.ok(map.includes('partnerStale?: boolean'), 'DriveMap accepts partnerStale');
+    assert.ok(map.includes('stale={partnerStale}'), 'puck receives the stale flag');
+    assert.ok(map.includes('opacity: 0.55'), 'stale puck is dimmed');
+    assert.ok(map.includes("'#9CA3AF'"), 'stale ring is muted grey');
+  });
+
+  await t.test('B. Connection quality: one derivation, channel + heartbeat inputs, pill copy, hidden when live', () => {
+    const ctx = readSrc('frontend/src/context/AppContext.tsx');
+    assert.ok(
+      ctx.includes("connectionQuality: 'live' | 'weak' | 'offline'"),
+      'connectionQuality lives in state'
+    );
+    assert.ok(ctx.includes('SET_CONNECTION_QUALITY'), 'quality action exists');
+    assert.ok(ctx.includes('deriveConnectionQuality'), 'single derivation function exists');
+    assert.ok(ctx.includes('channelSubscribedRef'), 'channel status is an input');
+    assert.ok(ctx.includes('heartbeatFailuresRef'), 'heartbeat streak is an input');
+    assert.ok(
+      ctx.includes("channelSubscribedRef.current = status === 'SUBSCRIBED'"),
+      'subscribe callback feeds the channel input'
+    );
+    const failureCounts = ctx.split('heartbeatFailuresRef.current += 1').length - 1;
+    assert.ok(failureCounts >= 2, 'both heartbeat failure paths count toward the streak');
+    assert.ok(ctx.includes('heartbeatFailuresRef.current = 0'), 'heartbeat success resets the streak');
+    assert.ok(
+      ctx.includes('!subscribed && failures >= 2'),
+      'offline needs a dead socket AND two failed heartbeats'
+    );
+    assert.ok(ctx.includes("quality = 'offline'"), 'offline is derivable');
+    assert.ok(
+      ctx.includes('lastPartnerFixAtRef.current > 30_000'),
+      'partner fix age >30s while subscribed reads as one-way trouble (weak)'
+    );
+
+    const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    assert.ok(
+      screen.includes("appState.connectionQuality !== 'live'"),
+      'pill renders only when quality is not live'
+    );
+    assert.ok(
+      screen.includes('Connection weak — positions may be delayed'),
+      'weak pill copy'
+    );
+    assert.ok(
+      screen.includes("You're offline — still tracking, will resync when you're back"),
+      'offline pill copy'
+    );
+  });
+
+  await t.test('C. GPS weak: >50m sustained ~15s surfaces gpsWeak, chip copy on the drive tab', () => {
+    const ctx = readSrc('frontend/src/context/AppContext.tsx');
+    assert.ok(ctx.includes('gpsWeak: boolean'), 'gpsWeak lives in state');
+    assert.ok(ctx.includes('SET_GPS_WEAK'), 'gpsWeak action exists');
+    assert.ok(ctx.includes('GPS_WEAK_ACCURACY_METERS = 50'), 'coarse threshold is 50m');
+    assert.ok(ctx.includes('GPS_WEAK_SUSTAIN_MS = 15_000'), 'sustain window is ~15s');
+    assert.ok(ctx.includes('gpsWeakSinceRef'), 'coarse streak is tracked from the fix callback');
+    assert.ok(
+      ctx.includes('acc > GPS_WEAK_ACCURACY_METERS'),
+      'accuracy from my own fixes drives the streak'
+    );
+
+    const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    assert.ok(screen.includes('appState.gpsWeak'), 'drive tab reads gpsWeak');
+    assert.ok(screen.includes('GPS weak — position approximate'), 'GPS chip copy');
+  });
+
+  await t.test('D. session_locations writes: shared writer, exactly one ~3s retry, no loop', () => {
+    const svc = readSrc('frontend/src/services/locationService.ts');
+    assert.ok(svc.includes('persistSessionLocation'), 'shared durable writer exists');
+    assert.ok(svc.includes('upsertSessionLocationOnce'), 'single-attempt helper exists');
+    assert.ok(svc.includes('WRITE_RETRY_DELAY_MS = 3000'), 'retry delay is ~3s');
+    const attempts = svc.split('upsertSessionLocationOnce(').length - 1;
+    assert.equal(
+      attempts,
+      3,
+      'exactly one primary call + one retry call (plus the definition) — no retry loop'
+    );
+    const writerUses = svc.split('persistSessionLocation(').length - 1;
+    assert.ok(writerUses >= 3, 'foreground watcher AND background task use the shared writer');
+    const upsertSites = svc.split(".from('session_locations').upsert").length - 1;
+    assert.equal(upsertSites, 1, 'the raw upsert exists only inside the shared writer');
+    assert.ok(
+      svc.includes('return !error'),
+      'supabase result error field decides success (it does not throw)'
+    );
+    assert.ok(svc.includes('Promise.allSettled(writes)'), 'broadcast batching is unchanged');
+  });
+
+  await t.test('E. Already-good timeouts stay pinned: authFetch 30s, routing 8.5s', () => {
+    const supa = readSrc('frontend/src/services/supabaseClient.ts');
+    assert.ok(supa.includes('callerTimeoutMs ?? 30_000'), 'authFetch keeps its 30s default timeout');
+    const routing = readSrc('frontend/src/services/routingService.ts');
+    assert.ok(routing.includes('const REQUEST_TIMEOUT_MS = 8500'), 'routing keeps its 8.5s timeout');
+  });
+});

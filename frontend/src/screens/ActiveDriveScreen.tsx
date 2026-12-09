@@ -152,6 +152,37 @@ function ElapsedClockText({
 }
 
 /**
+ * "Last seen Xs ago" for a partner feed that has gone quiet. Renders
+ * nothing while the feed is fresh (≤15s) — the honesty surface
+ * appears exactly when the partner stops being live, and the frozen
+ * distance next to it stops pretending otherwise. Self-ticking on a
+ * 5s interval, isolated here so the label's clock never re-renders
+ * the whole drive screen (same pattern as ElapsedClockText).
+ */
+function PartnerLastSeenText({
+  lastFixAt,
+  style,
+}: {
+  lastFixAt: number | null;
+  style?: any;
+}): React.ReactElement | null {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), 5000);
+    return () => clearInterval(id);
+  }, []);
+  if (lastFixAt == null) return null;
+  const ageMs = Date.now() - lastFixAt;
+  if (ageMs <= 15_000) return null;
+  const ageSecs = Math.floor(ageMs / 1000);
+  const label =
+    ageSecs < 60
+      ? `Last seen ${ageSecs}s ago`
+      : `Last seen ${Math.floor(ageSecs / 60)}m ago`;
+  return <Text style={style}>{label}</Text>;
+}
+
+/**
  * Partner radar: you at the centre, your partner as a glowing dot placed by
  * live bearing and log-scaled distance (rings ≈ 100 m / 1 km / 10 km+).
  * Log scale keeps the dot meaningful both across a car park and across a
@@ -860,6 +891,16 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         : null,
     [partner?.location, partner?.lastSeen]
   );
+  // Partner freshness (PR #22): partnerLastFixAt mirrors the newest
+  // partner fix (live broadcast or heartbeat poll). Past 15s without
+  // one the feed is stale — the card says when the last fix arrived
+  // and the puck dims — instead of the partner looking perfectly
+  // live until the 2-minute hide above removes the marker silently.
+  // Age is measured on the partner's fix timestamps only; my own
+  // connection state never enters this number.
+  const partnerLastFixAt = appState.partnerLastFixAt;
+  const partnerStale =
+    partnerLastFixAt != null && Date.now() - partnerLastFixAt > 15_000;
   const effectiveDistance = previewOverrides?.distanceMeters ?? smoothedDistance;
   const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
   const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
@@ -1405,6 +1446,56 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             activeTab !== 'drive' && { display: 'none' },
           ]}
         >
+          {/* Connection / GPS honesty pills (PR #22): rendered ONLY
+              when something is actually wrong — a healthy drive shows
+              nothing here at all, so the normal case stays clutter-
+              free. Hidden in full-screen navigation, where the map
+              owns the whole tab (socket loss there is already covered
+              by the reconnecting toast). */}
+          {(!isNavigating || navMinimized) &&
+            (appState.connectionQuality !== 'live' || appState.gpsWeak) && (
+              <View style={styles.statusPillRow}>
+                {appState.connectionQuality !== 'live' && (
+                  <View
+                    style={[
+                      styles.statusPill,
+                      { backgroundColor: colors.surface, borderColor: colors.line },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.statusPillDot,
+                        {
+                          backgroundColor:
+                            appState.connectionQuality === 'offline'
+                              ? '#EF4444'
+                              : '#F59E0B',
+                        },
+                      ]}
+                    />
+                    <Text style={[styles.statusPillText, { color: colors.onSurface }]}>
+                      {appState.connectionQuality === 'offline'
+                        ? "You're offline — still tracking, will resync when you're back"
+                        : 'Connection weak — positions may be delayed'}
+                    </Text>
+                  </View>
+                )}
+                {appState.gpsWeak && (
+                  <View
+                    style={[
+                      styles.statusPill,
+                      { backgroundColor: colors.surface, borderColor: colors.line },
+                    ]}
+                  >
+                    <AppIcon name="info" size={12} color={colors.onSurfaceVariant} />
+                    <Text style={[styles.statusPillText, { color: colors.onSurface }]}>
+                      GPS weak — position approximate
+                    </Text>
+                  </View>
+                )}
+              </View>
+            )}
+
           {/* Shared Single DriveMap (Expands in-place to full screen when navigating and not minimized) */}
           <View
             style={[
@@ -1441,6 +1532,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 partnerMapMode === 'meet' ? meetRoute?.geometry ?? null : null
               }
               partnerIsMeetStop={partnerMapMode === 'meet'}
+              partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
               mapStyleUrl={activeMapStyleUrl}
               style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
@@ -1790,12 +1882,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   accessibilityLabel={`${activePartnerName} is live. Tap for route options: navigate to them, or see their route.`}
                 >
                   <View style={styles.partnerBoxHeader}>
-                    <View style={[styles.partnerLiveDot, { backgroundColor: '#22C55E' }]} />
+                    <View
+                      style={[
+                        styles.partnerLiveDot,
+                        { backgroundColor: partnerStale ? '#F59E0B' : '#22C55E' },
+                      ]}
+                    />
                     <Text style={[styles.partnerBoxTitle, { color: colors.onBackground }]} numberOfLines={1}>
                       {activePartnerName}
                     </Text>
                     <Text style={[styles.partnerBoxLiveLabel, { color: colors.onSurfaceVariant }]}>
-                      PARTNER · LIVE
+                      {partnerStale ? 'PARTNER · LAST SEEN' : 'PARTNER · LIVE'}
                     </Text>
                   </View>
                   {/* Neutral info chip when the partner's OS flags their
@@ -1834,6 +1931,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       <Text style={[styles.directionSentence, { color: colors.muted }]}>
                         {directionSentence}
                       </Text>
+                      {/* Stale-feed honesty (PR #22): when the
+                          partner's fixes stop arriving, the distance
+                          above freezes at its last value — this line
+                          says so, and how long ago it was true. It
+                          renders nothing while the feed is fresh. */}
+                      <PartnerLastSeenText
+                        lastFixAt={partnerLastFixAt}
+                        style={[styles.lastSeenText, { color: colors.onSurfaceVariant }]}
+                      />
                     </View>
                     <PartnerRadar
                       bearingDegrees={effectiveBearing}
@@ -2731,6 +2837,37 @@ const styles = StyleSheet.create({
   },
   testLocationChipText: {
     fontSize: 11,
+    fontWeight: '600',
+  },
+  lastSeenText: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: -4,
+    marginBottom: Spacing.sm,
+  },
+  statusPillRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginHorizontal: 26,
+    marginBottom: Spacing.sm,
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  statusPillDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  statusPillText: {
+    fontSize: 12,
     fontWeight: '600',
   },
   locPendingCard: {
