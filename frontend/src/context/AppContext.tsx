@@ -154,6 +154,20 @@ export interface AppState {
     mocked: boolean;
     updatedAt: number;
   } | null;
+  // Epoch ms of the newest partner fix, mirroring lastPartnerFixAtRef
+  // into state so the drive screen can render staleness honestly:
+  // past ~15s without a fix the partner card shows "Last seen …" and
+  // the map puck dims, instead of the partner looking perfectly live
+  // until the 2-minute marker hide removes them without a word.
+  partnerLastFixAt: number | null;
+  // Connection quality derived from the realtime channel status and
+  // the heartbeat's failure streak (see deriveConnectionQuality).
+  // Drives the drive screen's status pill; 'live' renders nothing.
+  connectionQuality: 'live' | 'weak' | 'offline';
+  // True while my own fixes stay coarse (>50m for ~15s): weak
+  // satellite geometry — cloud cover, urban canyon, indoors. An
+  // honesty flag for the UI, never a blocker.
+  gpsWeak: boolean;
   myLocation: {
     latitude: number;
     longitude: number;
@@ -210,6 +224,9 @@ export type AppAction =
   | { type: 'PARTNER_DISCONNECTED' }
   | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
   | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData; mocked?: boolean } }
+  | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
+  | { type: 'SET_CONNECTION_QUALITY'; payload: AppState['connectionQuality'] }
+  | { type: 'SET_GPS_WEAK'; payload: boolean }
   | {
       type: 'SET_MY_LOCATION';
       payload: {
@@ -275,6 +292,9 @@ const initialState: AppState = {
   session: null,
   partner: null,
   partnerLocation: null,
+  partnerLastFixAt: null,
+  connectionQuality: 'live',
+  gpsWeak: false,
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
@@ -289,6 +309,13 @@ const initialState: AppState = {
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 
 export const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
+
+// GPS-weak detection (PR #22): my own fix accuracy staying above
+// 50m continuously for ~15s means weak satellite geometry. The
+// watcher already requests the best profile it can — this only
+// labels the result honestly for the UI.
+const GPS_WEAK_ACCURACY_METERS = 50;
+const GPS_WEAK_SUSTAIN_MS = 15_000;
 
 // ─── Reducer ──────────────────────────────────────────────────────────────────
 
@@ -347,6 +374,9 @@ function reducer(state: AppState, action: AppAction): AppState {
         session: null,
         partner: null,
         partnerLocation: null,
+        partnerLastFixAt: null,
+        connectionQuality: 'live',
+        gpsWeak: false,
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
@@ -445,6 +475,15 @@ function reducer(state: AppState, action: AppAction): AppState {
           : null,
       };
     }
+
+    case 'SET_PARTNER_LAST_FIX_AT':
+      return { ...state, partnerLastFixAt: action.payload };
+
+    case 'SET_CONNECTION_QUALITY':
+      return { ...state, connectionQuality: action.payload };
+
+    case 'SET_GPS_WEAK':
+      return { ...state, gpsWeak: action.payload };
 
     case 'SET_MY_LOCATION':
       return { ...state, myLocation: action.payload };
@@ -666,6 +705,58 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // is NEWER than this, so the two paths can never fight or rewind
   // the partner marker.
   const lastPartnerFixAtRef = useRef<number>(0);
+
+  // Advance the partner-fix watermark and mirror it into state
+  // (partnerLastFixAt) wherever the watermark moves — live broadcast,
+  // heartbeat poll, reconcile catch-up — so the drive screen's
+  // staleness UI ("Last seen …", dimmed puck) reads one truth.
+  const advancePartnerFixWatermark = useCallback((ts: number) => {
+    if (!isFinite(ts)) return;
+    if (ts > lastPartnerFixAtRef.current) {
+      lastPartnerFixAtRef.current = ts;
+    }
+    dispatch({
+      type: 'SET_PARTNER_LAST_FIX_AT',
+      payload: lastPartnerFixAtRef.current,
+    });
+  }, []);
+
+  // ── Connection quality (PR #22) ───────────────────────────────
+  // Derived in ONE place from signals that already exist: the
+  // realtime channel's subscribe status, the heartbeat's failure
+  // streak, and the partner-fix age as a one-way-trouble detector
+  // (my socket claims SUBSCRIBED yet nothing has arrived from the
+  // partner in >30s — the classic half-dead connection on 4G).
+  // Dispatched only when the derived value changes, so a healthy
+  // drive pays nothing for this.
+  const channelSubscribedRef = useRef(false);
+  const heartbeatFailuresRef = useRef(0);
+  const connectionQualityRef = useRef<AppState['connectionQuality']>('live');
+  const deriveConnectionQuality = useCallback(() => {
+    const subscribed = channelSubscribedRef.current;
+    const failures = heartbeatFailuresRef.current;
+    let quality: AppState['connectionQuality'] = 'live';
+    if (!subscribed && failures >= 2) {
+      quality = 'offline';
+    } else if (!subscribed || failures >= 1) {
+      quality = 'weak';
+    } else if (
+      partnerRef.current &&
+      lastPartnerFixAtRef.current > 0 &&
+      Date.now() - lastPartnerFixAtRef.current > 30_000
+    ) {
+      quality = 'weak';
+    }
+    if (quality !== connectionQualityRef.current) {
+      connectionQualityRef.current = quality;
+      dispatch({ type: 'SET_CONNECTION_QUALITY', payload: quality });
+    }
+  }, []);
+
+  // GPS-weak tracking: when the current coarse streak began, and
+  // whether the weak state has already been published to state.
+  const gpsWeakSinceRef = useRef<number | null>(null);
+  const gpsWeakRef = useRef(false);
   // Accuracy-aware smoothers feeding ONLY the proximity computation
   // (see utils/proximitySmoothing): raw fixes still drive the map
   // markers and navigation; the quoted distance stops swinging
@@ -688,6 +779,32 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // The map/navigation keep consuming the raw state value; only the
   // distance math reads the smoothed copy.
   const handleMyLocationUpdate = useCallback((coords: locationService.RichCoords) => {
+    // GPS honesty (PR #22): this callback is the single observation
+    // point every own fix flows through (watcher + one-shot). A fix
+    // that stays coarse (>50m) for ~15s means weak satellite
+    // geometry — publish gpsWeak so the drive screen can label my
+    // position approximate. One good fix (≤50m) clears it at once;
+    // a fix with unknown accuracy leaves the state untouched so it
+    // can't flap on missing data.
+    const acc = coords.accuracy;
+    if (typeof acc === 'number' && isFinite(acc)) {
+      if (acc > GPS_WEAK_ACCURACY_METERS) {
+        if (gpsWeakSinceRef.current == null) gpsWeakSinceRef.current = Date.now();
+        if (
+          !gpsWeakRef.current &&
+          Date.now() - gpsWeakSinceRef.current >= GPS_WEAK_SUSTAIN_MS
+        ) {
+          gpsWeakRef.current = true;
+          dispatch({ type: 'SET_GPS_WEAK', payload: true });
+        }
+      } else {
+        gpsWeakSinceRef.current = null;
+        if (gpsWeakRef.current) {
+          gpsWeakRef.current = false;
+          dispatch({ type: 'SET_GPS_WEAK', payload: false });
+        }
+      }
+    }
     myProximitySmootherRef.current?.push({
       latitude: coords.latitude,
       longitude: coords.longitude,
@@ -731,8 +848,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           ...(typeof opts?.mocked === 'boolean' ? { mocked: opts.mocked } : null),
         },
       });
+      // A fresh partner fix is positive evidence the pipe works —
+      // it can clear the fix-age flavour of 'weak' immediately
+      // instead of waiting for the next heartbeat to notice.
+      deriveConnectionQuality();
     },
-    []
+    [deriveConnectionQuality]
   );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
@@ -1143,10 +1264,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         // Advance the broadcast watermark first: the heartbeat poll
         // compares the persisted row against this and stays out of
-        // the way while broadcasts are flowing.
+        // the way while broadcasts are flowing. The helper also
+        // mirrors the watermark into state for the staleness UI.
         const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
         if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
-          lastPartnerFixAtRef.current = Math.max(lastPartnerFixAtRef.current, fixTimestamp);
+          advancePartnerFixWatermark(fixTimestamp);
         }
         const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
         applyPartnerFix(partLat, partLng, {
@@ -2715,6 +2837,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     typeof data.latitude === 'number' &&
                     typeof data.longitude === 'number'
                   ) {
+                    // This seeded fix counts for staleness too —
+                    // advance the watermark from the row's age so
+                    // "Last seen" starts from the truth, not from 0.
+                    const rowTs = data.updated_at ? Date.parse(data.updated_at) : NaN;
+                    advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
                     dispatch({
                       type: 'SET_PARTNER_LOCATION',
                       payload: { latitude: data.latitude, longitude: data.longitude },
@@ -3031,9 +3158,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             if (res.status === 404 || res.status === 410) {
               clearInterval(heartbeatInterval);
               dispatch({ type: 'CLEAR_SESSION' });
+              return;
             }
+            // A answered-but-failed heartbeat still counts toward
+            // the connection-quality failure streak (PR #22).
+            heartbeatFailuresRef.current += 1;
+            deriveConnectionQuality();
             return;
           }
+          // Success clears the failure streak (PR #22).
+          heartbeatFailuresRef.current = 0;
+          deriveConnectionQuality();
           const data = (await res.json()) as {
             status: string;
             terminationReason?: string;
@@ -3101,9 +3236,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               ) {
                 const rowTs = locRow.updated_at ? Date.parse(locRow.updated_at) : NaN;
                 if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
-                  if (isFinite(rowTs)) {
-                    lastPartnerFixAtRef.current = rowTs;
-                  }
+                  // An unparseable updated_at still proves a fix
+                  // arrived just now — receipt time stands in for
+                  // the row's timestamp in the watermark.
+                  advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
                   applyPartnerFix(locRow.latitude, locRow.longitude, {});
                 }
               }
@@ -3149,7 +3285,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
           }
         } catch {
-          // Safe ignore transient heartbeat network error
+          // Safe ignore transient heartbeat network error — but do
+          // count it: two in a row with a dead socket is exactly
+          // the 'offline' the status pill exists to say out loud.
+          heartbeatFailuresRef.current += 1;
+          deriveConnectionQuality();
         }
       }, 20000);
 
@@ -3159,6 +3299,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           clearInterval(heartbeatInterval);
           return;
         }
+
+        // Socket truth enters the connection-quality derivation
+        // here (PR #22) — SUBSCRIBED is the only healthy state;
+        // CHANNEL_ERROR / TIMED_OUT / CLOSED all read as not live.
+        channelSubscribedRef.current = status === 'SUBSCRIBED';
+        deriveConnectionQuality();
 
         if (status === 'SUBSCRIBED') {
           reconcileSession().catch(console.warn);
@@ -3241,6 +3387,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       myProximitySmootherRef.current?.reset();
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
+      // Freshness/quality bookkeeping resets with the drive, so a
+      // stale "Last seen" or a dead-zone 'offline' can never leak
+      // into the next session. (CLEAR_SESSION also resets the state
+      // fields; these refs are the derivation's memory.)
+      dispatch({ type: 'SET_PARTNER_LAST_FIX_AT', payload: null });
+      channelSubscribedRef.current = false;
+      heartbeatFailuresRef.current = 0;
+      connectionQualityRef.current = 'live';
+      gpsWeakSinceRef.current = null;
+      gpsWeakRef.current = false;
       locationService.stopLocationTracking();
     }
   }, [

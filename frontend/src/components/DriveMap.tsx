@@ -111,6 +111,10 @@ export interface DriveMapProps {
   // True while meet mode is active: the partner puck wears an amber
   // stop badge, marking them as the added stop on my route.
   partnerIsMeetStop?: boolean;
+  // True when the partner's feed has gone quiet (>15s without a
+  // fix): the puck renders dimmed with a muted ring, so a frozen
+  // position never masquerades as a live one.
+  partnerStale?: boolean;
   // Fired when the partner puck is tapped (the screen opens the
   // partner action bar: their route / navigate to them).
   onPartnerPress?: () => void;
@@ -129,10 +133,12 @@ function PartnerPuck({
   name,
   isDark,
   isMeetStop = false,
+  stale = false,
 }: {
   name?: string;
   isDark: boolean;
   isMeetStop?: boolean;
+  stale?: boolean;
 }): React.ReactElement {
   const pulse = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -153,12 +159,15 @@ function PartnerPuck({
   const ringOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.45, 0] });
 
   return (
-    <View style={styles.partnerPuckWrap}>
+    <View style={[styles.partnerPuckWrap, stale && { opacity: 0.55 }]}>
       <Animated.View
         style={[
           styles.partnerPuckRing,
           {
-            backgroundColor: isDark ? '#5CE0A8' : '#10B981',
+            // Stale feed: the sonar ring goes grey — the puck is
+            // still where the partner was last seen, but it no
+            // longer pulses with the "live" mint.
+            backgroundColor: stale ? '#9CA3AF' : isDark ? '#5CE0A8' : '#10B981',
             transform: [{ scale: ringScale }],
             opacity: ringOpacity,
           },
@@ -201,6 +210,7 @@ function DriveMapComponent({
   partnerRouteGeometry,
   meetRouteGeometry,
   partnerIsMeetStop,
+  partnerStale,
   onPartnerPress,
   mapStyleUrl,
 }: DriveMapProps): React.ReactElement {
@@ -741,7 +751,7 @@ function DriveMapComponent({
                 accessibilityRole="button"
                 accessibilityLabel={`Options for ${partnerName || 'partner'}: their route, or navigate to them`}
               >
-                <PartnerPuck name={partnerName} isDark={isDark} isMeetStop={partnerIsMeetStop} />
+                <PartnerPuck name={partnerName} isDark={isDark} isMeetStop={partnerIsMeetStop} stale={partnerStale} />
               </TouchableOpacity>
             </Marker>
           )}
