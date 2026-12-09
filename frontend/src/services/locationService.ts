@@ -100,6 +100,7 @@ try {
               longitude,
               timestamp: Date.now(),
               mocked: latest.mocked === true,
+              accuracy: latest.coords.accuracy ?? null,
             },
           })
         ).catch(() => {});
@@ -296,6 +297,11 @@ export function startLocationTracking(
                 longitude,
                 timestamp: Date.now(),
                 mocked: location.mocked === true,
+                // Accuracy travels with the fix so the receiver can
+                // weight it in its proximity smoothing — a 5m GPS fix
+                // and a 60m cell fix must not move the quoted
+                // distance by the same amount.
+                accuracy: accuracy ?? null,
               },
             })
           );
@@ -370,6 +376,7 @@ export function startLocationTracking(
                 longitude,
                 timestamp: Date.now(),
                 mocked: loc.mocked === true,
+                accuracy: accuracy ?? null,
               },
             })
           ).catch(() => {});

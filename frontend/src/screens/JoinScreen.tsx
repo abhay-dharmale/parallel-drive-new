@@ -173,6 +173,20 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
           payload: { userId: myUserId },
         })
         .catch(() => {});
+      // Fast path for the creator: wake it NOW so it reconciles and
+      // starts location tracking immediately. The creator's other
+      // wake-ups are a postgres_changes UPDATE on sessions (which
+      // never fires on databases where sessions is missing from the
+      // realtime publication) and the 20s heartbeat — this broadcast
+      // is what makes the common case instant, and the heartbeat
+      // remains the backstop when even this is missed.
+      channel
+        ?.send({
+          type: 'broadcast',
+          event: 'partner_joined',
+          payload: { sourceUserId: myUserId, userId: myUserId, userName: displayName },
+        })
+        .catch(() => {});
 
       // If the creator already set a destination, it is shared: apply it and go
       // straight into the drive. Previously the joiner was always forced through a

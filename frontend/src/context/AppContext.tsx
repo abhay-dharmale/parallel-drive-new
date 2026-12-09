@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 import { RealtimeChannel } from '@supabase/supabase-js';
+import { AppState as RNAppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, authFetch } from '../services/supabaseClient';
@@ -16,6 +17,10 @@ import {
   calculateProximity,
   ProximityResult,
 } from '../utils/proximity';
+import {
+  createPositionSmoother,
+  PositionSmoother,
+} from '../utils/proximitySmoothing';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 import { playVibeSound, categorizeVibe } from '../services/soundService';
@@ -135,6 +140,19 @@ export interface AppState {
     // flagged, never blocked (emulators and test devices report this
     // legitimately).
     locationMocked?: boolean;
+  } | null;
+  // The partner's latest position, held independently of the partner
+  // record itself. Broadcasts can arrive before PARTNER_CONNECTED has
+  // landed (join converges via heartbeat, up to 20s later); keying the
+  // position off the partner record silently discarded those early
+  // fixes and the partner stayed invisible for that whole window.
+  // PARTNER_CONNECTED adopts this buffered value when it lands.
+  partnerLocation: {
+    latitude: number;
+    longitude: number;
+    proximity: ProximityData | null;
+    mocked: boolean;
+    updatedAt: number;
   } | null;
   myLocation: {
     latitude: number;
@@ -256,6 +274,7 @@ const initialState: AppState = {
   recoveryError: null,
   session: null,
   partner: null,
+  partnerLocation: null,
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
@@ -327,6 +346,7 @@ function reducer(state: AppState, action: AppAction): AppState {
         recoveryTargetLive: false,
         session: null,
         partner: null,
+        partnerLocation: null,
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
@@ -347,9 +367,20 @@ function reducer(state: AppState, action: AppAction): AppState {
           id: action.payload.id,
           displayName: action.payload.displayName,
           isConnected: true,
-          proximity: state.partner?.proximity ?? null,
-          lastSeen: Date.now(),
-          location: state.partner?.location ?? null,
+          // Adopt the buffered standalone fix (received before the
+          // partner record existed) so the marker and distance are
+          // already correct the moment the partner "connects".
+          proximity: state.partner?.proximity ?? state.partnerLocation?.proximity ?? null,
+          lastSeen: state.partnerLocation?.updatedAt ?? Date.now(),
+          location:
+            state.partner?.location ??
+            (state.partnerLocation
+              ? {
+                  latitude: state.partnerLocation.latitude,
+                  longitude: state.partnerLocation.longitude,
+                }
+              : null),
+          locationMocked: state.partnerLocation?.mocked ?? state.partner?.locationMocked,
         },
         session: state.session ? { ...state.session, status: 'active' } : null,
       };
@@ -373,9 +404,25 @@ function reducer(state: AppState, action: AppAction): AppState {
           : null,
       };
 
-    case 'SET_PARTNER_LOCATION':
+    case 'SET_PARTNER_LOCATION': {
+      // The standalone buffer is written UNCONDITIONALLY: fixes that
+      // arrive while the partner record is still null (join not yet
+      // converged) used to be discarded by the `state.partner ? … :
+      // null` shape below, and the partner stayed invisible until the
+      // next broadcast happened to land after PARTNER_CONNECTED.
+      const buffered = {
+        latitude: action.payload.latitude,
+        longitude: action.payload.longitude,
+        proximity: action.payload.proximity ?? state.partnerLocation?.proximity ?? null,
+        mocked:
+          typeof action.payload.mocked === 'boolean'
+            ? action.payload.mocked
+            : state.partnerLocation?.mocked ?? false,
+        updatedAt: Date.now(),
+      };
       return {
         ...state,
+        partnerLocation: buffered,
         partner: state.partner
           ? {
               ...state.partner,
@@ -397,6 +444,7 @@ function reducer(state: AppState, action: AppAction): AppState {
             }
           : null,
       };
+    }
 
     case 'SET_MY_LOCATION':
       return { ...state, myLocation: action.payload };
@@ -610,6 +658,82 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // Sanitized: no tokens, no stream URLs, no coordinates
     console.log(`[MusicSyncDiagnostics] ${JSON.stringify({ event, time: Date.now(), ...meta })}`);
   }, []);
+
+  // ── Partner-fix plumbing (broadcast handler + heartbeat poll) ────
+  // Watermark of the newest partner fix received over the realtime
+  // broadcast. The heartbeat's session_locations poll (the fallback
+  // for total broadcast loss) only dispatches when the persisted row
+  // is NEWER than this, so the two paths can never fight or rewind
+  // the partner marker.
+  const lastPartnerFixAtRef = useRef<number>(0);
+  // Accuracy-aware smoothers feeding ONLY the proximity computation
+  // (see utils/proximitySmoothing): raw fixes still drive the map
+  // markers and navigation; the quoted distance stops swinging
+  // 60m → 10m while both phones sit on the same table.
+  const myProximitySmootherRef = useRef<PositionSmoother | null>(null);
+  if (!myProximitySmootherRef.current) {
+    myProximitySmootherRef.current = createPositionSmoother();
+  }
+  const partnerProximitySmootherRef = useRef<PositionSmoother | null>(null);
+  if (!partnerProximitySmootherRef.current) {
+    partnerProximitySmootherRef.current = createPositionSmoother();
+  }
+  // Session id location tracking was started for by the reactive
+  // lifecycle effect below — its "already running" marker, so state
+  // churn (partner rename convergence, lifecycle updates) never
+  // re-starts the watcher.
+  const trackingSessionRef = useRef<string | null>(null);
+
+  // Own fixes feed the proximity smoother on their way into state.
+  // The map/navigation keep consuming the raw state value; only the
+  // distance math reads the smoothed copy.
+  const handleMyLocationUpdate = useCallback((coords: locationService.RichCoords) => {
+    myProximitySmootherRef.current?.push({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      accuracy: coords.accuracy,
+    });
+    dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+  }, []);
+
+  // Single entry point for an incoming partner fix (live broadcast or
+  // heartbeat poll): smooth both ends, compute proximity from the
+  // smoothed positions, and dispatch once. Falls back to raw positions
+  // whenever a smoother has nothing yet.
+  const applyPartnerFix = useCallback(
+    (
+      latitude: number,
+      longitude: number,
+      opts?: { mocked?: boolean; accuracy?: number | null }
+    ) => {
+      const smoothedPartner = partnerProximitySmootherRef.current?.push({
+        latitude,
+        longitude,
+        accuracy: opts?.accuracy,
+      });
+      const partnerPoint = smoothedPartner ?? { latitude, longitude };
+      const smoothedMine = myProximitySmootherRef.current?.current();
+      const myPoint = smoothedMine ?? myLocationRef.current;
+      const proximity = myPoint
+        ? calculateProximity(
+            myPoint.latitude,
+            myPoint.longitude,
+            partnerPoint.latitude,
+            partnerPoint.longitude
+          )
+        : undefined;
+      dispatch({
+        type: 'SET_PARTNER_LOCATION',
+        payload: {
+          latitude,
+          longitude,
+          proximity,
+          ...(typeof opts?.mocked === 'boolean' ? { mocked: opts.mocked } : null),
+        },
+      });
+    },
+    []
+  );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
   // one-shot: the closure is consumed when invoked so a double-tap on
@@ -1017,16 +1141,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        const myLoc = myLocationRef.current;
-        const proximity = myLoc
-          ? calculateProximity(myLoc.latitude, myLoc.longitude, partLat, partLng)
-          : undefined;
-        dispatch({
-          type: 'SET_PARTNER_LOCATION',
-          payload: { latitude: partLat, longitude: partLng, proximity, mocked: partnerMocked },
+        // Advance the broadcast watermark first: the heartbeat poll
+        // compares the persisted row against this and stays out of
+        // the way while broadcasts are flowing.
+        const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
+        if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
+          lastPartnerFixAtRef.current = Math.max(lastPartnerFixAtRef.current, fixTimestamp);
+        }
+        const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        applyPartnerFix(partLat, partLng, {
+          mocked: partnerMocked,
+          accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
         });
-
-        if (!myLoc) return;
 
         if (partnerDisconnectTimerRef.current) {
           clearTimeout(partnerDisconnectTimerRef.current);
@@ -1827,22 +1953,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         // Provider-aware correction threshold. The old single 1200ms
         // dead-zone meant a stable, clearly audible ~1s offset was NEVER
-        // corrected for a whole song. Native players (Audius, and Spotify
-        // tracks delegated to the native player) seek in tens of ms, so
-        // they correct at 350ms. Spotify Connect seeks slowly over its
-        // API, so it keeps a wider 900ms band. YouTube sits between:
+        // corrected for a whole song. The bands were tightened again
+        // (400/600/250, with a 1s tick and a 2s correction cooldown)
+        // after the remaining steady-state offset stayed recognisable
+        // on device: native players (Audius, and Spotify tracks
+        // delegated to the native player) seek in tens of ms, so they
+        // correct at 250ms. Spotify Connect seeks slowly over its API,
+        // so it keeps the widest band at 600ms. YouTube sits between:
         // its iframe seeks are fast, and since the provider started
         // projecting positions forward between bridge reads, both
-        // sides of this comparison are fresh — a 600ms band now
-        // corrects real offsets without chasing read noise.
+        // sides of this comparison are fresh — a 400ms band corrects
+        // real offsets without chasing read noise.
         const threshold =
           activeTrack.source === 'youtube'
-            ? 600
+            ? 400
             : activeTrack.source === 'spotify'
-              ? 900
-              : 350;
+              ? 600
+              : 250;
         const nowMs = Date.now();
-        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 4000) {
+        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 2000) {
           lastTickCorrectionAtRef.current = nowMs;
           await audioService.seekAudio(target);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
@@ -2299,6 +2428,51 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
       });
 
+      // ── Partner joined (fast path) ──────────────────────────────
+      // The joiner broadcasts this the moment its join succeeds. The
+      // creator's wake-up otherwise depends on a postgres_changes
+      // UPDATE on public.sessions — which never fires on databases
+      // built before sessions joined the realtime publication — or on
+      // the 20s heartbeat. Running reconcile immediately starts
+      // location tracking (via the reactive lifecycle) and seeds the
+      // partner state in ~a second instead. Idempotent: reconcile is
+      // the same convergence the subscribe callback already runs.
+      channel.on('broadcast', { event: 'partner_joined' }, ({ payload }: { payload: any }) => {
+        if (!payload) return;
+        if (payload.sourceUserId === userRef.current?.id) return;
+        reconcileSession().catch(console.warn);
+      });
+
+      // ── Navigation ended (partner arrived or stopped) ───────────
+      // Notification only: the receiver's own navigation is theirs to
+      // end. Own broadcasts are ignored by sender id (the channel is
+      // also configured self: false, this is belt-and-braces like the
+      // other handlers).
+      channel.on('broadcast', { event: 'navigation_ended' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        const { reason, byUserId, byName, destinationName } = payload as {
+          reason?: string;
+          byUserId?: string;
+          byName?: string;
+          destinationName?: string;
+        };
+        if (!byUserId || byUserId === userRef.current?.id) return;
+        const name = byName || partnerRef.current?.displayName || 'Partner';
+        notify({
+          id: payload.eventId || `nav-ended-${Date.now()}`,
+          type: 'session',
+          priority: 'high',
+          title: 'Navigation Ended',
+          message:
+            reason === 'arrived'
+              ? destinationName
+                ? `${name} arrived at ${destinationName}`
+                : `${name} arrived at the destination`
+              : `${name} ended navigation`,
+          duration: 6000,
+        });
+      });
+
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
         const { vibeEmoji, userName, message } = payload as {
@@ -2522,9 +2696,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 sessionId,
                 userId,
                 channelRef.current,
-                (coords) => {
-                  dispatch({ type: 'SET_MY_LOCATION', payload: coords });
-                }
+                handleMyLocationUpdate
               );
               // Catch-up: partner location used to depend entirely on live
               // broadcasts arriving while subscribed — miss that window and
@@ -2904,6 +3076,42 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
           }
 
+          // Persisted-location poll: the durable fallback for total
+          // realtime-broadcast loss (dropped socket, carrier switch).
+          // session_locations is written by the partner's device every
+          // ~15s; reconcileSession used to be the ONLY reader, so a
+          // socket that died mid-drive froze the partner marker for
+          // the rest of the drive. The poll runs on the heartbeat's
+          // existing 20s cadence and dispatches only when the row is
+          // newer than the last broadcast fix — while broadcasts flow,
+          // this is a single cheap SELECT that changes nothing.
+          const pollPartnerId = data.partnerId ?? partnerRef.current?.id;
+          if (data.status === 'active' && pollPartnerId) {
+            try {
+              const { data: locRow } = await supabase
+                .from('session_locations')
+                .select('latitude, longitude, updated_at')
+                .eq('session_id', sessionId)
+                .eq('user_id', pollPartnerId)
+                .maybeSingle();
+              if (
+                locRow &&
+                typeof locRow.latitude === 'number' &&
+                typeof locRow.longitude === 'number'
+              ) {
+                const rowTs = locRow.updated_at ? Date.parse(locRow.updated_at) : NaN;
+                if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
+                  if (isFinite(rowTs)) {
+                    lastPartnerFixAtRef.current = rowTs;
+                  }
+                  applyPartnerFix(locRow.latitude, locRow.longitude, {});
+                }
+              }
+            } catch {
+              // Poll is best-effort; the next heartbeat retries.
+            }
+          }
+
           if (data.status === 'ended') {
             clearInterval(heartbeatInterval);
             notify({
@@ -2990,7 +3198,97 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     return () => clearInterval(timer);
   }, [state.session?.id, syncServerClock]);
 
-  // ── Authoritative Sync Playback Tick (every 2s ONLY when local user is authority) ─
+  // ── Reactive location-tracking lifecycle ────────────────────────
+  // Tracking follows STATE, not reconcileSession's timing. The old
+  // arrangement started the watcher from exactly one call site —
+  // reconcileSession, only when it happened to observe
+  // partnerId && status==='active'. A creator sits in 'waiting' when
+  // reconcile first runs, and if the partner-join wake-up event was
+  // missed (sessions missing from the realtime publication meant the
+  // postgres_changes UPDATE never fired), reconcile never re-ran and
+  // tracking NEVER started — the creator broadcast nothing for the
+  // whole drive while their own one-shot marker hid the failure.
+  // Here, ANY path that lands the partner in state (join broadcast,
+  // heartbeat convergence, recovery) starts tracking within that same
+  // state change, and session clear stops it. locationService is
+  // idempotent per session+user and trackingSessionRef marks the
+  // session already started, so this and reconcile's call can never
+  // double-start the watcher.
+  useEffect(() => {
+    const session = state.session;
+    const userId = state.user?.id;
+    const partnerId = state.partner?.id;
+    const inDrive =
+      !!session &&
+      !!userId &&
+      !!partnerId &&
+      (session.status === 'active' || session.status === 'waiting');
+
+    if (inDrive && session && userId) {
+      if (trackingSessionRef.current !== session.id && channelRef.current) {
+        trackingSessionRef.current = session.id;
+        locationService.startLocationTracking(
+          session.id,
+          userId,
+          channelRef.current,
+          handleMyLocationUpdate
+        );
+      }
+    }
+
+    if (!session && trackingSessionRef.current) {
+      trackingSessionRef.current = null;
+      myProximitySmootherRef.current?.reset();
+      partnerProximitySmootherRef.current?.reset();
+      lastPartnerFixAtRef.current = 0;
+      locationService.stopLocationTracking();
+    }
+  }, [
+    state.session,
+    state.partner?.id,
+    state.user?.id,
+    activeChannel,
+    handleMyLocationUpdate,
+  ]);
+
+  // ── Foreground channel recovery ─────────────────────────────────
+  // A realtime socket that drops while the app is backgrounded
+  // (carrier switching, OEM process freezes) had no recovery path:
+  // the app returned to the foreground still holding a dead channel
+  // and silently stopped receiving the partner. On return to
+  // 'active', verify the channel; if it is closed/errored/gone,
+  // remove the corpse (setupChannel refuses to replace a channel it
+  // still holds) and rebuild — the fresh channel's SUBSCRIBED
+  // callback reconciles everything, including location state.
+  useEffect(() => {
+    const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+      const sessionId = activeSessionIdRef.current;
+      const userId = userRef.current?.id;
+      if (!sessionId || !userId) return;
+      const channel = channelRef.current as
+        | (RealtimeChannel & { state?: string })
+        | null;
+      const channelState = channel?.state;
+      if (
+        channel &&
+        channelState !== 'closed' &&
+        channelState !== 'errored' &&
+        channelState !== 'leaving'
+      ) {
+        return; // Socket healthy — nothing to recover.
+      }
+      if (channel) {
+        supabase.removeChannel(channel);
+        channelRef.current = null;
+        setActiveChannel(null);
+      }
+      setupChannelRef.current?.(sessionId, userId);
+    });
+    return () => subscription.remove();
+  }, []);
+
+  // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
     if (
       !state.music.isPlaying ||
@@ -3028,9 +3326,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     };
 
     // Immediate first tick (a fresh start/resume shouldn't wait a full
-    // interval for its first correction), then every 2s (was 3s).
+    // interval for its first correction), then every 1s (was 2s — at
+    // 2s the authority's position could be a full tick stale before a
+    // drift was even measurable, and the offset stayed recognisable).
     void sendTick();
-    const timer = setInterval(() => void sendTick(), 2000);
+    const timer = setInterval(() => void sendTick(), 1000);
 
     return () => {
       cancelled = true;
@@ -3496,6 +3796,36 @@ export function broadcastNavigationStopped(
     payload: {
       eventId: `nav-stop-${Date.now()}`,
       userName,
+      sourceUserId: userId,
+      version: Date.now(),
+    },
+  });
+}
+
+/**
+ * Navigation ENDED (arrived or manually stopped), as distinct from
+ * navigation_stopped's invite-clearing semantics: the partner gets a
+ * "Navigation Ended" notification naming the outcome. Sent only from
+ * genuine user-facing end points in ActiveDriveScreen (arrival, the
+ * stop control, destination clear while navigating) — never from
+ * internal state resets.
+ */
+export function broadcastNavigationEnded(
+  channel: RealtimeChannel,
+  reason: 'arrived' | 'stopped',
+  userName: string,
+  userId: string,
+  destinationName?: string
+): void {
+  channel.send({
+    type: 'broadcast',
+    event: 'navigation_ended',
+    payload: {
+      eventId: `nav-ended-${Date.now()}`,
+      reason,
+      byUserId: userId,
+      byName: userName,
+      destinationName,
       sourceUserId: userId,
       version: Date.now(),
     },

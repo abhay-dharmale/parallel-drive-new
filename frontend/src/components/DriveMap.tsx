@@ -103,8 +103,16 @@ export interface DriveMapProps {
   // Partner's own route to the shared destination, drawn dashed in
   // mint under the user's solid route when provided.
   partnerRouteGeometry?: RouteGeometry | null;
-  // Fired when the partner puck is tapped (the screen toggles the
-  // partner route overlay).
+  // The user's "meet" route — to the partner's current location, or
+  // via the partner to the destination when one is set. Drawn solid
+  // amber so it reads as "my journey, with a stop" against my blue
+  // direct route and their dashed mint one.
+  meetRouteGeometry?: RouteGeometry | null;
+  // True while meet mode is active: the partner puck wears an amber
+  // stop badge, marking them as the added stop on my route.
+  partnerIsMeetStop?: boolean;
+  // Fired when the partner puck is tapped (the screen opens the
+  // partner action bar: their route / navigate to them).
   onPartnerPress?: () => void;
   // Basemap style override (the screen's style-filter pick). Defaults
   // to the theme-derived style when absent.
@@ -120,9 +128,11 @@ export interface DriveMapProps {
 function PartnerPuck({
   name,
   isDark,
+  isMeetStop = false,
 }: {
   name?: string;
   isDark: boolean;
+  isMeetStop?: boolean;
 }): React.ReactElement {
   const pulse = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -158,10 +168,18 @@ function PartnerPuck({
         style={[
           styles.partnerPuckDisc,
           { backgroundColor: isDark ? '#0F4D38' : '#0B3D2C' },
+          // Meet mode: an amber ring marks the partner as the added
+          // stop on the user's route (matching the amber meet line).
+          isMeetStop && styles.partnerPuckDiscMeetStop,
         ]}
       >
         <Text style={styles.partnerPuckInitial}>{initial}</Text>
       </View>
+      {isMeetStop && (
+        <View style={styles.partnerPuckStopBadge}>
+          <Text style={styles.partnerPuckStopBadgeText}>1</Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -181,6 +199,8 @@ function DriveMapComponent({
   isNavigating = false,
   style,
   partnerRouteGeometry,
+  meetRouteGeometry,
+  partnerIsMeetStop,
   onPartnerPress,
   mapStyleUrl,
 }: DriveMapProps): React.ReactElement {
@@ -470,6 +490,23 @@ function DriveMapComponent({
     };
   }, [partnerRouteGeometry]);
 
+  // Prepare GeoJSON for the meet route line (solid amber, same
+  // treatment as the partner route: before the main route source).
+  const meetRouteGeoJSON = useMemo(() => {
+    if (
+      !meetRouteGeometry ||
+      !meetRouteGeometry.coordinates ||
+      meetRouteGeometry.coordinates.length < 2
+    ) {
+      return null;
+    }
+    return {
+      type: 'Feature' as const,
+      geometry: meetRouteGeometry,
+      properties: {},
+    };
+  }, [meetRouteGeometry]);
+
   // Prepare GeoJSON for alternative road-route options.
   // ALL alternatives get a permanently mounted native source; the selected
   // one is hidden via layer visibility (see render). Previously the selected
@@ -702,9 +739,9 @@ function DriveMapComponent({
                 activeOpacity={0.85}
                 hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
                 accessibilityRole="button"
-                accessibilityLabel={`Show ${partnerName || 'partner'}'s route to the destination`}
+                accessibilityLabel={`Options for ${partnerName || 'partner'}: their route, or navigate to them`}
               >
-                <PartnerPuck name={partnerName} isDark={isDark} />
+                <PartnerPuck name={partnerName} isDark={isDark} isMeetStop={partnerIsMeetStop} />
               </TouchableOpacity>
             </Marker>
           )}
@@ -801,6 +838,36 @@ function DriveMapComponent({
                   'line-width': 5,
                   'line-opacity': 1.0,
                   'line-dasharray': [1.5, 1.5],
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+            </GeoJSONSource>
+          )}
+
+          {/* Meet Route Line (solid amber — my route with the partner
+              as an added stop, or straight to them when no destination
+              is set) */}
+          {meetRouteGeoJSON && (
+            <GeoJSONSource id="meet-route-source" data={meetRouteGeoJSON}>
+              <Layer
+                id="meet-route-line-casing"
+                type="line"
+                paint={{
+                  'line-color': isDark ? '#0A1E4A' : '#FFFFFF',
+                  'line-width': 7,
+                  'line-opacity': 0.85,
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+              <Layer
+                id="meet-route-line"
+                type="line"
+                paint={{
+                  'line-color': '#F59E0B',
+                  'line-width': 5,
+                  'line-opacity': 1.0,
                   'line-cap': 'round',
                   'line-join': 'round',
                 }}
@@ -1241,6 +1308,27 @@ const styles = StyleSheet.create({
   partnerPuckInitial: {
     color: '#FFFFFF',
     fontSize: 13,
+    fontWeight: '800',
+  },
+  partnerPuckDiscMeetStop: {
+    borderColor: '#F59E0B',
+  },
+  partnerPuckStopBadge: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    width: 15,
+    height: 15,
+    borderRadius: 8,
+    backgroundColor: '#F59E0B',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+  },
+  partnerPuckStopBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
     fontWeight: '800',
   },
   destMarkerPill: {
