@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ counterpart of backup_rules.xml: exclude the
+     AsyncStorage database (live session identity) from both cloud
+     backup and device-to-device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="database" path="RKStorage"/>
+        <exclude domain="database" path="RKStorage-journal"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="database" path="RKStorage"/>
+        <exclude domain="database" path="RKStorage-journal"/>
+    </device-transfer>
+</data-extraction-rules>

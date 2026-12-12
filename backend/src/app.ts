@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import sessionsRouter from './routes/sessions';
 import musicRouter from './routes/youtubeMusic';
+import { authPreLimiter } from './middleware/rateLimit';
 
 const app = express();
 // Behind Vercel's proxy, req.ip is the proxy's address unless Express is
@@ -279,6 +280,8 @@ app.get(['/join', '/join/:code'], (req, res) => {
 });
 
 // ─── ROUTES ──────────────────────────────────────────────────────────────────
+// Bound garbage-token verification cost before any router runs auth.
+app.use('/api', authPreLimiter);
 app.use('/api/sessions', sessionsRouter);
 app.use('/api/music', musicRouter);
 

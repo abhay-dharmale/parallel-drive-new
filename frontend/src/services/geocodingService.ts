@@ -100,7 +100,16 @@ export async function searchPlaces(
       try {
         // Location bias: without it, Photon can return a same-named place in another
       // city/state, and picking it silently routes the user to the wrong town.
-      const biasParams = bias ? `&lat=${bias.latitude}&lon=${bias.longitude}` : '';
+      // Round the bias to ~2 decimals (~1.1 km grid, audit Low):
+      // exact GPS must not leave the phone for a place search;
+      // city-level bias is all ranking needs.
+      const coarseBias = bias
+        ? {
+            latitude: Math.round(bias.latitude * 100) / 100,
+            longitude: Math.round(bias.longitude * 100) / 100,
+          }
+        : null;
+      const biasParams = coarseBias ? `&lat=${coarseBias.latitude}&lon=${coarseBias.longitude}` : '';
       const photonUrl = `https://photon.komoot.io/api/?q=${encoded}&limit=6&lang=en${biasParams}`;
         const photonRes = await fetch(photonUrl, {
           headers: { Accept: 'application/json' },
@@ -177,7 +186,9 @@ export async function searchPlaces(
     if (currentSignal.aborted) return [];
 
     // Fallback: Nominatim (OpenStreetMap)
-    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1${bias ? `&viewbox=${bias.longitude - 1.5},${bias.latitude + 1.5},${bias.longitude + 1.5},${bias.latitude - 1.5}` : ''}`;
+    const coarseLat = bias ? Math.round(bias.latitude * 100) / 100 : 0;
+    const coarseLng = bias ? Math.round(bias.longitude * 100) / 100 : 0;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1${bias ? `&viewbox=${coarseLng - 1.5},${coarseLat + 1.5},${coarseLng + 1.5},${coarseLat - 1.5}` : ''}`;
     const response = await throttledFetch(url, currentSignal);
     if (!response.ok) throw new Error(`Nominatim ${response.status}`);
 

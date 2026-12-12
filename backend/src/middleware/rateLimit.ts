@@ -51,6 +51,31 @@ export const joinLimiter = rateLimit({
   keyGenerator: (req) => ipKey(req),
 });
 
+// IP pre-limiter that runs BEFORE auth token verification (audit
+// Low: garbage Bearer tokens cost a Supabase getUser round-trip
+// each, unbounded). 300/min/IP is far above a real drive's request
+// rate (heartbeat 3/min + music + session calls, even several
+// drivers behind one NAT) and bounds token-verification abuse.
+export const authPreLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
+// Session creation, capped per IP (audit Low: anonymous accounts are
+// free to mint, so per-user limits alone cannot bound creation).
+export const createLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many drive creations. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
 // 60 session API requests per minute
 export const sessionLimiter = rateLimit({
   windowMs: 60 * 1000,

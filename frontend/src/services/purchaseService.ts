@@ -64,9 +64,15 @@ export async function initPurchases(userId?: string): Promise<void> {
   const apiKey =
     Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
 
-  // Skip native billing initialization if running in simulator with dummy keys
+  // Skip native billing initialization if running in simulator with dummy keys.
+  // In production this means Pro stays locked (fail closed, audit F6)
+  // and the misconfiguration is loud in the logs.
   if (!apiKey || apiKey.includes('demo_key')) {
-    console.log('[purchaseService] RevenueCat demo mode active');
+    if (!__DEV__) {
+      console.error('[purchaseService] RevenueCat keys missing in production build — Pro locked');
+    } else {
+      console.log('[purchaseService] RevenueCat demo mode active');
+    }
     isInitialized = true;
     return;
   }
@@ -100,14 +106,17 @@ export async function isProUser(): Promise<boolean> {
     }
   }
 
-  // 2. In demo/development or offline mode, honor cached status (default unlocked in demo-key builds)
+  // 2. Demo/missing keys FAIL CLOSED (audit F6): a production build
+  // that shipped without real RevenueCat keys must not unlock Pro
+  // for every install. The dev sandbox toggle only works in __DEV__
+  // builds, where the cached flag is honoured for local testing.
   if (isDemoKey) {
+    if (!__DEV__) return false;
     try {
       const raw = await SecureStore.getItemAsync(PRO_KEYCHAIN_KEY);
-      if (raw === 'false') return false;
-      return true;
+      return raw === 'true';
     } catch {
-      return true;
+      return false;
     }
   }
   return getCachedProStatus();
@@ -188,7 +197,11 @@ export async function purchasePro(
     }
   }
 
-  // Demo / local sandbox fallback
+  // Demo / local sandbox fallback — development builds only. In
+  // production a missing offering is an error, never a free unlock.
+  if (!__DEV__) {
+    return { success: false, error: 'Purchases are unavailable in this build.' };
+  }
   await setCachedProStatus(true);
   return { success: true };
 }
