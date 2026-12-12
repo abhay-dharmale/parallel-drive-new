@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.join(__dirname, '..');
-const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
 test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
   const ctx = readSrc('frontend/src/context/AppContext.tsx');

@@ -6,6 +6,15 @@ import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
 const router = Router();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+router.param('id', (_req: Request, res: Response, next, rawId: string) => {
+  if (!UUID_REGEX.test(String(rawId))) {
+    res.status(400).json({ error: 'Invalid session ID format', code: 'VALIDATION_ERROR' });
+    return;
+  }
+  next();
+});
 
 
 
@@ -594,6 +603,11 @@ router.post(
         return;
       }
 
+      if (session.status !== 'active') {
+        res.status(409).json({ error: 'Session has not started yet', code: 'SESSION_NOT_ACTIVE' });
+        return;
+      }
+
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
 
@@ -769,7 +783,11 @@ async function getActiveSessionParticipant(
 ): Promise<{ isParticipant: boolean; session?: any }> {
   const { data: session, error } = await supabase
     .from('sessions')
-    .select('id, creator_id, partner_id, status, destination_version, destination_name')
+    .select(
+      `id, creator_id, partner_id, status, destination_version, destination_name,
+       creator:users!sessions_creator_id_fkey(display_name),
+       partner:users!sessions_partner_id_fkey(display_name)`
+    )
     .eq('id', sessionId)
     .maybeSingle();
 
@@ -1125,7 +1143,7 @@ export function validateRouteProposalBody(body: unknown): {
       const isCoord = BANNED_COORDINATE_KEYWORDS.has(key.toLowerCase());
       return {
         isValid: false,
-        isPrivacyViolation: isCoord || true,
+        isPrivacyViolation: isCoord,
         error: isCoord
           ? `Privacy violation: coordinate/geometry field '${key}' is strictly prohibited`
           : `Unrecognized field '${key}' rejected by route proposal allowlist`,
@@ -1487,19 +1505,31 @@ router.post(
         return;
       }
 
-      const nextVersion = Number(session.destination_version ?? 0) + 1;
-      const { error: updateErr } = await supabase
+      const currentVersion = Number(session.destination_version ?? 0);
+      const nextVersion = currentVersion + 1;
+      const { data: updatedDest, error: updateErr } = await supabase
         .from('sessions')
         .update(
           clearing
             ? { destination_name: null, destination_lat: null, destination_lng: null, destination_version: nextVersion }
             : { destination_name: destinationName, destination_lat: destinationLat, destination_lng: destinationLng, destination_version: nextVersion }
         )
-        .eq('id', id);
+        .eq('id', id)
+        .eq('destination_version', currentVersion)
+        .select('destination_version')
+        .maybeSingle();
 
       if (updateErr) {
         console.error('[sessions/destination] update error:', updateErr.message);
         res.status(500).json({ error: 'Failed to update destination', code: 'DATABASE_ERROR' });
+        return;
+      }
+
+      if (!updatedDest) {
+        res.status(409).json({
+          error: 'Destination was updated concurrently; please retry.',
+          code: 'VERSION_CONFLICT',
+        });
         return;
       }
 
@@ -1562,12 +1592,10 @@ router.post(
       const expiresAtMs = now + 120_000; // 2-minute decision window
 
       // Determine proposer display name securely from session membership
-      let proposerName = 'Driver';
-      if (session.creator_id === userId) {
-        proposerName = session.creator?.displayName || 'Driver';
-      } else {
-        proposerName = session.partner?.displayName || 'Driver';
-      }
+      const proposerName =
+        session.creator_id === userId
+          ? embeddedDisplayName(session.creator) ?? 'Driver'
+          : embeddedDisplayName(session.partner) ?? 'Driver';
 
       const proposal: RouteProposal = {
         id: proposalId,
@@ -1761,7 +1789,11 @@ router.get(
       }
 
       if (dbProp) {
-        const proposal = mapDbRowToRouteProposal(dbProp);
+        const proposerName =
+          dbProp.created_by === session.creator_id
+            ? embeddedDisplayName(session.creator) ?? 'Driver'
+            : embeddedDisplayName(session.partner) ?? 'Driver';
+        const proposal = mapDbRowToRouteProposal(dbProp, proposerName);
         await redisService.set(
           `session:${id}:active_route_proposal`,
           JSON.stringify(proposal),

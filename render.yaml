@@ -13,11 +13,17 @@ services:
         value: 10000
       - key: SUPABASE_URL
         sync: false
-      - key: SUPABASE_SERVICE_KEY
+      - key: SUPABASE_SECRET_KEY
         sync: false
-      - key: UPSTASH_REDIS_URL
+      - key: UPSTASH_REDIS_REST_URL
         sync: false
-      - key: UPSTASH_REDIS_TOKEN
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: YOUTUBE_API_KEY
         sync: false
       - key: AUDIUS_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: APPLE_TEAM_ID
         sync: false

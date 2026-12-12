@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.join(__dirname, '..');
-const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
 test('Post-end location writes (audit F3) contracts', async (t) => {
   const loc = readSrc('frontend/src/services/locationService.ts');

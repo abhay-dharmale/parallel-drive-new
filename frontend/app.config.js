@@ -36,7 +36,7 @@ if (process.env.EAS_BUILD_PROFILE === 'production') {
 module.exports = {
   name: 'Parallel Drive',
   slug: 'parallel-drive',
-  version: '1.0.24',
+  version: '1.0.25',
   orientation: 'portrait',
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
@@ -59,7 +59,7 @@ module.exports = {
     },
   },
   android: {
-    versionCode: 47,
+    versionCode: 48,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#FAF8FF',
