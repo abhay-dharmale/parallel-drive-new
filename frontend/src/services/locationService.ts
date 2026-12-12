@@ -139,6 +139,52 @@ let bgTrackingGen = 0;
 // this fix; the next one re-checks.
 const WAITING_WINDOW_MS = 2 * 60 * 60 * 1000;
 
+// R2-4: once the location RLS migration applies, ended/expired
+// sessions are INVISIBLE to this query (SELECT policy hides them),
+// so "missing row" is how a dead session presents — indistinguishable
+// from a transient read failure on any single fix. N consecutive
+// missing rows (with no query error) is therefore treated as
+// confirmed-dead and self-heals exactly like a visible ended row.
+// The count is persisted: headless task invocations may each get a
+// fresh JS context, so an in-memory counter could reset forever and
+// the foreground service would claim "Sharing your location"
+// indefinitely. A live row or a different session resets it; a query
+// error neither counts nor resets (transient: skip this fix only).
+const BG_MISSING_KEY = 'pd.bg.missingSessionReads';
+const MISSING_READS_CONFIRM_DEAD = 3;
+
+async function noteMissingSessionRead(sessionId: string): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(BG_MISSING_KEY);
+    let count = 1;
+    if (raw) {
+      const prev = JSON.parse(raw) as { sessionId?: string; count?: number };
+      if (prev.sessionId === sessionId && typeof prev.count === 'number') {
+        count = prev.count + 1;
+      }
+    }
+    await AsyncStorage.setItem(
+      BG_MISSING_KEY,
+      JSON.stringify({ sessionId, count })
+    );
+    return count >= MISSING_READS_CONFIRM_DEAD;
+  } catch {
+    return false; // cannot persist → stay fail-closed, keep skipping
+  }
+}
+
+async function clearMissingSessionReads(): Promise<void> {
+  await AsyncStorage.removeItem(BG_MISSING_KEY).catch(() => {});
+}
+
+async function selfHealDeadSession(): Promise<void> {
+  bgTrackingGen++;
+  isTrackingActive = false;
+  activeTrackingArgs = null;
+  await clearMissingSessionReads();
+  await stopBackgroundUpdates();
+}
+
 async function verifySessionStillShareable(
   sessionId: string,
   userId: string
@@ -151,7 +197,16 @@ async function verifySessionStillShareable(
       )
       .eq('id', sessionId)
       .maybeSingle();
-    if (error || !data) return false; // cannot confirm live → fail closed
+    if (error) return false; // transient: cannot confirm live → fail closed, skip fix
+    if (!data) {
+      // Missing/invisible row: pre-migration this meant deleted;
+      // post-migration it is also how ended/expired presents (R2-4).
+      if (await noteMissingSessionRead(sessionId)) {
+        await selfHealDeadSession();
+      }
+      return false;
+    }
+    await clearMissingSessionReads();
 
     const isParticipant = data.creator_id === userId || data.partner_id === userId;
     const now = Date.now();
@@ -170,10 +225,7 @@ async function verifySessionStillShareable(
     if (!live) {
       // Confirmed dead (ended / expired / no longer a participant):
       // stop the background service and forget the drive identity.
-      bgTrackingGen++;
-      isTrackingActive = false;
-      activeTrackingArgs = null;
-      await stopBackgroundUpdates();
+      await selfHealDeadSession();
       return false;
     }
     return true;
@@ -326,7 +378,11 @@ async function stopBackgroundUpdates(): Promise<void> {
     // best-effort
   }
   if (bgTrackingGen === gen) {
-    await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+    await AsyncStorage.multiRemove([
+      BG_SESSION_KEY,
+      BG_USER_KEY,
+      BG_MISSING_KEY,
+    ]).catch(() => {});
   }
 }
 
@@ -551,7 +607,7 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
   isTrackingActive = false;
   lastPersistedAt = 0;
   if (clearCallback) {
-    bgTrackingGen++;
+    const stopGen = ++bgTrackingGen;
     lastBackgroundPersistAt = 0;
     // Full stop: background updates end with the drive, and the stop
     // is AWAITED (audit F3) — an unawaited stop raced drive-end
@@ -560,6 +616,11 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
     // (clearCallback=false) must NOT stop them — the drive is still
     // running, only the watcher is being recreated.
     await stopBackgroundUpdates();
+    // R2-9: a new drive may have started while the stop was awaited.
+    // Its tracking state (callback, args, navigation mode, watcher)
+    // is not this stop's to clear — only clean up if nothing newer
+    // has begun.
+    if (bgTrackingGen !== stopGen || isTrackingActive) return;
     // Full stop only — the internal restart path (clearCallback=false) must preserve
     // navigation mode so setNavigationMode() can re-create the watcher with it applied.
     navigationMode = false;

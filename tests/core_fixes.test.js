@@ -81,7 +81,13 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
       'End Drive cleans storage/audio immediately without waiting on network PATCH'
     );
 
-    const hb404Slice = ctx.slice(ctx.indexOf('res.status === 404 || res.status === 410'), ctx.indexOf('res.status === 404 || res.status === 410') + 380);
+    // Anchor inside the heartbeat monitor: the R2-8 end_now
+    // confirmation also checks 404/410 earlier in the file.
+    const hb404At = ctx.indexOf(
+      'res.status === 404 || res.status === 410',
+      ctx.indexOf('Heartbeat and Lifecycle Monitor')
+    );
+    const hb404Slice = ctx.slice(hb404At, hb404At + 380);
     assert.ok(hb404Slice.includes('stopLocationTracking()'), 'Heartbeat 404/410 stops location tracking');
     assert.ok(hb404Slice.includes('unloadAudio()'), 'Heartbeat 404/410 unloads audio');
   });

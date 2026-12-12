@@ -21,6 +21,7 @@ import {
 } from './types';
 import { getValidSpotifyAccessToken, getStoredSpotifyTokens } from './spotifyAuthService';
 import { audiusProvider } from './AudiusProvider';
+import { isValidSpotifyTrackUri, spotifyTrackUriFromId } from './validation';
 
 /**
  * Every Spotify Web API call from this provider goes through here with
@@ -59,6 +60,21 @@ export class SpotifyProvider implements IMusicProvider {
   // exact scheduled start instant.
   private preparedViaStream = false;
   private lastPollAtMs = 0;
+  // R2-2: the Connect track THIS provider actually started, on the
+  // device it started it on. Transport control (pause/resume/seek)
+  // and unload are scoped to exactly that — never account-global —
+  // so a partner-triggered end/switch cannot pause whatever else
+  // the user is playing on Spotify.
+  private connectStartedUri: string | null = null;
+
+  private canControlConnect(): boolean {
+    return (
+      !this.preparedViaStream &&
+      !!this.confirmedTrack?.uri &&
+      !!this.connectDeviceId &&
+      this.connectStartedUri === this.confirmedTrack.uri
+    );
+  }
 
   private stopPolling() {
     if (this.pollTimer) {
@@ -121,10 +137,11 @@ export class SpotifyProvider implements IMusicProvider {
       if (!res.ok) return null;
       const data = await res.json();
       const devices: any[] = data.devices || [];
+      // R2-2: only the user's ACTIVE device. Falling back to
+      // devices[0] could start the shared track on a home speaker
+      // or another person's session; no active device = no Connect.
       const active = devices.find((d) => d.is_active);
-      if (active) return active.id;
-      if (devices.length > 0) return devices[0].id;
-      return null;
+      return active?.id ?? null;
     } catch {
       return null;
     }
@@ -143,7 +160,16 @@ export class SpotifyProvider implements IMusicProvider {
       this.currentStatusCallback = onStatusUpdate;
     }
 
-    const uri = track.uri || (track.id.startsWith('spotify:track:') ? track.id : undefined);
+    // R2-2: a supplied URI must be a strict track URI; anything else
+    // is dropped (never sent to Connect) and we derive from a
+    // strict track id when possible.
+    const uri = isValidSpotifyTrackUri(track.uri)
+      ? track.uri
+      : isValidSpotifyTrackUri(track.id)
+        ? track.id
+        : spotifyTrackUriFromId(track.id);
+    this.connectStartedUri = null;
+    this.connectDeviceId = null;
     const token = await getValidSpotifyAccessToken();
 
     // 1. Direct In-App Streaming Mode (keep uri too so Premium Connect works if active device exists)
@@ -186,10 +212,14 @@ export class SpotifyProvider implements IMusicProvider {
         console.warn('[SpotifyProvider] prepare failed: no Spotify Connect device available');
         return false;
       }
+      if (!uri) {
+        console.warn('[SpotifyProvider] prepare failed: no valid Spotify track URI');
+        return false;
+      }
       this.confirmedTrack = {
         songId,
         source: 'spotify',
-        uri: uri || `spotify:track:${track.id}`,
+        uri,
         generation: ++this.currentGeneration,
         status: 'ready',
       };
@@ -224,7 +254,7 @@ export class SpotifyProvider implements IMusicProvider {
         // cached one turns out to be gone (handled by the caller retry).
         const deviceId = this.connectDeviceId || (await this.getActiveDeviceId(token));
         if (deviceId) {
-          const url = `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`;
+          const url = `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`;
           const res = await spotifyFetch(url, {
             method: 'PUT',
             headers: {
@@ -238,6 +268,8 @@ export class SpotifyProvider implements IMusicProvider {
           });
 
           if (res.ok || res.status === 204) {
+            this.connectDeviceId = deviceId;
+            this.connectStartedUri = this.confirmedTrack.uri;
             this.confirmedTrack.status = 'playing';
             this.isPlayingState = true;
             this.lastPositionMs = positionMs;
@@ -285,14 +317,23 @@ export class SpotifyProvider implements IMusicProvider {
       return audiusProvider.pause();
     }
 
+    // R2-2: only pause Connect playback we started, on its device.
+    if (!this.canControlConnect()) {
+      if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
+      this.isPlayingState = false;
+      return;
+    }
     const token = await getValidSpotifyAccessToken();
     if (!token) return;
 
     try {
-      await spotifyFetch('https://api.spotify.com/v1/me/player/pause', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      await spotifyFetch(
+        `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(this.connectDeviceId!)}`,
+        {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
       if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
       this.isPlayingState = false;
     } catch (err) {
@@ -307,14 +348,18 @@ export class SpotifyProvider implements IMusicProvider {
       return ok;
     }
 
+    if (!this.canControlConnect()) return false;
     const token = await getValidSpotifyAccessToken();
     if (!token) return false;
 
     try {
-      const res = await spotifyFetch('https://api.spotify.com/v1/me/player/play', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await spotifyFetch(
+        `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(this.connectDeviceId!)}`,
+        {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
 
       if (res.ok || res.status === 204) {
         if (this.confirmedTrack) {
@@ -335,12 +380,13 @@ export class SpotifyProvider implements IMusicProvider {
       return audiusProvider.seek(positionMs);
     }
 
+    if (!this.canControlConnect()) return;
     const token = await getValidSpotifyAccessToken();
     if (!token) return;
 
     try {
       await spotifyFetch(
-        `https://api.spotify.com/v1/me/player/seek?position_ms=${Math.max(0, Math.round(positionMs))}`,
+        `https://api.spotify.com/v1/me/player/seek?position_ms=${Math.max(0, Math.round(positionMs))}&device_id=${encodeURIComponent(this.connectDeviceId!)}`,
         {
           method: 'PUT',
           headers: { Authorization: `Bearer ${token}` },
@@ -382,6 +428,8 @@ export class SpotifyProvider implements IMusicProvider {
       await this.pause().catch(() => {});
     }
     this.confirmedTrack = null;
+    this.connectStartedUri = null;
+    this.connectDeviceId = null;
     this.currentGeneration++;
     this.currentStatusCallback = null;
   }

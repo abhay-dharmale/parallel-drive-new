@@ -12,7 +12,14 @@ import JoinScreen from '../screens/JoinScreen';
 import DestinationScreen from '../screens/DestinationScreen';
 import ActiveDriveScreen from '../screens/ActiveDriveScreen';
 import MusicSearchScreen from '../screens/MusicSearchScreen';
-import VisualReviewScreen from '../screens/VisualReviewScreen';
+// R2-6: the dev Preview/VisualReview screen (fixture screens with
+// live side effects) must not ship in production. It is required
+// only in __DEV__ so Metro drops it — and its fixtures — from
+// release bundles entirely, and it is absent from linking below.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const VisualReviewScreen = __DEV__
+  ? require('../screens/VisualReviewScreen').default
+  : null;
 
 import { useTheme } from '../utils/theme';
 import LoadingScreen from '../components/LoadingScreen';
@@ -148,7 +155,7 @@ export default function RootNavigator(): React.ReactElement {
       lastProcessedUrlRef.current = url;
 
       const code = extractSessionCodeFromUrl(url);
-      if (url.includes('preview')) {
+      if (__DEV__ && url.includes('preview')) {
         let screenId: string | undefined;
         let themeMode: 'light' | 'dark' | undefined;
         const queryIdx = url.indexOf('?');
@@ -298,17 +305,17 @@ export default function RootNavigator(): React.ReactElement {
       ? 'ActiveDrive'
       : 'Home';
 
+  // R2-5/R2-6: deep links may reach ONLY the join flow (plus the
+  // empty Home path). Destination/ActiveDrive/MusicSearch/Preview
+  // were linkable with attacker-chosen params — mid-drive, a crafted
+  // destination link broadcast to the real partner under a fake
+  // displayName. Internal navigation is unaffected.
   const linking = {
     prefixes: ['paralleldrive://', 'https://parallel-drive-new.vercel.app'],
     config: {
       screens: {
         Home: '',
-        Setup: 'setup',
         Join: 'join',
-        Destination: 'destination',
-        ActiveDrive: 'drive',
-        MusicSearch: 'music-search',
-        VisualReview: 'preview',
       },
     },
   };
@@ -341,7 +348,9 @@ export default function RootNavigator(): React.ReactElement {
             animation: 'slide_from_bottom',
           }}
         />
-        <Stack.Screen name="VisualReview" component={VisualReviewScreen} />
+        {__DEV__ && VisualReviewScreen ? (
+          <Stack.Screen name="VisualReview" component={VisualReviewScreen} />
+        ) : null}
       </Stack.Navigator>
     </NavigationContainer>
   );

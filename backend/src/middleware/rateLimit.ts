@@ -16,10 +16,13 @@ function ipKey(req: Request): string {
   return ip;
 }
 
-// 60 search requests per minute per authenticated user (or IP fallback)
+// 20 search requests per minute per authenticated user (or IP
+// fallback). Tightened from 60 (audit R2-3): a human searching for
+// songs types a handful of queries a minute; 60/min existed only as
+// quota-burn headroom.
 export const searchLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 60,
+  max: 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many search requests. Please wait a moment.' },
@@ -83,5 +86,17 @@ export const sessionLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Please slow down.' },
+  keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+// YouTube search specifically: each uncached query costs 100 units
+// of a ~10k/day project quota (R2-3). 10/min/user on top of the
+// global daily budget guard in youtubeSearchService.
+export const youtubeSearchLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many YouTube searches. Please wait a moment.' },
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
 });

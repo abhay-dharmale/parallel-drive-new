@@ -25,7 +25,9 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
       loc.indexOf('async function verifySessionStillShareable'),
       loc.indexOf('try {\n  TaskManager.defineTask')
     );
-    assert.ok(fn.includes('if (error || !data) return false'), 'query error/missing row = no share');
+    assert.ok(fn.includes('if (error) return false'), 'query error = no share (transient)');
+    assert.ok(fn.includes('noteMissingSessionRead(sessionId)'), 'missing row counted toward R2-4 self-heal');
+    assert.ok(fn.includes('await selfHealDeadSession()'), 'confirmed-dead self-heals');
     assert.ok(fn.includes("data.status === 'waiting'"), 'waiting inside join window may share');
     assert.ok(fn.includes('WAITING_WINDOW_MS'), 'waiting window is bounded');
     assert.ok(fn.includes("data.status === 'active'"), 'active may share');
@@ -33,7 +35,7 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
       'all expiry timestamps are honoured');
     assert.ok(fn.includes('data.creator_id === userId || data.partner_id === userId'),
       'membership is required');
-    assert.ok(fn.includes('await stopBackgroundUpdates()'), 'confirmed-dead session stops background updates');
+    assert.ok(loc.includes('await stopBackgroundUpdates()'), 'self-heal stops background updates');
     assert.ok(fn.includes('catch {\n    return false;'), 'unexpected failure fails closed');
   });
 

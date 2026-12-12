@@ -28,6 +28,50 @@ const MEMORY_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const REDIS_CACHE_TTL_SECS = 24 * 60 * 60; // 24 hours
 const MAX_MEMORY_CACHE_ENTRIES = 200;
 
+// ─── Global daily quota budget (audit R2-3) ──────────────────────
+// search.list costs 100 units against a ~10,000/day project quota;
+// unique queries always cache-miss, so per-user limits alone cannot
+// protect the day. Every uncached upstream call first reserves its
+// unit cost against a global daily budget (Redis counter, memory
+// fallback). Over budget, YouTube search/trending degrade to empty
+// results — Audius keeps working — instead of the project quota
+// dying mid-drive for everyone. Budget is env-tunable for projects
+// with a raised quota; default leaves headroom under 10k.
+const YOUTUBE_SEARCH_COST_UNITS = 100;
+const YOUTUBE_TRENDING_COST_UNITS = 1;
+
+function dailyQuotaBudget(): number {
+  const fromEnv = Number(process.env.YOUTUBE_DAILY_QUOTA_BUDGET);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 8000;
+}
+
+async function reserveYouTubeQuota(costUnits: number): Promise<boolean> {
+  // Google quota resets at midnight Pacific; key the counter by the
+  // Pacific calendar day so the budget window tracks the real one.
+  const day = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  try {
+    const used = await redisService.incrementBy(
+      `pd:music:yt:quota:${day}`,
+      costUnits,
+      36 * 60 * 60
+    );
+    if (used > dailyQuotaBudget()) {
+      console.warn(
+        `[youtubeQuota] daily budget exhausted (${used}/${dailyQuotaBudget()} units); degrading to Audius-only`
+      );
+      return false;
+    }
+    return true;
+  } catch {
+    return true; // counter failure must not break music entirely
+  }
+}
+
 function pruneMemoryCache(): void {
   const now = Date.now();
   for (const [k, v] of memoryCache.entries()) {
@@ -93,6 +137,9 @@ export async function getTrendingYouTube(regionCode = 'IN', maxResults = 15): Pr
 
   const apiKey = process.env.YOUTUBE_API_KEY;
   if (!apiKey) {
+    return [];
+  }
+  if (!(await reserveYouTubeQuota(YOUTUBE_TRENDING_COST_UNITS))) {
     return [];
   }
 
@@ -183,7 +230,7 @@ export async function searchYouTube(query: string): Promise<YouTubeSongResult[]>
   // Tier 3: Fetch from Google YouTube Data API v3
   const apiKey = process.env.YOUTUBE_API_KEY;
 
-  if (apiKey) {
+  if (apiKey && (await reserveYouTubeQuota(YOUTUBE_SEARCH_COST_UNITS))) {
     const url = new URL('https://www.googleapis.com/youtube/v3/search');
     url.searchParams.set('part', 'snippet');
     url.searchParams.set('type', 'video');

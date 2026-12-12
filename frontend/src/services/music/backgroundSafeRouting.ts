@@ -40,6 +40,7 @@ import {
   isSpotifyConnected,
   spotifyApiFetch,
 } from './spotifyAuthService';
+import { isValidSpotifyTrackUri, sanitizeThumbnailUrl, spotifyTrackUriFromId } from './validation';
 
 export type PlaybackPath = 'youtube-webview' | 'spotify-connect' | 'audius-native';
 export type SafePlaybackPath = Exclude<PlaybackPath, 'youtube-webview'>;
@@ -88,11 +89,11 @@ export function isSpotifyPick(song: SafeRoutingSong): boolean {
   );
 }
 
-function spotifyUriFor(song: SafeRoutingSong): string {
-  if (song.uri) return song.uri;
-  return song.id.startsWith('spotify:track:')
-    ? song.id
-    : `spotify:track:${song.id}`;
+function spotifyUriFor(song: SafeRoutingSong): string | null {
+  // R2-2: never hand Connect an unvalidated partner URI.
+  if (isValidSpotifyTrackUri(song.uri)) return song.uri;
+  if (isValidSpotifyTrackUri(song.id)) return song.id;
+  return spotifyTrackUriFromId(song.id) ?? null;
 }
 
 /**
@@ -119,8 +120,12 @@ async function resolveConnectCandidate(
     const devicesRes = await spotifyApiFetch('/me/player/devices');
     if (!devicesRes || !devicesRes.ok) return null;
     const data = await devicesRes.json().catch(() => null);
-    const devices: unknown[] = Array.isArray(data?.devices) ? data.devices : [];
-    if (devices.length === 0) return null;
+    const devices: any[] = Array.isArray(data?.devices) ? data.devices : [];
+    // R2-2: candidacy mirrors prepare() — an ACTIVE device only;
+    // an idle home speaker must not become the migration target.
+    if (!devices.some((d) => d?.is_active)) return null;
+    const uri = spotifyUriFor(song);
+    if (!uri) return null;
 
     return {
       path: 'spotify-connect',
@@ -129,10 +134,10 @@ async function resolveConnectCandidate(
         id: song.id,
         title: song.title || '',
         artist: song.artist || '',
-        thumbnail: song.thumbnail ?? '',
+        thumbnail: sanitizeThumbnailUrl(song.thumbnail),
         duration: song.duration || 0,
         source: 'spotify',
-        uri: spotifyUriFor(song),
+        uri,
         // Deliberately NO audioUrl and NO youtubeVideoId: those are
         // what route a Spotify track onto the in-app stream / the
         // YouTube WebView. Their absence is the "force Connect" input
@@ -219,7 +224,7 @@ async function resolveAudiusCandidate(
         id: song.id,
         title: song.title || '',
         artist: song.artist || '',
-        thumbnail: song.thumbnail ?? '',
+        thumbnail: sanitizeThumbnailUrl(song.thumbnail),
         duration: match.duration || song.duration || 0,
         source: 'audius',
         audioUrl,

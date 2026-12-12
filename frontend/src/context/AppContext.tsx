@@ -33,6 +33,7 @@ import {
   PersistedSessionContext,
 } from '../services/sessionStorage';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
+import { sanitizePartnerSong } from '../services/music/validation';
 import {
   getEffectivePlaybackPath,
   resolveBackgroundSafeCandidates,
@@ -1470,7 +1471,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!payload || isDuplicate(payload.eventId)) return;
           const {
             eventId,
-            song,
+            song: rawSong,
             userName,
             sourceUserId,
             audioUrl: suppliedUrl,
@@ -1478,7 +1479,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             pathSwitch,
             forcedSafePath,
           } = payload;
-          if (!isFromPartner(sourceUserId) || !song || !song.id) return;
+          if (!isFromPartner(sourceUserId) || !rawSong || !rawSong.id) return;
+          // Audit R2-1/R2-2/R2-7: partner-supplied identifiers are
+          // untrusted input into native/WebView sinks (youtubeVideoId
+          // → iframe script interpolation, Spotify uri → Connect
+          // control, thumbnail → auto-fetched beacon). Validate the
+          // track identity strictly for its source and strip the
+          // rest; a malformed identity rejects the invite outright.
+          const song = sanitizePartnerSong(rawSong);
+          if (!song) {
+            console.warn('[music] invite rejected: malformed partner track identity');
+            return;
+          }
           // A background-safe migration invite (PR #23): the sender
           // is keeping THIS song alive across a backgrounding, not
           // proposing a new one. Both flags must be present — a lone
@@ -2681,6 +2693,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // is the pending proposal's proposer.
         if (!isFromPartner(decisionUserId)) return;
         if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
+        // F8 residual: the decision must name the pending proposal.
+        // A decision for an unknown/stale proposalId is ignored —
+        // otherwise any partner broadcast could clear/accept state
+        // for a proposal that was never made on this device.
+        const pendingProposal = routeProposalRef.current;
+        if (
+          !pendingProposal ||
+          !proposalId ||
+          (pendingProposal.proposalId !== proposalId &&
+            pendingProposal.id !== proposalId)
+        ) {
+          return;
+        }
 
         if (decision === 'accepted') {
           dispatch({
@@ -2855,6 +2880,39 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!isFromPartner(sourceUserId)) return;
 
         if (action === 'end_now') {
+          // R2-8: do not clear the session on broadcast alone. The
+          // legit flow broadcasts just before its PATCH lands, so
+          // confirm against the server after a short delay (one
+          // retry): if the server still shows the drive active,
+          // this end_now was forged/desynced and clearing would
+          // lock this device out of a live session. If the server
+          // cannot be reached at all, fall back to clearing — the
+          // heartbeat could not converge a dead network either.
+          const endingSessionId = activeSessionIdRef.current;
+          let confirmedEnded = !endingSessionId;
+          let serverReachable = false;
+          for (let attempt = 0; attempt < 2 && !confirmedEnded; attempt++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            if (activeSessionIdRef.current !== endingSessionId) return;
+            try {
+              const res = await authFetch(`/api/sessions/${endingSessionId}`);
+              if (res.ok) {
+                serverReachable = true;
+                const serverSession = (await res.json()) as { status?: string };
+                if (serverSession.status === 'ended') confirmedEnded = true;
+              } else if (res.status === 404 || res.status === 410) {
+                serverReachable = true;
+                confirmedEnded = true;
+              }
+            } catch {
+              // unreachable: retry once, then fall back below
+            }
+          }
+          if (!confirmedEnded && serverReachable) {
+            console.warn('[session_decision] end_now not confirmed by server; ignoring');
+            return;
+          }
+          if (activeSessionIdRef.current !== endingSessionId) return;
           notify({
             id: `session-ended-${Date.now()}`,
             type: 'session',
@@ -3086,11 +3144,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   localTickSequenceRef.current = 0;
                   dispatch({ type: 'SET_MUSIC_REVISION', payload: sRev });
 
-                  if (s.songMetadata) {
+                  // Late-join snapshot metadata is partner-supplied
+                  // too (R2-1/R2-7): same strict validation as the
+                  // invite path, and its audioUrl is never fetched
+                  // (F5) — canonical resolution only, below.
+                  const snapshotSong = sanitizePartnerSong(s.songMetadata);
+                  if (snapshotSong) {
                   const nowServerMs = Date.now() + clockOffsetMsRef.current;
                   const isSameSong = musicRef.current.currentSong?.id === s.songId;
 
-                  dispatch({ type: 'SET_CURRENT_SONG', payload: s.songMetadata });
+                  dispatch({ type: 'SET_CURRENT_SONG', payload: snapshotSong });
                   dispatch({ type: 'SET_TICK_AUTHORITY', payload: s.playbackAuthorityUserId });
                   dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: s.eventId });
 
@@ -3125,8 +3188,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       if (!musicRef.current.isPlaying) {
                         await audioService.resumeAudio();
                       }
-                    } else if (s.songMetadata?.audioUrl) {
-                      await audioService.prepareAudio(s.songId, s.songMetadata.audioUrl);
+                    } else {
+                      // Canonical resolution only (F5): never the
+                      // snapshot's partner-supplied audioUrl.
+                      await audioService.prepareTrack({
+                        ...snapshotSong,
+                        source: snapshotSong.source ?? 'audius',
+                        audioUrl:
+                          snapshotSong.source === 'audius' || !snapshotSong.source
+                            ? `https://api.audius.co/v1/tracks/${encodeURIComponent(snapshotSong.id)}/stream?app_name=ParallelDrive`
+                            : '',
+                      });
                       await audioService.playPreparedAudio(s.songId, targetPos);
                     }
 
@@ -3144,8 +3216,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       if (Math.abs(s.positionMs - localPos) > 600) {
                         await audioService.seekAudio(s.positionMs);
                       }
-                    } else if (s.songMetadata?.audioUrl) {
-                      await audioService.prepareAudio(s.songId, s.songMetadata.audioUrl);
+                    } else {
+                      await audioService.prepareTrack({
+                        ...snapshotSong,
+                        source: snapshotSong.source ?? 'audius',
+                        audioUrl:
+                          snapshotSong.source === 'audius' || !snapshotSong.source
+                            ? `https://api.audius.co/v1/tracks/${encodeURIComponent(snapshotSong.id)}/stream?app_name=ParallelDrive`
+                            : '',
+                      });
                       await audioService.seekAudio(s.positionMs);
                     }
 
@@ -4319,7 +4398,11 @@ export function broadcastDestinationSet(
   userName: string,
   userId: string
 ): void {
-  console.log('[destination_set] broadcasting to channel:', { destination, userName, userId });
+  // Run-2 Low: destination coordinates + userId must not land in
+  // release logcat. Dev-only, and even then name-only.
+  if (__DEV__) {
+    console.log('[destination_set] broadcasting destination:', destination.name);
+  }
   channel
     .send({
       type: 'broadcast',
@@ -4333,7 +4416,7 @@ export function broadcastDestinationSet(
       },
     })
     .then((res) => {
-      console.log('[destination_set] broadcast sent result:', res);
+      if (__DEV__) console.log('[destination_set] broadcast sent result:', res);
     })
     .catch((err) => {
       console.error('[destination_set] broadcast sent error:', err);

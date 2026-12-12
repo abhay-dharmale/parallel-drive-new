@@ -203,6 +203,40 @@ const redisService = {
     return setMemoryCacheIfNewer(key, strVal, newRevision, newEventId, ttlSeconds);
   },
 
+  /**
+   * Atomic counter increment with TTL on first write (quota guard).
+   * Redis INCR when available; in-memory fallback otherwise (per
+   * instance — a bound, not an exact global count, when Redis is
+   * down). Returns the new value.
+   */
+  async incrementBy(key: string, amount: number, ttlSeconds: number): Promise<number> {
+    const r = getRedis();
+    if (r) {
+      try {
+        const value = await r.incrby(key, amount);
+        if (value === amount) {
+          await r.expire(key, ttlSeconds).catch(() => {});
+        }
+        return value;
+      } catch (err) {
+        console.warn('[redis] incrementBy error:', (err as Error).message);
+      }
+    }
+    pruneMemoryCache();
+    const mem = memoryCache.get(key);
+    const current =
+      mem && Date.now() < mem.expiresAt ? Number(mem.value) || 0 : 0;
+    const next = current + amount;
+    memoryCache.set(key, {
+      value: String(next),
+      expiresAt:
+        mem && Date.now() < mem.expiresAt
+          ? mem.expiresAt
+          : Date.now() + Math.max(1, ttlSeconds) * 1000,
+    });
+    return next;
+  },
+
   async del(key: string): Promise<void> {
     memoryCache.delete(key);
     const r = getRedis();
