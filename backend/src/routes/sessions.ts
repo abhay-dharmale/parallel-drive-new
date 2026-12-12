@@ -244,8 +244,15 @@ router.post(
       const maxExpiresAt = new Date(now + 24 * 60 * 60 * 1000).toISOString();   // 24-hour absolute maximum
       const partnerLastSeenAt = activatedAt;
 
-      // Set partner and activate session atomically with lifecycle timestamps
-      const { error: updateError } = await supabase
+      // Atomic claim (audit F4): the update only lands while the
+      // session is still waiting AND unclaimed, so two concurrent
+      // joiners cannot both succeed — the loser's update matches
+      // zero rows and gets a clean SESSION_FULL with no session UUID
+      // or destination leaked. Previously the update filtered only
+      // by id: both joiners got 200 + UUID + destination and the
+      // second silently overwrote partner_id, leaving the displaced
+      // joiner broadcasting into the channel.
+      const { data: claimed, error: updateError } = await supabase
         .from('sessions')
         .update({
           partner_id: userId,
@@ -255,11 +262,20 @@ router.post(
           max_expires_at: maxExpiresAt,
           partner_last_seen_at: partnerLastSeenAt,
         })
-        .eq('id', session.id);
+        .eq('id', session.id)
+        .eq('status', 'waiting')
+        .is('partner_id', null)
+        .select('id');
 
       if (updateError) {
         console.error(`[sessions/join][${reqId}] update error:`, updateError.message, updateError.code);
         res.status(500).json({ error: 'Failed to join session', code: updateError.code || 'DB_ERROR' });
+        return;
+      }
+
+      if (!claimed || claimed.length === 0) {
+        console.warn(`[sessions/join][${reqId}] REFUSED user=${userId} reason=SESSION_FULL_RACE session=${session.id}`);
+        res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
         return;
       }
 
@@ -857,17 +873,44 @@ export function safeMediaUrl(value: unknown): string | null {
     return null;
   }
   if (url.protocol !== 'https:') return null;
-  const host = url.hostname.toLowerCase();
+  // URL.hostname keeps IPv6 brackets in some runtimes and strips
+  // them in others; normalise before range checks so the IPv6
+  // guards below can never be dead code (audit F5).
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (host === 'localhost' || host.endsWith('.local')) return null;
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) {
+    if (
+      a === 10 || a === 127 || a === 0 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127) // CGNAT 100.64.0.0/10
+    ) {
       return null;
     }
   }
-  if (host === '::1' || host.startsWith('fe80:')) return null;
-  return value;
+  if (host.includes(':')) {
+    // IPv6 literal: block loopback, unspecified, link-local
+    // (fe80::/10), unique-local (fc00::/7), and IPv4-mapped forms
+    // (the mapped IPv4 tail is range-checked by the rules above
+    // only when written dotted — hex-tail mapped forms are blocked
+    // outright; no legitimate media CDN uses them).
+    const h = host;
+    if (
+      h === '::1' || h === '::' ||
+      /^fe[89ab]/.test(h) ||
+      /^f[cd]/.test(h) ||
+      h.startsWith('::ffff:')
+    ) {
+      return null;
+    }
+  }
+  // Return the normalised URL, not the raw input: parser quirks
+  // (credentials, fragments, odd encodings) must not ride through.
+  if (url.username || url.password) return null;
+  return url.href;
 }
 
 export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {

@@ -174,7 +174,7 @@ export default function StatusSheet({
       if (onSendVibe) {
         onSendVibe(item.emoji, item.label);
       } else if (channel) {
-        broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver');
+        broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
       }
 
       // Feedback is the header subtitle swap only — no banner.
@@ -203,7 +203,7 @@ export default function StatusSheet({
     if (onSendMessage) {
       onSendMessage(trimmed, NOTE_EMOJI);
     } else if (channel) {
-      broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI);
+      broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id);
     }
 
     setSentToast(`✓ Note sent to ${partnerName}`);

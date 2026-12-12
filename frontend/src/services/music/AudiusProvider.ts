@@ -241,7 +241,24 @@ export class AudiusProvider implements IMusicProvider {
       songId && !track.youtubeVideoId
         ? `https://api.audius.co/v1/tracks/${encodeURIComponent(songId)}/stream?app_name=ParallelDrive`
         : undefined;
-    const audioUrl = track.audioUrl || canonicalUrl;
+    // Audit F5: only Audius-hosted stream URLs are ever fetched.
+    // A track carrying an arbitrary audioUrl (partner-supplied via
+    // a music invite) falls back to the canonical Audius stream
+    // for its id instead of making this phone fetch a stranger's URL.
+    const suppliedUrl = track.audioUrl;
+    const suppliedHostOk = (() => {
+      if (!suppliedUrl) return false;
+      try {
+        const u = new URL(suppliedUrl);
+        return (
+          u.protocol === 'https:' &&
+          (u.hostname === 'audius.co' || u.hostname.endsWith('.audius.co'))
+        );
+      } catch {
+        return false;
+      }
+    })();
+    const audioUrl = (suppliedHostOk ? suppliedUrl : undefined) || canonicalUrl;
     if (!songId || !audioUrl) return null;
 
     if (onStatusUpdate) {

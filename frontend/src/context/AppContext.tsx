@@ -733,6 +733,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   alwaysAllowRef.current = state.alwaysAllowMusic;
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
+  const routeProposalRef = useRef(state.routeProposal);
+  routeProposalRef.current = state.routeProposal;
 
   // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
@@ -1278,6 +1280,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         return false;
       };
 
+      // ── Partner sender binding (audit F7) ─────────────────────
+      // Every broadcast handler verifies the payload's sender id is
+      // the paired partner — not merely "not me". Payload sender ids
+      // are self-asserted, so this is defence-in-depth behind the
+      // realtime.messages RLS (which restricts the channel to the
+      // two participants): it stops a participant forging events
+      // that claim to come from the OTHER participant (e.g. the
+      // proposer forging route_decision acceptance), and it fails
+      // CLOSED while the partner is not yet known — previously
+      // location_update adopted any non-self fix as the partner's
+      // in exactly that window. partner_joined is the one exception
+      // (the partner is by definition not known yet; reconcile
+      // verifies against server truth).
+      const isFromPartner = (senderId: unknown): boolean => {
+        const partnerId = partnerRef.current?.id;
+        return !!partnerId && typeof senderId === 'string' && senderId === partnerId;
+      };
+
       // ── location_update (strictly validated) ──────────────────
       channel.on('broadcast', { event: 'location_update' }, ({ payload }) => {
         if (!payload || typeof payload !== 'object') return;
@@ -1316,8 +1336,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // access-controlled by the backend alone, so a payload from any
         // other user id (forged or stray) is dropped here — previously
         // any non-self id was rendered as the partner's live position.
-        const expectedPartnerId = partnerRef.current?.id;
-        if (expectedPartnerId && senderUserId !== expectedPartnerId) {
+        if (!isFromPartner(senderUserId)) {
           return;
         }
 
@@ -1349,7 +1368,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!payload || isDuplicate(payload.eventId)) return;
 
           const { destination, userName, sourceUserId } = payload;
-          if (sourceUserId === userRef.current?.id || !destination) return;
+          if (!isFromPartner(sourceUserId) || !destination) return;
 
           // Shared-drive semantics: a destination set by either driver applies to BOTH.
           // The old flow only prompted (KEEP/CHANGE) when the receiver already had a
@@ -1387,7 +1406,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!payload || isDuplicate(payload.eventId)) return;
 
           const { destination, userName, sourceUserId } = payload;
-          if (sourceUserId === userRef.current?.id || !destination) return;
+          if (!isFromPartner(sourceUserId) || !destination) return;
 
           // Auto-apply + notify (same shared-drive semantics as destination_set).
           // The previous opt-in SYNC THEIRS / KEEP MINE prompt left the two maps
@@ -1423,7 +1442,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         ({ payload }: { payload: any }) => {
           if (!payload || isDuplicate(payload.eventId)) return;
           const { userName, sourceUserId } = payload;
-          if (sourceUserId === userRef.current?.id) return;
+          if (!isFromPartner(sourceUserId)) return;
           if (!myDestinationRef.current) return;
 
           // Auto-apply + notify, consistent with set/change above.
@@ -1459,7 +1478,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             pathSwitch,
             forcedSafePath,
           } = payload;
-          if (sourceUserId === userRef.current?.id || !song || !song.id) return;
+          if (!isFromPartner(sourceUserId) || !song || !song.id) return;
           // A background-safe migration invite (PR #23): the sender
           // is keeping THIS song alive across a backgrounding, not
           // proposing a new one. Both flags must be present — a lone
@@ -1584,7 +1603,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               // not become its error.
             }
 
-            let resolvedAudioUrl = suppliedUrl || song.audioUrl || '';
+            // Audit F5: partner-supplied URLs are NEVER fetched. The
+            // invite's audioUrl / song.audioUrl are attacker-controlled
+            // strings that this phone would load in its media player
+            // (IP beacon / parser exposure, auto-fetched under
+            // Always-Allow). Resolve only from the track identity:
+            // canonical Audius stream below, or the backend resolver.
+            void suppliedUrl;
+            let resolvedAudioUrl = '';
             if (!resolvedAudioUrl && (song.source === 'audius' || !song.source)) {
               // Receiver parity with the selector's fast path: an Audius
               // track prepares against the public stream URL directly.
@@ -1906,7 +1932,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_ready' },
         async ({ payload }: { payload: any }) => {
           if (!payload) return;
-          const { eventId, songId, eventSeq } = payload;
+          const { eventId, songId, eventSeq, receiverUserId } = payload;
+          if (!isFromPartner(receiverUserId)) return;
           const currentSong = musicRef.current.currentSong;
 
           if (typeof eventSeq === 'number' && eventSeq < musicEventSeqRef.current) {
@@ -2060,6 +2087,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!eventId || !songId || !authorityUserId) {
             return;
           }
+          if (!isFromPartner(authorityUserId)) return;
 
           if (typeof eventSeq === 'number') {
             if (eventSeq < musicEventSeqRef.current) {
@@ -2209,6 +2237,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           !p.authorityUserId ||
           !tickAuthority ||
           p.authorityUserId !== tickAuthority ||
+          !isFromPartner(p.authorityUserId) ||
           p.authorityUserId === userRef.current?.id ||
           typeof p.positionMs !== 'number' ||
           !isFinite(p.positionMs) ||
@@ -2591,7 +2620,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           deltaDurationSeconds,
         } = payload;
 
-        if (proposerUserId === userRef.current?.id) return;
+        if (!isFromPartner(proposerUserId)) return;
 
         // Strict location privacy check: reject payload if raw coordinates were sent
         if (payload.coordinates || payload.geometry || payload.coords || payload.polyline) {
@@ -2644,7 +2673,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           alternativeRouteSummary,
         } = payload;
 
-        if (decisionUserId === userRef.current?.id) return;
+        // The decider is the partner who RECEIVED the proposal —
+        // never the proposer. Binding to partner alone is not
+        // enough: on the receiver's phone the proposer IS the
+        // partner, so a forged acceptance from the proposer would
+        // pass a partner check (audit F8). Reject when the decider
+        // is the pending proposal's proposer.
+        if (!isFromPartner(decisionUserId)) return;
+        if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
 
         if (decision === 'accepted') {
           dispatch({
@@ -2681,7 +2717,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // (ActiveDriveScreen renders the prompt from state.navInvite).
       channel.on('broadcast', { event: 'navigation_started' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
-        if (payload.sourceUserId === userRef.current?.id) return;
+        if (!isFromPartner(payload.sourceUserId)) return;
         const fromName = payload.userName || 'Partner';
         dispatch({ type: 'SET_NAV_INVITE', payload: { fromName, at: Date.now() } });
         notify({
@@ -2696,7 +2732,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
-        if (payload.sourceUserId === userRef.current?.id) return;
+        if (!isFromPartner(payload.sourceUserId)) return;
         // Clear any pending invite; never force-stop this device's own
         // navigation — just let the user know.
         dispatch({ type: 'SET_NAV_INVITE', payload: null });
@@ -2738,7 +2774,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           byName?: string;
           destinationName?: string;
         };
-        if (!byUserId || byUserId === userRef.current?.id) return;
+        if (!isFromPartner(byUserId)) return;
         const name = byName || partnerRef.current?.displayName || 'Partner';
         notify({
           id: payload.eventId || `nav-ended-${Date.now()}`,
@@ -2757,11 +2793,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        const { vibeEmoji, userName, message } = payload as {
+        const { vibeEmoji, userName, message, sourceUserId } = payload as {
           vibeEmoji: string;
           userName: string;
           message?: string;
+          sourceUserId?: string;
         };
+        if (!isFromPartner(sourceUserId)) return;
         playVibeSound(categorizeVibe(vibeEmoji, message));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -2777,11 +2815,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        const { message, userName, emoji } = payload as {
+        const { message, userName, emoji, sourceUserId } = payload as {
           message: string;
           userName: string;
           emoji?: string;
+          sourceUserId?: string;
         };
+        if (!isFromPartner(sourceUserId)) return;
         playVibeSound(categorizeVibe(emoji, message));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -2798,14 +2838,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ── Session Decision (continuation / termination broadcast) ──
       channel.on('broadcast', { event: 'session_decision' }, async ({ payload }) => {
         if (!payload) return;
-        const { action, leaseExpiresAt, maxExpiresAt, scheduledEndAt, checkinId, userName } = payload as {
+        const { action, leaseExpiresAt, maxExpiresAt, scheduledEndAt, checkinId, userName, sourceUserId } = payload as {
           action: string;
           leaseExpiresAt?: string;
           maxExpiresAt?: string;
           scheduledEndAt?: string | null;
           checkinId?: string;
           userName?: string;
+          sourceUserId?: string;
         };
+        // Only the paired partner may end/extend this drive
+        // (audit F7: a forged end_now locked the victim out of a
+        // still-active session). Older builds that don't send
+        // sourceUserId are ignored here; the heartbeat and
+        // postgres_changes backstops still converge session end.
+        if (!isFromPartner(sourceUserId)) return;
 
         if (action === 'end_now') {
           notify({
@@ -4242,12 +4289,13 @@ export function broadcastVibe(
   channel: RealtimeChannel,
   emoji: string,
   userName: string,
-  message?: string
+  message?: string,
+  sourceUserId?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'vibe_sent',
-    payload: { vibeEmoji: emoji, userName, message },
+    payload: { vibeEmoji: emoji, userName, message, sourceUserId },
   });
 }
 
@@ -4255,12 +4303,13 @@ export function broadcastMessage(
   channel: RealtimeChannel,
   message: string,
   userName: string,
-  emoji?: string
+  emoji?: string,
+  sourceUserId?: string
 ): void {
   channel.send({
     type: 'broadcast',
     event: 'quick_message',
-    payload: { message, userName, emoji },
+    payload: { message, userName, emoji, sourceUserId },
   });
 }
 
@@ -4432,7 +4481,8 @@ export function broadcastSessionDecision(
   maxExpiresAt?: string,
   scheduledEndAt?: string | null,
   checkinId?: string,
-  userName?: string
+  userName?: string,
+  sourceUserId?: string
 ): void {
   channel.send({
     type: 'broadcast',
@@ -4444,6 +4494,7 @@ export function broadcastSessionDecision(
       scheduledEndAt,
       checkinId,
       userName,
+      sourceUserId,
     },
   }).catch(() => {});
 }
@@ -4467,7 +4518,8 @@ export async function broadcastSessionDecisionAcked(
   maxExpiresAt?: string,
   scheduledEndAt?: string | null,
   checkinId?: string,
-  userName?: string
+  userName?: string,
+  sourceUserId?: string
 ): Promise<boolean> {
   const sendOnce = async (): Promise<string> => {
     try {
@@ -4482,6 +4534,7 @@ export async function broadcastSessionDecisionAcked(
             scheduledEndAt,
             checkinId,
             userName,
+            sourceUserId,
           },
         }),
         new Promise<string>((resolve) => setTimeout(() => resolve('cap'), 900)),
