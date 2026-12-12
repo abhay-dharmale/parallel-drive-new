@@ -1,3 +1,18 @@
+// Production builds must carry real RevenueCat keys (audit F6):
+// without them Pro fails closed for every install, so fail the
+// build loudly instead of shipping a silently-locked app.
+if (process.env.EAS_BUILD_PROFILE === 'production') {
+  const missing = [
+    'EXPO_PUBLIC_REVENUECAT_APPLE_KEY',
+    'EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY',
+  ].filter((name) => !process.env[name] || process.env[name].includes('demo'));
+  if (missing.length > 0) {
+    throw new Error(
+      `Production build missing RevenueCat keys: ${missing.join(', ')} (set them in EAS env)`
+    );
+  }
+}
+
 // app.config.js — Expo configuration
 // Uses CommonJS (module.exports) because Expo reads this before any transpilation.
 // dotenv is loaded by Expo CLI automatically for EXPO_PUBLIC_ prefixed vars.
@@ -69,6 +84,17 @@ module.exports = {
       // allows ASKING via the system settings intent; the user
       // decides. See services/batteryExemption.ts.
       'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    ],
+    // Permissions library manifests inject but the app never uses
+    // (audit Low — verified: no microphone, overlay, or external
+    // storage API anywhere in src). Blocked so a prebuild cannot
+    // reintroduce them; the tracked AndroidManifest removes them
+    // for direct Gradle builds too.
+    blockedPermissions: [
+      'android.permission.RECORD_AUDIO',
+      'android.permission.SYSTEM_ALERT_WINDOW',
+      'android.permission.READ_EXTERNAL_STORAGE',
+      'android.permission.WRITE_EXTERNAL_STORAGE',
     ],
   },
   plugins: [

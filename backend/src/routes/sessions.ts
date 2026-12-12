@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
-import { sessionLimiter, joinLimiter } from '../middleware/rateLimit';
+import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
@@ -81,6 +81,7 @@ async function upsertUser(userId: string, displayName: string): Promise<void> {
 router.post(
   '/create',
   requireAuth,
+  createLimiter,
   sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
@@ -107,6 +108,24 @@ router.post(
         upsertUser(userId, displayName.trim()),
         getUniqueCode(),
       ]);
+      // Cap concurrent waiting sessions per creator (audit Low:
+      // unbounded creation fed code-guessing economics — every
+      // waiting code is another live target). Three is far above
+      // any real coordination pattern.
+      const { count: waitingCount } = await supabase
+        .from('sessions')
+        .select('id', { count: 'exact', head: true })
+        .eq('creator_id', userId)
+        .eq('status', 'waiting')
+        .gt('created_at', new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString());
+      if ((waitingCount ?? 0) >= 3) {
+        res.status(429).json({
+          error: 'Too many waiting drives. End one before creating another.',
+          code: 'TOO_MANY_WAITING_SESSIONS',
+        });
+        return;
+      }
+
       const nowIso = new Date().toISOString();
 
       const { data: session, error: sessionError } = await supabase
@@ -196,7 +215,7 @@ router.post(
         // Log every refusal: join failures used to be invisible in the
         // backend logs, making "works on create, fails on join" cases
         // undiagnosable after the fact.
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=NOT_FOUND_OR_NOT_WAITING`);
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=NOT_FOUND_OR_NOT_WAITING`);
         res.status(404).json({ error: 'Session not found or already started', code: 'SESSION_NOT_FOUND' });
         return;
       }
@@ -209,7 +228,7 @@ router.post(
       const sessionCreatedAt = new Date(session.created_at).getTime();
       const waitingWindowMs = 2 * 60 * 60 * 1000;
       if (Date.now() - sessionCreatedAt > waitingWindowMs) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=SESSION_EXPIRED session=${session.id} created_at=${session.created_at}`);
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=SESSION_EXPIRED session=${session.id} created_at=${session.created_at}`);
         // Expire session server-side
         await supabase
           .from('sessions')
@@ -225,13 +244,13 @@ router.post(
       }
 
       if (session.partner_id) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=SESSION_FULL session=${session.id}`);
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=SESSION_FULL session=${session.id}`);
         res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
         return;
       }
 
       if (session.creator_id === userId) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase()} user=${userId} reason=CANNOT_JOIN_OWN_SESSION session=${session.id}`);
+        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=CANNOT_JOIN_OWN_SESSION session=${session.id}`);
         res.status(400).json({ error: 'Cannot join your own session', code: 'CANNOT_JOIN_OWN_SESSION' });
         return;
       }

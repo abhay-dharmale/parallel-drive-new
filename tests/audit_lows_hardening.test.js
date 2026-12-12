@@ -1,0 +1,75 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+
+test('refusal logs mask session codes like success logs', () => {
+  const s = read('backend/src/routes/sessions.ts');
+  assert.ok(!s.includes('REFUSED code=${code.trim().toUpperCase()} user'));
+  assert.equal((s.match(/REFUSED code=\$\{code\.trim\(\)\.toUpperCase\(\)\.slice\(0, 2\)\}••/g) || []).length, 4);
+});
+
+test('geocoding rounds GPS bias to 2 decimals for Photon and Nominatim', () => {
+  const g = read('frontend/src/services/geocodingService.ts');
+  assert.ok(g.includes('Math.round(bias.latitude * 100) / 100'));
+  assert.ok(!g.includes('&lat=${bias.latitude}'));
+  assert.ok(!g.includes('viewbox=${bias.longitude - 1.5}'));
+});
+
+test('IP pre-limiter runs before auth on all /api routes; creation IP-limited', () => {
+  const app = read('backend/src/app.ts');
+  assert.ok(app.indexOf("app.use('/api', authPreLimiter)") < app.indexOf("app.use('/api/sessions'"));
+  const rl = read('backend/src/middleware/rateLimit.ts');
+  assert.ok(rl.includes('export const authPreLimiter'));
+  assert.ok(rl.includes('export const createLimiter'));
+  const s = read('backend/src/routes/sessions.ts');
+  assert.ok(s.includes("'/create',\n  requireAuth,\n  createLimiter,"));
+});
+
+test('waiting sessions capped per creator', () => {
+  const s = read('backend/src/routes/sessions.ts');
+  assert.ok(s.includes('TOO_MANY_WAITING_SESSIONS'));
+  assert.ok(s.includes('(waitingCount ?? 0) >= 3'));
+});
+
+test('music proxy requires a live drive; forceRefresh is quota-capped', () => {
+  const m = read('backend/src/routes/youtubeMusic.ts');
+  assert.ok(m.includes('requireLiveDrive'));
+  assert.equal((m.match(/requireLiveDrive,/g) || []).length, 3);
+  assert.ok(m.includes('forceRefreshAllowed(req.userId'));
+});
+
+test('RevenueCat demo keys fail closed outside __DEV__', () => {
+  const p = read('frontend/src/services/purchaseService.ts');
+  assert.ok(p.includes('if (!__DEV__) return false;'));
+  assert.ok(!p.includes('default unlocked in demo-key builds'));
+  assert.ok(p.includes('Purchases are unavailable in this build.'));
+  const cfg = read('frontend/app.config.js');
+  assert.ok(cfg.includes("EAS_BUILD_PROFILE === 'production'"));
+  assert.ok(cfg.includes('EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY'));
+});
+
+test('android unused permissions blocked/removed; AsyncStorage excluded from backup', () => {
+  const cfg = read('frontend/app.config.js');
+  for (const perm of ['RECORD_AUDIO', 'SYSTEM_ALERT_WINDOW', 'READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE']) {
+    assert.ok(cfg.includes(`blockedPermissions`) && cfg.includes(perm), perm);
+  }
+  const manifest = read('frontend/android/app/src/main/AndroidManifest.xml');
+  assert.ok(manifest.includes('RECORD_AUDIO" tools:node="remove"'));
+  assert.ok(manifest.includes('android:fullBackupContent="@xml/backup_rules"'));
+  assert.ok(manifest.includes('android:dataExtractionRules="@xml/data_extraction_rules"'));
+  assert.ok(read('frontend/android/app/src/main/res/xml/backup_rules.xml').includes('RKStorage'));
+  assert.ok(read('frontend/android/app/src/main/res/xml/data_extraction_rules.xml').includes('RKStorage'));
+});
+
+test('pg_cron cleanup migration schedules existing cleanup function idempotently', () => {
+  const sql = read('supabase/migrations/20261212_cleanup_cron.sql');
+  assert.ok(sql.includes('create extension if not exists pg_cron'));
+  assert.ok(sql.includes("cron.unschedule('parallel-drive-cleanup')"));
+  assert.ok(sql.includes('cleanup_expired_sessions()'));
+});
+
+test('backend test scripts excluded from production dist build', () => {
+  assert.ok(read('backend/tsconfig.json').includes('"src/scripts"'));
+});

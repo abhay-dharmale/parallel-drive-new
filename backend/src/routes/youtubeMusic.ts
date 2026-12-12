@@ -1,4 +1,5 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
+import { supabase } from '../services/supabaseClient';
 import { searchSongs, getAudioUrl, getTrackInfo, getTrendingTracks } from '../services/youtubeMusicService';
 import { searchYouTube, getTrendingYouTube } from '../services/youtubeSearchService';
 import { searchLimiter, playLimiter } from '../middleware/rateLimit';
@@ -6,12 +7,72 @@ import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 
+// Entitlement gate (audit Low): the music proxy spends upstream
+// quota, so it serves only users who are actually in a live drive
+// (creator or partner of a waiting/active session) — an anonymous
+// account with no drive cannot burn the proxy. There is no
+// server-side Pro entitlement store yet; live-drive membership is
+// the entitlement the backend can verify. Positive results cache
+// for 60s per user so searches do not each cost a DB read.
+const entitlementCache = new Map<string, number>();
+
+async function requireLiveDrive(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const userId = (req as any).userId as string | undefined;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  const cachedUntil = entitlementCache.get(userId) ?? 0;
+  if (cachedUntil > Date.now()) {
+    next();
+    return;
+  }
+  try {
+    const { data } = await supabase
+      .from('sessions')
+      .select('id')
+      .or(`creator_id.eq.${userId},partner_id.eq.${userId}`)
+      .in('status', ['waiting', 'active'])
+      .limit(1);
+    if (data && data.length > 0) {
+      entitlementCache.set(userId, Date.now() + 60_000);
+      next();
+      return;
+    }
+  } catch {
+    // Fail closed below.
+  }
+  res.status(403).json({
+    error: 'Music is available during a drive.',
+    code: 'NO_LIVE_DRIVE',
+  });
+}
+
+// forceRefresh bypasses the audio-URL cache and spends an upstream
+// resolution; cap it per user (audit Low). Over-quota requests are
+// served the cached URL instead of erroring — quota protected,
+// playback unaffected.
+const forceRefreshLog = new Map<string, number[]>();
+
+function forceRefreshAllowed(userId: string): boolean {
+  const now = Date.now();
+  const recent = (forceRefreshLog.get(userId) ?? []).filter((t) => now - t < 60_000);
+  if (recent.length >= 5) {
+    forceRefreshLog.set(userId, recent);
+    return false;
+  }
+  recent.push(now);
+  forceRefreshLog.set(userId, recent);
+  return true;
+}
+
 // Real per-source charts for the music tabs' default content.
 // Spotify trending is served client-side with the user's own token
 // (the backend holds no Spotify credentials), so it is rejected here.
 router.get(
   '/trending',
   requireAuth,
+  requireLiveDrive,
   searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const source = typeof req.query.source === 'string' ? req.query.source : 'audius';
@@ -38,6 +99,7 @@ router.get(
 router.get(
   '/search',
   requireAuth,
+  requireLiveDrive,
   searchLimiter,
   async (req: Request, res: Response): Promise<void> => {
     // Cap the query before it reaches the upstream search APIs: a
@@ -75,11 +137,13 @@ router.get(
 router.get(
   '/play/:trackId',
   requireAuth,
+  requireLiveDrive,
   playLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const startTime = Date.now();
     const trackId = typeof req.params.trackId === 'string' ? req.params.trackId : undefined;
-    const forceRefresh = req.query.forceRefresh === 'true';
+    const forceRefresh =
+      req.query.forceRefresh === 'true' && forceRefreshAllowed(req.userId as string);
     const correlationId = (req.headers['x-correlation-id'] as string) || `m-${Date.now()}`;
 
     if (!trackId || !/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
