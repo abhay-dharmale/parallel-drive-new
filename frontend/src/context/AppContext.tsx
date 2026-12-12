@@ -2796,7 +2796,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       });
 
       // ── Session Decision (continuation / termination broadcast) ──
-      channel.on('broadcast', { event: 'session_decision' }, ({ payload }) => {
+      channel.on('broadcast', { event: 'session_decision' }, async ({ payload }) => {
         if (!payload) return;
         const { action, leaseExpiresAt, maxExpiresAt, scheduledEndAt, checkinId, userName } = payload as {
           action: string;
@@ -2816,7 +2816,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${userName || 'Your partner'} ended the driving session.`,
             duration: 5000,
           });
-          locationService.stopLocationTracking();
+          await locationService.stopLocationTracking();
           audioService.unloadAudio();
           if (channelRef.current) {
             supabase.removeChannel(channelRef.current);
@@ -2898,7 +2898,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
-            locationService.stopLocationTracking();
+            await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
               supabase.removeChannel(channelRef.current);
@@ -3212,7 +3212,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
-            locationService.stopLocationTracking();
+            await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
               supabase.removeChannel(channelRef.current);
@@ -3317,7 +3317,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (!res.ok) {
             if (res.status === 404 || res.status === 410) {
               clearInterval(heartbeatInterval);
-              locationService.stopLocationTracking();
+              await locationService.stopLocationTracking();
               audioService.unloadAudio();
               if (channelRef.current) {
                 supabase.removeChannel(channelRef.current);
@@ -3429,7 +3429,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Driving session ended.',
               duration: 5000,
             });
-            locationService.stopLocationTracking();
+            await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
               supabase.removeChannel(channelRef.current);
@@ -3564,7 +3564,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       connectionQualityRef.current = 'live';
       gpsWeakSinceRef.current = null;
       gpsWeakRef.current = false;
-      locationService.stopLocationTracking();
+      void locationService.stopLocationTracking();
     }
   }, [
     state.session,
@@ -3894,6 +3894,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // ── Cleanup Channel and Timers on Provider Unmount ────────────
   useEffect(() => {
     return () => {
+      // Unmount must stop location sharing too (audit F3): the
+      // background task otherwise keeps writing GPS with no UI and
+      // no session state to ever stop it. The task's own fail-closed
+      // session check is the backstop; this is the clean path.
+      void locationService.stopLocationTracking();
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
