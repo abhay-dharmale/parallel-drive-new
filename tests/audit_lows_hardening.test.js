@@ -48,6 +48,40 @@ test('RevenueCat demo keys fail closed outside __DEV__', () => {
   const cfg = read('frontend/app.config.js');
   assert.ok(cfg.includes("EAS_BUILD_PROFILE === 'production'"));
   assert.ok(cfg.includes('EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY'));
+  assert.ok(cfg.includes('EAS_BUILD_PLATFORM'));
+});
+
+test('production RevenueCat guard is per-platform, unknown platform fails closed', () => {
+  const { execFileSync } = require('node:child_process');
+  const cfgPath = path.join(__dirname, '..', 'frontend', 'app.config.js');
+  const run = (env) => {
+    try {
+      execFileSync(process.execPath, ['-e', `require(${JSON.stringify(cfgPath)})`], {
+        env: { ...process.env, ...env },
+        stdio: 'pipe',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const prod = { EAS_BUILD_PROFILE: 'production' };
+  const noKeys = {
+    EXPO_PUBLIC_REVENUECAT_APPLE_KEY: '',
+    EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: '',
+  };
+  // Android-only production build needs only the Google key.
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: 'android', EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: 'goog_real' }), true);
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: 'android' }), false);
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: 'android', EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: 'goog_demo_key' }), false);
+  // iOS production build needs only the Apple key.
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: 'ios', EXPO_PUBLIC_REVENUECAT_APPLE_KEY: 'appl_real' }), true);
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: 'ios', EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: 'goog_real' }), false);
+  // Unknown platform in production requires both (fail closed).
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: '', EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: 'goog_real' }), false);
+  assert.equal(run({ ...prod, ...noKeys, EAS_BUILD_PLATFORM: '', EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY: 'goog_real', EXPO_PUBLIC_REVENUECAT_APPLE_KEY: 'appl_real' }), true);
+  // Non-production config evaluation unaffected.
+  assert.equal(run({ EAS_BUILD_PROFILE: '', ...noKeys, EAS_BUILD_PLATFORM: '' }), true);
 });
 
 test('android unused permissions blocked/removed; AsyncStorage excluded from backup', () => {

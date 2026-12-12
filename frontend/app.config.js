@@ -1,11 +1,26 @@
-// Production builds must carry real RevenueCat keys (audit F6):
-// without them Pro fails closed for every install, so fail the
-// build loudly instead of shipping a silently-locked app.
+// Production builds must carry a real RevenueCat key for the
+// platform being built (audit F6): without it Pro fails closed for
+// every install, so fail the build loudly instead of shipping a
+// silently-locked app. Per-platform so an Android-only release is
+// not blocked by a missing Apple key (and vice versa). EAS sets
+// EAS_BUILD_PLATFORM during builds; if the platform is unknown in a
+// production profile, require both keys (fail closed). Local config
+// evaluation does not set EAS_BUILD_PROFILE=production, so it is
+// unaffected.
 if (process.env.EAS_BUILD_PROFILE === 'production') {
-  const missing = [
-    'EXPO_PUBLIC_REVENUECAT_APPLE_KEY',
-    'EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY',
-  ].filter((name) => !process.env[name] || process.env[name].includes('demo'));
+  const platform = process.env.EAS_BUILD_PLATFORM;
+  const required =
+    platform === 'android'
+      ? ['EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY']
+      : platform === 'ios'
+        ? ['EXPO_PUBLIC_REVENUECAT_APPLE_KEY']
+        : [
+            'EXPO_PUBLIC_REVENUECAT_APPLE_KEY',
+            'EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY',
+          ];
+  const missing = required.filter(
+    (name) => !process.env[name] || process.env[name].includes('demo')
+  );
   if (missing.length > 0) {
     throw new Error(
       `Production build missing RevenueCat keys: ${missing.join(', ')} (set them in EAS env)`
