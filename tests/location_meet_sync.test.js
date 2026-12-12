@@ -114,7 +114,7 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
       routing.includes('...(via ? [{ lat: via.latitude, lon: via.longitude }] : [])'),
       'Valhalla locations array carries the via stop'
     );
-    assert.ok(routing.includes('makeCacheKey(origin, destination, via)'), 'cache key separates via journeys');
+    assert.ok(routing.includes('makeCacheKey(effectiveOrigin, effectiveDestination, via)'), 'cache key separates via journeys');
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     assert.ok(screen.includes("type PartnerMapMode = 'none' | 'theirs' | 'meet'"), 'mutually exclusive mode state');

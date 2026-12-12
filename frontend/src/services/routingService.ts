@@ -241,6 +241,26 @@ export interface FetchRouteOptions {
    * array); totals in the result cover the whole journey.
    */
   via?: Coordinate;
+  /**
+   * Which point in this request is the PARTNER's location (audit F2).
+   * That point is rounded to 3 decimals (~110 m grid) before it
+   * leaves the phone, and the request goes to ONE routing provider
+   * (Valhalla primary, OSRM only on failure) instead of both in
+   * parallel — the partner never consented to exact-coordinate
+   * forwarding to public routing servers. 'origin' is the
+   * partner-route view (destination is rounded too); 'via' is the
+   * meet-route stop; 'destination' is meet with no shared
+   * destination. Own coordinates stay exact.
+   */
+  partnerPoint?: 'origin' | 'via' | 'destination';
+}
+
+/** Snap a coordinate to the ~110 m partner-privacy grid (3 decimals). */
+export function roundPartnerCoordinate(coord: Coordinate): Coordinate {
+  return {
+    latitude: Math.round(coord.latitude * 1000) / 1000,
+    longitude: Math.round(coord.longitude * 1000) / 1000,
+  };
 }
 
 const ROUTING_BASE_URL =
@@ -655,12 +675,24 @@ export async function fetchDrivingRoute(
 ): Promise<RouteResult | null> {
   const purpose = typeof options === 'string' ? options : options?.purpose || 'default';
   const callerSignal = typeof options === 'object' ? options?.signal : undefined;
-  const via =
+  const rawVia =
     typeof options === 'object' && options?.via &&
     isFinite(options.via.latitude) &&
     isFinite(options.via.longitude)
       ? options.via
       : undefined;
+  const partnerPoint = typeof options === 'object' ? options?.partnerPoint : undefined;
+  // Effective coordinates actually sent to routing servers: the
+  // partner's point (and, for the partner-route view, the shared
+  // destination) rounded to the ~110 m grid; own points exact.
+  const effectiveOrigin =
+    partnerPoint === 'origin' ? roundPartnerCoordinate(origin) : origin;
+  const effectiveDestination =
+    partnerPoint === 'destination' || partnerPoint === 'origin'
+      ? roundPartnerCoordinate(destination)
+      : destination;
+  const via =
+    rawVia && partnerPoint === 'via' ? roundPartnerCoordinate(rawVia) : rawVia;
 
   // Validate coordinates
   if (
@@ -703,7 +735,7 @@ export async function fetchDrivingRoute(
     };
   }
 
-  const cacheKey = makeCacheKey(origin, destination, via);
+  const cacheKey = makeCacheKey(effectiveOrigin, effectiveDestination, via);
   const cached = routeCache.get(cacheKey);
   // Re-use cached route if less than 60 seconds old
   if (cached && Date.now() - cached.fetchedAt < 60000) {
@@ -736,13 +768,13 @@ export async function fetchDrivingRoute(
   }, REQUEST_TIMEOUT_MS);
 
   try {
-    const spanMeters = getDistanceMeters(origin, destination);
+    const spanMeters = getDistanceMeters(effectiveOrigin, effectiveDestination);
     // The via stop rides in the middle of the locations array; both
     // engines then return the full origin → via → destination journey.
     const locationsPayload = [
-      { lat: origin.latitude, lon: origin.longitude },
+      { lat: effectiveOrigin.latitude, lon: effectiveOrigin.longitude },
       ...(via ? [{ lat: via.latitude, lon: via.longitude }] : []),
-      { lat: destination.latitude, lon: destination.longitude },
+      { lat: effectiveDestination.latitude, lon: effectiveDestination.longitude },
     ];
 
     const fetchValhalla = async (bodyObj: Record<string, unknown>, timeoutMs = 6500): Promise<any | null> => {
@@ -777,8 +809,8 @@ export async function fetchDrivingRoute(
       // rejects alternatives combined with waypoints on some builds —
       // so via requests ask for the single route.)
       const coordList = via
-        ? `${origin.longitude},${origin.latitude};${via.longitude},${via.latitude};${destination.longitude},${destination.latitude}`
-        : `${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}`;
+        ? `${effectiveOrigin.longitude},${effectiveOrigin.latitude};${via.longitude},${via.latitude};${effectiveDestination.longitude},${effectiveDestination.latitude}`
+        : `${effectiveOrigin.longitude},${effectiveOrigin.latitude};${effectiveDestination.longitude},${effectiveDestination.latitude}`;
       const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${coordList}?overview=full&geometries=geojson&steps=true${via ? '' : '&alternatives=3'}`;
       try {
         const res = await fetch(osrmUrl, {
@@ -794,8 +826,8 @@ export async function fetchDrivingRoute(
           const geo: RouteGeometry = r.geometry ?? {
             type: 'LineString',
             coordinates: [
-              [origin.longitude, origin.latitude],
-              [destination.longitude, destination.latitude],
+              [effectiveOrigin.longitude, effectiveOrigin.latitude],
+              [effectiveDestination.longitude, effectiveDestination.latitude],
             ],
           };
           // A via journey has one leg per hop; the steps of the whole
@@ -808,7 +840,7 @@ export async function fetchDrivingRoute(
             const stepName = st.name || '';
             const mType = st.maneuver?.type || 'turn';
             const mModifier = st.maneuver?.modifier;
-            const mLoc = st.maneuver?.location || [origin.longitude, origin.latitude];
+            const mLoc = st.maneuver?.location || [effectiveOrigin.longitude, effectiveOrigin.latitude];
             const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
             return {
               name: stepName,
@@ -843,7 +875,7 @@ export async function fetchDrivingRoute(
       directions_options: { units: 'kilometers' },
     });
     const valhallaNoTollPromise =
-      spanMeters > 2500
+      !partnerPoint && spanMeters > 2500
         ? fetchValhalla({
             locations: locationsPayload,
             costing: 'auto',
@@ -851,13 +883,24 @@ export async function fetchDrivingRoute(
             directions_options: { units: 'kilometers' },
           })
         : Promise.resolve(null);
-    const osrmPromise = fetchOsrm();
-
-    const [valhallaPrimary, valhallaNoToll, osrmRoutes] = await Promise.all([
-      valhallaPrimaryPromise,
-      valhallaNoTollPromise,
-      osrmPromise,
-    ]);
+    // Partner-involving requests go to ONE provider (audit F2):
+    // Valhalla primary, OSRM only if Valhalla returns nothing, and
+    // no parallel no-tolls variant. Own routes keep the parallel
+    // race for speed/calibration.
+    let valhallaPrimary: any;
+    let valhallaNoToll: any;
+    let osrmRoutes: RouteOption[];
+    if (partnerPoint) {
+      valhallaPrimary = await valhallaPrimaryPromise;
+      valhallaNoToll = null;
+      osrmRoutes = valhallaPrimary?.trip ? [] : await fetchOsrm();
+    } else {
+      [valhallaPrimary, valhallaNoToll, osrmRoutes] = await Promise.all([
+        valhallaPrimaryPromise,
+        valhallaNoTollPromise,
+        fetchOsrm(),
+      ]);
+    }
 
     // Verify request is still the newest for THIS PURPOSE
     const currentEntry = activeRequestsByPurpose.get(purpose);
@@ -868,15 +911,15 @@ export async function fetchDrivingRoute(
     const candidateRoutes: RouteOption[] = [];
 
     if (valhallaPrimary?.trip) {
-      const parsedPrimary = parseValhallaTrip(valhallaPrimary.trip, origin, destination, 'Fastest', true);
+      const parsedPrimary = parseValhallaTrip(valhallaPrimary.trip, effectiveOrigin, effectiveDestination, 'Fastest', true);
       if (parsedPrimary) candidateRoutes.push(parsedPrimary);
 
       if (Array.isArray(valhallaPrimary.alternates)) {
         valhallaPrimary.alternates.forEach((altEntry: any, i: number) => {
           const parsedAlt = parseValhallaTrip(
             altEntry?.trip,
-            origin,
-            destination,
+            effectiveOrigin,
+            effectiveDestination,
             `Alt ${i + 1}`,
             false
           );
@@ -888,8 +931,8 @@ export async function fetchDrivingRoute(
     if (valhallaNoToll?.trip) {
       const parsedNoToll = parseValhallaTrip(
         valhallaNoToll.trip,
-        origin,
-        destination,
+        effectiveOrigin,
+        effectiveDestination,
         'No Tolls',
         candidateRoutes.length === 0
       );
@@ -975,8 +1018,8 @@ export async function fetchDrivingRoute(
       geometry: primaryOption?.geometry ?? {
         type: 'LineString',
         coordinates: [
-          [origin.longitude, origin.latitude],
-          [destination.longitude, destination.latitude],
+          [effectiveOrigin.longitude, effectiveOrigin.latitude],
+          [effectiveDestination.longitude, effectiveDestination.latitude],
         ],
       },
       fetchedAt: Date.now(),
