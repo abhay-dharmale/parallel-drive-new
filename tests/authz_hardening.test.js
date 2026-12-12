@@ -1,0 +1,103 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const repoRoot = path.join(__dirname, '..');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+
+test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  const sessions = readSrc('backend/src/routes/sessions.ts');
+
+  await t.test('1. F4: join claim is atomic and the loser leaks nothing', () => {
+    assert.ok(sessions.includes(".eq('status', 'waiting')"), 'claim filters waiting status');
+    assert.ok(sessions.includes(".is('partner_id', null)"), 'claim filters unclaimed partner');
+    assert.ok(sessions.includes('claimed.length === 0'), 'rows-affected is checked');
+    const raceAt = sessions.indexOf('SESSION_FULL_RACE');
+    const successAt = sessions.indexOf('res.status(200).json({', raceAt);
+    assert.ok(raceAt > 0 && successAt > raceAt, 'race loser returns before any success payload');
+    const raceBlock = sessions.slice(raceAt, successAt);
+    assert.ok(!raceBlock.includes('sessionId: session.id'), 'loser response carries no session UUID');
+    assert.ok(!raceBlock.includes('destination'), 'loser response carries no destination');
+  });
+
+  await t.test('2. F7: isFromPartner fails closed while partner is unknown', () => {
+    assert.ok(ctx.includes('const isFromPartner = (senderId: unknown): boolean => {'),
+      'partner binding helper exists');
+    assert.ok(ctx.includes("return !!partnerId && typeof senderId === 'string' && senderId === partnerId;"),
+      'unknown partner or non-string sender is rejected');
+  });
+
+  await t.test('3. F7: every broadcast handler is partner-bound', () => {
+    const bindings = [
+      'if (!isFromPartner(senderUserId))', // location_update
+      'if (!isFromPartner(sourceUserId) || !destination) return;', // destination set/change
+      'if (!isFromPartner(sourceUserId)) return;', // destination cleared / nav / vibe / quick / session
+      'if (!isFromPartner(receiverUserId)) return;', // music_ready
+      'if (!isFromPartner(authorityUserId)) return;', // music_start_at
+      '!isFromPartner(p.authorityUserId)', // music_tick
+      'if (!isFromPartner(proposerUserId)) return;', // route_proposal
+      'if (!isFromPartner(decisionUserId)) return;', // route_decision
+      'if (!isFromPartner(byUserId)) return;', // navigation_ended
+    ];
+    for (const b of bindings) {
+      assert.ok(ctx.includes(b), `handler binding present: ${b}`);
+    }
+    // No handler may fall back to the old "not me" check, except the
+    // documented partner_joined exception (partner not yet known;
+    // reconcile verifies against server truth).
+    const notMe = ctx.match(/sourceUserId === userRef\.current\?\.id/g) || [];
+    assert.equal(notMe.length, 1, 'only partner_joined keeps the not-me check');
+    const joinedAt = ctx.indexOf("event: 'partner_joined'");
+    const notMeAt = ctx.indexOf('sourceUserId === userRef.current?.id');
+    assert.ok(notMeAt > joinedAt && notMeAt < joinedAt + 400,
+      'the remaining not-me check is inside partner_joined');
+  });
+
+  await t.test('4. F8: route_decision decider can never be the proposer', () => {
+    assert.ok(
+      ctx.includes('routeProposalRef.current?.proposerUserId === decisionUserId'),
+      'proposer-forged acceptance is rejected'
+    );
+  });
+
+  await t.test('5. F7: senders stamp sourceUserId on vibe/message/session_decision', () => {
+    assert.ok(ctx.includes('payload: { vibeEmoji: emoji, userName, message, sourceUserId }'),
+      'vibe payload carries sender id');
+    assert.ok(ctx.includes('payload: { message, userName, emoji, sourceUserId }'),
+      'quick_message payload carries sender id');
+    const decisionPayloads = ctx.match(/sourceUserId,\n    \},/g) || [];
+    assert.ok(decisionPayloads.length >= 1, 'session_decision payload carries sender id');
+    for (const f of [
+      'frontend/src/components/VibeBar.tsx',
+      'frontend/src/components/StatusSheet.tsx',
+      'frontend/src/screens/ActiveDriveScreen.tsx',
+    ]) {
+      assert.ok(readSrc(f).includes('appState.user?.id'), `${f} passes its user id`);
+    }
+  });
+
+  await t.test('6. F5: partner-supplied audioUrl is never fetched', () => {
+    assert.ok(ctx.includes('void suppliedUrl;'), 'supplied invite URL is explicitly discarded');
+    assert.ok(ctx.includes("let resolvedAudioUrl = '';"),
+      'resolution starts empty, not from supplied/song URL');
+    assert.ok(!ctx.includes('suppliedUrl || song.audioUrl'),
+      'old supplied-URL preference is gone');
+    const audius = readSrc('frontend/src/services/music/AudiusProvider.ts');
+    assert.ok(audius.includes("u.hostname.endsWith('.audius.co')"),
+      'Audius provider allowlists audius.co hosts');
+    assert.ok(audius.includes('suppliedHostOk ? suppliedUrl : undefined'),
+      'non-allowlisted URL falls back to canonical stream');
+  });
+
+  await t.test('7. F5: safeMediaUrl IPv6/CGNAT/mapped bypasses are closed', () => {
+    assert.ok(sessions.includes("replace(/^\\[|\\]$/g, '')"), 'IPv6 brackets stripped before checks');
+    assert.ok(sessions.includes('a === 100 && b >= 64 && b <= 127'), 'CGNAT range blocked');
+    assert.ok(sessions.includes('/^fe[89ab]/'), 'link-local fe80::/10 blocked');
+    assert.ok(sessions.includes('/^f[cd]/'), 'unique-local fc00::/7 blocked');
+    assert.ok(sessions.includes("h.startsWith('::ffff:')"), 'IPv4-mapped forms blocked');
+    assert.ok(sessions.includes('return url.href;'), 'normalised URL returned, not raw input');
+    assert.ok(sessions.includes('url.username || url.password'), 'credential-bearing URLs rejected');
+  });
+});

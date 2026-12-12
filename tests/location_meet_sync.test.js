@@ -221,7 +221,7 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     assert.ok(handler.includes("title: 'Navigation Ended'"), 'notification title');
     assert.ok(handler.includes('arrived at ${destinationName}'), 'arrival copy names the destination');
     assert.ok(handler.includes('ended navigation'), 'stopped copy');
-    assert.ok(handler.includes('byUserId === userRef.current?.id'), 'own broadcasts ignored');
+    assert.ok(handler.includes('!isFromPartner(byUserId)'), 'only the paired partner can trigger it (audit F7; own broadcasts ignored a fortiori)');
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     const sends = screen.split('broadcastNavigationEnded(').length - 1;

@@ -532,7 +532,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       // No sound on send — the vibe cue plays only on the receiving
       // device (AppContext vibe handlers). Haptics remain as send feedback.
       if (channel) {
-        broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver');
+        broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
       }
       setActiveVibe({
         id: String(Date.now()),
@@ -550,7 +550,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — receiver-only cue (see handleSendDriverVibe).
       if (channel) {
-        broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji);
+        broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji, appState.user?.id);
       }
       setActiveVibe({
         id: String(Date.now()),
@@ -724,7 +724,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         new Date().toISOString(),
         new Date().toISOString(),
         undefined,
-        appState.user?.displayName || 'Driver'
+        appState.user?.displayName || 'Driver',
+        appState.user?.id
       ).catch(() => false);
     }
 

@@ -86,20 +86,20 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
       if (!channel) return;
       triggerHaptic('light').catch(() => {});
       // No sound on send — receiver-only cue (AppContext handlers).
-      broadcastVibe(channel, emoji, userName);
+      broadcastVibe(channel, emoji, userName, undefined, appState.user?.id);
       setMoreModalOpen(false);
     },
-    [channel, userName]
+    [channel, userName, appState.user?.id]
   );
 
   const handleSendMessage = useCallback(() => {
     if (!channel || !message.trim()) return;
     triggerHaptic('light').catch(() => {});
     // No sound on send — receiver-only cue (AppContext handlers).
-    broadcastMessage(channel, message.trim(), userName);
+    broadcastMessage(channel, message.trim(), userName, undefined, appState.user?.id);
     setMessage('');
     setMsgModalOpen(false);
-  }, [channel, message, userName]);
+  }, [channel, message, userName, appState.user?.id]);
 
   return (
     <>
