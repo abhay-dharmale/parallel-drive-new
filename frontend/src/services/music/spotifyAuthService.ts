@@ -31,7 +31,11 @@ const SPOTIFY_SCOPES = [
   'user-modify-playback-state',
   'user-read-currently-playing',
   'user-read-private',
-  'user-read-email',
+  // user-read-email deliberately NOT requested (run-2 Low: scope
+  // over-collection). The email was only shown cosmetically as
+  // "Connected as …"; display name covers that without collecting
+  // or persisting the address. Existing tokens keep their granted
+  // scope until reconnect; refreshSpotifyProfile no longer stores it.
   // Powers the Spotify tab's default list ("Your top tracks"). Tokens
   // granted before this scope existed simply lack it — the tab detects
   // that and offers a one-tap reconnect instead of failing.
@@ -172,7 +176,9 @@ export async function refreshSpotifyProfile(): Promise<SpotifyAccountSummary | n
     const updated: SpotifyTokens = {
       ...tokens,
       product: profile.product || tokens.product,
-      userEmail: profile.email || tokens.userEmail,
+      // Email scope no longer requested; drop any previously stored
+      // address instead of persisting it indefinitely.
+      userEmail: undefined,
       displayName: profile.display_name || tokens.displayName,
     };
     await saveSpotifyTokens(updated);

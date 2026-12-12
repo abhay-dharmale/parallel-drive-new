@@ -14,7 +14,8 @@
 -- write policies migration). Idempotent: safe to re-run. If pg_cron
 -- is not enabled on the project, enable it first under
 -- Database -> Extensions -> pg_cron, then re-run this file; the DO
--- block below reports that instead of failing silently.
+-- blocks below RAISE (fail the migration) instead of reporting
+-- success while scheduling nothing.
 
 create extension if not exists pg_cron;
 
@@ -30,5 +31,24 @@ begin
   );
 exception
   when others then
-    raise notice 'pg_cron scheduling failed (%). Enable pg_cron under Database -> Extensions, then re-run this migration.', sqlerrm;
+    -- Run-2 F9 residual: fail LOUDLY. The previous RAISE NOTICE let
+    -- this migration "succeed" while scheduling nothing, silently
+    -- recreating the exact F9 failure (cleanup never runs).
+    raise exception 'pg_cron scheduling failed (%). Enable pg_cron under Database -> Extensions, then re-run this migration.', sqlerrm;
 end $$;
+
+-- Verify the job actually exists; a schedule call that returned
+-- without a job row is a failure, not a success.
+do $$
+begin
+  if not exists (select 1 from cron.job where jobname = 'parallel-drive-cleanup') then
+    raise exception 'parallel-drive-cleanup cron job missing after scheduling. Check pg_cron under Database -> Extensions and re-run.';
+  end if;
+end $$;
+
+-- KNOWN GAP (flagged, not fixed here): cleanup_expired_sessions()
+-- purges sessions/locations but never auth.users / public.users —
+-- anonymous users and display names accumulate indefinitely.
+-- Deleting auth users touches the auth schema and needs a
+-- deliberate owner decision (retention window, cascade behaviour)
+-- before any migration attempts it.

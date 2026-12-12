@@ -17,6 +17,7 @@ import { View, Text, StyleSheet, Dimensions, ActivityIndicator, Platform } from 
 import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
 import { useAppState } from '../context/AppContext';
+import { isValidYouTubeVideoId } from '../services/music/validation';
 import { useTheme } from '../utils/theme';
 
 interface Props {
@@ -186,7 +187,10 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
 
   const isYouTubeActive =
     currentSong?.source === 'youtube' || Boolean(currentSong?.youtubeVideoId);
-  const targetVideoId = isYouTubeActive ? currentSong?.youtubeVideoId || currentSong?.id || '' : '';
+  // R2-1: only a strict video ID may mount the iframe (the library
+  // interpolates it into inline script on fresh mount).
+  const rawTargetVideoId = isYouTubeActive ? currentSong?.youtubeVideoId || currentSong?.id || '' : '';
+  const targetVideoId = isValidYouTubeVideoId(rawTargetVideoId) ? rawTargetVideoId : '';
 
   const [isIframeReady, setIsIframeReady] = useState(false);
   const [hasEmbedError, setHasEmbedError] = useState(false);
@@ -553,6 +557,15 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
             // no bridge. The media-session script runs on both
             // platforms and is inert where unsupported (see
             // MEDIA_SESSION_SCRIPT).
+            // Tightened from the library default ['*'] (run-2 Low):
+            // only our player page origin and YouTube embed origins
+            // may load in this WebView; anything else is handed to
+            // the OS instead of navigating the player.
+            originWhitelist: [
+              'https://parallel-drive-new.vercel.app',
+              'https://*.youtube.com',
+              'https://*.youtube-nocookie.com',
+            ],
             injectedJavaScriptBeforeContentLoaded:
               Platform.OS === 'android'
                 ? MESSAGE_BRIDGE_SCRIPT + MEDIA_SESSION_SCRIPT

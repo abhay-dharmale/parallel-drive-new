@@ -93,7 +93,8 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     // The force-Connect shape: a spotify track carrying the URI but
     // NO stream URL and NO YouTube id is what routes SpotifyProvider
     // into its Connect mode.
-    assert.ok(routing.includes('uri: spotifyUriFor(song),'));
+    assert.ok(routing.includes('const uri = spotifyUriFor(song);'), 'Connect URI validated (R2-2)');
+    assert.ok(routing.includes('d?.is_active'), 'candidacy requires an ACTIVE device (R2-2)');
     const connectBody = routing.slice(
       routing.indexOf('async function resolveConnectCandidate'),
       routing.indexOf('async function resolveAudiusCandidate')

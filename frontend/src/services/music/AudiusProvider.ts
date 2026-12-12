@@ -27,6 +27,7 @@ import {
   StatusCallback,
   ActiveTrackInfo,
 } from './types';
+import { isValidAudiusTrackId } from './validation';
 
 export class AudiusProvider implements IMusicProvider {
   readonly source: MusicSource = 'audius';
@@ -238,7 +239,7 @@ export class AudiusProvider implements IMusicProvider {
     // failing the whole prepare — the backend must not be a single
     // point of failure for the one free source.
     const canonicalUrl =
-      songId && !track.youtubeVideoId
+      isValidAudiusTrackId(songId) && !track.youtubeVideoId
         ? `https://api.audius.co/v1/tracks/${encodeURIComponent(songId)}/stream?app_name=ParallelDrive`
         : undefined;
     // Audit F5: only Audius-hosted stream URLs are ever fetched.

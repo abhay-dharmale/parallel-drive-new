@@ -16,6 +16,7 @@ import {
   StatusCallback,
   ActiveTrackInfo,
 } from './types';
+import { isValidYouTubeVideoId } from './validation';
 
 export type YouTubePlayerState =
   | 'unstarted'
@@ -292,7 +293,10 @@ export class YouTubeProvider implements IMusicProvider {
     timeoutMs = 5000
   ): Promise<boolean> {
     const videoId = track.youtubeVideoId || track.id;
-    if (!videoId) return false;
+    // R2-1 defence in depth: the iframe library interpolates this
+    // ID into inline script. Anything but a strict 11-char video ID
+    // never reaches the WebView, whatever path produced the track.
+    if (!isValidYouTubeVideoId(videoId)) return false;
 
     if (onStatusUpdate) {
       this.currentStatusCallback = onStatusUpdate;

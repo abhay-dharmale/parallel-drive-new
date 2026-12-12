@@ -172,8 +172,24 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     };
   }, [selected?.lat, selected?.lng, userLocation?.latitude, userLocation?.longitude]);
 
+  // R2-5: a sessionId arriving via route params is only trusted
+  // when it IS the session this device already holds in state
+  // (join flow sets state before navigating; start flow passes '').
+  // Anything else — a crafted deep link, a dev fixture — must not
+  // broadcast a destination into a drive or persist against it.
+  const sessionMismatch =
+    !!routeSessionId && appState.session?.id !== routeSessionId;
+  // Partner-facing name comes from our own state when we have it,
+  // never solely from route params.
+  const trustedDisplayName =
+    appState.user?.displayName?.trim() || displayName;
+
   const proceedToDrive = useCallback(
     async (destinationResult: GeocodingResult | null) => {
+      if (sessionMismatch) {
+        setError('This destination link does not match your current drive.');
+        return;
+      }
       if (isSubmittingRef.current) return;
       isSubmittingRef.current = true;
       setLoading(true);
@@ -186,7 +202,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         if (mode === 'start' && !activeSessionId) {
           const resp = await authFetch('/api/sessions/create', {
             method: 'POST',
-            body: JSON.stringify({ displayName }),
+            body: JSON.stringify({ displayName: trustedDisplayName }),
           });
 
           if (!resp.ok) {
@@ -208,7 +224,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
           dispatch({
             type: 'SET_USER',
-            payload: { id: myUserId, displayName },
+            payload: { id: myUserId, displayName: trustedDisplayName },
           });
           dispatch({
             type: 'SET_SESSION',
@@ -250,7 +266,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           // generation the way it used to when existingChannel was stale.
           const channel = existingChannel || (activeSessionId ? setupChannel(activeSessionId, appState.user?.id || '') : null);
           if (channel) {
-            broadcastDestinationSet(channel, destPayload, displayName, appState.user?.id || '');
+            broadcastDestinationSet(channel, destPayload, trustedDisplayName, appState.user?.id || '');
           }
 
           if (activeSessionId) {
@@ -292,6 +308,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     },
     [
       routeSessionId,
+      sessionMismatch,
+      trustedDisplayName,
       mode,
       displayName,
       dispatch,

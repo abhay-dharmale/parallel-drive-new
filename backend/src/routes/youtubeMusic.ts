@@ -2,19 +2,22 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { supabase } from '../services/supabaseClient';
 import { searchSongs, getAudioUrl, getTrackInfo, getTrendingTracks } from '../services/youtubeMusicService';
 import { searchYouTube, getTrendingYouTube } from '../services/youtubeSearchService';
-import { searchLimiter, playLimiter } from '../middleware/rateLimit';
+import { searchLimiter, playLimiter, youtubeSearchLimiter } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 
-// Entitlement gate (audit Low): the music proxy spends upstream
-// quota, so it serves only users who are actually in a live drive
-// (creator or partner of a waiting/active session) — an anonymous
-// account with no drive cannot burn the proxy. There is no
-// server-side Pro entitlement store yet; live-drive membership is
-// the entitlement the backend can verify. Positive results cache
-// for 60s per user so searches do not each cost a DB read.
+// Entitlement gate (audit Low, tightened R2-3): the music proxy
+// spends upstream quota, so it serves only users in an ACTIVE,
+// PAIRED drive. A self-created waiting session must not satisfy
+// the gate — anonymous accounts are free to mint, so "waiting"
+// made the YouTube quota burnable by anyone (~6,000 units/min).
+// There is no server-side Pro entitlement store yet; active paired
+// membership is the entitlement the backend can verify. Positive
+// results cache for 30s per user so searches do not each cost a
+// DB read; the cache is size-bounded.
 const entitlementCache = new Map<string, number>();
+const ENTITLEMENT_CACHE_MAX = 1000;
 
 async function requireLiveDrive(req: Request, res: Response, next: NextFunction): Promise<void> {
   const userId = (req as any).userId as string | undefined;
@@ -30,12 +33,27 @@ async function requireLiveDrive(req: Request, res: Response, next: NextFunction)
   try {
     const { data } = await supabase
       .from('sessions')
-      .select('id')
+      .select('id, partner_id, lease_expires_at, max_expires_at, scheduled_end_at')
       .or(`creator_id.eq.${userId},partner_id.eq.${userId}`)
-      .in('status', ['waiting', 'active'])
-      .limit(1);
-    if (data && data.length > 0) {
-      entitlementCache.set(userId, Date.now() + 60_000);
+      .eq('status', 'active')
+      .not('partner_id', 'is', null)
+      .limit(5);
+    const now = Date.now();
+    const live = (data ?? []).some((row: any) => {
+      const expired = (ts: string | null | undefined): boolean =>
+        !!ts && Date.parse(ts) <= now;
+      return (
+        !expired(row.lease_expires_at) &&
+        !expired(row.max_expires_at) &&
+        !expired(row.scheduled_end_at)
+      );
+    });
+    if (live) {
+      if (entitlementCache.size >= ENTITLEMENT_CACHE_MAX) {
+        const oldest = entitlementCache.keys().next().value;
+        if (oldest) entitlementCache.delete(oldest);
+      }
+      entitlementCache.set(userId, Date.now() + 30_000);
       next();
       return;
     }
@@ -46,6 +64,16 @@ async function requireLiveDrive(req: Request, res: Response, next: NextFunction)
     error: 'Music is available during a drive.',
     code: 'NO_LIVE_DRIVE',
   });
+}
+
+// YouTube searches cost 100 quota units each when uncached; apply
+// the tighter per-user limiter only to that source (R2-3).
+function youtubeSearchGate(req: Request, res: Response, next: NextFunction): void {
+  if (req.query.source === 'youtube') {
+    youtubeSearchLimiter(req, res, next);
+    return;
+  }
+  next();
 }
 
 // forceRefresh bypasses the audio-URL cache and spends an upstream
@@ -101,6 +129,7 @@ router.get(
   requireAuth,
   requireLiveDrive,
   searchLimiter,
+  youtubeSearchGate,
   async (req: Request, res: Response): Promise<void> => {
     // Cap the query before it reaches the upstream search APIs: a
     // multi-KB "song name" is abuse, not a search, and it used to be
