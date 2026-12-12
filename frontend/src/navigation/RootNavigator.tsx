@@ -23,6 +23,7 @@ import {
 } from '../context/AppContext';
 import { useNotification } from '../context/NotificationContext';
 import { clearActiveSession } from '../services/sessionStorage';
+import * as locationService from '../services/locationService';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 
 export type RootStackParamList = {
@@ -261,6 +262,9 @@ export default function RootNavigator(): React.ReactElement {
         <TouchableOpacity
           style={[styles.secondaryButton, { borderColor: colors.outline }]}
           onPress={async () => {
+            // Leaving from the recovery-error screen must also stop
+            // background location sharing (audit F3).
+            await locationService.stopLocationTracking();
             await clearActiveSession();
             dispatch({ type: 'CLEAR_SESSION' });
             dispatch({ type: 'CLEAR_RECOVERY_ERROR' });

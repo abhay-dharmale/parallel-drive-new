@@ -44,7 +44,7 @@ export default class ErrorBoundary extends React.Component<React.PropsWithChildr
     // Attempt safe cleanup of background resources
     try {
       const locationService = require('../services/locationService');
-      locationService.stopLocationTracking?.();
+      void locationService.stopLocationTracking?.();
     } catch {}
     try {
       const audioService = require('../services/audioPlayerService');

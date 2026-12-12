@@ -705,8 +705,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     // Stop local tracking/audio and clear persisted session IMMEDIATELY (never behind
     // network I/O) so killing/reopening right after ending never recovers an ended drive
     // or leaves the background location foreground service running.
-    locationService.stopLocationTracking();
     const localCleanup = Promise.allSettled([
+      // Awaited (audit F3): the background task must be dead before
+      // we clear the session, or it can resurrect location rows
+      // after the drive ends.
+      locationService.stopLocationTracking(),
       clearActiveSession(),
       audioService.unloadAudio(),
     ]);

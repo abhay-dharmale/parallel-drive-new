@@ -22,8 +22,8 @@ test('Background Support Contracts (music + location while minimised)', async (t
     assert.ok(loc.includes('foregroundService: {'), 'Android foreground service notification is configured');
     assert.ok(loc.includes('pausesUpdatesAutomatically: false'), 'iOS updates do not auto-pause');
     assert.ok(loc.includes('void ensureBackgroundUpdates(sessionId, userId);'), 'start is wired into tracking start');
-    const stopBody = loc.slice(loc.indexOf('export function stopLocationTracking'));
-    assert.ok(stopBody.includes('void stopBackgroundUpdates();'), 'full stop ends background updates');
+    const stopBody = loc.slice(loc.indexOf('export async function stopLocationTracking'));
+    assert.ok(stopBody.includes('await stopBackgroundUpdates();'), 'full stop ends background updates (awaited, audit F3)');
     assert.ok(loc.includes('requestBackgroundPermissionsAsync'), 'background permission is requested at drive start');
   });
 

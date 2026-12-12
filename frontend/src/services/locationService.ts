@@ -121,6 +121,67 @@ const BG_USER_KEY = 'pd.bg.userId';
 let lastBackgroundPersistAt = 0;
 let bgTrackingGen = 0;
 
+
+// ─── Fail-closed session check for background writes (audit F3) ──
+// The headless task outlives the UI: if the drive ended while the app
+// was killed (partner ended it, lease expired, user ended it on
+// another surface), the task must NOT keep writing/broadcasting GPS —
+// rows deleted at end would be resurrected and readable by the
+// ex-partner. So every background fix first re-reads the session row
+// and shares only while the session is verifiably live: the user is
+// still a participant, status is waiting (inside the 2h join window —
+// the creator tracks while waiting so the partner sees them on join)
+// or active, and no expiry timestamp has passed. Any doubt — query
+// error, missing row, ended/expired — means no broadcast, no write.
+// A confirmed-dead session also self-heals: background updates stop
+// and the persisted identity is forgotten, so a killed app cannot
+// keep sharing indefinitely. A transient query failure only skips
+// this fix; the next one re-checks.
+const WAITING_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+async function verifySessionStillShareable(
+  sessionId: string,
+  userId: string
+): Promise<boolean> {
+  try {
+    const { data, error } = await supabase
+      .from('sessions')
+      .select(
+        'status, creator_id, partner_id, created_at, lease_expires_at, max_expires_at, scheduled_end_at'
+      )
+      .eq('id', sessionId)
+      .maybeSingle();
+    if (error || !data) return false; // cannot confirm live → fail closed
+
+    const isParticipant = data.creator_id === userId || data.partner_id === userId;
+    const now = Date.now();
+    const expired = (ts: string | null | undefined): boolean =>
+      !!ts && Date.parse(ts) <= now;
+    const live =
+      isParticipant &&
+      ((data.status === 'waiting' &&
+        !!data.created_at &&
+        Date.parse(data.created_at) + WAITING_WINDOW_MS > now) ||
+        (data.status === 'active' &&
+          !expired(data.lease_expires_at) &&
+          !expired(data.max_expires_at) &&
+          !expired(data.scheduled_end_at)));
+
+    if (!live) {
+      // Confirmed dead (ended / expired / no longer a participant):
+      // stop the background service and forget the drive identity.
+      bgTrackingGen++;
+      isTrackingActive = false;
+      activeTrackingArgs = null;
+      await stopBackgroundUpdates();
+      return false;
+    }
+    return true;
+  } catch {
+    return false; // fail closed on any unexpected failure
+  }
+}
+
 try {
   TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async (body: any) => {
     try {
@@ -134,6 +195,10 @@ try {
         activeTrackingArgs?.sessionId ?? (await AsyncStorage.getItem(BG_SESSION_KEY));
       const userId = activeTrackingArgs?.userId ?? (await AsyncStorage.getItem(BG_USER_KEY));
       if (!sessionId || !userId) return;
+
+      // F3: never share from the background unless the session is
+      // verifiably still live (see verifySessionStillShareable).
+      if (!(await verifySessionStillShareable(sessionId, userId))) return;
 
       const liveChannel = resolveChannel();
       if (liveChannel) {
@@ -246,17 +311,23 @@ async function ensureBackgroundUpdates(
 
 /** Stop background updates and forget the persisted drive identity. */
 async function stopBackgroundUpdates(): Promise<void> {
+  const gen = bgTrackingGen;
   try {
     const started = await Location.hasStartedLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(
       () => false
     );
+    // A newer drive started while we were stopping: its background
+    // updates and persisted identity are not ours to remove.
+    if (bgTrackingGen !== gen) return;
     if (started) {
       await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
     }
   } catch {
     // best-effort
   }
-  await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+  if (bgTrackingGen === gen) {
+    await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+  }
 }
 
 /**
@@ -476,16 +547,19 @@ export function setNavigationMode(enabled: boolean): void {
  * Stop the location watcher.
  * Call on session end or component unmount.
  */
-export function stopLocationTracking(clearCallback = true): void {
+export async function stopLocationTracking(clearCallback = true): Promise<void> {
   isTrackingActive = false;
   lastPersistedAt = 0;
   if (clearCallback) {
     bgTrackingGen++;
     lastBackgroundPersistAt = 0;
-    // Full stop: background updates end with the drive. The internal
-    // restart path (clearCallback=false) must NOT stop them — the
-    // drive is still running, only the watcher is being recreated.
-    void stopBackgroundUpdates();
+    // Full stop: background updates end with the drive, and the stop
+    // is AWAITED (audit F3) — an unawaited stop raced drive-end
+    // cleanup, leaving the headless task alive to write GPS after
+    // the session ended. The internal restart path
+    // (clearCallback=false) must NOT stop them — the drive is still
+    // running, only the watcher is being recreated.
+    await stopBackgroundUpdates();
     // Full stop only — the internal restart path (clearCallback=false) must preserve
     // navigation mode so setNavigationMode() can re-create the watcher with it applied.
     navigationMode = false;
