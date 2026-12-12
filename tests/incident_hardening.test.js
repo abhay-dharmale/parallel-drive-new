@@ -98,7 +98,7 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     const box = drive.slice(drive.indexOf('driveMapBox:'));
     assert.ok(/driveMapBox: \{\s+width: '100%',\s+height: 352/.test(drive), 'map box is 352 tall');
     assert.ok(box.length > 0, 'driveMapBox style exists');
-    assert.ok(drive.includes("{ purpose: 'partner' }"), 'partner route fetched with its own purpose');
+    assert.ok(drive.includes("{ purpose: 'partner', partnerPoint: 'origin' }"), 'partner route fetched with its own purpose');
     assert.ok(drive.includes('fetchDrivingRoute('), 'routing service is used');
     assert.ok(drive.includes("'pd.mapStyle.v1'"), 'map style pick persists under pd.mapStyle.v1');
     assert.ok(

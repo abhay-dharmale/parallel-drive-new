@@ -1126,7 +1126,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     fetchDrivingRoute(
       { latitude: pLoc.latitude, longitude: pLoc.longitude },
       { latitude: dest.lat, longitude: dest.lng },
-      { purpose: 'partner' }
+      // Partner's origin rounded + single-provider inside routingService (F2).
+      { purpose: 'partner', partnerPoint: 'origin' }
     )
       .then((res) => {
         if (res) {
@@ -1171,10 +1172,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       (last?.destLat ?? null) !== (myDestination?.lat ?? null) ||
       (last?.destLng ?? null) !== (myDestination?.lng ?? null);
     if (last && !destChanged) {
+      // Partner threshold widened to 150m: their sent position is
+      // rounded to a ~110m grid (F2), so smaller moves usually
+      // produce the identical request.
       const partnerMoved = hasMovedMaterially(
         { latitude: last.partnerLat, longitude: last.partnerLng },
         pLoc,
-        100
+        150
       );
       const meMoved = hasMovedMaterially(
         { latitude: last.myLat, longitude: last.myLng },
@@ -1182,7 +1186,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         100
       );
       if (!partnerMoved && !meMoved) return;
-      if (now - last.fetchedAt < 10_000) return; // live-target throttle
+      if (now - last.fetchedAt < 15_000) return; // live-target throttle (widened with F2 rounding)
     }
     meetRouteFetchRef.current = {
       myLat: me.latitude,
@@ -1203,8 +1207,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         ? {
             purpose: 'meet',
             via: { latitude: pLoc.latitude, longitude: pLoc.longitude },
+            // Partner via-point rounded + single-provider (F2).
+            partnerPoint: 'via' as const,
           }
-        : { purpose: 'meet' }
+        : // No shared destination: the partner IS the destination —
+          // rounded + single-provider (F2).
+          { purpose: 'meet', partnerPoint: 'destination' as const }
     )
       .then((res) => {
         if (res) setMeetRoute(res);
