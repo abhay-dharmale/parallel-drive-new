@@ -123,7 +123,9 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
   });
 
   test('7. External maps stays reachable as a small panel row, not a third button', () => {
-    assert.ok(bar.includes('Open in external maps'), 'external row copy');
+    // PR #34: visible copy shortened to fit the compact panel; the
+    // accessibility label below still says the full thing.
+    assert.ok(bar.includes('External maps'), 'external row copy');
     assert.ok(
       bar.includes('accessibilityLabel="Open turn-by-turn navigation in external maps"'),
       'external row label'
@@ -189,7 +191,7 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
       'same vibe set in the grid'
     );
     assert.ok(vibe.includes('broadcastVibe(channel, emoji, userName, undefined, appState.user?.id);'));
-    assert.ok(vibe.includes('broadcastMessage(channel, message.trim(), userName, undefined, appState.user?.id);'));
+    assert.ok(vibe.includes('broadcastMessage(channel, text, userName, undefined, appState.user?.id);'));
     assert.ok(
       vibe.includes('onPress={() => closeSheet(() => setMsgModalOpen(true))}'),
       'custom message opens after the sheet slides away'

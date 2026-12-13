@@ -4371,14 +4371,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
 // ─── Broadcast Helpers ────────────────────────────────────────────────────────
 
+// PR #34: these return the channel.send() promise ('ok' | 'timed
+// out' | 'error') instead of discarding it, so senders that care
+// (the vibes sheet) can reopen + toast on failure instead of
+// silently losing the vibe. Fire-and-forget callers are unchanged.
+export type BroadcastSendResult = 'ok' | 'timed out' | 'error';
+
 export function broadcastVibe(
   channel: RealtimeChannel,
   emoji: string,
   userName: string,
   message?: string,
   sourceUserId?: string
-): void {
-  channel.send({
+): Promise<BroadcastSendResult> {
+  return channel.send({
     type: 'broadcast',
     event: 'vibe_sent',
     payload: { vibeEmoji: emoji, userName, message, sourceUserId },
@@ -4391,8 +4397,8 @@ export function broadcastMessage(
   userName: string,
   emoji?: string,
   sourceUserId?: string
-): void {
-  channel.send({
+): Promise<BroadcastSendResult> {
+  return channel.send({
     type: 'broadcast',
     event: 'quick_message',
     payload: { message, userName, emoji, sourceUserId },

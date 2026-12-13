@@ -4,6 +4,7 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -28,6 +29,40 @@ export const MAP_STYLE_OPTIONS = [
 export type MapStyleId = (typeof MAP_STYLE_OPTIONS)[number]['id'];
 
 export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';
+
+// ── Panel layout (PR #34) ───────────────────────────────────────────
+// Root cause of the tall one-column panel on device: the panel was
+// 216 wide with 10 padding and a 1px border, leaving 194 of content
+// width, but two 94-wide thumbnails plus the 8 gap need 196 — so
+// flexWrap put every thumbnail on its own row and the fourth style
+// (plus the partner rows) ran off the bottom of the map. The grid is
+// now explicit rows of two flex:1 cells (it cannot wrap, whatever
+// the rounding), sized from these constants: a compact 164-wide
+// panel (146 of content) whose full height — styles, divider, both
+// partner rows, external row — is ~273, inside the 352 drive map;
+// without partner rows (destination preview) it is ~181, inside
+// that 220 preview. Content-sized: no fixed height anywhere.
+export const MAP_PANEL_WIDTH = 164;
+export const MAP_PANEL_PADDING = 8;
+export const MAP_PANEL_BORDER = 1;
+export const MAP_PANEL_GAP = 6;
+export const MAP_THUMB_HEIGHT = 30;
+export const MAP_THUMB_LABEL_HEIGHT = 20;
+export const MAP_PARTNER_ROW_HEIGHT = 40;
+export const MAP_EXTERNAL_ROW_HEIGHT = 34;
+
+/** Thumbnail cell width derived from the panel, never hand-picked. */
+export const MAP_THUMB_WIDTH =
+  (MAP_PANEL_WIDTH - 2 * MAP_PANEL_BORDER - 2 * MAP_PANEL_PADDING - MAP_PANEL_GAP) / 2;
+
+/**
+ * Panel width for a window: the compact width, clamped so the panel
+ * (anchored right:74 beside the bar) always keeps a 12px left margin
+ * on narrow screens.
+ */
+export function mapPanelWidthForWindow(windowWidth: number): number {
+  return Math.max(132, Math.min(MAP_PANEL_WIDTH, windowWidth - 74 - 12));
+}
 
 /**
  * Shared map-style state for every screen that shows a DriveMap, so
@@ -117,6 +152,7 @@ export default function MapActionBar({
   onOpenExternalMaps,
 }: MapActionBarProps): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const { width: windowWidth } = useWindowDimensions();
 
   // Mounted through the closing animation, unmounted once it lands.
   const [panelMounted, setPanelMounted] = useState(panelOpen);
@@ -168,7 +204,7 @@ export default function MapActionBar({
     <>
       {panelMounted && (
         <TouchableOpacity
-          style={styles.backdrop}
+          style={[styles.backdrop, { pointerEvents: panelOpen ? 'auto' : 'none' }]}
           activeOpacity={1}
           onPress={closePanel}
           accessibilityRole="button"
@@ -178,9 +214,11 @@ export default function MapActionBar({
 
       {panelMounted && (
         <Animated.View
+          pointerEvents={panelOpen ? 'auto' : 'none'}
           style={[
             styles.panel,
             {
+              width: mapPanelWidthForWindow(windowWidth),
               backgroundColor: surface,
               borderColor: colors.line,
               opacity: panelOpacity,
@@ -188,47 +226,64 @@ export default function MapActionBar({
             },
           ]}
         >
+          {/* Explicit rows of two — never flexWrap (see layout note
+              above: a 2px shortfall used to wrap this into a tall
+              one-column stack). Cells are flex:1, so the pair always
+              fits the panel's content width exactly. */}
           <View style={styles.styleGrid}>
-            {MAP_STYLE_OPTIONS.map((option) => {
-              const selected = option.id === activeMapStyleId;
-              return (
-                <TouchableOpacity
-                  key={option.id}
-                  onPress={() => onSelectMapStyle(option.id)}
-                  activeOpacity={0.85}
-                  style={[
-                    styles.styleThumbWrap,
-                    {
-                      borderColor: selected ? colors.cobalt : colors.line,
-                      borderWidth: selected ? 2 : 1,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`Map style ${option.label}${selected ? ', selected' : ''}`}
-                >
-                  <LinearGradient
-                    colors={option.thumb as unknown as [string, string]}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 1 }}
-                    style={styles.styleThumb}
-                  >
-                    {/* Faint "roads" so the thumb reads as a map. */}
-                    <View style={[styles.thumbRoad, styles.thumbRoadA]} />
-                    <View style={[styles.thumbRoad, styles.thumbRoadB]} />
-                    {selected && <View style={styles.thumbSelectedTint} />}
-                  </LinearGradient>
-                  <Text
-                    style={[
-                      styles.styleThumbLabel,
-                      { color: selected ? colors.cobalt : colors.onSurface },
-                    ]}
-                  >
-                    {option.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+            {[MAP_STYLE_OPTIONS.slice(0, 2), MAP_STYLE_OPTIONS.slice(2, 4)].map(
+              (row, rowIndex) => (
+                <View key={rowIndex} style={styles.styleRow}>
+                  {row.map((option) => {
+                    const selected = option.id === activeMapStyleId;
+                    return (
+                      <TouchableOpacity
+                        key={option.id}
+                        onPress={() => onSelectMapStyle(option.id)}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.styleThumbWrap,
+                          {
+                            borderColor: selected ? colors.cobalt : colors.line,
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        accessibilityLabel={`Map style ${option.label}${selected ? ', selected' : ''}`}
+                      >
+                        <LinearGradient
+                          colors={option.thumb as unknown as [string, string]}
+                          start={{ x: 0, y: 0 }}
+                          end={{ x: 1, y: 1 }}
+                          style={styles.styleThumb}
+                        >
+                          {/* Faint "roads" so the thumb reads as a map. */}
+                          <View style={[styles.thumbRoad, styles.thumbRoadA]} />
+                          <View style={[styles.thumbRoad, styles.thumbRoadB]} />
+                          {selected && <View style={styles.thumbSelectedTint} />}
+                          {selected && (
+                            <View
+                              style={[styles.thumbCheck, { backgroundColor: colors.cobalt }]}
+                            >
+                              <AppIcon name="confirm" size={10} color="#FFFFFF" />
+                            </View>
+                          )}
+                        </LinearGradient>
+                        <Text
+                          style={[
+                            styles.styleThumbLabel,
+                            { color: selected ? colors.cobalt : colors.onSurface },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {option.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )
+            )}
           </View>
 
           {(showPartnerRows || onOpenExternalMaps) && (
@@ -258,7 +313,7 @@ export default function MapActionBar({
                     : `Navigate to ${partnerName || 'partner'}`
                 }
               >
-                <AppIcon name="navigate" size={15} color="#F59E0B" />
+                <AppIcon name="navigate" size={14} color="#F59E0B" />
                 <Text
                   style={[styles.partnerRowText, { color: colors.onSurface }]}
                   numberOfLines={1}
@@ -289,7 +344,7 @@ export default function MapActionBar({
                     : `Show ${partnerName || 'partner'}'s route to the destination`
                 }
               >
-                <AppIcon name="destination" size={15} color="#2DD4A7" />
+                <AppIcon name="destination" size={14} color="#2DD4A7" />
                 <Text
                   style={[styles.partnerRowText, { color: colors.onSurface }]}
                   numberOfLines={1}
@@ -311,9 +366,12 @@ export default function MapActionBar({
               accessibilityRole="button"
               accessibilityLabel="Open turn-by-turn navigation in external maps"
             >
-              <AppIcon name="external-link" size={14} color={colors.onSurfaceVariant} />
-              <Text style={[styles.externalRowText, { color: colors.onSurfaceVariant }]}>
-                Open in external maps
+              <AppIcon name="external-link" size={13} color={colors.onSurfaceVariant} />
+              <Text
+                style={[styles.externalRowText, { color: colors.onSurfaceVariant }]}
+                numberOfLines={1}
+              >
+                External maps
               </Text>
             </TouchableOpacity>
           )}
@@ -386,27 +444,34 @@ const styles = StyleSheet.create({
   panel: {
     position: 'absolute',
     top: 14,
+    // Beside the bar: bar right 14 + width 48 + 12 gap.
     right: 74,
-    width: 216,
+    // Width comes from mapPanelWidthForWindow (compact, clamped on
+    // narrow screens); height is content-sized, never fixed.
     borderRadius: BorderRadius.lg,
-    borderWidth: 1,
-    padding: 10,
+    borderWidth: MAP_PANEL_BORDER,
+    padding: MAP_PANEL_PADDING,
     zIndex: 40,
     elevation: 11,
     ...Shadows.card,
   },
   styleGrid: {
+    gap: MAP_PANEL_GAP,
+  },
+  styleRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+    gap: MAP_PANEL_GAP,
   },
   styleThumbWrap: {
-    width: 94,
-    borderRadius: 12,
+    flex: 1,
+    borderRadius: 10,
     overflow: 'hidden',
+    // Always 2px so selecting a style never shifts the layout;
+    // only the colour changes.
+    borderWidth: 2,
   },
   styleThumb: {
-    height: 36,
+    height: MAP_THUMB_HEIGHT,
     overflow: 'hidden',
   },
   thumbRoad: {
@@ -416,41 +481,52 @@ const styles = StyleSheet.create({
   },
   thumbRoadA: {
     left: -6,
-    right: 18,
-    top: 22,
-    height: 5,
+    right: 14,
+    top: 19,
+    height: 4,
     transform: [{ rotate: '-14deg' }],
   },
   thumbRoadB: {
-    left: 34,
+    left: 26,
     top: -6,
-    bottom: 8,
-    width: 5,
+    bottom: 6,
+    width: 4,
     transform: [{ rotate: '18deg' }],
   },
   thumbSelectedTint: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(27, 70, 245, 0.16)',
   },
+  thumbCheck: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   styleThumbLabel: {
-    fontSize: 12,
+    fontSize: 11,
+    lineHeight: 14,
     fontWeight: '700',
     textAlign: 'center',
-    paddingVertical: 4,
+    paddingVertical: 3,
   },
   divider: {
     height: 1,
     opacity: 0.7,
-    marginVertical: 8,
+    marginVertical: 7,
   },
   partnerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    minHeight: 44,
-    borderRadius: 12,
-    marginBottom: 8,
+    gap: 6,
+    paddingHorizontal: 10,
+    minHeight: MAP_PARTNER_ROW_HEIGHT,
+    borderRadius: 10,
+    marginBottom: 6,
   },
   partnerRowText: {
     fontSize: 13,
@@ -460,13 +536,14 @@ const styles = StyleSheet.create({
   externalRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    minHeight: 38,
-    borderRadius: 12,
+    gap: 6,
+    paddingHorizontal: 10,
+    minHeight: MAP_EXTERNAL_ROW_HEIGHT,
+    borderRadius: 10,
   },
   externalRowText: {
     fontSize: 12,
     fontWeight: '600',
+    flexShrink: 1,
   },
 });

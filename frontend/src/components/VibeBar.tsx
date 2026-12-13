@@ -30,6 +30,7 @@ import {
   setVibeSoundsEnabled,
 } from '../services/soundService';
 import { triggerHaptic } from '../services/notificationSettingsService';
+import { useNotification } from '../context/NotificationContext';
 import AppIcon, { IconName } from './AppIcon';
 
 interface VibeAction {
@@ -70,6 +71,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
   const appState = useAppState();
   const channel = useChannel();
   const { colors, isDark } = useTheme();
+  const { notify } = useNotification();
 
   const insets = useSafeAreaInsets();
   // The More sheet stays mounted through its closing animation and
@@ -84,6 +86,11 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
   const [message, setMessage] = useState('');
   const [soundsEnabled, setSoundsEnabled] = useState(true);
   const msgInputRef = useRef<TextInput | null>(null);
+  // PR #34 double-tap protection, same contract as StatusSheet:
+  // one send in flight, sheet/modal closes immediately, failure
+  // reopens with the custom text preserved.
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
 
   const userName = appState.user?.displayName || 'Driver';
   const partnerConnected = appState.partner?.isConnected ?? false;
@@ -169,25 +176,86 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
     await setVibeSoundsEnabled(value);
   };
 
-  const handleSendVibe = useCallback(
-    (emoji: string) => {
-      if (!channel) return;
-      triggerHaptic('light').catch(() => {});
-      // No sound on send — receiver-only cue (AppContext handlers).
-      broadcastVibe(channel, emoji, userName, undefined, appState.user?.id);
-      closeSheet();
+  const notifySendFailed = useCallback(
+    (kind: 'vibe' | 'message') => {
+      notify({
+        id: `vibe-send-failed-${Date.now()}`,
+        title: "Couldn't send",
+        message:
+          kind === 'message'
+            ? "Your message didn't go through — it's still here to resend."
+            : "Your vibe didn't go through. Tap to try again.",
+        type: 'network',
+        priority: 'high',
+        duration: 4000,
+      });
     },
-    [channel, userName, appState.user?.id, closeSheet]
+    [notify]
   );
 
-  const handleSendMessage = useCallback(() => {
-    if (!channel || !message.trim()) return;
+  const handleSendVibe = useCallback(
+    async (emoji: string) => {
+      if (sendingRef.current || sheetClosingRef.current) return;
+      if (!channel) {
+        notifySendFailed('vibe');
+        return;
+      }
+      sendingRef.current = true;
+      setSending(true);
+      triggerHaptic('light').catch(() => {});
+      // No sound on send — receiver-only cue (AppContext handlers).
+      const wasSheetOpen = sheetMountedRef.current;
+      const sendPromise = (async (): Promise<boolean> => {
+        try {
+          const result = await broadcastVibe(channel, emoji, userName, undefined, appState.user?.id);
+          return result === 'ok';
+        } catch {
+          return false;
+        }
+      })();
+      closeSheet();
+      const ok = await sendPromise;
+      sendingRef.current = false;
+      setSending(false);
+      if (!ok) {
+        notifySendFailed('vibe');
+        if (wasSheetOpen) openSheet();
+      }
+    },
+    [channel, userName, appState.user?.id, closeSheet, openSheet, notifySendFailed]
+  );
+
+  const handleSendMessage = useCallback(async () => {
+    if (sendingRef.current || !message.trim()) return;
+    if (!channel) {
+      notifySendFailed('message');
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
     triggerHaptic('light').catch(() => {});
     // No sound on send — receiver-only cue (AppContext handlers).
-    broadcastMessage(channel, message.trim(), userName, undefined, appState.user?.id);
-    setMessage('');
+    const text = message.trim();
+    const sendPromise = (async (): Promise<boolean> => {
+      try {
+        const result = await broadcastMessage(channel, text, userName, undefined, appState.user?.id);
+        return result === 'ok';
+      } catch {
+        return false;
+      }
+    })();
     setMsgModalOpen(false);
-  }, [channel, message, userName, appState.user?.id]);
+    const ok = await sendPromise;
+    sendingRef.current = false;
+    setSending(false);
+    if (ok) {
+      setMessage('');
+    } else {
+      // message untouched: the reopened modal still holds the text.
+      notifySendFailed('message');
+      setMsgModalOpen(true);
+    }
+  }, [channel, message, userName, appState.user?.id, notifySendFailed]);
 
   return (
     <>
@@ -350,6 +418,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
                     >
                       <TouchableOpacity
                         onPress={() => handleSendVibe(item.emoji)}
+                        disabled={sending}
                         style={[
                           styles.gridItem,
                           {
@@ -464,7 +533,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
                   </Text>
                   <TouchableOpacity
                     onPress={handleSendMessage}
-                    disabled={!message.trim()}
+                    disabled={!message.trim() || sending}
                     style={[
                       styles.sendBtn,
                       {
