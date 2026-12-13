@@ -118,16 +118,20 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     assert.ok(screen.includes("type PartnerMapMode = 'none' | 'theirs' | 'meet'"), 'mutually exclusive mode state');
-    assert.ok(screen.includes('partnerBarOpen'), 'partner action bar state');
-    assert.ok(screen.includes('Navigate to {activePartnerName}'), 'action bar offers navigate-to-partner');
-    assert.ok(screen.includes('Their route'), 'action bar keeps the PR #19 partner-route view');
+    // PR #32: the top-center partner action bar was annihilated;
+    // the map action panel is the one entry path for both actions.
+    assert.ok(screen.includes('mapPanelOpen'), 'map action panel state');
+    assert.ok(!screen.includes('partnerBarOpen'), 'old partner action bar state is gone');
+    const actionBar = readSrc('frontend/src/components/MapActionBar.tsx');
+    assert.ok(actionBar.includes("Navigate to {partnerName || 'partner'}"), 'panel offers navigate-to-partner');
+    assert.ok(actionBar.includes('Their route'), 'panel keeps the PR #19 partner-route view');
     assert.ok(screen.includes("purpose: 'meet'"), 'meet fetches use their own routing purpose');
     assert.ok(screen.includes('via: { latitude: pLoc.latitude, longitude: pLoc.longitude }'), 'partner is the via stop when a destination exists');
     assert.ok(screen.includes('Meeting ${activePartnerName}'), 'no-destination meet chip copy');
     assert.ok(screen.includes('Via ${activePartnerName}'), 'via meet chip copy');
     assert.ok(screen.includes('min detour'), 'detour is surfaced when known');
     assert.ok(screen.includes('meetRouteGeometry={'), 'meet geometry reaches the map');
-    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the action bar too');
+    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the panel too');
 
     const map = readSrc('frontend/src/components/DriveMap.tsx');
     assert.ok(map.includes('meetRouteGeometry'), 'DriveMap accepts the meet geometry');

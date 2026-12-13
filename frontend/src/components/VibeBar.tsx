@@ -1,5 +1,7 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
+  Animated,
+  Easing,
   View,
   Text,
   StyleSheet,
@@ -12,6 +14,7 @@ import {
   ScrollView,
   Switch,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import {
@@ -54,6 +57,11 @@ const MORE_DRIVE_VIBES: VibeAction[] = [
   { emoji: '✋', label: 'Slow down', icon: 'slow-down' },
 ];
 
+const ALL_DRIVE_VIBES: VibeAction[] = [...DEFAULT_DRIVE_VIBES, ...MORE_DRIVE_VIBES];
+
+// How far below the screen the vibes sheet starts / ends its travel.
+const SHEET_OFFSCREEN_Y = 560;
+
 interface VibeBarProps {
   initialExpanded?: boolean;
 }
@@ -63,7 +71,15 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
   const channel = useChannel();
   const { colors, isDark } = useTheme();
 
-  const [moreModalOpen, setMoreModalOpen] = useState(initialExpanded);
+  const insets = useSafeAreaInsets();
+  // The More sheet stays mounted through its closing animation and
+  // unmounts only once it has slid away.
+  const [sheetMounted, setSheetMounted] = useState(initialExpanded);
+  const sheetMountedRef = useRef(initialExpanded);
+  const sheetClosingRef = useRef(false);
+  const backdropOpacity = useRef(new Animated.Value(0)).current;
+  const sheetTranslateY = useRef(new Animated.Value(SHEET_OFFSCREEN_Y)).current;
+  const tileAnims = useRef(ALL_DRIVE_VIBES.map(() => new Animated.Value(0))).current;
   const [msgModalOpen, setMsgModalOpen] = useState(false);
   const [message, setMessage] = useState('');
   const [soundsEnabled, setSoundsEnabled] = useState(true);
@@ -74,6 +90,78 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
 
   useEffect(() => {
     isVibeSoundsEnabled().then(setSoundsEnabled);
+  }, []);
+
+  const openSheet = useCallback(() => {
+    sheetClosingRef.current = false;
+    sheetMountedRef.current = true;
+    setSheetMounted(true);
+    backdropOpacity.stopAnimation();
+    sheetTranslateY.stopAnimation();
+    tileAnims.forEach((v) => v.setValue(0));
+    Animated.timing(backdropOpacity, {
+      toValue: 1,
+      duration: 220,
+      easing: Easing.out(Easing.ease),
+      useNativeDriver: true,
+    }).start();
+    Animated.spring(sheetTranslateY, {
+      toValue: 0,
+      tension: 110,
+      friction: 20,
+      useNativeDriver: true,
+    }).start();
+    Animated.stagger(
+      30,
+      tileAnims.map((v) =>
+        Animated.timing(v, {
+          toValue: 1,
+          duration: 220,
+          easing: Easing.out(Easing.ease),
+          useNativeDriver: true,
+        })
+      )
+    ).start();
+  }, [backdropOpacity, sheetTranslateY, tileAnims]);
+
+  const closeSheet = useCallback(
+    (onClosed?: () => void) => {
+      if (!sheetMountedRef.current || sheetClosingRef.current) {
+        onClosed?.();
+        return;
+      }
+      sheetClosingRef.current = true;
+      backdropOpacity.stopAnimation();
+      sheetTranslateY.stopAnimation();
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 0,
+          duration: 200,
+          easing: Easing.in(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(sheetTranslateY, {
+          toValue: SHEET_OFFSCREEN_Y,
+          duration: 220,
+          easing: Easing.in(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        sheetClosingRef.current = false;
+        if (finished) {
+          sheetMountedRef.current = false;
+          setSheetMounted(false);
+        }
+        onClosed?.();
+      });
+    },
+    [backdropOpacity, sheetTranslateY]
+  );
+
+  // Visual-review / preview entry: start expanded, animated in.
+  useEffect(() => {
+    if (initialExpanded) openSheet();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleToggleSounds = async (value: boolean) => {
@@ -87,9 +175,9 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
       triggerHaptic('light').catch(() => {});
       // No sound on send — receiver-only cue (AppContext handlers).
       broadcastVibe(channel, emoji, userName, undefined, appState.user?.id);
-      setMoreModalOpen(false);
+      closeSheet();
     },
-    [channel, userName, appState.user?.id]
+    [channel, userName, appState.user?.id, closeSheet]
   );
 
   const handleSendMessage = useCallback(() => {
@@ -153,7 +241,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
 
           {/* More Actions Button */}
           <TouchableOpacity
-            onPress={() => setMoreModalOpen(true)}
+            onPress={openSheet}
             style={[
               styles.moreBtn,
               {
@@ -174,108 +262,133 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
         </ScrollView>
       </View>
 
-      {/* ── More Vibes Modal ──────────────────────────────── */}
-      {moreModalOpen && (
+      {/* ── More Vibes Bottom Sheet ─────────────────────────── */}
+      {sheetMounted && (
         <Modal
-          visible={moreModalOpen}
+          visible={sheetMounted}
           transparent
-          animationType="fade"
-          onRequestClose={() => setMoreModalOpen(false)}
+          animationType="none"
+          onRequestClose={() => closeSheet()}
         >
-          <TouchableOpacity
-            style={styles.modalBackdrop}
-            activeOpacity={1}
-            onPress={() => setMoreModalOpen(false)}
-          >
-            <TouchableOpacity
-              activeOpacity={1}
+          <View style={styles.sheetRoot}>
+            <Animated.View style={[styles.sheetBackdrop, { opacity: backdropOpacity }]}>
+              <TouchableOpacity
+                style={styles.sheetBackdropTouch}
+                activeOpacity={1}
+                onPress={() => closeSheet()}
+                accessibilityRole="button"
+                accessibilityLabel="Close drive vibes"
+              />
+            </Animated.View>
+            <Animated.View
               style={[
-                styles.modalCard,
+                styles.sheet,
                 {
                   backgroundColor: colors.surface,
                   borderColor: colors.divider,
+                  paddingBottom: Math.max(insets.bottom, Spacing.lg),
+                  transform: [{ translateY: sheetTranslateY }],
                 },
               ]}
+              accessibilityViewIsModal
             >
-              <View style={styles.modalHeader}>
-                <Text style={[styles.modalTitle, { color: colors.onSurface }]}>
-                  Drive Vibes & Messages
-                </Text>
-                <TouchableOpacity
-                  onPress={() => setMoreModalOpen(false)}
-                  style={styles.closeBtn}
-                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close vibe menu"
-                >
-                  <AppIcon name="close" size={18} color={colors.outline} />
-                </TouchableOpacity>
-              </View>
-
-              {/* Sound preference toggle */}
-              <View style={[styles.soundRow, { borderBottomColor: colors.divider }]}>
-                <View style={styles.soundLabelGroup}>
-                  <Text style={[styles.soundLabel, { color: colors.onSurface }]}>
-                    Vibe Audio Feedback
+              <View style={[styles.grabHandle, { backgroundColor: colors.divider }]} />
+              <ScrollView showsVerticalScrollIndicator={false} bounces={false}>
+                <View style={styles.modalHeader}>
+                  <Text style={[styles.modalTitle, { color: colors.onSurface }]}>
+                    Drive Vibes & Messages
                   </Text>
-                </View>
-                <Switch
-                  value={soundsEnabled}
-                  onValueChange={handleToggleSounds}
-                  trackColor={{ false: colors.surfaceContainerHigh, true: colors.primary }}
-                  thumbColor="#FFFFFF"
-                />
-              </View>
-
-              {/* Grid of All Vibes with Labels */}
-              <Text style={[styles.sectionHeading, { color: colors.onSurfaceVariant }]}>
-                QUICK VIBES
-              </Text>
-              <View style={styles.grid}>
-                {[...DEFAULT_DRIVE_VIBES, ...MORE_DRIVE_VIBES].map((item) => (
                   <TouchableOpacity
-                    key={item.emoji}
-                    onPress={() => handleSendVibe(item.emoji)}
-                    style={[
-                      styles.gridItem,
-                      {
-                        backgroundColor: isDark
-                          ? colors.surfaceContainerHigh
-                          : colors.surfaceContainerLow,
-                      },
-                    ]}
-                    activeOpacity={0.7}
+                    onPress={() => closeSheet()}
+                    style={styles.closeBtn}
+                    hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
                     accessibilityRole="button"
-                    accessibilityLabel={`Send ${item.label}`}
+                    accessibilityLabel="Close vibe menu"
                   >
-                    <AppIcon name={item.icon} size={26} color={colors.cobalt} style={{ marginBottom: 4 }} />
-                    <Text
-                      style={[styles.gridLabel, { color: colors.onSurface }]}
-                      numberOfLines={1}
-                    >
-                      {item.label}
-                    </Text>
+                    <AppIcon name="close" size={18} color={colors.outline} />
                   </TouchableOpacity>
-                ))}
-              </View>
+                </View>
 
-              {/* Send Custom Short Message */}
-              <TouchableOpacity
-                onPress={() => {
-                  setMoreModalOpen(false);
-                  setTimeout(() => setMsgModalOpen(true), 150);
-                }}
-                style={[styles.quickMsgBtn, { backgroundColor: colors.primary }]}
-                activeOpacity={0.85}
-                accessibilityRole="button"
-                accessibilityLabel="Open custom short message"
-              >
-                <Text style={[styles.quickMsgText, { color: colors.onPrimary }]}>
-                  Send Custom Message
+                {/* Sound preference toggle */}
+                <View style={[styles.soundRow, { borderBottomColor: colors.divider }]}>
+                  <View style={styles.soundLabelGroup}>
+                    <Text style={[styles.soundLabel, { color: colors.onSurface }]}>
+                      Vibe Audio Feedback
+                    </Text>
+                  </View>
+                  <Switch
+                    value={soundsEnabled}
+                    onValueChange={handleToggleSounds}
+                    trackColor={{ false: colors.surfaceContainerHigh, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Vibe audio feedback"
+                  />
+                </View>
+
+                {/* Grid of All Vibes with Labels (staggered in) */}
+                <Text style={[styles.sectionHeading, { color: colors.onSurfaceVariant }]}>
+                  QUICK VIBES
                 </Text>
-              </TouchableOpacity>
-            </TouchableOpacity>
-          </TouchableOpacity>
+                <View style={styles.grid}>
+                  {ALL_DRIVE_VIBES.map((item, index) => (
+                    <Animated.View
+                      key={item.emoji}
+                      style={[
+                        styles.gridTileWrap,
+                        {
+                          opacity: tileAnims[index],
+                          transform: [
+                            {
+                              translateY: tileAnims[index].interpolate({
+                                inputRange: [0, 1],
+                                outputRange: [14, 0],
+                              }),
+                            },
+                          ],
+                        },
+                      ]}
+                    >
+                      <TouchableOpacity
+                        onPress={() => handleSendVibe(item.emoji)}
+                        style={[
+                          styles.gridItem,
+                          {
+                            backgroundColor: isDark
+                              ? colors.surfaceContainerHigh
+                              : colors.surfaceContainerLow,
+                          },
+                        ]}
+                        activeOpacity={0.7}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Send ${item.label}`}
+                      >
+                        <AppIcon name={item.icon} size={26} color={colors.cobalt} style={{ marginBottom: 4 }} />
+                        <Text
+                          style={[styles.gridLabel, { color: colors.onSurface }]}
+                          numberOfLines={1}
+                        >
+                          {item.label}
+                        </Text>
+                      </TouchableOpacity>
+                    </Animated.View>
+                  ))}
+                </View>
+
+                {/* Send Custom Short Message */}
+                <TouchableOpacity
+                  onPress={() => closeSheet(() => setMsgModalOpen(true))}
+                  style={[styles.quickMsgBtn, { backgroundColor: colors.primary }]}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open custom short message"
+                >
+                  <Text style={[styles.quickMsgText, { color: colors.onPrimary }]}>
+                    Send Custom Message
+                  </Text>
+                </TouchableOpacity>
+              </ScrollView>
+            </Animated.View>
+          </View>
         </Modal>
       )}
 
@@ -440,6 +553,34 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     ...Shadows.ambient,
   },
+  sheetRoot: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  sheetBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+  },
+  sheetBackdropTouch: {
+    flex: 1,
+  },
+  sheet: {
+    maxHeight: '88%',
+    borderTopLeftRadius: BorderRadius.xl,
+    borderTopRightRadius: BorderRadius.xl,
+    borderWidth: 1,
+    borderBottomWidth: 0,
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.sm,
+    ...Shadows.ambient,
+  },
+  grabHandle: {
+    alignSelf: 'center',
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    marginBottom: Spacing.sm,
+  },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -489,8 +630,10 @@ const styles = StyleSheet.create({
     gap: Spacing.xs,
     marginBottom: Spacing.md,
   },
-  gridItem: {
+  gridTileWrap: {
     width: '31%',
+  },
+  gridItem: {
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: Spacing.sm,

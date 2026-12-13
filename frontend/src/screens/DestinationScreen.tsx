@@ -28,6 +28,7 @@ import {
   RouteResult,
 } from '../services/routingService';
 import DriveMap from '../components/DriveMap';
+import { useMapStyle } from '../components/MapActionBar';
 import {
   useAppDispatch,
   useAppState,
@@ -74,6 +75,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [previewRoute, setPreviewRoute] = useState<RouteResult | null>(null);
   const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  // Same map action bar + persisted style pick as the drive screen.
+  const { activeMapStyle, activeMapStyleUrl, selectMapStyle } = useMapStyle(isDark);
 
   // This is the last screen before the "Start driving" tap: re-warm
   // the backend function here (freshness-windowed in the helper) so
@@ -536,6 +539,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                       setPreferredRouteId(route.id);
                     }}
                     focusedTarget="destination"
+                    mapStyleUrl={activeMapStyleUrl}
+                    activeMapStyleId={activeMapStyle.id}
+                    onSelectMapStyle={selectMapStyle}
                     style={{ height: 220, borderRadius: BorderRadius.lg, overflow: 'hidden' }}
                   />
                   <Text style={[Typography.bodySm, { color: colors.textSecondary, marginTop: Spacing.xs }]}>
