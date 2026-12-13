@@ -77,6 +77,9 @@ export interface MapActionBarProps {
   partnerName?: string;
   partnerLocationKnown: boolean;
   partnerMapMode?: 'none' | 'theirs' | 'meet';
+  /** False renders the row dimmed; tapping still explains why. */
+  meetAvailable?: boolean;
+  theirsAvailable?: boolean;
   onNavigateToPartner?: () => void;
   onTheirRoute?: () => void;
   onRecenter: () => void;
@@ -106,6 +109,8 @@ export default function MapActionBar({
   partnerName,
   partnerLocationKnown,
   partnerMapMode = 'none',
+  meetAvailable = true,
+  theirsAvailable = true,
   onNavigateToPartner,
   onTheirRoute,
   onRecenter,
@@ -242,18 +247,25 @@ export default function MapActionBar({
                       partnerMapMode === 'meet'
                         ? 'rgba(245, 158, 11, 0.28)'
                         : 'rgba(245, 158, 11, 0.14)',
+                    opacity: meetAvailable || partnerMapMode === 'meet' ? 1 : 0.45,
                   },
                 ]}
                 accessibilityRole="button"
                 accessibilityState={{ selected: partnerMapMode === 'meet' }}
-                accessibilityLabel={`Navigate to ${partnerName || 'partner'}`}
+                accessibilityLabel={
+                  partnerMapMode === 'meet'
+                    ? 'Exit meet mode'
+                    : `Navigate to ${partnerName || 'partner'}`
+                }
               >
                 <AppIcon name="navigate" size={15} color="#F59E0B" />
                 <Text
                   style={[styles.partnerRowText, { color: colors.onSurface }]}
                   numberOfLines={1}
                 >
-                  Navigate to {partnerName || 'partner'}
+                  {partnerMapMode === 'meet'
+                    ? 'Exit meet mode'
+                    : `Navigate to ${partnerName || 'partner'}`}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -266,18 +278,23 @@ export default function MapActionBar({
                       partnerMapMode === 'theirs'
                         ? 'rgba(45, 212, 167, 0.28)'
                         : 'rgba(45, 212, 167, 0.14)',
+                    opacity: theirsAvailable || partnerMapMode === 'theirs' ? 1 : 0.45,
                   },
                 ]}
                 accessibilityRole="button"
                 accessibilityState={{ selected: partnerMapMode === 'theirs' }}
-                accessibilityLabel={`Show ${partnerName || 'partner'}'s route to the destination`}
+                accessibilityLabel={
+                  partnerMapMode === 'theirs'
+                    ? `Hide ${partnerName || 'partner'}'s route`
+                    : `Show ${partnerName || 'partner'}'s route to the destination`
+                }
               >
                 <AppIcon name="destination" size={15} color="#2DD4A7" />
                 <Text
                   style={[styles.partnerRowText, { color: colors.onSurface }]}
                   numberOfLines={1}
                 >
-                  Their route
+                  {partnerMapMode === 'theirs' ? 'Hide their route' : 'Their route'}
                 </Text>
               </TouchableOpacity>
             </>

@@ -228,7 +228,17 @@ export interface Coordinate {
   longitude: number;
 }
 
-export type RoutePurpose = 'destination' | 'partner' | string;
+/**
+ * Closed union (PR #33): the old `| string` made this `string`, so a
+ * purpose typo silently created a new request-isolation lane instead
+ * of a type error. Every caller purpose is listed here.
+ */
+export type RoutePurpose =
+  | 'destination'
+  | 'destination-preview'
+  | 'partner'
+  | 'meet'
+  | 'reroute';
 
 export interface FetchRouteOptions {
   purpose?: RoutePurpose;
@@ -434,7 +444,13 @@ const requestCounterByPurpose = new Map<string, number>();
  * Generates a stable cache key rounded to ~11m precision to maximize cache hits
  * while maintaining navigation fidelity.
  */
-function makeCacheKey(start: Coordinate, dest: Coordinate, via?: Coordinate): string {
+function makeCacheKey(
+  start: Coordinate,
+  dest: Coordinate,
+  via?: Coordinate,
+  purpose?: string,
+  partnerPoint?: string
+): string {
   const sLng = start.longitude.toFixed(4);
   const sLat = start.latitude.toFixed(4);
   const dLng = dest.longitude.toFixed(4);
@@ -442,7 +458,10 @@ function makeCacheKey(start: Coordinate, dest: Coordinate, via?: Coordinate): st
   // A via route is a different journey from the direct one — it must
   // never be served the direct route's cache entry.
   const viaPart = via ? `${via.longitude.toFixed(4)},${via.latitude.toFixed(4)};` : '';
-  return `${sLng},${sLat};${viaPart}${dLng},${dLat}`;
+  // Purpose + partnerPoint are part of the identity (PR #33): a meet
+  // result must never serve a destination request with coincidentally
+  // equal rounded coordinates — alternatives/steps semantics differ.
+  return `${purpose ?? ''}|${partnerPoint ?? ''}|${sLng},${sLat};${viaPart}${dLng},${dLat}`;
 }
 
 /**
@@ -654,9 +673,16 @@ export function cancelPendingRouteRequest(purpose?: RoutePurpose): void {
       entry.controller.abort();
       activeRequestsByPurpose.delete(purpose);
     }
+    // Bump the generation too: a request that ignores its abort
+    // signal must still fail the newest-request check on resolve.
+    requestCounterByPurpose.set(
+      purpose,
+      (requestCounterByPurpose.get(purpose) || 0) + 1
+    );
   } else {
-    for (const [, entry] of activeRequestsByPurpose.entries()) {
+    for (const [key, entry] of activeRequestsByPurpose.entries()) {
       entry.controller.abort();
+      requestCounterByPurpose.set(key, (requestCounterByPurpose.get(key) || 0) + 1);
     }
     activeRequestsByPurpose.clear();
   }
@@ -673,7 +699,8 @@ export async function fetchDrivingRoute(
   destination: Coordinate,
   options?: FetchRouteOptions | RoutePurpose
 ): Promise<RouteResult | null> {
-  const purpose = typeof options === 'string' ? options : options?.purpose || 'default';
+  const purpose: RoutePurpose =
+    typeof options === 'string' ? options : options?.purpose || 'destination';
   const callerSignal = typeof options === 'object' ? options?.signal : undefined;
   const rawVia =
     typeof options === 'object' && options?.via &&
@@ -694,13 +721,16 @@ export async function fetchDrivingRoute(
   const via =
     rawVia && partnerPoint === 'via' ? roundPartnerCoordinate(rawVia) : rawVia;
 
-  // Validate coordinates
+  // Validate coordinates. Even a rejected/degenerate newest request
+  // supersedes the prior same-purpose one (D5): otherwise the slow
+  // older fetch resolves afterwards and overwrites this outcome.
   if (
     !isFinite(origin.latitude) ||
     !isFinite(origin.longitude) ||
     !isFinite(destination.latitude) ||
     !isFinite(destination.longitude)
   ) {
+    cancelPendingRouteRequest(purpose);
     return null;
   }
 
@@ -708,6 +738,7 @@ export async function fetchDrivingRoute(
   // origin ≈ destination says nothing about the trip when a stop sits
   // between them.
   if (!via && getDistanceMeters(origin, destination) < 15) {
+    cancelPendingRouteRequest(purpose);
     const geo: RouteGeometry = {
       type: 'LineString',
       coordinates: [
@@ -735,15 +766,20 @@ export async function fetchDrivingRoute(
     };
   }
 
-  const cacheKey = makeCacheKey(effectiveOrigin, effectiveDestination, via);
+  const cacheKey = makeCacheKey(effectiveOrigin, effectiveDestination, via, purpose, partnerPoint);
+  // Abort any prior in-flight request for THIS PURPOSE only (never
+  // cancels other purposes!) — BEFORE the cache check (D5): a
+  // cache-hit fetch used to return while the slow superseded fetch
+  // stayed registered and overwrote the cache-hit result on resolve.
+  cancelPendingRouteRequest(purpose);
   const cached = routeCache.get(cacheKey);
   // Re-use cached route if less than 60 seconds old
   if (cached && Date.now() - cached.fetchedAt < 60000) {
+    // True LRU: touch on hit so eviction drops the coldest entry.
+    routeCache.delete(cacheKey);
+    routeCache.set(cacheKey, cached);
     return cached;
   }
-
-  // Abort any prior in-flight request for THIS PURPOSE only (never cancels other purposes!)
-  cancelPendingRouteRequest(purpose);
 
   const nextId = (requestCounterByPurpose.get(purpose) || 0) + 1;
   requestCounterByPurpose.set(purpose, nextId);
@@ -811,7 +847,7 @@ export async function fetchDrivingRoute(
       const coordList = via
         ? `${effectiveOrigin.longitude},${effectiveOrigin.latitude};${via.longitude},${via.latitude};${effectiveDestination.longitude},${effectiveDestination.latitude}`
         : `${effectiveOrigin.longitude},${effectiveOrigin.latitude};${effectiveDestination.longitude},${effectiveDestination.latitude}`;
-      const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${coordList}?overview=full&geometries=geojson&steps=true${via ? '' : '&alternatives=3'}`;
+      const osrmUrl = `${ROUTING_BASE_URL}/route/v1/driving/${coordList}?overview=full&geometries=geojson&steps=true${via || partnerPoint ? '' : '&alternatives=3'}`;
       try {
         const res = await fetch(osrmUrl, {
           signal: controller.signal,
@@ -868,12 +904,21 @@ export async function fetchDrivingRoute(
     };
 
     // Query Valhalla (fastest + graph alternates) and optional No-Tolls profile in parallel, plus OSRM backup
-    const valhallaPrimaryPromise = fetchValhalla({
-      locations: locationsPayload,
-      costing: 'auto',
-      alternates: 2,
-      directions_options: { units: 'kilometers' },
-    });
+    // No alternates for partner/via journeys (PR #33): wasted payload,
+    // and Valhalla alternates-with-via semantics are unverified — an
+    // alternate that doesn't pass the partner must never win the
+    // duration sort. Partner requests also get a shorter Valhalla
+    // sub-timeout so the sequential OSRM fallback keeps a real
+    // budget inside the overall abort.
+    const valhallaPrimaryPromise = fetchValhalla(
+      {
+        locations: locationsPayload,
+        costing: 'auto',
+        ...(partnerPoint || via ? {} : { alternates: 2 }),
+        directions_options: { units: 'kilometers' },
+      },
+      partnerPoint ? 5000 : 6500
+    );
     const valhallaNoTollPromise =
       !partnerPoint && spanMeters > 2500
         ? fetchValhalla({
@@ -937,6 +982,18 @@ export async function fetchDrivingRoute(
         candidateRoutes.length === 0
       );
       if (parsedNoToll) candidateRoutes.push(parsedNoToll);
+    }
+
+    // A Valhalla trip that failed to parse (zero length, missing leg
+    // shape) leaves no candidates and OSRM was never fetched on the
+    // sequential partner path — fetch it now rather than returning
+    // null for a journey OSRM could have routed (case #26).
+    if (candidateRoutes.length === 0 && partnerPoint && osrmRoutes.length === 0) {
+      osrmRoutes = await fetchOsrm();
+      const entryAfterFallback = activeRequestsByPurpose.get(purpose);
+      if (!entryAfterFallback || entryAfterFallback.requestId !== reqId) {
+        return null;
+      }
     }
 
     // Only use OSRM as a clean fallback when Valhalla returns no routes.

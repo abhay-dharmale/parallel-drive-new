@@ -115,7 +115,11 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
 
     const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     assert.ok(drive.includes('hasActiveSong'), 'Mounts MusicTab/notification controls for any active track');
-    assert.ok(drive.includes('partnerRouteError'), 'Partner route chip handles fetch failure without spinning forever');
+    // PR #33: error state lives in the shared usePartnerRoute hook;
+    // the chip renders it with tap-to-retry.
+    const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');
+    assert.ok(hook.includes("status = 'error'"), 'Partner route handles fetch failure without spinning forever');
+    assert.ok(drive.includes('theirs.retry'), 'chip offers retry');
 
     const tab = readSrc('frontend/src/components/MusicTab.tsx');
     const disconn = tab.slice(tab.indexOf('handleDisconnectSpotify'), tab.indexOf('handleSelectSourceTab'));

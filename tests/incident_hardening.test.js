@@ -98,7 +98,10 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     const box = drive.slice(drive.indexOf('driveMapBox:'));
     assert.ok(/driveMapBox: \{\s+width: '100%',\s+height: 352/.test(drive), 'map box is 352 tall');
     assert.ok(box.length > 0, 'driveMapBox style exists');
-    assert.ok(drive.includes("{ purpose: 'partner', partnerPoint: 'origin' }"), 'partner route fetched with its own purpose');
+    // PR #33: the fetch moved into usePartnerRoute (one lifecycle).
+    const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');
+    assert.ok(hook.includes("purpose: 'partner'"), 'partner route fetched with its own purpose');
+    assert.ok(hook.includes("partnerPoint: 'origin'"), 'partner origin marked for rounding');
     assert.ok(drive.includes('fetchDrivingRoute('), 'routing service is used');
     // PR #32: style state moved into the shared useMapStyle hook
     // (MapActionBar) so the destination preview shares the pick.
@@ -110,7 +113,8 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
       'style URL is built from the picked style id'
     );
     assert.ok(drive.includes('Set a destination first to see'), 'no-destination tap explains itself');
-    assert.ok(drive.includes("}'s route ·"), 'overlay chip names the partner route with stats');
+    const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
+    assert.ok(partnerUtil.includes("${name}'s route ·"), 'overlay chip names the partner route with stats (PR #33 chip builder)');
     for (const id of ['dark', 'liberty', 'positron', 'bright']) {
       assert.ok(actionBar.includes(`id: '${id}'`), `style option ${id} exists`);
     }

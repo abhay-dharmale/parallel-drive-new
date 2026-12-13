@@ -96,7 +96,8 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
     );
     assert.ok(bar.includes("'rgba(245, 158, 11,"), 'navigate row is amber');
     assert.ok(bar.includes("'rgba(45, 212, 167,"), 'their-route row is teal');
-    assert.ok(bar.includes("Navigate to {partnerName || 'partner'}"), 'navigate row copy');
+    assert.ok(bar.includes("`Navigate to ${partnerName || 'partner'}`"), 'navigate row copy');
+    assert.ok(bar.includes("'Exit meet mode'"), 'active meet row toggles off (PR #33)');
     assert.ok(bar.includes('Their route'), 'their-route row copy');
     // Wired to the existing handlers — meet/their-route logic untouched.
     assert.ok(screen.includes('onNavigateToPartner={handleShowMeetRoute}'));
@@ -116,7 +117,7 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
     assert.ok(map.includes('onPress={onPartnerPress}'), 'puck tap wired');
     assert.ok(screen.includes('onPartnerPress={handlePartnerPress}'), 'puck opens via screen handler');
     assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the same panel');
-    assert.ok(screen.includes('setMapPanelOpen((v) => !v);'), 'handler toggles the one panel');
+    assert.ok(screen.includes('setMapPanelOpen(true);'), 'handler opens the one panel (open-only, PR #33 L1)');
     assert.ok(screen.includes('mapPanelOpen={mapPanelOpen}'), 'panel state is controlled by the screen');
     assert.ok(screen.includes('No Partner Location Yet'), 'no-location explanation preserved');
   });
@@ -137,7 +138,10 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
     );
     // The map-failure fallback keeps its own external button.
     assert.ok(map.includes('title="Open in Google Maps"'), 'fallback external button kept');
-    assert.ok(map.includes('https://www.google.com/maps/dir/?api=1&destination='), 'external URL unchanged');
+    // PR #33: URL built by externalMapsUrl (rounded partner, waypoint).
+    const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
+    assert.ok(partnerUtil.includes('https://www.google.com/maps/dir/?api=1'), 'external URL builder');
+    assert.ok(map.includes('externalMapsUrl({'), 'DriveMap uses the journey-aware builder');
   });
 
   test('8. Hidden in full-screen navigation; destination preview keeps controls', () => {

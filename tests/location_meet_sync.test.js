@@ -114,22 +114,24 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
       routing.includes('...(via ? [{ lat: via.latitude, lon: via.longitude }] : [])'),
       'Valhalla locations array carries the via stop'
     );
-    assert.ok(routing.includes('makeCacheKey(effectiveOrigin, effectiveDestination, via)'), 'cache key separates via journeys');
+    assert.ok(routing.includes('makeCacheKey(effectiveOrigin, effectiveDestination, via, purpose, partnerPoint)'), 'cache key separates via journeys (and purpose, PR #33)');
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
-    assert.ok(screen.includes("type PartnerMapMode = 'none' | 'theirs' | 'meet'"), 'mutually exclusive mode state');
+    const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
+    assert.ok(partnerUtil.includes("export type PartnerMapMode = 'none' | 'theirs' | 'meet'"), 'mutually exclusive mode state (PR #33: shared type)');
     // PR #32: the top-center partner action bar was annihilated;
     // the map action panel is the one entry path for both actions.
     assert.ok(screen.includes('mapPanelOpen'), 'map action panel state');
     assert.ok(!screen.includes('partnerBarOpen'), 'old partner action bar state is gone');
     const actionBar = readSrc('frontend/src/components/MapActionBar.tsx');
-    assert.ok(actionBar.includes("Navigate to {partnerName || 'partner'}"), 'panel offers navigate-to-partner');
+    assert.ok(actionBar.includes('Navigate to ${partnerName'), 'panel offers navigate-to-partner');
     assert.ok(actionBar.includes('Their route'), 'panel keeps the PR #19 partner-route view');
-    assert.ok(screen.includes("purpose: 'meet'"), 'meet fetches use their own routing purpose');
-    assert.ok(screen.includes('via: { latitude: pLoc.latitude, longitude: pLoc.longitude }'), 'partner is the via stop when a destination exists');
-    assert.ok(screen.includes('Meeting ${activePartnerName}'), 'no-destination meet chip copy');
-    assert.ok(screen.includes('Via ${activePartnerName}'), 'via meet chip copy');
-    assert.ok(screen.includes('min detour'), 'detour is surfaced when known');
+    const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');
+    assert.ok(hook.includes("purpose: 'meet'"), 'meet fetches use their own routing purpose');
+    assert.ok(hook.includes('via: { latitude: partnerPoint.latitude, longitude: partnerPoint.longitude }'), 'partner is the via stop when a destination exists');
+    assert.ok(partnerUtil.includes('Meeting ${name}'), 'no-destination meet chip copy');
+    assert.ok(partnerUtil.includes('Via ${name}'), 'via meet chip copy');
+    assert.ok(partnerUtil.includes('min detour'), 'detour is surfaced when known');
     assert.ok(screen.includes('meetRouteGeometry={'), 'meet geometry reaches the map');
     assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the panel too');
 
@@ -231,10 +233,10 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     const sends = screen.split('broadcastNavigationEnded(').length - 1;
     assert.ok(sends >= 2, 'sent from arrival AND the stop path');
     assert.ok(screen.includes("'arrived',"), 'arrival send point');
-    assert.ok(screen.includes("'stopped',"), 'stop send point');
+    assert.ok(screen.includes("reason: 'stopped' | 'arrived' = 'stopped'"), 'stop send point');
     assert.ok(
-      screen.includes('if (isNavigating) stopNavigation()'),
-      'destination clear while navigating routes through the stop path'
+      screen.includes('navAfterDestinationChange({'),
+      'destination clear while navigating routes through the one consequence handler (PR #33)'
     );
   });
 });

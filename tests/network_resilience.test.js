@@ -20,10 +20,12 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
     assert.ok(rowAdvances >= 2, 'reconcile catch-up AND heartbeat poll advance the watermark');
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+    const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
     assert.ok(
-      screen.includes('Date.now() - partnerLastFixAt > 15_000'),
-      'stale threshold is 15s of fix age'
+      partnerUtil.includes('PARTNER_STALE_MS = 15_000'),
+      'stale threshold is 15s of fix age (PR #33: one freshness truth)'
     );
+    assert.ok(screen.includes('partnerFreshness(partnerLastFixAt, nowTick)'), 'screen derives freshness from the watermark + tick');
     assert.ok(screen.includes('Last seen ${ageSecs}s ago'), 'seconds last-seen copy');
     assert.ok(
       screen.includes('Last seen ${Math.floor(ageSecs / 60)}m ago'),
@@ -33,8 +35,12 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
     assert.ok(screen.includes('partnerStale={partnerStale}'), 'staleness reaches the map');
     assert.ok(screen.includes('PARTNER · LAST SEEN'), 'card stops claiming LIVE when stale');
     assert.ok(
-      screen.includes('partner.lastSeen < 120_000'),
-      'the existing 2-minute marker hide is untouched'
+      partnerUtil.includes('PARTNER_OFFLINE_MS = 120_000'),
+      'the 2-minute marker hide threshold is kept'
+    );
+    assert.ok(
+      screen.includes('partnerPuckVisible(true, partnerLastFixAt, nowTick)'),
+      'marker hide is tick-evaluated, not memo-dead (PR #33 D3)'
     );
 
     const map = readSrc('frontend/src/components/DriveMap.tsx');

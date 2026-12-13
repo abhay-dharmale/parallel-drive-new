@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { JourneyIntent, parseJourneyIntent } from '../utils/partnerRoute';
 
 export const ACTIVE_SESSION_STORAGE_KEY = '@parallel_drive_active_session_v1';
 
@@ -74,8 +75,42 @@ export async function getActiveSession(): Promise<PersistedSessionContext | null
 export async function clearActiveSession(): Promise<void> {
   try {
     await AsyncStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    await AsyncStorage.removeItem(JOURNEY_INTENT_STORAGE_KEY);
   } catch (err) {
     console.error('[sessionStorage] Failed to clear active session context:', err);
   }
 }
 
+
+// ── Journey intent (PR #33, audit D14) ──────────────────────────────
+// Meet/their-route mode + navigation state used to be screen-local
+// useState only: process death silently dropped a mid-meet journey.
+// The intent (never the route itself — that is always refetched
+// fresh) persists alongside the session context and is restored
+// only when the session id still matches.
+export const JOURNEY_INTENT_STORAGE_KEY = '@parallel_drive_journey_intent_v1';
+
+export async function saveJourneyIntent(intent: JourneyIntent): Promise<void> {
+  try {
+    await AsyncStorage.setItem(JOURNEY_INTENT_STORAGE_KEY, JSON.stringify(intent));
+  } catch {
+    // Best-effort: losing intent degrades to the overview, never a crash.
+  }
+}
+
+export async function getJourneyIntent(
+  sessionId: string | null | undefined
+): Promise<JourneyIntent | null> {
+  try {
+    const raw = await AsyncStorage.getItem(JOURNEY_INTENT_STORAGE_KEY);
+    return parseJourneyIntent(raw, sessionId);
+  } catch {
+    return null;
+  }
+}
+
+export async function clearJourneyIntent(): Promise<void> {
+  try {
+    await AsyncStorage.removeItem(JOURNEY_INTENT_STORAGE_KEY);
+  } catch {}
+}

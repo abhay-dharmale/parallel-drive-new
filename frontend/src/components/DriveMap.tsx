@@ -19,6 +19,7 @@ import { RouteGeometry, RouteOption } from '../services/routingService';
 import AppIcon from './AppIcon';
 import AppButton from './AppButton';
 import MapActionBar from './MapActionBar';
+import { externalMapsUrl } from '../utils/partnerRoute';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -109,9 +110,14 @@ export interface DriveMapProps {
   // amber so it reads as "my journey, with a stop" against my blue
   // direct route and their dashed mint one.
   meetRouteGeometry?: RouteGeometry | null;
-  // True while meet mode is active: the partner puck wears an amber
-  // stop badge, marking them as the added stop on my route.
+  // True while meet mode routes VIA the partner to a destination:
+  // the puck wears an amber stop badge. When the partner IS the
+  // destination there is no stop badge (PR #33 badge nit).
   partnerIsMeetStop?: boolean;
+  // Panel-row availability (PR #33): rows stay tappable so the
+  // handler can explain, but render dimmed when unavailable.
+  meetAvailable?: boolean;
+  theirsAvailable?: boolean;
   // True when the partner's feed has gone quiet (>15s without a
   // fix): the puck renders dimmed with a muted ring, so a frozen
   // position never masquerades as a live one.
@@ -232,6 +238,8 @@ function DriveMapComponent({
   partnerMapMode,
   onNavigateToPartner,
   onTheirRoute,
+  meetAvailable,
+  theirsAvailable,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -267,27 +275,21 @@ function DriveMapComponent({
       : 'https://tiles.openfreemap.org/styles/liberty');
 
   // ── Open external navigation ──────────────────────────────────
+  // Journey-aware (PR #33, audit D11): in meet mode the partner
+  // rides as a rounded waypoint (or rounded destination); the
+  // partner's exact coordinates never enter the URL.
   const openExternalMaps = useCallback(() => {
-    const targetLat =
-      focusedTarget === 'partner'
-        ? partnerLocation?.latitude
-        : destination?.lat ?? partnerLocation?.latitude;
-    const targetLng =
-      focusedTarget === 'partner'
-        ? partnerLocation?.longitude
-        : destination?.lng ?? partnerLocation?.longitude;
-
-    if (!targetLat || !targetLng) return;
-
-    const url =
-      Platform.OS === 'ios'
-        ? `http://maps.apple.com/?daddr=${targetLat},${targetLng}&dirflg=d`
-        : `https://www.google.com/maps/dir/?api=1&destination=${targetLat},${targetLng}&travelmode=driving`;
-
+    const url = externalMapsUrl({
+      platform: Platform.OS,
+      mode: partnerMapMode ?? 'none',
+      destination,
+      partnerLocation: partnerLocation ?? null,
+    });
+    if (!url) return;
     Linking.openURL(url).catch((err) => {
       console.warn('[maps] could not open external navigation:', err);
     });
-  }, [focusedTarget, destination, partnerLocation]);
+  }, [partnerMapMode, destination, partnerLocation]);
 
   // ── Recenter Camera ──────────────────────────────────────────
   // Restores the default view (overview: fit the whole journey; navigation:
@@ -325,7 +327,13 @@ function DriveMapComponent({
       points.push([myLocation.longitude, myLocation.latitude]);
     }
 
-    if (focusedTarget === 'partner' && partnerLocation) {
+    // In meet/theirs the frame must contain me + partner (+ the
+    // destination when the journey goes via/to it) — entering meet
+    // used to leave the partner and amber line off-screen (D10).
+    if (partnerMapMode === 'meet' || partnerMapMode === 'theirs') {
+      if (partnerLocation) points.push([partnerLocation.longitude, partnerLocation.latitude]);
+      if (destination) points.push([destination.lng, destination.lat]);
+    } else if (focusedTarget === 'partner' && partnerLocation) {
       points.push([partnerLocation.longitude, partnerLocation.latitude]);
     } else if (focusedTarget === 'destination' && destination) {
       points.push([destination.lng, destination.lat]);
@@ -334,12 +342,20 @@ function DriveMapComponent({
       if (partnerLocation) points.push([partnerLocation.longitude, partnerLocation.latitude]);
     }
 
-    // Include sampled route coordinates so curved routes stay inside the viewport
-    const activeCoords = routeGeometry?.coordinates;
-    if (activeCoords && activeCoords.length > 2) {
-      const step = Math.max(1, Math.floor(activeCoords.length / 20));
-      for (let i = 0; i < activeCoords.length; i += step) {
-        points.push(activeCoords[i]);
+    // Include sampled route coordinates so curved routes stay inside
+    // the viewport — including the active partner overlay geometry.
+    const overlayCoords =
+      partnerMapMode === 'meet'
+        ? meetRouteGeometry?.coordinates
+        : partnerMapMode === 'theirs'
+          ? partnerRouteGeometry?.coordinates
+          : undefined;
+    for (const activeCoords of [routeGeometry?.coordinates, overlayCoords]) {
+      if (activeCoords && activeCoords.length > 2) {
+        const step = Math.max(1, Math.floor(activeCoords.length / 20));
+        for (let i = 0; i < activeCoords.length; i += step) {
+          points.push(activeCoords[i]);
+        }
       }
     }
 
@@ -383,7 +399,7 @@ function DriveMapComponent({
         duration: 800,
       });
     }
-  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry]);
+  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry, partnerMapMode, meetRouteGeometry, partnerRouteGeometry]);
 
   const wasNavigatingRef = useRef(isNavigating);
 
@@ -482,6 +498,24 @@ function DriveMapComponent({
       }
     }
   }, [focusedTarget, mapLoaded, handleRecenter]);
+
+  // Entering meet/theirs frames the whole partner journey (D10),
+  // unless navigating (follow-cam owns it) or the user grabbed the
+  // camera themselves.
+  const lastPartnerModeRef = useRef(partnerMapMode);
+  useEffect(() => {
+    const changed = lastPartnerModeRef.current !== partnerMapMode;
+    lastPartnerModeRef.current = partnerMapMode;
+    if (
+      changed &&
+      (partnerMapMode === 'meet' || partnerMapMode === 'theirs') &&
+      mapLoaded &&
+      !isNavigating &&
+      !userCameraRef.current
+    ) {
+      handleRecenter();
+    }
+  }, [partnerMapMode, mapLoaded, isNavigating, handleRecenter]);
 
   // A new destination means a new journey: refit the overview framing even
   // if the user had been inspecting the map.
@@ -1079,6 +1113,8 @@ function DriveMapComponent({
             partnerName={partnerName}
             partnerLocationKnown={!!partnerLocation}
             partnerMapMode={partnerMapMode}
+            meetAvailable={meetAvailable}
+            theirsAvailable={theirsAvailable}
             onNavigateToPartner={onNavigateToPartner}
             onTheirRoute={onTheirRoute}
             onRecenter={handleRecenter}
