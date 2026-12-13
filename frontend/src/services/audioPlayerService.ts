@@ -147,3 +147,13 @@ export function getActiveTrack(): ActiveTrackInfo | null {
 export function setStatusCallback(cb: StatusCallback | null): void {
   unifiedMusicService.setStatusCallback(cb);
 }
+
+/** Typed reason the last start failed, for actionable UI (PR #35). */
+export function getLastPlaybackError() {
+  return unifiedMusicService.getLastPlaybackError();
+}
+
+/** Pre-warm Spotify Connect while browsing (PR #35). */
+export async function warmSpotifyConnect(): Promise<void> {
+  return unifiedMusicService.warmSpotifyConnect();
+}

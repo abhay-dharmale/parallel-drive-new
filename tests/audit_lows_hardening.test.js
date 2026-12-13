@@ -33,10 +33,14 @@ test('waiting sessions capped per creator', () => {
   assert.ok(s.includes('(waitingCount ?? 0) >= 3'));
 });
 
-test('music proxy requires a live drive; forceRefresh is quota-capped', () => {
+test('music browsing is authenticated + layered-limited, not paired-gated; forceRefresh is quota-capped', () => {
+  // PR #35: the active-paired gate made trending/search fail for
+  // every solo/waiting session. Browsing now requires auth plus
+  // per-user/per-IP limiters; quota is bounded in the services.
   const m = read('backend/src/routes/youtubeMusic.ts');
-  assert.ok(m.includes('requireLiveDrive'));
-  assert.equal((m.match(/requireLiveDrive,/g) || []).length, 3);
+  assert.ok(!m.includes('requireLiveDrive'), 'paired gate removed from browsing');
+  assert.equal((m.match(/requireAuth,/g) || []).length, 3, 'all music routes authenticated');
+  assert.ok(m.includes('trendingIpLimiter') && m.includes('youtubeSearchIpLimiter'));
   assert.ok(m.includes('forceRefreshAllowed(req.userId'));
 });
 

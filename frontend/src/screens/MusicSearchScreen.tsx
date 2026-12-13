@@ -31,8 +31,14 @@ import {
   fetchAudiusTrending,
   fetchYouTubeTrending,
   fetchSpotifyTopTracks,
+  musicBackendGet,
   searchAudiusDirect,
 } from '../services/music/defaultTracks';
+import {
+  MusicServiceError,
+  fetchWithTimeoutRetry,
+  musicErrorMessage,
+} from '../services/music/musicNet';
 import AppIcon from '../components/AppIcon';
 import {
   isSpotifyConnected,
@@ -47,8 +53,9 @@ type Props = {
 type MusicSource = 'audius' | 'spotify' | 'youtube';
 
 // In-memory query cache for instant search results partitioned by source
-const searchCache = new Map<string, Song[]>();
+const searchCache = new Map<string, { data: Song[]; atMs: number }>();
 const MAX_SEARCH_CACHE = 120;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function cleanHtmlEntities(str: string): string {
   return str
@@ -109,9 +116,13 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         }
         if (gen !== defaultGenRef.current) return;
         if (songs && songs.length > 0) setResults(songs.slice(0, 15));
-      } catch {
+      } catch (err) {
         if (gen === defaultGenRef.current) {
-          setError('Could not load trending right now.');
+          setError(
+            err instanceof MusicServiceError
+              ? musicErrorMessage(err.code, 'Trending')
+              : 'Could not load trending right now — tap search to retry.'
+          );
         }
       } finally {
         if (gen === defaultGenRef.current) setLoading(false);
@@ -186,9 +197,10 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
       const reqId = expectedReqId ?? ++searchRequestIdRef.current;
       const cacheKey = `${source}:${trimmed.toLowerCase()}`;
 
-      if (searchCache.has(cacheKey)) {
+      const cachedEntry = searchCache.get(cacheKey);
+      if (cachedEntry && cachedEntry.data.length > 0 && Date.now() - cachedEntry.atMs < SEARCH_CACHE_TTL_MS) {
         if (reqId === searchRequestIdRef.current) {
-          setResults(searchCache.get(cacheKey)!);
+          setResults(cachedEntry.data);
           setLoading(false);
           setError(null);
         }
@@ -216,10 +228,11 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
                 trimmed
               )}&type=track&limit=25&market=IN`;
-              let res = await fetch(url, {
-                headers: { Authorization: `Bearer ${token}` },
-                signal,
-              });
+              let res = await fetchWithTimeoutRetry(
+                url,
+                { headers: { Authorization: `Bearer ${token}` } },
+                { timeoutMs: 6000, retries: 1, signal }
+              );
               // 401 retry with a force-refreshed token — this screen
               // never got the retry MusicTab received, so a revoked-but-
               // unexpired token silently emptied every Spotify search
@@ -227,10 +240,11 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
               if (res.status === 401) {
                 const fresh = await getValidSpotifyAccessToken(true);
                 if (fresh) {
-                  res = await fetch(url, {
-                    headers: { Authorization: `Bearer ${fresh}` },
-                    signal,
-                  });
+                  res = await fetchWithTimeoutRetry(
+                    url,
+                    { headers: { Authorization: `Bearer ${fresh}` } },
+                    { timeoutMs: 6000, retries: 1, signal }
+                  );
                 }
               }
 
@@ -260,10 +274,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
             // High-fidelity fallback: query YouTube backend catalog first for latest releases & movie soundtracks
             try {
               const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
-              const ytRes = await authFetch(ytEndpoint, { signal });
+              const { data: ytData } = await musicBackendGet(ytEndpoint, {
+                timeoutMs: 6000,
+                signal,
+              });
               if (reqId !== searchRequestIdRef.current) return;
-              if (ytRes.ok) {
-                const ytData = await ytRes.json();
+              {
                 if (Array.isArray(ytData) && ytData.length > 0) {
                   songs = ytData.map((item: any) => ({
                     id: item.id || item.youtubeVideoId,
@@ -284,7 +300,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                 const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
                   trimmed
                 )}&entity=song&limit=25&country=IN`;
-                const itunesRes = await fetch(itunesUrl, { signal });
+                const itunesRes = await fetchWithTimeoutRetry(itunesUrl, {}, { timeoutMs: 6000, retries: 0, signal });
                 if (reqId !== searchRequestIdRef.current) return;
                 if (itunesRes.ok) {
                   const itunesData = await itunesRes.json();
@@ -296,7 +312,6 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
                       thumbnail: (item.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
                       duration: Math.round((item.trackTimeMillis || 180000) / 1000),
                       source: 'spotify' as const,
-                      uri: `spotify:track:${item.trackId}`,
                     }));
                   }
                 }
@@ -308,11 +323,8 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         } else if (source === 'youtube') {
           // Route through backend cached search service (server-side key + Redis cache)
           const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
-          const res = await authFetch(endpoint, { signal });
+          const { data } = await musicBackendGet(endpoint, { timeoutMs: 7000, signal });
           if (reqId !== searchRequestIdRef.current) return;
-          if (!res.ok) throw new Error('YouTube search error');
-
-          const data = await res.json();
           songs = (Array.isArray(data) ? data : []).map((item: any) => ({
             id: item.id || item.youtubeVideoId,
             youtubeVideoId: item.youtubeVideoId || item.id,
@@ -329,10 +341,9 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           let backendSongs: Song[] = [];
           let backendFailed = false;
           try {
-            const response = await authFetch(endpoint, { signal });
+            const { data } = await musicBackendGet(endpoint, { timeoutMs: 7000, signal });
             if (reqId !== searchRequestIdRef.current) return;
-            if (!response.ok) throw new Error('Search failed');
-            backendSongs = await response.json();
+            backendSongs = Array.isArray(data) ? data : [];
           } catch (backendErr) {
             if ((backendErr as Error).name === 'AbortError') throw backendErr;
             backendFailed = true;
@@ -347,16 +358,22 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
         if (reqId !== searchRequestIdRef.current) return;
 
-        if (searchCache.size >= MAX_SEARCH_CACHE) {
-          const firstKey = searchCache.keys().next().value;
-          if (firstKey) searchCache.delete(firstKey);
+        if (songs.length > 0) {
+          if (searchCache.size >= MAX_SEARCH_CACHE) {
+            const firstKey = searchCache.keys().next().value;
+            if (firstKey) searchCache.delete(firstKey);
+          }
+          searchCache.set(cacheKey, { data: songs, atMs: Date.now() });
         }
-        searchCache.set(cacheKey, songs);
 
         setResults(songs);
       } catch (err) {
         if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
-          setError('Search failed — tap to retry');
+          setError(
+            err instanceof MusicServiceError
+              ? musicErrorMessage(err.code, 'Search')
+              : 'Search failed — tap to retry'
+          );
           setResults([]);
         }
       } finally {
@@ -386,9 +403,10 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
       }
 
       const cacheKey = `${selectedSource}:${trimmed.toLowerCase()}`;
-      if (searchCache.has(cacheKey)) {
+      const cachedEntry = searchCache.get(cacheKey);
+      if (cachedEntry && cachedEntry.data.length > 0 && Date.now() - cachedEntry.atMs < SEARCH_CACHE_TTL_MS) {
         searchRequestIdRef.current++;
-        setResults(searchCache.get(cacheKey)!);
+        setResults(cachedEntry.data);
         setLoading(false);
         setError(null);
         return;
@@ -470,7 +488,8 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           let audioUrl = audioUrlCache.current[song.id] ?? song.audioUrl;
           if (!audioUrl) {
             const response = await authFetch(
-              `/api/music/play/${encodeURIComponent(song.id)}`
+              `/api/music/play/${encodeURIComponent(song.id)}`,
+              { timeoutMs: 8000 }
             );
             if (gen !== selectionGenRef.current) return;
             if (!response.ok) {
@@ -503,7 +522,12 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
         if (gen !== selectionGenRef.current) return;
 
         if (!played) {
-          setError("Couldn't start playback for this song. Try another.");
+          const playbackError = audioService.getLastPlaybackError();
+          setError(
+            playbackError
+              ? `${playbackError.title} — ${playbackError.message}`
+              : "Couldn't start playback for this song. Try another."
+          );
           dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
           return;

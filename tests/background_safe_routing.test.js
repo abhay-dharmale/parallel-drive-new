@@ -70,14 +70,17 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     assert.ok(routing.includes("return 'audius-native';"));
   });
 
-  test('4. Resolution order: Connect before Audius for Spotify picks; Audius only for YouTube picks', () => {
+  test('4. Resolution order: Connect preferred over Audius for Spotify picks; Audius only for YouTube picks', () => {
     const body = routing.slice(routing.indexOf('export async function resolveBackgroundSafeCandidates'));
-    const connectIdx = body.indexOf('resolveConnectCandidate(song)');
-    const audiusIdx = body.indexOf('resolveAudiusCandidate(song)');
-    assert.ok(connectIdx > 0 && audiusIdx > connectIdx, 'Connect is attempted before the Audius match');
+    // PR #35: resolvers run in PARALLEL (migration gap), preference
+    // order is preserved in the candidate list construction.
+    assert.ok(body.includes('Promise.all'), 'candidates resolve in parallel');
+    const connectPush = body.indexOf('candidates.push(connect)');
+    const audiusPush = body.indexOf('candidates.push(audius)');
+    assert.ok(connectPush > 0 && audiusPush > connectPush, 'Connect candidate preferred');
     // The Connect candidate is gated on the pick actually being a
     // Spotify pick — a YouTube pick never gets one.
-    assert.ok(routing.includes('if (isSpotifyPick(song)) {'));
+    assert.ok(body.includes('isSpotifyPick(song)'));
     // No safe path = empty candidate list, and callers treat that as
     // "leave the player alone".
     assert.ok(body.includes('return candidates;'));
@@ -94,7 +97,10 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     // NO stream URL and NO YouTube id is what routes SpotifyProvider
     // into its Connect mode.
     assert.ok(routing.includes('const uri = spotifyUriFor(song);'), 'Connect URI validated (R2-2)');
-    assert.ok(routing.includes('d?.is_active'), 'candidacy requires an ACTIVE device (R2-2)');
+    assert.ok(
+      routing.includes('selectConnectDevice(devices).ok'),
+      'candidacy = active device or wakeable own phone, never an idle speaker (R2-2/PR #35)'
+    );
     const connectBody = routing.slice(
       routing.indexOf('async function resolveConnectCandidate'),
       routing.indexOf('async function resolveAudiusCandidate')

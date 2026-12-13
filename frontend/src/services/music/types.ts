@@ -57,6 +57,10 @@ export interface ActiveTrackInfo {
   status: 'loading' | 'ready' | 'playing' | 'paused' | 'error';
 }
 
+import type { PlaybackErrorInfo } from './spotifyConnect';
+
+export type { PlaybackErrorInfo };
+
 export interface IMusicProvider {
   readonly source: MusicSource;
   readonly name: string;
@@ -129,4 +133,12 @@ export interface IMusicProvider {
    * Set playback status callback.
    */
   setStatusCallback(cb: StatusCallback | null): void;
+
+  /**
+   * Why the last prepare/play failed, in user-actionable terms
+   * (PR #35). prepare()/play() keep their boolean contract for the
+   * sync handshake; this is how the UI stops showing one generic
+   * "Couldn't Start That Track" for every distinct cause.
+   */
+  getLastError?(): PlaybackErrorInfo | null;
 }

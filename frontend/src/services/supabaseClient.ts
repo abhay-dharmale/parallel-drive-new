@@ -221,13 +221,27 @@ export async function authFetch(
   // 30-second default for resilient mobile & cold-start requests; callers
   // on a latency-critical path (music resolution) pass a shorter budget
   // so one slow upstream can't stall playback for half a minute.
-  const timeout = setTimeout(() => controller.abort(), callerTimeoutMs ?? 30_000);
+  // PR #35: combine the caller signal WITH the timeout — previously
+  // `options.signal ?? controller.signal` meant any caller passing a
+  // cancellation signal (every search) silently lost the timeout and
+  // could hang forever on a stalled connection.
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, callerTimeoutMs ?? 30_000);
+  const callerSignal = options.signal;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener?.('abort', onCallerAbort);
+  }
 
   try {
     const res = await fetch(`${API_URL}${path}`, {
       ...options,
       headers,
-      signal: options.signal ?? controller.signal,
+      signal: controller.signal,
     });
 
     // If 401 Unauthorized, token is expired/invalid. Re-authenticate anonymously and retry once with fresh timeout.
@@ -242,14 +256,19 @@ export async function authFetch(
           headers['Authorization'] = `Bearer ${freshToken}`;
           const retryController = new AbortController();
           const retryTimeout = setTimeout(() => retryController.abort(), 20_000);
+          const onRetryCallerAbort = () => retryController.abort();
+          if (callerSignal && !callerSignal.aborted) {
+            callerSignal.addEventListener?.('abort', onRetryCallerAbort);
+          }
           try {
             return await fetch(`${API_URL}${path}`, {
               ...options,
               headers,
-              signal: options.signal ?? retryController.signal,
+              signal: retryController.signal,
             });
           } finally {
             clearTimeout(retryTimeout);
+            callerSignal?.removeEventListener?.('abort', onRetryCallerAbort);
           }
         }
       } catch (retryErr) {
@@ -260,11 +279,15 @@ export async function authFetch(
     return res;
   } catch (err: any) {
     if (err?.name === 'AbortError') {
+      // Caller cancellation propagates as AbortError (search
+      // superseded); only our own timeout becomes the timeout error.
+      if (callerSignal?.aborted && !timedOut) throw err;
       throw new Error('Connection timed out. Please check your network and try again.');
     }
     throw err;
   } finally {
     clearTimeout(timeout);
+    callerSignal?.removeEventListener?.('abort', onCallerAbort);
   }
 }
 

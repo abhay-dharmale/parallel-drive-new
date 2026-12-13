@@ -25,7 +25,7 @@ export const searchLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many search requests. Please wait a moment.' },
+  message: { error: 'Too many search requests. Please wait a moment.', code: 'RATE_LIMITED' },
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
 });
 
@@ -35,7 +35,7 @@ export const playLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many play requests. Please wait a moment.' },
+  message: { error: 'Too many play requests. Please wait a moment.', code: 'RATE_LIMITED' },
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
 });
 
@@ -90,13 +90,59 @@ export const sessionLimiter = rateLimit({
 });
 
 // YouTube search specifically: each uncached query costs 100 units
-// of a ~10k/day project quota (R2-3). 10/min/user on top of the
-// global daily budget guard in youtubeSearchService.
+// of a ~10k/day project quota. 6/min/user (PR #35, was 10) on top of
+// the per-user daily cap + global budget guard in
+// youtubeSearchService and the per-IP limiter below. A human typing
+// song names (debounced, cache-first) never reaches 6 uncached
+// searches a minute.
 export const youtubeSearchLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 10,
+  max: 6,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many YouTube searches. Please wait a moment.' },
+  message: { error: 'Too many YouTube searches. Please wait a moment.', code: 'RATE_LIMITED' },
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+// ─── Music browsing limiters (PR #35) ────────────────────────────
+// Browsing (trending/search) no longer requires a paired drive, so
+// quota protection is layered here + in the services (shared cache,
+// singleflight, per-user daily cap, global budget). Per-IP limiters
+// matter because anonymous accounts are free to mint: per-user
+// budgets alone reset with every new account.
+
+export const trendingLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many trending requests. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+export const trendingIpLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many trending requests. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
+export const youtubeSearchIpLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many YouTube searches. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
+export const playIpLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 180,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many play requests. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
 });

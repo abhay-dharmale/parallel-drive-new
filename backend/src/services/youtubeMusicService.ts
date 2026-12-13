@@ -1,7 +1,13 @@
 import redisService from './redisService';
+import { MusicUpstreamError } from './musicUpstreamError';
 
 const AUDIUS_BASE_URL = 'https://api.audius.co/v1';
-const REQUEST_TIMEOUT_MS = 15_000;
+// PR #35: was a flat 15s for every call — one slow Audius response
+// held the whole trending/search list (and the tap that needed it)
+// hostage. Lists get 6s + one retry (Audius is free/keyless, a retry
+// costs no quota); stream resolution gets 8s.
+const LIST_TIMEOUT_MS = 6_000;
+const STREAM_TIMEOUT_MS = 8_000;
 
 export interface SongResult {
   id: string;
@@ -56,28 +62,85 @@ async function audiusFetch<T>(path: string, params?: Record<string, string>): Pr
   url.searchParams.set('app_name', 'ParallelDrive');
   Object.entries(params ?? {}).forEach(([key, value]) => url.searchParams.set(key, value));
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(url, {
-      headers: headers(),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      throw new Error(`Audius request failed: ${response.status}`);
+  let lastError: MusicUpstreamError | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), LIST_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        headers: headers(),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new MusicUpstreamError(
+          response.status === 429 ? 'UPSTREAM_UNAVAILABLE' : 'UPSTREAM_UNAVAILABLE',
+          `Audius request failed: ${response.status}`,
+          { retryable: response.status >= 500 || response.status === 429 }
+        );
+      }
+      return (await response.json()) as T;
+    } catch (error) {
+      lastError =
+        error instanceof MusicUpstreamError
+          ? error
+          : (error as Error).name === 'AbortError'
+            ? new MusicUpstreamError('UPSTREAM_TIMEOUT', 'Audius request timed out')
+            : new MusicUpstreamError(
+                'UPSTREAM_NETWORK',
+                `Audius unreachable: ${(error as Error).message}`
+              );
+      if (!lastError.retryable || attempt === 1) throw lastError;
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      clearTimeout(timer);
     }
-
-    return (await response.json()) as T;
-  } catch (error) {
-    if ((error as Error).name === 'AbortError') {
-      throw new Error('Audius request timed out');
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastError ?? new MusicUpstreamError('UPSTREAM_UNAVAILABLE', 'Audius unavailable');
+}
+
+// ─── Stale fallback + singleflight (PR #35) ──────────────────────
+// A stale chart/search result beats an error banner; concurrent
+// identical misses share one upstream call.
+const staleListCache = new Map<string, SongResult[]>();
+const listInFlight = new Map<string, Promise<AudiusListResult>>();
+
+export interface AudiusListResult {
+  results: SongResult[];
+  stale: boolean;
+}
+
+function singleflightList(
+  key: string,
+  work: () => Promise<AudiusListResult>
+): Promise<AudiusListResult> {
+  const pending = listInFlight.get(key);
+  if (pending) return pending;
+  const promise = work().finally(() => listInFlight.delete(key));
+  listInFlight.set(key, promise);
+  return promise;
+}
+
+async function readStaleList(cacheKey: string): Promise<SongResult[] | null> {
+  const mem = staleListCache.get(cacheKey);
+  if (mem && mem.length > 0) return mem;
+  try {
+    const cached = await redisService.get(`${cacheKey}:stale`);
+    if (cached) {
+      const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
+      if (Array.isArray(data) && data.length > 0) {
+        staleListCache.set(cacheKey, data);
+        return data;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function rememberStale(cacheKey: string, data: SongResult[]): void {
+  staleListCache.set(cacheKey, data);
+  redisService
+    .set(`${cacheKey}:stale`, JSON.stringify(data), 24 * 60 * 60)
+    .catch(() => {});
 }
 
 type AudiusTrack = {
@@ -137,16 +200,16 @@ const MAX_MEMORY_CACHE_ENTRIES = 120;
 const trendingMemoryCache = new Map<string, SearchMemoryCacheEntry>();
 
 /**
- * Real Audius charts (GET /v1/tracks/trending) — the Audius tab's default
- * content. Previously the tab searched the literal word "trending", which
- * returns songs whose metadata matches the word, not the charts.
+ * Real Audius charts (GET /v1/tracks/trending) — the Audius tab's
+ * default content, shared across all users via cache. Stale chart
+ * is served when Audius is unreachable instead of an error.
  */
-export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
+export async function getTrendingTracksResult(limit = 15): Promise<AudiusListResult> {
   const cacheKey = 'audius:trending:week:v1';
 
   const memCached = trendingMemoryCache.get(cacheKey);
   if (memCached && memCached.expiresAt > Date.now()) {
-    return attachStreamUrls(memCached.data);
+    return { results: await attachStreamUrls(memCached.data), stale: false };
   }
 
   const cached = await redisService.get(cacheKey);
@@ -154,86 +217,117 @@ export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
     const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
     if (Array.isArray(data) && data.length > 0) {
       trendingMemoryCache.set(cacheKey, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-      return attachStreamUrls(data);
+      staleListCache.set(cacheKey, data);
+      return { results: await attachStreamUrls(data), stale: false };
     }
   }
 
-  const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/trending', {
-    limit: String(limit),
-    time: 'week',
+  return singleflightList(cacheKey, async () => {
+    try {
+      const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/trending', {
+        limit: String(limit),
+        time: 'week',
+      });
+      const results = (response.data ?? [])
+        .filter((track) => track.id && track.duration && track.duration > 0 && isFreeToStream(track))
+        .map(mapTrack);
+      if (results.length > 0) {
+        redisService.set(cacheKey, JSON.stringify(results), 1800).catch(() => {});
+        trendingMemoryCache.set(cacheKey, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+        rememberStale(cacheKey, results);
+      }
+      return { results: await attachStreamUrls(results), stale: false };
+    } catch (err) {
+      const stale = await readStaleList(cacheKey);
+      if (stale) return { results: await attachStreamUrls(stale), stale: true };
+      throw err;
+    }
   });
-
-  const results = (response.data ?? [])
-    .filter((track) => track.id && track.duration && track.duration > 0 && isFreeToStream(track))
-    .map(mapTrack);
-
-  if (results.length > 0) {
-    await redisService.set(cacheKey, JSON.stringify(results), 1800);
-    trendingMemoryCache.set(cacheKey, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-  }
-
-  return attachStreamUrls(results);
 }
 
-export async function searchSongs(query: string): Promise<SongResult[]> {
+export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
+  return (await getTrendingTracksResult(limit)).results;
+}
+
+export async function searchSongsResult(query: string): Promise<AudiusListResult> {
   const safe = query.trim().slice(0, 120);
-  if (!safe) return [];
+  if (!safe) return { results: [], stale: false };
 
-  const lower = safe.toLowerCase();
+  const lower = safe.toLowerCase().replace(/\s+/g, ' ');
+  const cacheKey = `audius:search:v3:${lower}`;
 
-  // 1. Instant in-memory cache (< 1ms)
   const memCached = searchMemoryCache.get(lower);
   if (memCached && memCached.expiresAt > Date.now()) {
-    return attachStreamUrls(memCached.data);
+    return { results: await attachStreamUrls(memCached.data), stale: false };
   }
 
-  // 2. Redis distributed cache
-  const cacheKey = `audius:search:v3:${lower}`;
   const cached = await redisService.get(cacheKey);
   if (cached) {
     const data = (typeof cached === 'string' ? JSON.parse(cached) : cached) as SongResult[];
-    searchMemoryCache.set(lower, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
-    return attachStreamUrls(data);
-  }
-
-  // 3. Fast upstream Audius search (limit: 10 for rapid response and lean payload)
-  const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
-    query: safe,
-    limit: '10',
-    sort_method: 'relevant',
-  });
-
-  const results = (response.data ?? [])
-    .filter(
-      (track) =>
-        track.id &&
-        track.duration &&
-        track.duration > 0 &&
-        isFreeToStream(track)
-    )
-    .map(mapTrack);
-
-  // Never cache an empty result: a transient upstream hiccup (or a
-  // response variant the free-stream filter zeroes out) used to poison
-  // this query for up to 30 minutes, making the app show "no tracks"
-  // long after Audius had recovered.
-  if (results.length > 0) {
-    await redisService.set(cacheKey, JSON.stringify(results), 1800);
-
-    // Store in memory cache
-    if (searchMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
-      const oldestKey = searchMemoryCache.keys().next().value;
-      if (oldestKey) searchMemoryCache.delete(oldestKey);
+    if (Array.isArray(data) && data.length > 0) {
+      searchMemoryCache.set(lower, { data, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+      staleListCache.set(cacheKey, data);
+      return { results: await attachStreamUrls(data), stale: false };
     }
-    searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
   }
 
-  return attachStreamUrls(results);
+  return singleflightList(cacheKey, async () => {
+    try {
+      const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
+        query: safe,
+        limit: '10',
+        sort_method: 'relevant',
+      });
+      const results = (response.data ?? [])
+        .filter(
+          (track) =>
+            track.id && track.duration && track.duration > 0 && isFreeToStream(track)
+        )
+        .map(mapTrack);
+      // Never cache an empty result: a transient upstream hiccup
+      // used to poison this query for up to 30 minutes.
+      if (results.length > 0) {
+        redisService.set(cacheKey, JSON.stringify(results), 1800).catch(() => {});
+        if (searchMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+          const oldestKey = searchMemoryCache.keys().next().value;
+          if (oldestKey) searchMemoryCache.delete(oldestKey);
+        }
+        searchMemoryCache.set(lower, { data: results, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+        rememberStale(cacheKey, results);
+      }
+      return { results: await attachStreamUrls(results), stale: false };
+    } catch (err) {
+      const stale = await readStaleList(cacheKey);
+      if (stale) return { results: await attachStreamUrls(stale), stale: true };
+      throw err;
+    }
+  });
 }
 
+export async function searchSongs(query: string): Promise<SongResult[]> {
+  return (await searchSongsResult(query)).results;
+}
+
+const audioUrlInFlight = new Map<string, Promise<string>>();
+
 export async function getAudioUrl(trackId: string, forceRefresh = false): Promise<string> {
+  // Singleflight: trending attach + a tap on the same track used to
+  // resolve the same stream URL twice concurrently.
+  if (!forceRefresh) {
+    const pending = audioUrlInFlight.get(trackId);
+    if (pending) return pending;
+    const promise = resolveAudioUrl(trackId, false).finally(() =>
+      audioUrlInFlight.delete(trackId)
+    );
+    audioUrlInFlight.set(trackId, promise);
+    return promise;
+  }
+  return resolveAudioUrl(trackId, true);
+}
+
+async function resolveAudioUrl(trackId: string, forceRefresh: boolean): Promise<string> {
   if (!/^[a-zA-Z0-9_-]{3,64}$/.test(trackId)) {
-    throw new Error('Invalid Audius track ID');
+    throw new MusicUpstreamError('UPSTREAM_UNAVAILABLE', 'Invalid Audius track ID', { retryable: false, httpStatus: 400 });
   }
 
   const cacheKey = `audius:stream:${trackId}`;
@@ -247,7 +341,7 @@ export async function getAudioUrl(trackId: string, forceRefresh = false): Promis
   const url = new URL(`${AUDIUS_BASE_URL}/tracks/${trackId}/stream`);
   url.searchParams.set('app_name', 'ParallelDrive');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), STREAM_TIMEOUT_MS);
 
   try {
     const response = await fetch(url, {
@@ -275,17 +369,25 @@ export async function getAudioUrl(trackId: string, forceRefresh = false): Promis
     }
 
     if (!finalUrl) {
-      throw new Error(`Audius stream unavailable: ${response.status}`);
+      throw new MusicUpstreamError(
+        'UPSTREAM_UNAVAILABLE',
+        `Audius stream unavailable: ${response.status}`,
+        { retryable: response.status >= 500 }
+      );
     }
 
     // Cache for 600s (10 minutes)
     await redisService.set(cacheKey, finalUrl, 600);
     return finalUrl;
   } catch (error) {
+    if (error instanceof MusicUpstreamError) throw error;
     if ((error as Error).name === 'AbortError') {
-      throw new Error('Audius stream lookup timed out');
+      throw new MusicUpstreamError('UPSTREAM_TIMEOUT', 'Audius stream lookup timed out');
     }
-    throw error;
+    throw new MusicUpstreamError(
+      'UPSTREAM_NETWORK',
+      `Audius stream unreachable: ${(error as Error).message}`
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -303,7 +405,7 @@ export async function getTrackInfo(trackId: string): Promise<SongResult> {
 
   const response = await audiusFetch<AudiusEnvelope<AudiusTrack>>(`/tracks/${trackId}`);
   if (!isFreeToStream(response.data)) {
-    throw new Error('Track is not available for free streaming');
+    throw new MusicUpstreamError('UPSTREAM_UNAVAILABLE', 'Track is not available for free streaming', { retryable: false });
   }
 
   const info = mapTrack(response.data);

@@ -41,6 +41,7 @@ import {
   spotifyApiFetch,
 } from './spotifyAuthService';
 import { isValidSpotifyTrackUri, sanitizeThumbnailUrl, spotifyTrackUriFromId } from './validation';
+import { selectConnectDevice } from './spotifyConnect';
 
 export type PlaybackPath = 'youtube-webview' | 'spotify-connect' | 'audius-native';
 export type SafePlaybackPath = Exclude<PlaybackPath, 'youtube-webview'>;
@@ -121,9 +122,11 @@ async function resolveConnectCandidate(
     if (!devicesRes || !devicesRes.ok) return null;
     const data = await devicesRes.json().catch(() => null);
     const devices: any[] = Array.isArray(data?.devices) ? data.devices : [];
-    // R2-2: candidacy mirrors prepare() — an ACTIVE device only;
-    // an idle home speaker must not become the migration target.
-    if (!devices.some((d) => d?.is_active)) return null;
+    // Candidacy mirrors prepare() (PR #35): an active device, or the
+    // user's own inactive phone/tablet that prepare() will wake via
+    // transfer. Inactive speakers/TVs/computers never qualify
+    // (R2-2) — selectConnectDevice enforces exactly that.
+    if (!selectConnectDevice(devices).ok) return null;
     const uri = spotifyUriFor(song);
     if (!uri) return null;
 
@@ -246,12 +249,15 @@ async function resolveAudiusCandidate(
 export async function resolveBackgroundSafeCandidates(
   song: SafeRoutingSong
 ): Promise<SafeTrackCandidate[]> {
+  // Resolve in parallel, keep preference order: migration happens
+  // while a song is playing in the background, so serial resolution
+  // was audible gap. Neither resolver touches the player.
+  const [connect, audius] = await Promise.all([
+    isSpotifyPick(song) ? resolveConnectCandidate(song) : Promise.resolve(null),
+    resolveAudiusCandidate(song),
+  ]);
   const candidates: SafeTrackCandidate[] = [];
-  if (isSpotifyPick(song)) {
-    const connect = await resolveConnectCandidate(song);
-    if (connect) candidates.push(connect);
-  }
-  const audius = await resolveAudiusCandidate(song);
+  if (connect) candidates.push(connect);
   if (audius) candidates.push(audius);
   return candidates;
 }
