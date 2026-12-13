@@ -8,6 +8,15 @@
 // evaluation does not set EAS_BUILD_PROFILE=production, so it is
 // unaffected.
 if (process.env.EAS_BUILD_PROFILE === 'production') {
+  // Test-phase Pro unlock must never ship: a production build with
+  // EXPO_PUBLIC_PRO_TEST_UNLOCK=true would give every install Pro
+  // for free, so refuse to build. Preview/development/local builds
+  // may set it for testing before Play Store products exist.
+  if (process.env.EXPO_PUBLIC_PRO_TEST_UNLOCK === 'true') {
+    throw new Error(
+      'Production build must not set EXPO_PUBLIC_PRO_TEST_UNLOCK (test-only Pro bypass) — remove it from the production EAS environment'
+    );
+  }
   const platform = process.env.EAS_BUILD_PLATFORM;
   const required =
     platform === 'android'
