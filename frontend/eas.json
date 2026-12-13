@@ -1,19 +1,17 @@
 {
   "cli": {
-    "appVersionSource": "remote"
+    "appVersionSource": "local"
   },
   "build": {
     "preview": {
       "distribution": "internal",
       "environment": "preview",
-      "autoIncrement": true,
       "android": {
         "buildType": "apk"
       }
     },
     "production": {
-      "environment": "production",
-      "autoIncrement": true
+      "environment": "production"
     }
   }
 }

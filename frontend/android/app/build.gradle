@@ -116,6 +116,9 @@ android {
                 storePassword storePasswordProp
                 keyAlias keyAliasProp
                 keyPassword keyPasswordProp
+            } else if (System.getenv('EAS_BUILD') == 'true') {
+                // On EAS Build, release signing credentials are injected by EAS's Android credentials phase.
+                initWith debug
             } else {
                 throw new GradleException("Release build signing failed: Required properties PD_RELEASE_STORE_FILE, PD_RELEASE_STORE_PASSWORD, PD_RELEASE_KEY_ALIAS, and PD_RELEASE_KEY_PASSWORD are missing. Configure them in ~/.gradle/gradle.properties or environment variables. Silent fallback to debug keystore is strictly prohibited.")
             }

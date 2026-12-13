@@ -1,0 +1,46 @@
+# EAS Build ignore file (overrides .gitignore for EAS uploads)
+# Keeps frontend/android/ native project files while excluding build caches and all secrets.
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Expo local state & dist
+frontend/.expo/
+frontend/dist/
+backend/dist/
+*.tgz
+
+# Environment variables & secrets (NEVER upload local .env files)
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+.vercel
+
+# Android build caches & local-only files
+frontend/android/.gradle/
+frontend/android/.kotlin/
+frontend/android/.idea/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/app/.cxx/
+frontend/android/local.properties
+frontend/android/**/*.iml
+frontend/android/**/*.hprof
+*.jsbundle
+
+# OS / Editor / Repo scratch & debug artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+scratch/
+.agents/
+.claude/
+skills-lock.json
+artifacts/
+/*.xml
+/*.png
+/scripts/*.xml
