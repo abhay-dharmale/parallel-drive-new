@@ -26,6 +26,14 @@ const REVENUECAT_GOOGLE_KEY =
 const PRO_KEYCHAIN_KEY = 'parallel_drive_pro_entitlement';
 const ENTITLEMENT_ID = 'pro';
 
+// Test-phase Pro unlock: while Play Store products do not exist yet,
+// EXPO_PUBLIC_PRO_TEST_UNLOCK=true treats the user as Pro so Pro
+// features can be tested end to end. app.config.js refuses to build
+// the production profile with this flag set, so it can only ever
+// exist in preview/development/local builds. Default/absent = off,
+// fail closed as before.
+const PRO_TEST_UNLOCK = process.env.EXPO_PUBLIC_PRO_TEST_UNLOCK === 'true';
+
 let isInitialized = false;
 
 export interface ProPackageOption {
@@ -90,6 +98,11 @@ export async function resetProStatus(): Promise<void> {
 }
 
 export async function isProUser(): Promise<boolean> {
+  // Test-phase unlock (see PRO_TEST_UNLOCK). Deliberately NOT written
+  // to the keychain cache: a later build without the flag must not
+  // inherit a cached Pro=true from a test build.
+  if (PRO_TEST_UNLOCK) return true;
+
   const apiKey =
     Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
   const isDemoKey = !apiKey || apiKey.includes('demo_key');
