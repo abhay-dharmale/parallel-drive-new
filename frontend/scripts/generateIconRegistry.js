@@ -10,7 +10,7 @@ const darkDir = path.join(__dirname, '../assets/icons/dark');
 const iconNames = manifest.icons.map(i => i.name);
 
 let tsContent = `// Auto-generated from frontend/assets/icons/manifest.json
-// Contains standalone SVG source for all 76 icons in light and dark variants.
+// Contains standalone SVG source for all ${iconNames.length} icons in light and dark variants.
 
 export type IconName =
 ${iconNames.map(n => `  | '${n}'`).join('\n')};

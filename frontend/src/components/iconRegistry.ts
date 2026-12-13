@@ -1,5 +1,5 @@
 // Auto-generated from frontend/assets/icons/manifest.json
-// Contains standalone SVG source for all 76 icons in light and dark variants.
+// Contains standalone SVG source for all 77 icons in light and dark variants.
 
 export type IconName =
   | 'home'
@@ -7,6 +7,7 @@ export type IconName =
   | 'drive-thread'
   | 'road'
   | 'map'
+  | 'layers'
   | 'route'
   | 'destination'
   | 'navigate'
@@ -110,6 +111,11 @@ export const ICON_REGISTRY: Record<IconName, IconDefinition> = {
     label: "Map",
     light: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#0A1230\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Map\"><g><path d=\"m3.5 6 5.7-2.5 5.6 2.5 5.7-2.5v15l-5.7 2.5-5.6-2.5-5.7 2.5z\"/><path d=\"M9.2 3.5v15M14.8 6v15\"/></g></svg>",
     dark: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EEF2FF\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Map\"><g><path d=\"m3.5 6 5.7-2.5 5.6 2.5 5.7-2.5v15l-5.7 2.5-5.6-2.5-5.7 2.5z\"/><path d=\"M9.2 3.5v15M14.8 6v15\"/></g></svg>",
+  },
+  'layers': {
+    label: "Map layers",
+    light: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#0A1230\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Map layers\"><g><path d=\"m12 3.5 8.5 4.3L12 12.1 3.5 7.8z\"/><path d=\"m4.6 12.4 7.4 3.7 7.4-3.7\"/><path d=\"m4.6 16.6 7.4 3.7 7.4-3.7\"/></g></svg>",
+    dark: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EEF2FF\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Map layers\"><g><path d=\"m12 3.5 8.5 4.3L12 12.1 3.5 7.8z\"/><path d=\"m4.6 12.4 7.4 3.7 7.4-3.7\"/><path d=\"m4.6 16.6 7.4 3.7 7.4-3.7\"/></g></svg>",
   },
   'route': {
     label: "Route",

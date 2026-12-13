@@ -18,6 +18,7 @@ import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
 import AppIcon from './AppIcon';
 import AppButton from './AppButton';
+import MapActionBar from './MapActionBar';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -116,11 +117,22 @@ export interface DriveMapProps {
   // position never masquerades as a live one.
   partnerStale?: boolean;
   // Fired when the partner puck is tapped (the screen opens the
-  // partner action bar: their route / navigate to them).
+  // map action panel: their route / navigate to them).
   onPartnerPress?: () => void;
   // Basemap style override (the screen's style-filter pick). Defaults
   // to the theme-derived style when absent.
   mapStyleUrl?: string;
+  // Map action bar (overview only): layers + recenter pill and its
+  // panel. Panel open state is controlled by the screen when the
+  // partner puck / partner card must open the same panel; when the
+  // controlled props are absent DriveMap holds the state itself.
+  mapPanelOpen?: boolean;
+  onMapPanelOpenChange?: (open: boolean) => void;
+  activeMapStyleId?: string;
+  onSelectMapStyle?: (id: string) => void;
+  partnerMapMode?: 'none' | 'theirs' | 'meet';
+  onNavigateToPartner?: () => void;
+  onTheirRoute?: () => void;
 }
 
 /**
@@ -213,6 +225,13 @@ function DriveMapComponent({
   partnerStale,
   onPartnerPress,
   mapStyleUrl,
+  mapPanelOpen,
+  onMapPanelOpenChange,
+  activeMapStyleId,
+  onSelectMapStyle,
+  partnerMapMode,
+  onNavigateToPartner,
+  onTheirRoute,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -226,6 +245,11 @@ function DriveMapComponent({
   // automatic camera move may fight them; tapping recenter clears it and
   // restores the default framing.
   const userCameraRef = useRef<boolean>(false);
+  // Uncontrolled fallback for the action-bar panel (screens that
+  // don't need to open it from elsewhere, e.g. destination preview).
+  const [internalPanelOpen, setInternalPanelOpen] = useState(false);
+  const panelOpen = mapPanelOpen ?? internalPanelOpen;
+  const setPanelOpen = onMapPanelOpenChange ?? setInternalPanelOpen;
 
   const handleRegionChange = useCallback((event: any) => {
     if (event?.nativeEvent?.userInteraction) {
@@ -738,7 +762,7 @@ function DriveMapComponent({
           )}
 
           {/* Partner Location Marker — avatar puck with sonar pulse.
-              Tappable: toggles the partner's route to the destination. */}
+              Tappable: opens the map action panel with the partner actions. */}
           {partnerLocation && (
             <Marker
               id="partner-location-marker"
@@ -1016,8 +1040,8 @@ function DriveMapComponent({
           </View>
         )}
 
-        {/* Floating Controls Toolbar */}
-        {isNavigating ? (
+        {/* Navigation-mode recenter (unchanged) */}
+        {isNavigating && (
           // In Navigation mode: Single Recenter / Compass button cleanly placed below the green banner
           <TouchableOpacity
             style={[
@@ -1037,39 +1061,29 @@ function DriveMapComponent({
           >
             <AppIcon name="recenter" size={20} color={colors.onSurface} />
           </TouchableOpacity>
-        ) : (
-          // In Overview mode: Dual Toolbar (External maps + Recenter)
-          <View
-            style={[
-              styles.mapFloatingToolbar,
-              {
-                backgroundColor: isDark
-                  ? 'rgba(15, 23, 42, 0.90)'
-                  : 'rgba(255, 255, 255, 0.92)',
-                borderColor: colors.line,
-              },
-            ]}
-          >
-            <TouchableOpacity
-              style={styles.mapToolBtn}
-              onPress={openExternalMaps}
-              accessibilityRole="button"
-              accessibilityLabel="Open turn-by-turn navigation in Google Maps"
-              activeOpacity={0.75}
-            >
-              <AppIcon name="external-link" size={18} color={colors.onSurface} />
-            </TouchableOpacity>
-            <View style={[styles.mapToolDivider, { backgroundColor: colors.line }]} />
-            <TouchableOpacity
-              style={styles.mapToolBtn}
-              onPress={handleRecenter}
-              accessibilityRole="button"
-              accessibilityLabel="Recenter map bounds"
-              activeOpacity={0.75}
-            >
-              <AppIcon name="recenter" size={18} color={colors.onSurface} />
-            </TouchableOpacity>
-          </View>
+        )}
+
+        {/* Map action bar (overview only): one vertical pill,
+            layers + recenter. The layers panel carries the style
+            thumbnails, partner actions and the external-maps row —
+            replacing the old style pill, the old dual toolbar and
+            the top-center partner action bar with one entry path.
+            Hidden in navigation, where the recenter button above
+            stays exactly as it was. */}
+        {!isNavigating && (
+          <MapActionBar
+            panelOpen={panelOpen}
+            onPanelOpenChange={setPanelOpen}
+            activeMapStyleId={activeMapStyleId ?? (isDark ? 'dark' : 'liberty')}
+            onSelectMapStyle={onSelectMapStyle ?? (() => {})}
+            partnerName={partnerName}
+            partnerLocationKnown={!!partnerLocation}
+            partnerMapMode={partnerMapMode}
+            onNavigateToPartner={onNavigateToPartner}
+            onTheirRoute={onTheirRoute}
+            onRecenter={handleRecenter}
+            onOpenExternalMaps={destination || partnerLocation ? openExternalMaps : null}
+          />
         )}
 
         {/* Map Attribution (Only in overview mode) */}
@@ -1150,20 +1164,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 1,
   },
-  mapFloatingToolbar: {
-    position: 'absolute',
-    top: 14,
-    right: 14,
-    width: 42,
-    borderRadius: 21,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 4,
-    ...Shadows.card,
-    zIndex: 25,
-    elevation: 8,
-  },
   navRecenterFloatingBtn: {
     position: 'absolute',
     right: 14,
@@ -1176,18 +1176,6 @@ const styles = StyleSheet.create({
     ...Shadows.elevated,
     zIndex: 50,
     elevation: 10,
-  },
-  mapToolBtn: {
-    width: 38,
-    height: 38,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  mapToolDivider: {
-    width: 20,
-    height: 1,
-    opacity: 0.6,
-    marginVertical: 2,
   },
   mapRouteBadge: {
     paddingHorizontal: 8,

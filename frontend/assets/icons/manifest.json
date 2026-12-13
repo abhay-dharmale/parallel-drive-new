@@ -8,7 +8,7 @@
     "light",
     "dark"
   ],
-  "totalIcons": 76,
+  "totalIcons": 77,
   "icons": [
     {
       "name": "home",
@@ -39,6 +39,12 @@
       "label": "Map",
       "light": "light/map.svg",
       "dark": "dark/map.svg"
+    },
+    {
+      "name": "layers",
+      "label": "Map layers",
+      "light": "light/layers.svg",
+      "dark": "dark/layers.svg"
     },
     {
       "name": "route",

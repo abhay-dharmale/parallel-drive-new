@@ -43,7 +43,6 @@ import {
   broadcastMusicResume,
   getClockOffsetMs,
 } from '../context/AppContext';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase, authFetch } from '../services/supabaseClient';
 import { clearActiveSession } from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
@@ -53,6 +52,7 @@ import DestinationModal from '../components/DestinationModal';
 import MusicTab, { prefetchTopHits } from '../components/MusicTab';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
 import DriveMap from '../components/DriveMap';
+import { useMapStyle } from '../components/MapActionBar';
 import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
 import StatusSheet from '../components/StatusSheet';
 import SessionContinuationModal from '../components/SessionContinuationModal';
@@ -112,17 +112,6 @@ type Props = {
 };
 
 type ActiveTab = 'drive' | 'music';
-
-// Basemap style filter options (OpenFreeMap styles). The pick persists
-// across drives; until the user picks one, the theme decides (dark map
-// in dark theme, light "liberty" map otherwise).
-const MAP_STYLE_OPTIONS = [
-  { id: 'dark', label: 'Dark' },
-  { id: 'liberty', label: 'Light' },
-  { id: 'positron', label: 'Mono' },
-  { id: 'bright', label: 'Bright' },
-] as const;
-const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';
 
 /**
  * Self-ticking elapsed-drive clock. Isolated in its own component so the
@@ -1026,10 +1015,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // to the destination when one is set (they become an added stop,
   // solid amber), straight to them when none is. The two are mutually
   // exclusive views over one piece of state; tapping the partner opens
-  // the action bar that picks between them.
+  // the map action panel that picks between them.
   type PartnerMapMode = 'none' | 'theirs' | 'meet';
   const [partnerMapMode, setPartnerMapMode] = useState<PartnerMapMode>('none');
-  const [partnerBarOpen, setPartnerBarOpen] = useState(false);
+  // The map action panel (layers button, partner puck and partner
+  // card all open this one panel — no separate partner bar).
+  const [mapPanelOpen, setMapPanelOpen] = useState(false);
+  // Full-screen navigation hides the action bar; don't leave the
+  // panel open behind it to surprise the user on the way back.
+  useEffect(() => {
+    if (isNavigating && !navMinimized) setMapPanelOpen(false);
+  }, [isNavigating, navMinimized]);
   const showPartnerRoute = partnerMapMode === 'theirs';
   const [partnerRoute, setPartnerRoute] = useState<RouteResult | null>(null);
   const [partnerRouteLoading, setPartnerRouteLoading] = useState(false);
@@ -1058,7 +1054,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setPartnerBarOpen((v) => !v);
+    setMapPanelOpen((v) => !v);
   }, [partnerMapLocation, activePartnerName, notify]);
 
   const handleShowPartnerRoute = useCallback(() => {
@@ -1074,13 +1070,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setPartnerBarOpen(false);
+    setMapPanelOpen(false);
     setPartnerMapMode('theirs');
   }, [myDestination, activePartnerName, notify]);
 
   const handleShowMeetRoute = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setPartnerBarOpen(false);
+    setMapPanelOpen(false);
     setPartnerMapMode('meet');
   }, []);
 
@@ -1227,29 +1223,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       ? Math.max(0, Math.round(meetRoute.durationSeconds - myRoute.durationSeconds))
       : null;
 
-  // ── Map style filter ──────────────────────────────────────────────
-  const [mapStyleId, setMapStyleId] = useState<string | null>(null);
-  useEffect(() => {
-    AsyncStorage.getItem(MAP_STYLE_STORAGE_KEY)
-      .then((saved) => {
-        if (saved && MAP_STYLE_OPTIONS.some((s) => s.id === saved)) {
-          setMapStyleId(saved);
-        }
-      })
-      .catch(() => {});
-  }, []);
-  const activeMapStyle =
-    MAP_STYLE_OPTIONS.find((s) => s.id === (mapStyleId ?? (isDark ? 'dark' : 'liberty'))) ??
-    MAP_STYLE_OPTIONS[0];
-  const activeMapStyleUrl = `https://tiles.openfreemap.org/styles/${activeMapStyle.id}`;
-  const cycleMapStyle = useCallback(() => {
-    const currentId = mapStyleId ?? (isDark ? 'dark' : 'liberty');
-    const idx = MAP_STYLE_OPTIONS.findIndex((s) => s.id === currentId);
-    const next = MAP_STYLE_OPTIONS[(idx + 1) % MAP_STYLE_OPTIONS.length];
-    setMapStyleId(next.id);
-    AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, next.id).catch(() => {});
-    Haptics.selectionAsync().catch(() => {});
-  }, [mapStyleId, isDark]);
+  // ── Map style (layers panel thumbnails; pick persists) ───────────
+  const { activeMapStyle, activeMapStyleUrl, selectMapStyle } = useMapStyle(isDark);
 
   const handleSelectRoute = useCallback((route: RouteOption) => {
     setSelectedRouteId(route.id);
@@ -1666,6 +1641,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
               mapStyleUrl={activeMapStyleUrl}
+              mapPanelOpen={mapPanelOpen}
+              onMapPanelOpenChange={setMapPanelOpen}
+              activeMapStyleId={activeMapStyle.id}
+              onSelectMapStyle={selectMapStyle}
+              partnerMapMode={partnerMapMode}
+              onNavigateToPartner={handleShowMeetRoute}
+              onTheirRoute={handleShowPartnerRoute}
               style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
             />
             {/* Partner-route overlay chip (top-left): names whose route
@@ -1752,91 +1734,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <AppIcon name="close" size={13} color={colors.onSurfaceVariant} />
                 </TouchableOpacity>
               </View>
-            )}
-            {/* Partner action bar (top-center chip row): opened by
-                tapping the partner puck or the partner card. Picks
-                which partner view the map shows. */}
-            {partnerBarOpen && partnerMapLocation && (!isNavigating || navMinimized) && (
-              <View
-                style={[
-                  styles.partnerActionBar,
-                  {
-                    backgroundColor: isDark
-                      ? 'rgba(15, 23, 42, 0.96)'
-                      : 'rgba(255, 255, 255, 0.97)',
-                    borderColor: colors.line,
-                  },
-                ]}
-              >
-                <Text
-                  style={[styles.partnerActionBarName, { color: colors.onSurface }]}
-                  numberOfLines={1}
-                >
-                  {activePartnerName}
-                </Text>
-                <TouchableOpacity
-                  onPress={handleShowMeetRoute}
-                  style={[
-                    styles.partnerActionBtn,
-                    partnerMapMode === 'meet' && { backgroundColor: 'rgba(245, 158, 11, 0.16)' },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Navigate to ${activePartnerName}`}
-                >
-                  <AppIcon name="navigate" size={13} color="#F59E0B" />
-                  <Text style={[styles.partnerActionBtnText, { color: colors.onSurface }]}>
-                    Navigate to {activePartnerName}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={handleShowPartnerRoute}
-                  style={[
-                    styles.partnerActionBtn,
-                    partnerMapMode === 'theirs' && { backgroundColor: 'rgba(45, 212, 167, 0.16)' },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Show ${activePartnerName}'s route to the destination`}
-                >
-                  <AppIcon name="destination" size={13} color="#2DD4A7" />
-                  <Text style={[styles.partnerActionBtnText, { color: colors.onSurface }]}>
-                    Their route
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => setPartnerBarOpen(false)}
-                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close partner options"
-                >
-                  <AppIcon name="close" size={13} color={colors.onSurfaceVariant} />
-                </TouchableOpacity>
-              </View>
-            )}
-            {/* Map style filter: one pill, tap cycles the basemap style.
-                Sits left of DriveMap's own top-right toolbar. Hidden in
-                full-screen navigation, where the maneuver HUD owns the
-                top of the map. */}
-            {(!isNavigating || navMinimized) && (
-            <TouchableOpacity
-              onPress={cycleMapStyle}
-              activeOpacity={0.85}
-              style={[
-                styles.mapStylePill,
-                {
-                  backgroundColor: isDark
-                    ? 'rgba(15, 23, 42, 0.90)'
-                    : 'rgba(255, 255, 255, 0.92)',
-                  borderColor: colors.line,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={`Map style: ${activeMapStyle.label}. Tap to change.`}
-            >
-              <AppIcon name="more" size={14} color={colors.onSurface} />
-              <Text style={[styles.mapStylePillText, { color: colors.onSurface }]}>
-                {activeMapStyle.label}
-              </Text>
-            </TouchableOpacity>
             )}
             {!myLocation && (
               <View style={[styles.locPendingCard, styles.locPendingOverlay, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
@@ -2906,56 +2803,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     flexShrink: 1,
-  },
-  partnerActionBar: {
-    position: 'absolute',
-    top: 14,
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 22,
-    borderWidth: 1,
-    maxWidth: '94%',
-    zIndex: 31,
-    elevation: 9,
-  },
-  partnerActionBarName: {
-    fontSize: 12,
-    fontWeight: '800',
-    flexShrink: 1,
-  },
-  partnerActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 16,
-  },
-  partnerActionBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  mapStylePill: {
-    position: 'absolute',
-    top: 14,
-    right: 66,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 20,
-    borderWidth: 1,
-    zIndex: 30,
-    elevation: 8,
-  },
-  mapStylePillText: {
-    fontSize: 12,
-    fontWeight: '700',
   },
   testLocationChip: {
     flexDirection: 'row',

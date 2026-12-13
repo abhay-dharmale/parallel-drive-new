@@ -100,15 +100,19 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     assert.ok(box.length > 0, 'driveMapBox style exists');
     assert.ok(drive.includes("{ purpose: 'partner', partnerPoint: 'origin' }"), 'partner route fetched with its own purpose');
     assert.ok(drive.includes('fetchDrivingRoute('), 'routing service is used');
-    assert.ok(drive.includes("'pd.mapStyle.v1'"), 'map style pick persists under pd.mapStyle.v1');
+    // PR #32: style state moved into the shared useMapStyle hook
+    // (MapActionBar) so the destination preview shares the pick.
+    const actionBar = readSrc('frontend/src/components/MapActionBar.tsx');
+    assert.ok(drive.includes('useMapStyle(isDark)'), 'screen uses the shared map-style hook');
+    assert.ok(actionBar.includes("'pd.mapStyle.v1'"), 'map style pick persists under pd.mapStyle.v1');
     assert.ok(
-      drive.includes('https://tiles.openfreemap.org/styles/${activeMapStyle.id}'),
+      actionBar.includes('https://tiles.openfreemap.org/styles/${activeMapStyle.id}'),
       'style URL is built from the picked style id'
     );
     assert.ok(drive.includes('Set a destination first to see'), 'no-destination tap explains itself');
     assert.ok(drive.includes("}'s route ·"), 'overlay chip names the partner route with stats');
     for (const id of ['dark', 'liberty', 'positron', 'bright']) {
-      assert.ok(drive.includes(`id: '${id}'`), `style option ${id} exists`);
+      assert.ok(actionBar.includes(`id: '${id}'`), `style option ${id} exists`);
     }
   });
 
