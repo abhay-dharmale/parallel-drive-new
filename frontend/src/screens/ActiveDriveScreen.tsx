@@ -526,40 +526,57 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [appState.lastVibe, previewOverrides?.partnerName, appState.partner?.displayName]);
 
-  // Ergonomic driver quick-vibe send handler
+  // Ergonomic driver quick-vibe send handler. PR #34: returns
+  // whether the broadcast was accepted so the vibes sheet can close
+  // immediately and reopen + toast if the send actually failed.
+  // The "You" overlay stays optimistic (it is the send
+  // confirmation), but it no longer shows when there is no channel
+  // to send on at all.
   const lastVibeSentAtRef = useRef(0);
   const handleSendDriverVibe = useCallback(
-    (emoji: string, label: string) => {
+    async (emoji: string, _label: string): Promise<boolean> => {
       // Send-side cooldown: rapid-fire vibe taps used to broadcast —
       // and buzz/sound the partner's phone — once per tap. One vibe
       // per 2s is plenty for a human signal and immune to tap spam.
+      // A tap inside the cooldown counts as accepted (a vibe just
+      // went out; its overlay is the confirmation), so the sheet
+      // still closes instead of erroring.
       const nowMs = Date.now();
-      if (nowMs - lastVibeSentAtRef.current < 2000) return;
+      if (nowMs - lastVibeSentAtRef.current < 2000) return true;
+      if (!channel) return false;
       lastVibeSentAtRef.current = nowMs;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — the vibe cue plays only on the receiving
       // device (AppContext vibe handlers). Haptics remain as send feedback.
-      if (channel) {
-        broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
-      }
       setActiveVibe({
         id: String(Date.now()),
         type: 'vibe',
         emoji,
         fromName: 'You',
       });
+      try {
+        const result = await broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
+        if (result !== 'ok') {
+          // Let an immediate retry through instead of eating it in
+          // the cooldown of a vibe that never landed.
+          if (lastVibeSentAtRef.current === nowMs) lastVibeSentAtRef.current = 0;
+          return false;
+        }
+        return true;
+      } catch {
+        if (lastVibeSentAtRef.current === nowMs) lastVibeSentAtRef.current = 0;
+        return false;
+      }
     },
     [channel, appState.user?.displayName, appState.user?.id]
   );
 
-  // Custom text message send handler
+  // Custom text message send handler (same PR #34 contract).
   const handleSendCustomMessage = useCallback(
-    (message: string, emoji?: string) => {
+    async (message: string, emoji?: string): Promise<boolean> => {
+      if (!channel) return false;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — receiver-only cue (see handleSendDriverVibe).
-      if (channel) {
-        broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji, appState.user?.id);
-      }
       setActiveVibe({
         id: String(Date.now()),
         type: 'message',
@@ -567,8 +584,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         message,
         fromName: 'You',
       });
+      try {
+        const result = await broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji, appState.user?.id);
+        return result === 'ok';
+      } catch {
+        return false;
+      }
     },
-    [channel, appState.user?.displayName]
+    [channel, appState.user?.displayName, appState.user?.id]
   );
 
   // Quick Play/Pause control from the Drive Tab Live Audio Capsule
@@ -2809,6 +2832,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       <StatusSheet
         visible={statusSheetOpen}
         onClose={() => setStatusSheetOpen(false)}
+        onReopen={() => setStatusSheetOpen(true)}
         partnerName={partner?.displayName || 'Partner'}
         onSendVibe={handleSendDriverVibe}
         onSendMessage={handleSendCustomMessage}

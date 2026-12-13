@@ -9,12 +9,14 @@ import {
   BackHandler,
   Platform,
   Animated,
+  Easing,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
+import { useNotification } from '../context/NotificationContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 
 import AppIcon, { IconName } from './AppIcon';
@@ -102,15 +104,25 @@ const NOTE_EMOJI = '💬';
 interface Props {
   visible: boolean;
   onClose: () => void;
+  /** Reopen after a failed send (PR #34). Without it a failure only
+   *  toasts; the drive screen passes its open setter. */
+  onReopen?: () => void;
   partnerName?: string;
   initialSelectedId?: string;
-  onSendVibe?: (emoji: string, label: string) => void;
-  onSendMessage?: (message: string, emoji?: string) => void;
+  /** Resolve true when the broadcast was accepted. The sheet closes
+   *  immediately on tap and reopens + toasts if this resolves false. */
+  onSendVibe?: (emoji: string, label: string) => Promise<boolean> | boolean;
+  onSendMessage?: (message: string, emoji?: string) => Promise<boolean> | boolean;
 }
+
+// How far below the screen the sheet starts / ends its travel when
+// its measured height is not known yet (same travel as VibeBar).
+const SHEET_OFFSCREEN_Y = 560;
 
 export default function StatusSheet({
   visible,
   onClose,
+  onReopen,
   partnerName = 'Partner',
   initialSelectedId,
   onSendVibe,
@@ -119,15 +131,25 @@ export default function StatusSheet({
   const { colors, isDark } = useTheme();
   const channel = useChannel();
   const appState = useAppState();
+  const { notify } = useNotification();
   const { keyboardHeight } = useKeyboardHeight();
 
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? null);
   const [customText, setCustomText] = useState('');
-  const [sentToast, setSentToast] = useState<string | null>(null);
+  // A send is in flight: tiles/send disable and repeat taps are
+  // ignored (double-tap protection). The ref guards synchronously,
+  // before React re-renders the disabled state.
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  // Mounted through the slide-down, unmounted once it lands — the
+  // parent flips `visible` immediately, the sheet animates itself out.
+  const [rendered, setRendered] = useState(visible);
   const insets = useSafeAreaInsets();
 
   const isMountedRef = useRef(true);
-  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const backdropOpacity = useRef(new Animated.Value(0)).current;
+  const sheetTranslateY = useRef(new Animated.Value(SHEET_OFFSCREEN_Y)).current;
+  const sheetHeightRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -147,82 +169,162 @@ export default function StatusSheet({
     return () => sub.remove();
   }, [visible, onClose]);
 
-  // Reset inputs when opened/closed
+  // Slide in on open, slide down on close, unmount only once the
+  // exit lands. PR #34: this replaces the old flow where a send
+  // waited showing a subtitle confirmation and then vanished
+  // instantly (no exit animation at all). Confirmation is now the
+  // drive screen's existing "You" vibe overlay, revealed as the
+  // sheet slides away.
   useEffect(() => {
     if (visible) {
-      setSelectedId(null);
-      setCustomText('');
-      setSentToast(null);
-      Animated.timing(fadeAnim, {
+      setRendered(true);
+      setSelectedId(initialSelectedId ?? null);
+      // customText is deliberately NOT reset here: a draft survives
+      // close/reopen, and a failed note send reopens with its text
+      // intact. It clears only after a successful send.
+      backdropOpacity.stopAnimation();
+      sheetTranslateY.stopAnimation();
+      Animated.timing(backdropOpacity, {
         toValue: 1,
-        duration: 120,
+        duration: 200,
+        easing: Easing.out(Easing.ease),
         useNativeDriver: true,
       }).start();
+      Animated.spring(sheetTranslateY, {
+        toValue: 0,
+        tension: 110,
+        friction: 20,
+        useNativeDriver: true,
+      }).start();
+    } else {
+      backdropOpacity.stopAnimation();
+      sheetTranslateY.stopAnimation();
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 0,
+          duration: 200,
+          easing: Easing.in(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(sheetTranslateY, {
+          toValue:
+            sheetHeightRef.current > 0
+              ? sheetHeightRef.current + insets.bottom + 24
+              : SHEET_OFFSCREEN_Y,
+          duration: 240,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished && isMountedRef.current) setRendered(false);
+      });
     }
-  }, [visible, fadeAnim]);
+    // initialSelectedId/insets are read for the open/close animation
+    // only; re-running on their change would restart it mid-flight.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, backdropOpacity, sheetTranslateY]);
 
-  // Handle 1-tap quick vibe selection
+  const notifySendFailed = useCallback(
+    (kind: 'vibe' | 'note') => {
+      notify({
+        id: `vibe-send-failed-${Date.now()}`,
+        title: "Couldn't send",
+        message:
+          kind === 'note'
+            ? `Your note didn't reach ${partnerName} — it's still here to resend.`
+            : `Your vibe didn't reach ${partnerName}. Tap to try again.`,
+        type: 'network',
+        priority: 'high',
+        duration: 4000,
+      });
+    },
+    [notify, partnerName]
+  );
+
+  // Handle 1-tap quick vibe selection: close IMMEDIATELY (the send
+  // runs in the background), reopen + error toast if it failed.
   const handleSelectStatus = useCallback(
     async (item: StatusItem) => {
+      if (sendingRef.current) return;
+      sendingRef.current = true;
+      setSending(true);
       setSelectedId(item.id);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on SEND: the vibe cue is for the receiving device only
       // (played in AppContext's vibe handlers). The sender keeps haptic
       // feedback. Previously the cue played here AND in the screen's send
       // handler AND in the overlay — up to 3 plays per sent vibe.
-
-      if (onSendVibe) {
-        onSendVibe(item.emoji, item.label);
-      } else if (channel) {
-        broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
-      }
-
-      // Feedback is the header subtitle swap only — no banner.
-      setSentToast(`✓ ${item.label} sent`);
-
-      setTimeout(() => {
-        if (isMountedRef.current) {
-          setSelectedId(null);
-          setSentToast(null);
-          onClose();
+      Keyboard.dismiss();
+      const sendPromise = (async (): Promise<boolean> => {
+        try {
+          if (onSendVibe) {
+            return await onSendVibe(item.emoji, item.label);
+          }
+          if (!channel) return false;
+          const result = await broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
+          return result === 'ok';
+        } catch {
+          return false;
         }
-      }, 700);
+      })();
+      onClose();
+      const ok = await sendPromise;
+      sendingRef.current = false;
+      if (!isMountedRef.current) return;
+      setSending(false);
+      if (!ok) {
+        notifySendFailed('vibe');
+        onReopen?.();
+      }
     },
-    [channel, appState.user?.displayName, onSendVibe, onClose]
+    [channel, appState.user?.displayName, appState.user?.id, onSendVibe, onClose, onReopen, notifySendFailed]
   );
 
-  // Handle sending custom text message
-  const handleSendCustomMessage = useCallback(() => {
+  // Handle sending custom text message (same immediate-close flow;
+  // the text clears only once the send is accepted).
+  const handleSendCustomMessage = useCallback(async () => {
     const trimmed = customText.trim();
-    if (!trimmed) return;
+    if (!trimmed || sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
 
     Keyboard.dismiss();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     // No sound on send — receiver-only cue (see handleSelectStatus).
 
-    if (onSendMessage) {
-      onSendMessage(trimmed, NOTE_EMOJI);
-    } else if (channel) {
-      broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id);
-    }
-
-    setSentToast(`✓ Note sent to ${partnerName}`);
-
-    setTimeout(() => {
-      if (isMountedRef.current) {
-        setCustomText('');
-        setSentToast(null);
-        onClose();
+    const sendPromise = (async (): Promise<boolean> => {
+      try {
+        if (onSendMessage) {
+          return await onSendMessage(trimmed, NOTE_EMOJI);
+        }
+        if (!channel) return false;
+        const result = await broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id);
+        return result === 'ok';
+      } catch {
+        return false;
       }
-    }, 700);
-  }, [customText, partnerName, onSendMessage, channel, appState.user?.displayName, onClose]);
+    })();
+    onClose();
+    const ok = await sendPromise;
+    sendingRef.current = false;
+    if (!isMountedRef.current) return;
+    setSending(false);
+    if (ok) {
+      setCustomText('');
+    } else {
+      // customText untouched: the reopened sheet still holds the note.
+      notifySendFailed('note');
+      onReopen?.();
+    }
+  }, [customText, onSendMessage, channel, appState.user?.displayName, appState.user?.id, onClose, onReopen, notifySendFailed]);
 
-  const canSend = customText.trim().length > 0;
+  const canSend = customText.trim().length > 0 && !sending;
 
-  if (!visible) return <></>;
+  if (!rendered) return <></>;
 
   return (
-    <View style={styles.overlayRoot} pointerEvents="box-none">
+    // pointerEvents off while sliding down: no tile taps mid-exit.
+    <View style={styles.overlayRoot} pointerEvents={visible ? 'box-none' : 'none'}>
       {/* Keyboard handling is measured, not assumed: the shipped build is
           edge-to-edge (Expo SDK 55 default), where adjustResize never
           resizes the window, and RN's KeyboardAvoidingView with no Android
@@ -231,6 +333,10 @@ export default function StatusSheet({
           the bottom-anchored backdrop by the actual IME height from
           useKeyboardHeight: one mechanism, exact height, both platforms. */}
       <View style={[styles.backdrop, { paddingBottom: keyboardHeight }]}>
+        <Animated.View
+          style={[styles.backdropDim, { opacity: backdropOpacity }]}
+          pointerEvents="none"
+        />
         <TouchableOpacity
           style={styles.backdropDismiss}
           activeOpacity={1}
@@ -238,12 +344,17 @@ export default function StatusSheet({
             Keyboard.dismiss();
             onClose();
           }}
+          accessibilityRole="button"
+          accessibilityLabel="Close vibe sheet"
         />
         <Animated.View
+          onLayout={(e) => {
+            sheetHeightRef.current = e.nativeEvent.layout.height;
+          }}
           style={[
             styles.sheetContainer,
             {
-              opacity: fadeAnim,
+              transform: [{ translateY: sheetTranslateY }],
               backgroundColor: isDark ? 'rgba(15, 22, 49, 0.98)' : '#FFFFFF',
               borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(10, 18, 48, 0.1)',
               paddingBottom: Math.max(insets.bottom + 12, 24),
@@ -260,12 +371,12 @@ export default function StatusSheet({
             />
           </View>
 
-          {/* Header — the subtitle doubles as the sent confirmation */}
+          {/* Header (send confirmation is the drive screen overlay) */}
           <View style={styles.header}>
             <View style={styles.headerTextContainer}>
               <Text style={[styles.title, { color: colors.onBackground }]}>Send a vibe</Text>
               <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-                {sentToast ? sentToast : `To ${partnerName}`}
+                {`To ${partnerName}`}
               </Text>
             </View>
             <TouchableOpacity
@@ -298,6 +409,7 @@ export default function StatusSheet({
                 <TouchableOpacity
                   key={item.id}
                   onPress={() => handleSelectStatus(item)}
+                  disabled={sending}
                   activeOpacity={0.75}
                   style={[
                     styles.tile,
@@ -315,6 +427,7 @@ export default function StatusSheet({
                     },
                   ]}
                   accessibilityRole="button"
+                  accessibilityState={{ disabled: sending, selected: isSelected }}
                   accessibilityLabel={`Send status ${item.label}`}
                 >
                   <View
@@ -370,6 +483,7 @@ export default function StatusSheet({
               autoCapitalize="sentences"
               returnKeyType="send"
               showSoftInputOnFocus
+              editable={!sending}
               onSubmitEditing={handleSendCustomMessage}
             />
             <TouchableOpacity
@@ -416,8 +530,11 @@ const styles = StyleSheet.create({
   },
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.55)',
     justifyContent: 'flex-end',
+  },
+  backdropDim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
   },
   backdropDismiss: {
     ...StyleSheet.absoluteFillObject,
