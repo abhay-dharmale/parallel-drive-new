@@ -240,8 +240,20 @@ export type AppAction =
   | { type: 'SET_PARTNER'; payload: AppState['partner'] }
   | { type: 'PARTNER_CONNECTED'; payload: { id: string; displayName: string } }
   | { type: 'PARTNER_DISCONNECTED' }
-  | { type: 'UPDATE_PARTNER_PROXIMITY'; payload: ProximityData }
-  | { type: 'SET_PARTNER_LOCATION'; payload: { latitude: number; longitude: number; proximity?: ProximityData; mocked?: boolean } }
+  | {
+      type: 'SET_PARTNER_LOCATION';
+      payload: {
+        latitude: number;
+        longitude: number;
+        proximity?: ProximityData;
+        mocked?: boolean;
+        // When the fix was TAKEN (row timestamp for catch-up/poll,
+        // broadcast timestamp live). Freshness derives from this —
+        // never from receipt time (PR #33, audit D3: an hours-old
+        // catch-up row used to stamp lastSeen=now and present live).
+        fixAt?: number;
+      };
+    }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
   | { type: 'SET_CONNECTION_QUALITY'; payload: AppState['connectionQuality'] }
   | { type: 'SET_GPS_WEAK'; payload: boolean }
@@ -421,7 +433,7 @@ function reducer(state: AppState, action: AppAction): AppState {
           // partner record existed) so the marker and distance are
           // already correct the moment the partner "connects".
           proximity: state.partner?.proximity ?? state.partnerLocation?.proximity ?? null,
-          lastSeen: state.partnerLocation?.updatedAt ?? Date.now(),
+          lastSeen: state.partnerLocation?.updatedAt ?? null,
           location:
             state.partner?.location ??
             (state.partnerLocation
@@ -441,25 +453,16 @@ function reducer(state: AppState, action: AppAction): AppState {
         partner: state.partner ? { ...state.partner, isConnected: false } : null,
       };
 
-    case 'UPDATE_PARTNER_PROXIMITY':
-      return {
-        ...state,
-        partner: state.partner
-          ? {
-              ...state.partner,
-              proximity: action.payload,
-              lastSeen: Date.now(),
-              isConnected: true,
-            }
-          : null,
-      };
-
     case 'SET_PARTNER_LOCATION': {
       // The standalone buffer is written UNCONDITIONALLY: fixes that
       // arrive while the partner record is still null (join not yet
       // converged) used to be discarded by the `state.partner ? … :
       // null` shape below, and the partner stayed invisible until the
       // next broadcast happened to land after PARTNER_CONNECTED.
+      const fixAt =
+        typeof action.payload.fixAt === 'number' && isFinite(action.payload.fixAt)
+          ? action.payload.fixAt
+          : Date.now();
       const buffered = {
         latitude: action.payload.latitude,
         longitude: action.payload.longitude,
@@ -468,7 +471,7 @@ function reducer(state: AppState, action: AppAction): AppState {
           typeof action.payload.mocked === 'boolean'
             ? action.payload.mocked
             : state.partnerLocation?.mocked ?? false,
-        updatedAt: Date.now(),
+        updatedAt: fixAt,
       };
       return {
         ...state,
@@ -489,8 +492,11 @@ function reducer(state: AppState, action: AppAction): AppState {
               ...(typeof action.payload.mocked === 'boolean'
                 ? { locationMocked: action.payload.mocked }
                 : null),
-              lastSeen: Date.now(),
-              isConnected: true,
+              // Single freshness truth: lastSeen IS the fix time,
+              // and a stale catch-up row does not resurrect
+              // isConnected (PR #33, audit D3).
+              lastSeen: fixAt,
+              isConnected: Date.now() - fixAt < 120_000,
             }
           : null,
       };
@@ -730,6 +736,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const myDestinationRef = useRef(state.myDestination);
   myDestinationRef.current = state.myDestination;
   const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Wired in PR #33 (was scaffolded-never-set, audit D3): every fresh
+  // partner fix (re)arms this for fixAt + 120s; if it fires, no fix
+  // arrived for two minutes and PARTNER_DISCONNECTED finally
+  // dispatches instead of the partner looking live forever.
+  const schedulePartnerDisconnectCheck = useCallback((fixAt: number) => {
+    if (partnerDisconnectTimerRef.current) {
+      clearTimeout(partnerDisconnectTimerRef.current);
+    }
+    const delay = Math.max(0, fixAt + 120_000 - Date.now());
+    partnerDisconnectTimerRef.current = setTimeout(() => {
+      partnerDisconnectTimerRef.current = null;
+      if (partnerRef.current?.isConnected) {
+        dispatch({ type: 'PARTNER_DISCONNECTED' });
+      }
+    }, delay);
+  }, []);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
   const destVersionRef = useRef(state.destinationVersion);
@@ -883,7 +905,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     (
       latitude: number,
       longitude: number,
-      opts?: { mocked?: boolean; accuracy?: number | null }
+      opts?: { mocked?: boolean; accuracy?: number | null; fixAt?: number }
     ) => {
       const smoothedPartner = partnerProximitySmootherRef.current?.push({
         latitude,
@@ -908,6 +930,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           longitude,
           proximity,
           ...(typeof opts?.mocked === 'boolean' ? { mocked: opts.mocked } : null),
+          ...(typeof opts?.fixAt === 'number' ? { fixAt: opts.fixAt } : null),
         },
       });
       // A fresh partner fix is positive evidence the pipe works —
@@ -1350,18 +1373,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           advancePartnerFixWatermark(fixTimestamp);
         }
         const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const fixAt =
+          typeof fixTimestamp === 'number' && isFinite(fixTimestamp)
+            ? fixTimestamp
+            : Date.now();
         applyPartnerFix(partLat, partLng, {
           mocked: partnerMocked,
           accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
+          fixAt,
         });
-
-        if (partnerDisconnectTimerRef.current) {
-          clearTimeout(partnerDisconnectTimerRef.current);
-          partnerDisconnectTimerRef.current = null;
-        }
+        schedulePartnerDisconnectCheck(fixAt);
       });
 
-      // ── destination_set / destination_changed ─────────────────
+      // ── destination_set (the one destination event; the old
+      // destination_changed copy-paste handler was dead — PR #33) ──
       channel.on(
         'broadcast',
         { event: 'destination_set' },
@@ -1395,43 +1420,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             priority: 'normal',
             title: current ? 'Destination Updated' : 'Destination Set',
             message: `${userName} set the destination to ${destination.name}`,
-            duration: 4000,
-          });
-        }
-      );
-
-      channel.on(
-        'broadcast',
-        { event: 'destination_changed' },
-        ({ payload }: { payload: any }) => {
-          if (!payload || isDuplicate(payload.eventId)) return;
-
-          const { destination, userName, sourceUserId } = payload;
-          if (!isFromPartner(sourceUserId) || !destination) return;
-
-          // Auto-apply + notify (same shared-drive semantics as destination_set).
-          // The previous opt-in SYNC THEIRS / KEEP MINE prompt left the two maps
-          // diverged forever if it was dismissed.
-          const current = myDestinationRef.current;
-          if (
-            current &&
-            current.lat === destination.lat &&
-            current.lng === destination.lng &&
-            current.name === destination.name
-          ) {
-            return;
-          }
-
-          dispatch({
-            type: 'SET_MY_DESTINATION',
-            payload: { destination, version: payload.version },
-          });
-          notify({
-            id: payload.eventId || `dest-chg-${Date.now()}`,
-            type: 'destination',
-            priority: 'normal',
-            title: 'Destination Changed',
-            message: `${userName} changed the destination to ${destination.name}`,
             duration: 4000,
           });
         }
@@ -2793,11 +2781,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // other handlers).
       channel.on('broadcast', { event: 'navigation_ended' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
-        const { reason, byUserId, byName, destinationName } = payload as {
+        const { reason, byUserId, byName, destinationName, journeyKind } = payload as {
           reason?: string;
           byUserId?: string;
           byName?: string;
           destinationName?: string;
+          journeyKind?: string;
         };
         if (!isFromPartner(byUserId)) return;
         const name = byName || partnerRef.current?.displayName || 'Partner';
@@ -2808,9 +2797,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           title: 'Navigation Ended',
           message:
             reason === 'arrived'
-              ? destinationName
-                ? `${name} arrived at ${destinationName}`
-                : `${name} arrived at the destination`
+              ? journeyKind === 'meet'
+                ? `${name} arrived at your location`
+                : destinationName
+                  ? `${name} arrived at ${destinationName}`
+                  : `${name} arrived at the destination`
               : `${name} ended navigation`,
           duration: 6000,
         });
@@ -3109,8 +3100,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
                     dispatch({
                       type: 'SET_PARTNER_LOCATION',
-                      payload: { latitude: data.latitude, longitude: data.longitude },
+                      payload: {
+                        latitude: data.latitude,
+                        longitude: data.longitude,
+                        // Row time, not receipt time (D3).
+                        fixAt: isFinite(rowTs) ? rowTs : Date.now(),
+                      },
                     });
+                    schedulePartnerDisconnectCheck(isFinite(rowTs) ? rowTs : Date.now());
                   }
                 })
                 .then(undefined, () => {
@@ -3504,6 +3501,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
           }
 
+          // Server says the partner is gone: converge isConnected
+          // down as well as up (PR #33, audit D3 — previously only
+          // the true branch existed, so it could never go false).
+          if (data.partnerConnected === false && partnerRef.current?.isConnected) {
+            dispatch({ type: 'PARTNER_DISCONNECTED' });
+          }
+
           // Persisted-location poll: the durable fallback for total
           // realtime-broadcast loss (dropped socket, carrier switch).
           // session_locations is written by the partner's device every
@@ -3533,7 +3537,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   // arrived just now — receipt time stands in for
                   // the row's timestamp in the watermark.
                   advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
-                  applyPartnerFix(locRow.latitude, locRow.longitude, {});
+                  applyPartnerFix(locRow.latitude, locRow.longitude, {
+                    fixAt: isFinite(rowTs) ? rowTs : Date.now(),
+                  });
+                  schedulePartnerDisconnectCheck(isFinite(rowTs) ? rowTs : Date.now());
                 }
               }
             } catch {
@@ -4423,25 +4430,6 @@ export function broadcastDestinationSet(
     });
 }
 
-export function broadcastDestinationChange(
-  channel: RealtimeChannel,
-  destination: DestinationData,
-  userName: string,
-  userId: string
-): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'destination_changed',
-    payload: {
-      eventId: `dest-chg-${Date.now()}`,
-      destination,
-      userName,
-      sourceUserId: userId,
-      version: Date.now(),
-    },
-  });
-}
-
 export function broadcastDestinationClear(
   channel: RealtimeChannel,
   userName: string,
@@ -4506,7 +4494,11 @@ export function broadcastNavigationEnded(
   reason: 'arrived' | 'stopped',
   userName: string,
   userId: string,
-  destinationName?: string
+  destinationName?: string,
+  // 'meet' when the partner was the destination (PR #33): the
+  // receiver copy becomes "arrived at your location", not a
+  // destination that never existed.
+  journeyKind?: 'meet'
 ): void {
   channel.send({
     type: 'broadcast',
@@ -4517,6 +4509,7 @@ export function broadcastNavigationEnded(
       byUserId: userId,
       byName: userName,
       destinationName,
+      journeyKind,
       sourceUserId: userId,
       version: Date.now(),
     },

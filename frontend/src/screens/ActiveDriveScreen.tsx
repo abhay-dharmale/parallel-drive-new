@@ -13,6 +13,7 @@ import {
   LayoutAnimation,
   StatusBar,
   BackHandler,
+  AppState as RNAppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -44,13 +45,17 @@ import {
   getClockOffsetMs,
 } from '../context/AppContext';
 import { supabase, authFetch } from '../services/supabaseClient';
-import { clearActiveSession } from '../services/sessionStorage';
+import {
+  clearActiveSession,
+  saveJourneyIntent,
+  getJourneyIntent,
+  clearJourneyIntent,
+} from '../services/sessionStorage';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 
 import DestinationModal from '../components/DestinationModal';
 import MusicTab, { prefetchTopHits } from '../components/MusicTab';
-import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
 import DriveMap from '../components/DriveMap';
 import { useMapStyle } from '../components/MapActionBar';
 import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
@@ -62,7 +67,23 @@ import NotificationSettingsModal from '../components/NotificationSettingsModal';
 import AppIcon, { IconName } from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
-import { bucketDistanceMeters } from '../utils/proximitySmoothing';
+import {
+  bucketDistanceMeters,
+  formatDistanceDisplay,
+} from '../utils/proximitySmoothing';
+import {
+  PartnerMapMode,
+  createArrivalLatch,
+  meetChipText,
+  meetEntryBlock,
+  navAfterDestinationChange,
+  navAfterModeExit,
+  partnerFreshness,
+  partnerPuckVisible,
+  resolveBackAction,
+  theirsChipText,
+} from '../utils/partnerRoute';
+import { usePartnerRoute } from '../hooks/usePartnerRoute';
 
 function formatNavDistance(meters: number): string {
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
@@ -285,6 +306,29 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
   const [navMinimized, setNavMinimized] = useState(false);
+  // Partner map mode (PR #33): ONE journey state — 'meet' makes the
+  // partner my destination (or via-stop), 'theirs' overlays their
+  // route, 'none' is the direct journey. Navigation consumes this
+  // same value, so chip/line/HUD/voice can never disagree (D1).
+  const [partnerMapMode, setPartnerMapMode] = useState<PartnerMapMode>('none');
+  const [mapPanelOpen, setMapPanelOpen] = useState(false);
+  const [appActive, setAppActive] = useState(RNAppState.currentState === 'active');
+  const [locationDenied, setLocationDenied] = useState(false);
+  useEffect(() => {
+    const sub = RNAppState.addEventListener('change', (next) => {
+      setAppActive(next === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+  // Freshness tick: staleness must advance even when nothing else
+  // re-renders (stationary me + dead partner, audit D3). 1s while a
+  // partner journey is on screen (arrival latch), 5s otherwise.
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const period = partnerMapMode !== 'none' || isNavigating ? 1000 : 5000;
+    const id = setInterval(() => setNowTick(Date.now()), period);
+    return () => clearInterval(id);
+  }, [partnerMapMode, isNavigating]);
   const [endConfirmOpen, setEndConfirmOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const endingRef = useRef(false);
@@ -303,26 +347,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [appState.session, previewOverrides, navigation]);
 
-  // Prevent Android hardware Back from popping out of an active drive silently.
-  // Child modals/sheets/MusicTab search focus register their own higher-priority
-  // listeners that run before this screen-level handler when open.
-  useEffect(() => {
-    if (previewOverrides) return;
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (endConfirmOpen) {
-        if (!endingRef.current) setEndConfirmOpen(false);
-        return true;
-      }
-      if (activeTab === 'music') {
-        setActiveTab('drive');
-        return true;
-      }
-      setEndConfirmOpen(true);
-      return true;
-    });
-    return () => sub.remove();
-  }, [previewOverrides, endConfirmOpen, activeTab]);
   const [copiedCodeToast, setCopiedCodeToast] = useState(false);
+  const copyToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current);
+    };
+  }, []);
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [activeVibe, setActiveVibe] = useState<VibeItem | null>(null);
@@ -367,6 +398,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     (async () => {
       try {
         const hasPermission = await locationService.requestLocationPermission();
+        if (!hasPermission && mounted) setLocationDenied(true);
         if (hasPermission && mounted) {
           // 1. Fast path: check last known position for instant rendering
           const lastLoc = await Location.getLastKnownPositionAsync().catch(() => null);
@@ -399,30 +431,27 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       }
     })();
 
-    // Fallback: if no GPS fix resolved within 2.5s, default to Pune region so map and OSRM routes render smoothly
-    const fallbackTimer = setTimeout(() => {
-      if (mounted && !myLocationRef.current) {
-        dispatch({
-          type: 'SET_MY_LOCATION',
-          payload: { latitude: 18.5204, longitude: 73.8567 },
-        });
-      }
-    }, 2500);
-
+    // No fabricated fallback position (PR #33, audit D12): a slow or
+    // denied GPS used to dispatch hardcoded Pune coordinates as my
+    // location, and meet/my-route then quoted confident ETAs from a
+    // city the user may not be in. myLocation stays null and the
+    // acquiring/denied overlay tells the truth until a real fix.
     return () => {
       mounted = false;
-      clearTimeout(fallbackTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dispatch]);
 
-  // Proximity smoothing (3-sample moving average)
-  const [smoothedDistance, setSmoothedDistance] = useState<number | null>(null);
-  const distanceHistoryRef = useRef<number[]>([]);
-
   // Temporary partner status display (20s dissolve)
   const [partnerStatus, setPartnerStatus] = useState<{ emoji: string; text?: string } | null>(null);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+      // Queued voice must not speak after leaving the drive (L6).
+      Speech.stop();
+    };
+  }, []);
 
   // Keyboard visibility tracking to prevent bottom dock from obscuring search / inputs
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
@@ -458,20 +487,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // it ticks inside its own tiny component so the 1s clock no longer
   // re-renders this entire screen every second.
 
-  // Distance smoothing
+  // Partner distance comes from AppContext's accuracy-aware smoothed
+  // positions — the screen used to 3-sample-average it AGAIN (two
+  // smoothers in series, audit redundancy #8). One smoother now.
   const rawDistance = appState.partner?.proximity?.distanceMeters ?? null;
-  useEffect(() => {
-    if (rawDistance !== null) {
-      distanceHistoryRef.current.push(rawDistance);
-      if (distanceHistoryRef.current.length > 3) distanceHistoryRef.current.shift();
-      const avg = Math.round(
-        distanceHistoryRef.current.reduce((a, b) => a + b, 0) / distanceHistoryRef.current.length
-      );
-      setSmoothedDistance(avg);
-    } else {
-      setSmoothedDistance(null);
-    }
-  }, [rawDistance]);
 
   // Auto-switch to midnight dark theme ONCE when partner connects (Spec 3.6)
   const hasAutoSwitchedDarkRef = useRef(false);
@@ -482,7 +501,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         setMode('dark');
       }
     }
-  }, [appState.partner?.isConnected]);
+  }, [appState.partner?.isConnected, isDark, setMode]);
 
   // Watch for incoming partner vibes/status and show prominent reaction overlay & header pill
   useEffect(() => {
@@ -530,7 +549,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         fromName: 'You',
       });
     },
-    [channel, appState.user?.displayName]
+    [channel, appState.user?.displayName, appState.user?.id]
   );
 
   // Custom text message send handler
@@ -670,7 +689,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       await Clipboard.setStringAsync(appState.session.code);
       setCopiedCodeToast(true);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-      setTimeout(() => setCopiedCodeToast(false), 2000);
+      if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current);
+      copyToastTimerRef.current = setTimeout(() => setCopiedCodeToast(false), 2000);
     }
   }, [appState.session?.code]);
 
@@ -689,6 +709,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     endingRef.current = true;
     setEnding(true);
     setEndConfirmOpen(false);
+    // Nothing meet/nav-related outlives the drive (case #11):
+    // in-flight route requests cancelled, queued voice stopped,
+    // persisted journey intent dropped.
+    cancelPendingRouteRequest();
+    Speech.stop();
+    void clearJourneyIntent();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
 
     // Stop local tracking/audio and clear persisted session IMMEDIATELY (never behind
@@ -733,9 +759,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [channel, appState.session?.id, appState.user?.displayName, dispatch, navigation]);
 
-  // Route calculation to destination
+  // ── One journey (PR #33, audit §4) ────────────────────────────────
+  // Direct (my route to destination), meet (my route to/via partner)
+  // or theirs (partner's route overlay) — derived once, consumed by
+  // chip, map line, camera, HUD, voice and arrival alike.
   const { myLocation, myDestination, partner } = appState;
   const [myRoute, setMyRoute] = useState<RouteResult | null>(null);
+  // Destination myRoute was fetched FOR. Numbers/geometry from a
+  // route whose tag no longer matches are never presented as the
+  // current journey (D4) — the UI says "Updating…" instead.
+  const [myRouteDest, setMyRouteDest] = useState<{ lat: number; lng: number } | null>(null);
+  const myRouteTagCurrent =
+    !!myDestination && !!myRouteDest &&
+    myRouteDest.lat === myDestination.lat && myRouteDest.lng === myDestination.lng;
 
   const selectedRouteOption = useMemo(() => {
     if (!myRoute?.alternatives || myRoute.alternatives.length === 0) return null;
@@ -746,26 +782,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     );
   }, [myRoute?.alternatives, selectedRouteId]);
 
-  const activeRouteGeometry = selectedRouteOption?.geometry ?? myRoute?.geometry ?? null;
-  const activeDistanceMeters = selectedRouteOption?.distanceMeters ?? myRoute?.distanceMeters ?? 0;
-  const activeSteps = selectedRouteOption?.steps ?? myRoute?.steps ?? [];
-  const activeDistanceKm = (activeDistanceMeters / 1000).toFixed(1);
-
   // Reset route selection whenever destination changes
   useEffect(() => {
     setSelectedRouteId(null);
   }, [myDestination?.lat, myDestination?.lng]);
 
-  // Route fetching is gated by real movement (>= 50m from the last fetch origin) and
-  // paused while turn-by-turn navigation is locked onto a route. Previously this
-  // effect fired a routing HTTP request on EVERY GPS tick, and each response replaced
-  // the route object — churning the whole screen and resetting route selection.
   const lastRouteFetchRef = useRef<{ lat: number; lng: number; destLat: number; destLng: number } | null>(null);
   const forceRouteRefetchRef = useRef(true);
-
-  // Stable fetchRouteNow: reads location/destination from a ref so its
-  // identity never changes per GPS tick (previously every effect that
-  // depended on it re-ran on every tick).
+  const myRouteGenerationRef = useRef(0);
   const routeFetchInputsRef = useRef({ myLocation, myDestination });
   useEffect(() => {
     routeFetchInputsRef.current = { myLocation, myDestination };
@@ -782,16 +806,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       destLng: dest.lng,
     };
     forceRouteRefetchRef.current = false;
+    const generation = ++myRouteGenerationRef.current;
     fetchDrivingRoute(
       loc,
       { latitude: dest.lat, longitude: dest.lng },
       { purpose: 'destination' }
     )
       .then((res) => {
+        if (generation !== myRouteGenerationRef.current) return;
         if (res) {
           setMyRoute(res);
-          // Apply a route the user picked on the destination screen, if it is
-          // among the freshly fetched alternatives (ids are corridor fingerprints).
+          setMyRouteDest({ lat: dest.lat, lng: dest.lng });
           const preferredId = consumePreferredRouteId();
           if (preferredId && res.alternatives?.some((r) => r.id === preferredId)) {
             setSelectedRouteId(preferredId);
@@ -802,11 +827,25 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, []);
 
   useEffect(() => {
-    if (!myLocation || !myDestination) return;
-    if (isNavigating) return; // navigation owns rerouting (off-route detection below)
+    if (!myDestination) {
+      // Destination cleared (any source): the direct journey is gone.
+      // Cancel in-flight, drop the route — never guide to nowhere.
+      myRouteGenerationRef.current += 1;
+      cancelPendingRouteRequest('destination');
+      lastRouteFetchRef.current = null;
+      forceRouteRefetchRef.current = true;
+      setMyRoute(null);
+      setMyRouteDest(null);
+      return;
+    }
+    if (!myLocation) return;
     const last = lastRouteFetchRef.current;
     const destChanged =
       !last || last.destLat !== myDestination.lat || last.destLng !== myDestination.lng;
+    // While navigating, movement refetches stay paused (the locked
+    // route + off-route reroute own it) — but a destination
+    // set/change ALWAYS retargets, navigating or not (case #16).
+    if (isNavigating && !destChanged && !forceRouteRefetchRef.current) return;
     if (
       forceRouteRefetchRef.current ||
       destChanged ||
@@ -820,8 +859,182 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [myLocation, myDestination, isNavigating, fetchRouteNow]);
 
-  // ── Turn-by-turn controls ───────────────────────────────────────────────────
+  // ── Partner freshness: ONE truth (partnerLastFixAt + tick) ───────
+  const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
+  const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
+  // Preview (VisualReview) has no real partner fix: synthesise a
+  // live one from the fixture distance/bearing so meet is reachable
+  // in previews instead of permanently gated (L9).
+  const partnerLastFixAt = previewOverrides?.forceConnected
+    ? nowTick
+    : appState.partnerLastFixAt;
+  const freshness = partnerFreshness(partnerLastFixAt, nowTick);
+  const partnerStale = freshness === 'stale' || freshness === 'paused';
+  // Puck hides after 2 minutes without a fix — evaluated against the
+  // ticking clock, not a memo keyed on values that stop changing
+  // exactly when the partner dies (the old memo-dead hide, D3).
+  const previewPartnerLocation =
+    previewOverrides?.forceConnected && myLocation
+      ? {
+          latitude:
+            myLocation.latitude +
+            ((previewOverrides.distanceMeters ?? 1200) / 111_320) *
+              Math.cos(((previewOverrides.bearingDegrees ?? 45) * Math.PI) / 180),
+          longitude:
+            myLocation.longitude +
+            ((previewOverrides.distanceMeters ?? 1200) /
+              (111_320 * Math.cos((myLocation.latitude * Math.PI) / 180))) *
+              Math.sin(((previewOverrides.bearingDegrees ?? 45) * Math.PI) / 180),
+        }
+      : null;
+  const partnerMapLocation =
+    partner?.location && partnerPuckVisible(true, partnerLastFixAt, nowTick)
+      ? partner.location
+      : previewPartnerLocation;
+  const partnerLastSeenLabel =
+    partnerLastFixAt != null && nowTick - partnerLastFixAt > 15_000
+      ? `last seen ${
+          nowTick - partnerLastFixAt < 60_000
+            ? `${Math.floor((nowTick - partnerLastFixAt) / 1000)}s ago`
+            : `${Math.floor((nowTick - partnerLastFixAt) / 60_000)}m ago`
+        }`
+      : null;
+
+  const effectiveDistance = previewOverrides?.distanceMeters ?? rawDistance;
+  const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
+  const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
+
+  // Partner-route fetching pauses when nobody can see it and it is
+  // not guiding: background, music tab, destination modal (D13).
+  // Fullscreen/minimised navigation keeps it live — it IS the
+  // guidance there. Re-enable forces a catch-up fetch in the hook.
+  const partnerFetchEnabled =
+    !!previewOverrides ||
+    (appActive &&
+      !destModalOpen &&
+      appState.session?.status === 'active' &&
+      (activeTab === 'drive' || isNavigating));
+  const meet = usePartnerRoute({
+    mode: 'meet',
+    active: partnerMapMode === 'meet',
+    enabled: partnerFetchEnabled,
+    myLocation,
+    partnerLocation: partnerMapLocation,
+    partnerLastFixAt,
+    partnerId: partner?.id ?? null,
+    destination: myDestination,
+    now: nowTick,
+  });
+  const theirs = usePartnerRoute({
+    mode: 'theirs',
+    active: partnerMapMode === 'theirs',
+    enabled: partnerFetchEnabled,
+    myLocation,
+    partnerLocation: partnerMapLocation,
+    partnerLastFixAt,
+    partnerId: partner?.id ?? null,
+    destination: myDestination,
+    now: nowTick,
+  });
+  const showPartnerRoute = partnerMapMode === 'theirs';
+  const meetRetry = meet.retry;
+
+  // Arrival/met latch (D8): sustained togetherness, with hysteresis.
+  const arrivalLatchRef = useRef(createArrivalLatch());
+  const [metPartner, setMetPartner] = useState(false);
+  useEffect(() => {
+    if (partnerMapMode !== 'meet') {
+      arrivalLatchRef.current.reset();
+      setMetPartner(false);
+      return;
+    }
+    setMetPartner(arrivalLatchRef.current.push(effectiveDistance, nowTick));
+  }, [partnerMapMode, effectiveDistance, nowTick]);
+
+  // Partner offline mid-meet/theirs (>2 min, or session partner gone):
+  // exit the mode honestly instead of routing to a ghost (D3).
+  const partnerOfflineNotifiedRef = useRef(false);
+  const partnerModeEnteredAtRef = useRef(0);
+  useEffect(() => {
+    if (partnerMapMode !== 'none') partnerModeEnteredAtRef.current = Date.now();
+  }, [partnerMapMode]);
+  useEffect(() => {
+    if (partnerMapMode === 'none') {
+      partnerOfflineNotifiedRef.current = false;
+      return;
+    }
+    // Grace after entry/restore: on process-death resume the partner
+    // record may converge seconds after the mode is restored — that
+    // must not instantly exit the restored journey (D14). A fix that
+    // has genuinely aged past offline exits immediately.
+    const partnerGone =
+      freshness === 'offline' ||
+      (!partner && Date.now() - partnerModeEnteredAtRef.current > 30_000);
+    if (!previewOverrides && partnerGone) {
+      if (!partnerOfflineNotifiedRef.current) {
+        partnerOfflineNotifiedRef.current = true;
+        notify({
+          id: `partner-offline-${Date.now()}`,
+          type: 'route',
+          priority: 'normal',
+          title: `${activePartnerName} went offline`,
+          message: 'Meet mode ended — their location stopped updating.',
+          duration: 5000,
+        });
+      }
+      setPartnerMapMode('none');
+    }
+  }, [partnerMapMode, freshness, partner, previewOverrides, activePartnerName, notify, nowTick]);
+
+  // ── The journey value ─────────────────────────────────────────────
+  const journeyKind: 'direct' | 'meet' =
+    partnerMapMode === 'meet' ? 'meet' : 'direct';
+  const journeyRoute: RouteResult | null =
+    journeyKind === 'meet'
+      ? meet.tagCurrent
+        ? meet.route
+        : null
+      : myRouteTagCurrent
+        ? myRoute
+        : null;
+  const journeyOption =
+    journeyKind === 'direct' && myRouteTagCurrent ? selectedRouteOption : null;
+  const activeRouteGeometry = journeyOption?.geometry ?? journeyRoute?.geometry ?? null;
+  const activeDistanceMeters =
+    journeyOption?.distanceMeters ?? journeyRoute?.distanceMeters ?? 0;
+  const activeSteps = journeyOption?.steps ?? journeyRoute?.steps ?? [];
+  const activeDistanceKm = (activeDistanceMeters / 1000).toFixed(1);
+  // Guidance is paused while the journey retargets (tag mismatch):
+  // HUD/voice say "Updating route…" rather than guiding the old one.
+  const journeyUpdating =
+    journeyKind === 'meet'
+      ? !meet.tagCurrent || meet.status === 'loading'
+      : !!myDestination && !myRouteTagCurrent;
+  // Detour vs the SELECTED direct route, not the primary (D16), and
+  // only when both journeys describe the current destination.
+  const meetDetourSeconds =
+    myDestination && meet.route && meet.tagCurrent && myRouteTagCurrent
+      ? Math.max(
+          0,
+          Math.round(
+            meet.route.durationSeconds -
+              (selectedRouteOption?.durationSeconds ?? myRoute?.durationSeconds ?? 0)
+          )
+        )
+      : null;
+
+  // Full-screen navigation hides the action bar; don't leave the
+  // panel open behind it.
+  useEffect(() => {
+    if (isNavigating && !navMinimized) setMapPanelOpen(false);
+  }, [isNavigating, navMinimized]);
+
+  // ── Turn-by-turn controls (consume the journey, D1) ───────────────
+  const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
+    if (navStartGuardRef.current || isNavigating) return; // double-tap (L1)
+    if (activeSteps.length === 0) return;
+    navStartGuardRef.current = true;
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     navSpokenStepRef.current = -1;
     navAnnouncedStepRef.current = -1;
@@ -839,103 +1052,160 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         Speech.speak(firstRealStep.maneuver.instruction, { language: 'en', rate: 1.0 });
       }
     }
-    // Offer the partner to start navigation on their device too.
     if (channel && partner?.isConnected && appState.user) {
       broadcastNavigationStarted(channel, appState.user.displayName || 'Driver', appState.user.id);
     }
-  }, [activeSteps, navVoiceEnabled, channel, partner?.isConnected, appState.user]);
+  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user]);
 
-  const stopNavigation = useCallback(() => {
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    Speech.stop();
-    locationService.setNavigationMode(false);
-    setIsNavigating(false);
-    setNavMinimized(false);
-    forceRouteRefetchRef.current = true;
-    if (channel && partner?.isConnected && appState.user) {
-      broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
-      // navigation_ended is the partner-facing "Navigation Ended"
-      // notification (navigation_stopped only clears their invite).
-      // This callback is invoked ONLY from genuine user stop points
-      // (the nav ✕ control, destination clear while navigating) —
-      // internal resets set state directly and never emit it.
-      broadcastNavigationEnded(
-        channel,
-        'stopped',
-        appState.user.displayName || 'Driver',
-        appState.user.id,
-        myDestination?.name
-      );
-    }
-  }, [channel, partner?.isConnected, appState.user, myDestination?.name]);
+  const stopNavigation = useCallback(
+    (reason: 'stopped' | 'arrived' = 'stopped') => {
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+      Speech.stop();
+      locationService.setNavigationMode(false);
+      navStartGuardRef.current = false;
+      setIsNavigating(false);
+      setNavMinimized(false);
+      forceRouteRefetchRef.current = true;
+      if (channel && partner?.isConnected && appState.user) {
+        broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
+        broadcastNavigationEnded(
+          channel,
+          reason,
+          appState.user.displayName || 'Driver',
+          appState.user.id,
+          myDestination?.name,
+          journeyKind === 'meet' && !myDestination ? 'meet' : undefined
+        );
+      }
+    },
+    [channel, partner?.isConnected, appState.user, myDestination, journeyKind]
+  );
 
-  // Partner started navigation on their device — the invite prompt's actions.
   const handleAcceptNavInvite = useCallback(() => {
     dispatch({ type: 'SET_NAV_INVITE', payload: null });
-    if (!isNavigating && myDestination && activeSteps.length > 0) {
+    if (!isNavigating && activeSteps.length > 0) {
       startNavigation();
     }
-  }, [dispatch, isNavigating, myDestination, activeSteps.length, startNavigation]);
+  }, [dispatch, isNavigating, activeSteps.length, startNavigation]);
 
   const handleDeclineNavInvite = useCallback(() => {
     dispatch({ type: 'SET_NAV_INVITE', payload: null });
   }, [dispatch]);
 
-  // Reset step tracking whenever the route or destination changes mid-navigation.
+  // Destination set/change/clear from ANY source (me, partner,
+  // reconcile) flows through this one consequence handler (D4):
+  // theirs never resurrects after a clear, meet retargets, direct
+  // navigation stops on clear exactly like a local clear.
+  const prevDestinationRef = useRef(myDestination);
+  const destinationSeenRef = useRef(false);
+  useEffect(() => {
+    const prev = prevDestinationRef.current;
+    prevDestinationRef.current = myDestination;
+    if (!destinationSeenRef.current) {
+      destinationSeenRef.current = true;
+      return;
+    }
+    const changed =
+      (prev?.lat ?? null) !== (myDestination?.lat ?? null) ||
+      (prev?.lng ?? null) !== (myDestination?.lng ?? null);
+    if (!changed) return;
+    if (!myDestination && partnerMapMode === 'theirs') {
+      setPartnerMapMode('none');
+    }
+    const consequence = navAfterDestinationChange({
+      isNavigating,
+      mode: partnerMapMode,
+      nextDestination: myDestination,
+    });
+    if (consequence === 'stop') {
+      stopNavigation();
+    } else if (consequence === 'retarget') {
+      navSpokenStepRef.current = -1;
+      navAnnouncedStepRef.current = -1;
+      offRouteSamplesRef.current = 0;
+      navArrivedRef.current = false;
+      setNavArrived(false);
+      setNavProgress(null);
+      if (navVoiceEnabled) {
+        Speech.stop();
+        Speech.speak(
+          myDestination
+            ? 'Destination updated. Rerouting.'
+            : partnerMapMode === 'meet'
+              ? `Destination cleared. Guiding you to ${activePartnerName}.`
+              : 'Destination cleared.',
+          { language: 'en', rate: 1.0 }
+        );
+      }
+    }
+  }, [myDestination, isNavigating, partnerMapMode, stopNavigation, navVoiceEnabled, activePartnerName]);
+
+  // Reset step tracking whenever the journey identity changes.
   useEffect(() => {
     navSpokenStepRef.current = -1;
     navAnnouncedStepRef.current = -1;
     offRouteSamplesRef.current = 0;
     setNavProgress(null);
-  }, [selectedRouteId, myDestination?.lat, myDestination?.lng]);
+  }, [selectedRouteId, journeyKind, myDestination?.lat, myDestination?.lng]);
 
-  // Live navigation progress: step advancement, distance-to-turn, voice prompts,
-  // arrival detection and off-route rerouting — all from the locked route, with no
-  // per-tick route refetching.
+  // Live navigation progress over the JOURNEY route: step
+  // advancement, voice, arrival (destination or met-latch) and
+  // off-route rerouting of the same journey.
   useEffect(() => {
     if (!isNavigating || navArrivedRef.current) return;
-    if (!myLocation || !selectedRouteOption) return;
-    const steps = selectedRouteOption.steps ?? activeSteps;
+    if (!myLocation || !journeyRoute || journeyUpdating) return;
+    const steps = activeSteps;
     if (!steps || steps.length === 0) return;
 
     const progress = getRouteProgress(
       myLocation,
-      selectedRouteOption.geometry,
-      selectedRouteOption.distanceMeters,
-      selectedRouteOption.durationSeconds,
+      activeRouteGeometry ?? journeyRoute.geometry,
+      activeDistanceMeters || journeyRoute.distanceMeters,
+      journeyOption?.durationSeconds ?? journeyRoute.durationSeconds,
       steps
     );
     setNavProgress(progress);
 
-    // Arrival: within 45m of the destination (along-route remainder or straight-line)
-    const straightLineToDest = myDestination
-      ? getDistanceMeters(myLocation, { latitude: myDestination.lat, longitude: myDestination.lng })
-      : Infinity;
-    if (progress.remainingDistanceMeters <= 45 || straightLineToDest <= 45) {
+    const arrive = (spoken: string) => {
       navArrivedRef.current = true;
       setNavArrived(true);
       locationService.setNavigationMode(false);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       if (navVoiceEnabled) {
         Speech.stop();
-        Speech.speak('You have arrived at your destination', { language: 'en', rate: 1.0 });
+        Speech.speak(spoken, { language: 'en', rate: 1.0 });
       }
-      // Tell the partner navigation ended by arrival. navArrivedRef
-      // (reset only by startNavigation) guarantees this fires exactly
-      // once per navigation session.
       if (channel && appState.user) {
         broadcastNavigationEnded(
           channel,
           'arrived',
           appState.user.displayName || 'Driver',
           appState.user.id,
-          myDestination?.name
+          myDestination?.name,
+          journeyKind === 'meet' && !myDestination ? 'meet' : undefined
         );
       }
-      return;
+    };
+
+    if (journeyKind === 'meet' && !myDestination) {
+      // Partner is the destination: arrival is the met latch, not a
+      // frozen route remainder — a moving target can't be "arrived"
+      // by driving to where they were (D8).
+      if (metPartner) {
+        arrive(`You have met ${activePartnerName}`);
+        return;
+      }
+    } else if (myDestination) {
+      const straightLineToDest = getDistanceMeters(myLocation, {
+        latitude: myDestination.lat,
+        longitude: myDestination.lng,
+      });
+      if (progress.remainingDistanceMeters <= 45 || straightLineToDest <= 45) {
+        arrive('You have arrived at your destination');
+        return;
+      }
     }
 
-    // Voice: announce the upcoming maneuver once, when within 400m of it
     const stepIdx = progress.currentStepIndex;
     const step = steps[stepIdx];
     if (
@@ -954,7 +1224,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       Speech.speak(`${distText}${step.maneuver.instruction}`, { language: 'en', rate: 1.0 });
     }
 
-    // Off-route: >50m cross-track for 3 consecutive reliable GPS samples → reroute once
     const gpsReliable = myLocation.accuracy == null || myLocation.accuracy <= 40;
     if (progress.crossTrackMeters > 50 && gpsReliable) {
       offRouteSamplesRef.current += 1;
@@ -969,77 +1238,38 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       if (navVoiceEnabled) {
         Speech.speak('Rerouting', { language: 'en', rate: 1.0 });
       }
-      forceRouteRefetchRef.current = true;
-      fetchRouteNow();
+      if (journeyKind === 'meet') {
+        meetRetry();
+      } else {
+        forceRouteRefetchRef.current = true;
+        fetchRouteNow();
+      }
     }
-  }, [isNavigating, myLocation, selectedRouteOption, activeSteps, myDestination, navVoiceEnabled, fetchRouteNow, channel, appState.user]);
+  }, [
+    isNavigating, myLocation, journeyRoute, journeyUpdating, journeyKind,
+    journeyOption, activeSteps, activeRouteGeometry, activeDistanceMeters,
+    myDestination, metPartner, activePartnerName, navVoiceEnabled,
+    fetchRouteNow, meetRetry, channel, appState.user,
+  ]);
 
-  const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
-  const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
-
-  // Memoised partner marker position: this used to be a fresh inline
-  // object on every render, which defeated DriveMap's memo() entirely —
-  // the whole map subtree re-rendered on every state tick of this
-  // screen. Identity now changes only when the partner's location or
-  // freshness actually changes.
-  const partnerMapLocation = React.useMemo(
-    () =>
-      partner?.location && partner.lastSeen && Date.now() - partner.lastSeen < 120_000
-        ? partner.location
-        : null,
-    [partner?.location, partner?.lastSeen]
-  );
-  // Partner freshness (PR #22): partnerLastFixAt mirrors the newest
-  // partner fix (live broadcast or heartbeat poll). Past 15s without
-  // one the feed is stale — the card says when the last fix arrived
-  // and the puck dims — instead of the partner looking perfectly
-  // live until the 2-minute hide above removes the marker silently.
-  // Age is measured on the partner's fix timestamps only; my own
-  // connection state never enters this number.
-  const partnerLastFixAt = appState.partnerLastFixAt;
-  const partnerStale =
-    partnerLastFixAt != null && Date.now() - partnerLastFixAt > 15_000;
-  const effectiveDistance = previewOverrides?.distanceMeters ?? smoothedDistance;
-  const effectiveBearing = previewOverrides?.bearingDegrees ?? partner?.proximity?.bearingDegrees ?? null;
-  const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
-  const effectiveDestinationName = previewOverrides?.destinationName ?? myDestination?.name ?? null;
-  const effectiveMyEtaMinutes = previewOverrides?.myEtaMinutes ?? (myRoute ? Math.max(1, Math.round(myRoute.durationSeconds / 60)) : null);
-  // Partner ETA is not computed from a partner route anywhere yet — the previous
-  // code silently reused MY route's duration, so the partner's ETA always equalled
-  // mine. Show nothing rather than a wrong number until a partner route exists.
-  const effectivePartnerEtaMinutes = previewOverrides?.partnerEtaMinutes ?? null;
-
-  // ── Partner map modes (tap the partner puck or partner card) ─────
-  // 'theirs' — the partner's own route to the shared destination
-  // (dashed mint, PR #19). 'meet' — MY route to the partner: via them
-  // to the destination when one is set (they become an added stop,
-  // solid amber), straight to them when none is. The two are mutually
-  // exclusive views over one piece of state; tapping the partner opens
-  // the map action panel that picks between them.
-  type PartnerMapMode = 'none' | 'theirs' | 'meet';
-  const [partnerMapMode, setPartnerMapMode] = useState<PartnerMapMode>('none');
-  // The map action panel (layers button, partner puck and partner
-  // card all open this one panel — no separate partner bar).
-  const [mapPanelOpen, setMapPanelOpen] = useState(false);
-  // Full-screen navigation hides the action bar; don't leave the
-  // panel open behind it to surprise the user on the way back.
-  useEffect(() => {
-    if (isNavigating && !navMinimized) setMapPanelOpen(false);
-  }, [isNavigating, navMinimized]);
-  const showPartnerRoute = partnerMapMode === 'theirs';
-  const [partnerRoute, setPartnerRoute] = useState<RouteResult | null>(null);
-  const [partnerRouteLoading, setPartnerRouteLoading] = useState(false);
-  const [partnerRouteError, setPartnerRouteError] = useState(false);
-  // What the cached partner route was fetched FOR (origin + destination),
-  // so the effect below can distinguish "partner barely moved" from a
-  // genuinely new journey instead of refetching per GPS tick.
-  const partnerRouteFetchRef = useRef<{
-    lat: number;
-    lng: number;
-    destLat: number;
-    destLng: number;
-    key: string;
-  } | null>(null);
+  // ── Partner entry points (guarded, toggle-off, D7/case #38) ───────
+  const exitPartnerMode = useCallback(() => {
+    const consequence = navAfterModeExit({
+      isNavigating,
+      exitingMode: partnerMapMode,
+      hasDestination: !!myDestination,
+    });
+    setPartnerMapMode('none');
+    setMapPanelOpen(false);
+    if (consequence === 'stop') {
+      stopNavigation();
+    } else if (consequence === 'retarget') {
+      navAnnouncedStepRef.current = -1;
+      navSpokenStepRef.current = -1;
+      setNavProgress(null);
+      forceRouteRefetchRef.current = true;
+    }
+  }, [isNavigating, partnerMapMode, myDestination, stopNavigation]);
 
   const handlePartnerPress = useCallback(() => {
     if (!partnerMapLocation) {
@@ -1054,10 +1284,16 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setMapPanelOpen((v) => !v);
+    // Open-only (L1): a double-tap used to toggle the panel shut and
+    // read as broken. The panel has its own close affordances.
+    setMapPanelOpen(true);
   }, [partnerMapLocation, activePartnerName, notify]);
 
   const handleShowPartnerRoute = useCallback(() => {
+    if (partnerMapMode === 'theirs') {
+      exitPartnerMode();
+      return;
+    }
     if (!myDestination) {
       notify({
         id: `partner-route-nodest-${Date.now()}`,
@@ -1069,164 +1305,168 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       });
       return;
     }
+    if (!partnerMapLocation || freshness === 'offline' || freshness === 'none') {
+      notify({
+        id: `partner-route-noloc-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: 'No Partner Location Yet',
+        message: `Waiting for ${activePartnerName}'s location before showing their route.`,
+        duration: 4000,
+      });
+      return;
+    }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setMapPanelOpen(false);
     setPartnerMapMode('theirs');
-  }, [myDestination, activePartnerName, notify]);
+  }, [partnerMapMode, exitPartnerMode, myDestination, partnerMapLocation, freshness, activePartnerName, notify]);
 
   const handleShowMeetRoute = useCallback(() => {
+    if (partnerMapMode === 'meet') {
+      exitPartnerMode();
+      return;
+    }
+    const block = meetEntryBlock({
+      partnerLocation: partnerMapLocation,
+      myLocation,
+      partnerLastFixAt,
+      now: Date.now(),
+    });
+    if (block) {
+      const copy =
+        block === 'no-my-fix'
+          ? {
+              title: 'Waiting For Your GPS',
+              message: locationDenied
+                ? 'Location permission is off — allow it to navigate to your partner.'
+                : 'Still acquiring your location. Meet mode needs your fix first.',
+            }
+          : block === 'partner-stale'
+            ? {
+                title: `${activePartnerName} Has Gone Quiet`,
+                message: `Their last fix is over a minute old, so there is no live position to meet.`,
+              }
+            : {
+                title: 'No Partner Location Yet',
+                message: `Waiting for ${activePartnerName}'s location before navigating to them.`,
+              };
+      notify({
+        id: `meet-blocked-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: copy.title,
+        message: copy.message,
+        duration: 4000,
+      });
+      return;
+    }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setMapPanelOpen(false);
     setPartnerMapMode('meet');
-  }, []);
+  }, [
+    partnerMapMode, exitPartnerMode, partnerMapLocation, myLocation,
+    partnerLastFixAt, locationDenied, activePartnerName, notify,
+  ]);
 
+  const meetAvailable =
+    meetEntryBlock({
+      partnerLocation: partnerMapLocation,
+      myLocation,
+      partnerLastFixAt,
+      now: nowTick,
+    }) === null;
+  const theirsAvailable =
+    !!myDestination && !!partnerMapLocation &&
+    freshness !== 'offline' && freshness !== 'none';
+
+  // Android back unwinds layers before the end-drive confirm (D9):
+  // panel → meet/theirs → minimise nav → music tab → end confirm.
   useEffect(() => {
-    if (!showPartnerRoute || !myDestination || !partnerMapLocation || !isConnected) {
-      setPartnerRoute(null);
-      setPartnerRouteError(false);
-      setPartnerRouteLoading(false);
-      partnerRouteFetchRef.current = null;
-      return;
-    }
-    const pLoc = partnerMapLocation;
-    const dest = myDestination;
-    const last = partnerRouteFetchRef.current;
-    const destChanged = !last || last.destLat !== dest.lat || last.destLng !== dest.lng;
-    // Cache key: partner position rounded to ~100m plus the destination.
-    // Inside that cell the fetched route is still honest; beyond it we
-    // refetch only once the partner has moved >150m from the fetched
-    // origin, so the dashed line tracks their drive without a routing
-    // request on every GPS tick.
-    const cacheKey = `${pLoc.latitude.toFixed(3)},${pLoc.longitude.toFixed(3)}`;
-    if (
-      last &&
-      !destChanged &&
-      last.key === cacheKey &&
-      !hasMovedMaterially(
-        { latitude: last.lat, longitude: last.lng },
-        { latitude: pLoc.latitude, longitude: pLoc.longitude },
-        150
-      )
-    ) {
-      return;
-    }
-    partnerRouteFetchRef.current = {
-      lat: pLoc.latitude,
-      lng: pLoc.longitude,
-      destLat: dest.lat,
-      destLng: dest.lng,
-      key: cacheKey,
-    };
-    setPartnerRouteError(false);
-    setPartnerRouteLoading(true);
-    fetchDrivingRoute(
-      { latitude: pLoc.latitude, longitude: pLoc.longitude },
-      { latitude: dest.lat, longitude: dest.lng },
-      // Partner's origin rounded + single-provider inside routingService (F2).
-      { purpose: 'partner', partnerPoint: 'origin' }
-    )
-      .then((res) => {
-        if (res) {
-          setPartnerRoute(res);
-          setPartnerRouteError(false);
-        } else {
-          setPartnerRouteError(true);
-        }
-      })
-      .catch(() => {
-        setPartnerRouteError(true);
-      })
-      .finally(() => setPartnerRouteLoading(false));
-  }, [showPartnerRoute, partnerMapLocation, myDestination, isConnected]);
+    if (previewOverrides) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const action = resolveBackAction({
+        endConfirmOpen,
+        panelOpen: mapPanelOpen,
+        mode: partnerMapMode,
+        isNavigating,
+        navMinimized,
+        activeTab,
+      });
+      switch (action) {
+        case 'close-end-confirm':
+          if (!endingRef.current) setEndConfirmOpen(false);
+          return true;
+        case 'close-panel':
+          setMapPanelOpen(false);
+          return true;
+        case 'exit-partner-mode':
+          exitPartnerMode();
+          return true;
+        case 'minimise-nav':
+          LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+          setNavMinimized(true);
+          return true;
+        case 'drive-tab':
+          setActiveTab('drive');
+          return true;
+        default:
+          setEndConfirmOpen(true);
+          return true;
+      }
+    });
+    return () => sub.remove();
+  }, [
+    previewOverrides, endConfirmOpen, mapPanelOpen, partnerMapMode,
+    isNavigating, navMinimized, activeTab, exitPartnerMode,
+  ]);
 
-  // ── Meet route (my route to the partner, via them when a
-  // destination exists) ─────────────────────────────────────────────
-  // The target is LIVE: the partner keeps moving, so the route is
-  // refetched when either end has moved >100m from the fetched
-  // geometry — but at most once per 10s, so two moving phones can't
-  // turn this into a routing-request flood.
-  const [meetRoute, setMeetRoute] = useState<RouteResult | null>(null);
-  const [meetRouteLoading, setMeetRouteLoading] = useState(false);
-  const meetRouteFetchRef = useRef<{
-    myLat: number;
-    myLng: number;
-    partnerLat: number;
-    partnerLng: number;
-    destLat: number | null;
-    destLng: number | null;
-    fetchedAt: number;
-  } | null>(null);
-
+  // Persist journey intent for process-death resume (D14); restore
+  // once when the session is known, with a fresh fetch (routes are
+  // never persisted). Restored navigation waits for its route —
+  // guidance stays paused until the journey tag is current.
+  const sessionId = appState.session?.id ?? null;
+  const intentRestoredRef = useRef(false);
+  const [intentLoaded, setIntentLoaded] = useState(false);
   useEffect(() => {
-    if (partnerMapMode !== 'meet') return;
-    const pLoc = partnerMapLocation;
-    const me = myLocation;
-    if (!pLoc || !me) return;
-    const last = meetRouteFetchRef.current;
-    const now = Date.now();
-    const destChanged =
-      (last?.destLat ?? null) !== (myDestination?.lat ?? null) ||
-      (last?.destLng ?? null) !== (myDestination?.lng ?? null);
-    if (last && !destChanged) {
-      // Partner threshold widened to 150m: their sent position is
-      // rounded to a ~110m grid (F2), so smaller moves usually
-      // produce the identical request.
-      const partnerMoved = hasMovedMaterially(
-        { latitude: last.partnerLat, longitude: last.partnerLng },
-        pLoc,
-        150
-      );
-      const meMoved = hasMovedMaterially(
-        { latitude: last.myLat, longitude: last.myLng },
-        me,
-        100
-      );
-      if (!partnerMoved && !meMoved) return;
-      if (now - last.fetchedAt < 15_000) return; // live-target throttle (widened with F2 rounding)
-    }
-    meetRouteFetchRef.current = {
-      myLat: me.latitude,
-      myLng: me.longitude,
-      partnerLat: pLoc.latitude,
-      partnerLng: pLoc.longitude,
-      destLat: myDestination?.lat ?? null,
-      destLng: myDestination?.lng ?? null,
-      fetchedAt: now,
-    };
-    setMeetRouteLoading(true);
-    fetchDrivingRoute(
-      { latitude: me.latitude, longitude: me.longitude },
-      myDestination
-        ? { latitude: myDestination.lat, longitude: myDestination.lng }
-        : { latitude: pLoc.latitude, longitude: pLoc.longitude },
-      myDestination
-        ? {
-            purpose: 'meet',
-            via: { latitude: pLoc.latitude, longitude: pLoc.longitude },
-            // Partner via-point rounded + single-provider (F2).
-            partnerPoint: 'via' as const,
-          }
-        : // No shared destination: the partner IS the destination —
-          // rounded + single-provider (F2).
-          { purpose: 'meet', partnerPoint: 'destination' as const }
-    )
-      .then((res) => {
-        if (res) setMeetRoute(res);
-      })
-      .catch(() => {})
-      .finally(() => setMeetRouteLoading(false));
-  }, [partnerMapMode, partnerMapLocation, myLocation, myDestination]);
-
-  // Detour the stop costs versus my direct route, when both are known.
-  const meetDetourSeconds =
-    myDestination && meetRoute && myRoute
-      ? Math.max(0, Math.round(meetRoute.durationSeconds - myRoute.durationSeconds))
-      : null;
+    if (!sessionId || intentRestoredRef.current || previewOverrides) return;
+    intentRestoredRef.current = true;
+    void getJourneyIntent(sessionId).then((intent) => {
+      setIntentLoaded(true);
+      if (!intent) return;
+      // Their-route without a destination must not resurrect.
+      const mode =
+        intent.mode === 'theirs' && !routeFetchInputsRef.current.myDestination
+          ? 'none'
+          : intent.mode;
+      if (mode !== 'none') setPartnerMapMode(mode);
+      if (intent.isNavigating) {
+        navStartGuardRef.current = true;
+        setIsNavigating(true);
+        setNavMinimized(intent.navMinimized);
+        locationService.setNavigationMode(true);
+      }
+    });
+  }, [sessionId, previewOverrides]);
+  useEffect(() => {
+    if (!sessionId || previewOverrides || !intentLoaded) return;
+    void saveJourneyIntent({
+      version: 1,
+      sessionId,
+      mode: partnerMapMode,
+      isNavigating,
+      navMinimized,
+      savedAt: Date.now(),
+    });
+  }, [sessionId, previewOverrides, intentLoaded, partnerMapMode, isNavigating, navMinimized]);
 
   // ── Map style (layers panel thumbnails; pick persists) ───────────
   const { activeMapStyle, activeMapStyleUrl, selectMapStyle } = useMapStyle(isDark);
 
   const handleSelectRoute = useCallback((route: RouteOption) => {
+    // Alternative selection is direct-journey UI (D16): while a
+    // partner overlay is active it must not silently change the
+    // blue line or broadcast a proposal mid-meet.
+    if (partnerMapMode !== 'none') return;
     setSelectedRouteId(route.id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
@@ -1263,7 +1503,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 3000,
       });
     }
-  }, [channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+  }, [partnerMapMode, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
 
   const handleAcceptRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
@@ -1362,8 +1602,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const dist = effectiveDistance;
     const bearing = effectiveBearing;
 
-    if (dist !== null && dist < 150) {
-      return `${partnerName} is right behind you`;
+    if (dist !== null && dist <= 50) {
+      // One together definition (TOGETHER_METERS); bearing copy
+      // below stays honest at every other distance (L7).
+      return `You are together with ${partnerName}`;
     }
     if (bearing === null) {
       return `${partnerName} is connected`;
@@ -1411,9 +1653,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     };
   }, [effectiveDistance]);
 
-  const isTogether = effectiveDistance !== null && effectiveDistance < 150;
-  const isFarApart = effectiveDistance !== null && effectiveDistance > 5000;
-  const isSignalLost = isConnected && !partner?.lastSeen && !previewOverrides?.forceConnected;
 
   return (
     <SafeAreaView
@@ -1449,11 +1688,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={`${activePartnerName} is live. Tap to open status and vibe menu.`}
+                accessibilityLabel={`${activePartnerName} ${partnerStale ? 'last seen' : 'is live'}. Tap to open status and vibe menu.`}
               >
                 <View style={styles.mintDot} />
                 <Text style={[styles.partnerLiveText, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>
-                  {activePartnerName} · live
+                  {activePartnerName} · {partnerStale ? 'last seen' : 'live'}
                 </Text>
               </TouchableOpacity>
 
@@ -1617,27 +1856,43 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 map. The acquiring card becomes an overlay. */}
             <DriveMap
               myLocation={myLocation}
-              // Hide a stale partner marker: if no location update has
-              // arrived for 2 minutes the partner has likely lost GPS
-              // or closed the app, and a frozen ghost marker is worse
-              // than none. Live ticks refresh lastSeen continuously.
+              // Puck hides after 2 min without a fix (freshness tick).
               partnerLocation={partnerMapLocation}
               partnerProximity={partner?.proximity}
               partnerName={activePartnerName}
               destination={myDestination}
-              routeGeometry={activeRouteGeometry}
-              alternativeRoutes={myRoute?.alternatives}
+              // One journey line: meet draws amber only (no competing
+              // blue direct line, D1); theirs overlays dashed mint on
+              // my direct route; geometry only from a current tag.
+              routeGeometry={journeyKind === 'meet' ? null : activeRouteGeometry}
+              alternativeRoutes={
+                partnerMapMode === 'none' && myRouteTagCurrent
+                  ? myRoute?.alternatives
+                  : undefined
+              }
               selectedRouteId={selectedRouteOption?.id}
               onSelectRoute={handleSelectRoute}
               isNavigating={isNavigating && !navMinimized}
-              focusedTarget={myDestination ? 'destination' : isConnected ? 'partner' : 'user'}
+              focusedTarget={
+                partnerMapMode !== 'none'
+                  ? 'partner'
+                  : myDestination
+                    ? 'destination'
+                    : isConnected
+                      ? 'partner'
+                      : 'user'
+              }
               partnerRouteGeometry={
-                showPartnerRoute && myDestination ? partnerRoute?.geometry ?? null : null
+                showPartnerRoute && myDestination && theirs.tagCurrent
+                  ? theirs.route?.geometry ?? null
+                  : null
               }
               meetRouteGeometry={
-                partnerMapMode === 'meet' ? meetRoute?.geometry ?? null : null
+                partnerMapMode === 'meet' && meet.tagCurrent
+                  ? meet.route?.geometry ?? null
+                  : null
               }
-              partnerIsMeetStop={partnerMapMode === 'meet'}
+              partnerIsMeetStop={partnerMapMode === 'meet' && !!myDestination}
               partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
               mapStyleUrl={activeMapStyleUrl}
@@ -1646,16 +1901,23 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               activeMapStyleId={activeMapStyle.id}
               onSelectMapStyle={selectMapStyle}
               partnerMapMode={partnerMapMode}
+              meetAvailable={meetAvailable}
+              theirsAvailable={theirsAvailable}
               onNavigateToPartner={handleShowMeetRoute}
               onTheirRoute={handleShowPartnerRoute}
               style={isNavigating && !navMinimized ? styles.fullscreenDriveMap : styles.driveMapBox}
             />
-            {/* Partner-route overlay chip (top-left): names whose route
-                the dashed line is, with its time/distance and a hide ✕. */}
-            {showPartnerRoute && myDestination && (!isNavigating || navMinimized) && (
+            {/* Partner-route overlay chip: honest status from the
+                fetched-for tag; tap retries on error; ✕ exits. Shown
+                in fullscreen too — meet must never be invisible
+                while it guides (D1/D13). */}
+            {showPartnerRoute && myDestination && (
               <View
                 style={[
                   styles.partnerRouteChip,
+                  isNavigating && !navMinimized
+                    ? { top: Math.max(insets.top, 24) + 118 }
+                    : null,
                   {
                     backgroundColor: isDark
                       ? 'rgba(15, 23, 42, 0.94)'
@@ -1665,21 +1927,32 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 ]}
               >
                 <View style={styles.partnerRouteChipDot} />
-                <Text
-                  style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
-                  numberOfLines={1}
-                >
-                  {partnerRouteLoading
-                    ? `Loading ${activePartnerName}'s route…`
-                    : partnerRouteError || !partnerRoute
-                      ? `${activePartnerName}'s route unavailable`
-                      : `${activePartnerName}'s route · ${Math.max(
-                          1,
-                          Math.round(partnerRoute.durationSeconds / 60)
-                        )} min · ${(partnerRoute.distanceMeters / 1000).toFixed(1)} km`}
-                </Text>
                 <TouchableOpacity
-                  onPress={() => setPartnerMapMode('none')}
+                  onPress={theirs.status === 'error' ? theirs.retry : undefined}
+                  accessibilityRole={theirs.status === 'error' ? 'button' : undefined}
+                  accessibilityLabel={
+                    theirs.status === 'error' ? "Retry loading partner's route" : undefined
+                  }
+                >
+                  <Text
+                    style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
+                    numberOfLines={1}
+                  >
+                    {theirsChipText({
+                      partnerName: activePartnerName,
+                      status: theirs.status,
+                      durationSeconds: theirs.route?.durationSeconds ?? null,
+                      distanceMeters: theirs.route?.distanceMeters ?? null,
+                      tagCurrent: theirs.tagCurrent,
+                      lastSeenLabel: partnerLastSeenLabel,
+                    })}
+                    {freshness === 'stale' && partnerLastSeenLabel
+                      ? ` · ${partnerLastSeenLabel}`
+                      : ''}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={exitPartnerMode}
                   hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                   accessibilityRole="button"
                   accessibilityLabel={`Hide ${activePartnerName}'s route`}
@@ -1688,14 +1961,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
               </View>
             )}
-            {/* Meet-route overlay chip (top-left, amber): my route to
-                the partner — via them to the destination when one is
-                set (with the detour the stop costs), straight to them
-                when none is. */}
-            {partnerMapMode === 'meet' && (!isNavigating || navMinimized) && (
+            {partnerMapMode === 'meet' && (
               <View
                 style={[
                   styles.partnerRouteChip,
+                  isNavigating && !navMinimized
+                    ? { top: Math.max(insets.top, 24) + 118 }
+                    : null,
                   {
                     backgroundColor: isDark
                       ? 'rgba(15, 23, 42, 0.94)'
@@ -1705,28 +1977,36 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 ]}
               >
                 <View style={[styles.partnerRouteChipDot, { backgroundColor: '#F59E0B' }]} />
-                <Text
-                  style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
-                  numberOfLines={1}
-                >
-                  {meetRouteLoading || !meetRoute
-                    ? `Loading route to ${activePartnerName}…`
-                    : myDestination
-                      ? `Via ${activePartnerName} · total ${Math.max(
-                          1,
-                          Math.round(meetRoute.durationSeconds / 60)
-                        )} min${
-                          meetDetourSeconds && meetDetourSeconds >= 60
-                            ? ` (+${Math.round(meetDetourSeconds / 60)} min detour)`
-                            : ''
-                        }`
-                      : `Meeting ${activePartnerName} · ${Math.max(
-                          1,
-                          Math.round(meetRoute.durationSeconds / 60)
-                        )} min · ${(meetRoute.distanceMeters / 1000).toFixed(1)} km away`}
-                </Text>
                 <TouchableOpacity
-                  onPress={() => setPartnerMapMode('none')}
+                  onPress={meet.status === 'error' ? meet.retry : undefined}
+                  accessibilityRole={meet.status === 'error' ? 'button' : undefined}
+                  accessibilityLabel={
+                    meet.status === 'error' ? 'Retry loading meet route' : undefined
+                  }
+                >
+                  <Text
+                    style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
+                    numberOfLines={1}
+                  >
+                    {meetChipText({
+                      partnerName: activePartnerName,
+                      status: metPartner ? 'together' : meet.status,
+                      durationSeconds: meet.route?.durationSeconds ?? null,
+                      distanceMeters: meet.route?.distanceMeters ?? null,
+                      detourSeconds: meetDetourSeconds,
+                      hasDestination: !!myDestination,
+                      tagCurrent: meet.tagCurrent,
+                      lastSeenLabel: partnerLastSeenLabel,
+                    })}
+                    {metPartner && effectiveDistance != null
+                      ? ` · ${formatDistanceDisplay(effectiveDistance)}`
+                      : freshness === 'stale' && partnerLastSeenLabel
+                        ? ` · ${partnerLastSeenLabel}`
+                        : ''}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={exitPartnerMode}
                   hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                   accessibilityRole="button"
                   accessibilityLabel="Exit meet mode"
@@ -1739,10 +2019,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               <View style={[styles.locPendingCard, styles.locPendingOverlay, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
                 <ActivityIndicator size="small" color={colors.cobalt} style={{ marginBottom: Spacing.xs }} />
                 <Text style={[styles.locPendingTitle, { color: colors.onBackground }]}>
-                  Acquiring live GPS location...
+                  {locationDenied ? 'Location permission is off' : 'Acquiring live GPS location...'}
                 </Text>
                 <Text style={[styles.locPendingSub, { color: colors.onSurfaceVariant }]}>
-                  Map is loading while we find you
+                  {locationDenied
+                    ? 'Allow location to see your position and routes'
+                    : 'Map is loading while we find you'}
                 </Text>
               </View>
             )}
@@ -1771,10 +2053,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <View style={{ flex: 1, marginLeft: 14 }}>
                     <Text style={styles.navInstructionTextGreen} numberOfLines={2}>
                       {navArrived
-                        ? 'You have arrived at your destination'
-                        : (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.instruction ||
-                          (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.name ||
-                          'Proceed along route'}
+                        ? journeyKind === 'meet' && !myDestination
+                          ? `You have met ${activePartnerName}`
+                          : 'You have arrived at your destination'
+                        : journeyUpdating
+                          ? 'Updating route…'
+                          : (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.instruction ||
+                            (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.name ||
+                            'Proceed along route'}
                     </Text>
                     {!navArrived && navProgress?.distanceToNextManeuverMeters != null ? (
                       <Text style={styles.navNextStepSubText}>
@@ -1836,7 +2122,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               >
                 {/* ✕ Button on Left: Immediately exits navigation and restores map overview */}
                 <TouchableOpacity
-                  onPress={stopNavigation}
+                  onPress={() => stopNavigation()}
                   style={[
                     styles.navExitCircleBtn,
                     {
@@ -1866,7 +2152,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <Text style={styles.navEcoIcon}> 🍃</Text>
                   </View>
                   <Text style={[styles.navDistanceEtaSub, { color: colors.onSurfaceVariant }]}>
-                    {navArrived ? 'You have reached your destination' : 'remaining'}
+                    {navArrived
+                      ? journeyKind === 'meet' && !myDestination
+                        ? `Together with ${activePartnerName}`
+                        : 'You have reached your destination'
+                      : journeyKind === 'meet'
+                        ? myDestination
+                          ? `remaining · via ${activePartnerName}`
+                          : `remaining to ${activePartnerName}`
+                        : 'remaining'}
                   </Text>
                 </View>
 
@@ -1909,7 +2203,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   onPress={handlePartnerPress}
                   activeOpacity={0.85}
                   accessibilityRole="button"
-                  accessibilityLabel={`${activePartnerName} is live. Tap for route options: navigate to them, or see their route.`}
+                  accessibilityLabel={`${activePartnerName} ${partnerStale ? 'last seen' : 'is live'}. Tap for route options: navigate to them, or see their route.`}
                 >
                   <View style={styles.partnerBoxHeader}>
                     <View
@@ -2021,7 +2315,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <Text style={styles.navMinimizedBannerTitle}>Navigation in progress</Text>
                     <Text style={styles.navMinimizedBannerSub} numberOfLines={1}>
                       {navArrived
-                        ? 'You have arrived · Tap to expand ↗'
+                        ? journeyKind === 'meet' && !myDestination
+                          ? `You have met ${activePartnerName} · Tap to expand ↗`
+                          : 'You have arrived · Tap to expand ↗'
                         : `${activeSteps[navProgress?.currentStepIndex ?? 0]?.maneuver?.instruction || 'Follow route'}${
                             navProgress?.distanceToNextManeuverMeters != null
                               ? ` · in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`
@@ -2044,11 +2340,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         <Text style={[styles.routeDestTitle, { color: colors.onBackground }]} numberOfLines={1}>
                           {myDestination.name}
                         </Text>
-                        {myRoute && (
-                          <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]}>
-                            {activeDistanceKm} km
-                          </Text>
-                        )}
+                        <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]}>
+                          {journeyUpdating
+                            ? 'Updating route…'
+                            : journeyRoute
+                              ? `${activeDistanceKm} km${journeyKind === 'meet' ? ` via ${activePartnerName}` : ''}`
+                              : 'Route unavailable'}
+                        </Text>
                       </View>
                     </View>
 
@@ -2062,7 +2360,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   </View>
 
                   {/* Multi-Route Alternatives Horizontal Selector (Matching Image 2) */}
-                  {myRoute?.alternatives && myRoute.alternatives.length > 1 && (
+                  {partnerMapMode === 'none' && myRouteTagCurrent && myRoute?.alternatives && myRoute.alternatives.length > 1 && (
                     <View style={styles.multiRouteSection}>
                       <Text style={[styles.multiRouteHeader, { color: colors.onSurfaceVariant }]}>
                         SELECT ROUTE
@@ -2122,7 +2420,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   {/* Start / Expand Navigation Button */}
                   <View style={styles.routeActionRow}>
                     <AppButton
-                      title={isNavigating ? 'Expand Navigation' : 'Start Navigation'}
+                      title={
+                        isNavigating
+                          ? 'Expand Navigation'
+                          : journeyKind === 'meet'
+                            ? `Start Navigation via ${activePartnerName}`
+                            : 'Start Navigation'
+                      }
+                      disabled={!isNavigating && activeSteps.length === 0}
                       size="md"
                       variant="primary"
                       icon="navigate"
@@ -2135,6 +2440,68 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         }
                       }}
                       accessibilityLabel="Start in-app road navigation"
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                </View>
+              ) : partnerMapMode === 'meet' ? (
+                <View style={[styles.routeCard, { backgroundColor: colors.surface, borderColor: colors.line }]}>
+                  <View style={styles.routeCardHeader}>
+                    <View style={styles.routeDestInfo}>
+                      <View style={[styles.destBadge, { backgroundColor: '#F59E0B' }]}>
+                        <AppIcon name="navigate" size={18} color="#FFFFFF" />
+                      </View>
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <Text style={[styles.routeDestTitle, { color: colors.onBackground }]} numberOfLines={1}>
+                          Meeting {activePartnerName}
+                        </Text>
+                        <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]}>
+                          {metPartner
+                            ? `Together · ${formatDistanceDisplay(effectiveDistance)}`
+                            : journeyUpdating
+                              ? 'Updating route…'
+                              : journeyRoute
+                                ? `${activeDistanceKm} km to ${activePartnerName}`
+                                : 'Route unavailable — tap the chip to retry'}
+                        </Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity
+                      onPress={() => setDestModalOpen(true)}
+                      style={[styles.changeDestBtn, { borderColor: colors.line }]}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={[styles.changeDestBtnText, { color: colors.cobalt }]}>Add destination</Text>
+                    </TouchableOpacity>
+                  </View>
+                  {activeSteps.length > 0 && (
+                    <View style={[styles.nextTurnPreview, { backgroundColor: 'rgba(245, 158, 11, 0.1)' }]}>
+                      <AppIcon name="navigate" size={18} color="#F59E0B" style={{ marginRight: 8 }} />
+                      <Text style={[styles.nextTurnText, { color: colors.onBackground }]} numberOfLines={2}>
+                        {activeSteps[0].maneuver?.instruction || activeSteps[0].name || 'Proceed along route'}
+                      </Text>
+                    </View>
+                  )}
+                  <View style={styles.routeActionRow}>
+                    <AppButton
+                      title={
+                        isNavigating
+                          ? 'Expand Navigation'
+                          : `Start Navigation to ${activePartnerName}`
+                      }
+                      disabled={!isNavigating && activeSteps.length === 0}
+                      size="md"
+                      variant="primary"
+                      icon="navigate"
+                      onPress={() => {
+                        if (isNavigating) {
+                          LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                          setNavMinimized(false);
+                        } else {
+                          startNavigation();
+                        }
+                      }}
+                      accessibilityLabel={`Start navigation to ${activePartnerName}`}
                       style={{ flex: 1 }}
                     />
                   </View>
@@ -2454,10 +2821,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         currentDestination={myDestination}
         userLocation={myLocation}
         onClear={async () => {
-          // Clearing the destination mid-navigation ends the
-          // navigation too — route it through the user-facing stop
-          // path so the partner gets the navigation_ended notice.
-          if (isNavigating) stopNavigation();
+          // Navigation consequence (stop direct / retarget meet)
+          // runs in the one destination-change handler, identical
+          // for local and partner clears (D4).
           dispatch({ type: 'SET_MY_DESTINATION', payload: null });
           setDestModalOpen(false);
           try {
@@ -2573,7 +2939,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       <NavInviteModal
         visible={!!appState.navInvite && !isNavigating}
         fromName={appState.navInvite?.fromName ?? null}
-        canStart={!!myDestination && activeSteps.length > 0}
+        canStart={activeSteps.length > 0}
         onAccept={handleAcceptNavInvite}
         onDecline={handleDeclineNavInvite}
       />

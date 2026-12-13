@@ -1,0 +1,498 @@
+/**
+ * partnerRoute.ts — the single source of truth for meet / their-route
+ * journey decisions (PR #33, meet-navigation audit §4).
+ *
+ * Pure logic only: no React, no React Native, no network. The hook
+ * (hooks/usePartnerRoute) and the drive screen consume these
+ * decisions; the unit tests drive them directly. Every number the
+ * meet chip, the HUD, the voice and the camera quote derives from
+ * one journey value tagged with what it was fetched FOR, so the UI
+ * can never re-label an old journey with new inputs (audit D4).
+ */
+
+export interface LatLng {
+  latitude: number;
+  longitude: number;
+}
+
+export interface DestinationLike {
+  lat: number;
+  lng: number;
+  name?: string;
+}
+
+export type PartnerMapMode = 'none' | 'theirs' | 'meet';
+
+/** Refetch cadence floor for a live partner target (audit: keep). */
+export const PARTNER_ROUTE_THROTTLE_MS = 15_000;
+/** I must move this far from the fetched origin to refetch meet. */
+export const MEET_MY_MOVE_METERS = 100;
+/** Partner must move this far (their sent point is ~110 m-rounded). */
+export const PARTNER_MOVE_METERS = 150;
+/** Fix older than this: partner is stale (dim puck, "last seen"). */
+export const PARTNER_STALE_MS = 15_000;
+/** Fix older than this: stop routing to the frozen point. */
+export const PARTNER_PAUSE_MS = 60_000;
+/** Fix older than this: partner is offline; puck hides, meet exits. */
+export const PARTNER_OFFLINE_MS = 120_000;
+/** Sustained inside this distance = "you've met" (one definition). */
+export const TOGETHER_METERS = 50;
+export const TOGETHER_SUSTAIN_MS = 10_000;
+/** Latch releases only beyond this (hysteresis vs GPS wander). */
+export const TOGETHER_RELEASE_METERS = 150;
+/** My fix coarser than this must not trigger a meet refetch. */
+export const COARSE_ORIGIN_ACCURACY_METERS = 100;
+
+export function distanceMeters(a: LatLng, b: LatLng): number {
+  const R = 6371000;
+  const dLat = ((b.latitude - a.latitude) * Math.PI) / 180;
+  const dLng = ((b.longitude - a.longitude) * Math.PI) / 180;
+  const s =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((a.latitude * Math.PI) / 180) *
+      Math.cos((b.latitude * Math.PI) / 180) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+}
+
+/** Snap to the ~110 m partner-privacy grid (PR #27, 3 decimals). */
+export function roundToPartnerGrid(coord: LatLng): LatLng {
+  return {
+    latitude: Math.round(coord.latitude * 1000) / 1000,
+    longitude: Math.round(coord.longitude * 1000) / 1000,
+  };
+}
+
+// ── Freshness: ONE truth (partnerLastFixAt) ─────────────────────────
+
+export type PartnerFreshness = 'none' | 'live' | 'stale' | 'paused' | 'offline';
+
+export function partnerFreshness(
+  lastFixAt: number | null | undefined,
+  now: number
+): PartnerFreshness {
+  if (lastFixAt == null || !isFinite(lastFixAt)) return 'none';
+  const age = now - lastFixAt;
+  if (age <= PARTNER_STALE_MS) return 'live';
+  if (age <= PARTNER_PAUSE_MS) return 'stale';
+  if (age <= PARTNER_OFFLINE_MS) return 'paused';
+  return 'offline';
+}
+
+/** Puck is shown only while the fix is at most PARTNER_OFFLINE old. */
+export function partnerPuckVisible(
+  hasLocation: boolean,
+  lastFixAt: number | null | undefined,
+  now: number
+): boolean {
+  return hasLocation && partnerFreshness(lastFixAt, now) !== 'offline' &&
+    partnerFreshness(lastFixAt, now) !== 'none';
+}
+
+// ── Fetched-for tag (audit D4) ──────────────────────────────────────
+
+export interface FetchedFor {
+  mode: 'meet' | 'theirs';
+  /** Destination the journey was fetched for; null = partner is it. */
+  destLat: number | null;
+  destLng: number | null;
+  /** Partner grid cell the journey targets. */
+  partnerCell: string;
+  /** Origin the journey starts from (me for meet, partner theirs). */
+  origin: LatLng;
+  partner: LatLng;
+  /** Resolution time (not request start) — throttle stamps here. */
+  fetchedAt: number;
+}
+
+export function partnerCellOf(coord: LatLng): string {
+  const r = roundToPartnerGrid(coord);
+  return `${r.latitude.toFixed(3)},${r.longitude.toFixed(3)}`;
+}
+
+export function makeFetchedFor(args: {
+  mode: 'meet' | 'theirs';
+  origin: LatLng;
+  partner: LatLng;
+  destination: DestinationLike | null;
+  fetchedAt: number;
+}): FetchedFor {
+  return {
+    mode: args.mode,
+    destLat: args.destination?.lat ?? null,
+    destLng: args.destination?.lng ?? null,
+    partnerCell: partnerCellOf(args.partner),
+    origin: { ...args.origin },
+    partner: { ...args.partner },
+    fetchedAt: args.fetchedAt,
+  };
+}
+
+/**
+ * A fetched journey may only be LABELLED with the destination it was
+ * fetched for. Any destination set/change/clear makes the tag stale:
+ * the UI must say "Updating…" (or nothing), never the old numbers
+ * under the new destination (or vice versa).
+ */
+export function tagMatchesDestination(
+  tag: FetchedFor | null | undefined,
+  destination: DestinationLike | null
+): boolean {
+  if (!tag) return false;
+  return tag.destLat === (destination?.lat ?? null) &&
+    tag.destLng === (destination?.lng ?? null);
+}
+
+// ── Fetch decision (throttle + trailing edge, audit D6) ────────────
+
+export type FetchDecision =
+  | { action: 'fetch'; reason: 'initial' | 'destination' | 'moved' | 'forced' | 'retry' }
+  | { action: 'wait'; retryInMs: number }
+  | { action: 'skip' };
+
+export function decidePartnerRouteFetch(args: {
+  mode: 'meet' | 'theirs';
+  last: FetchedFor | null;
+  me: LatLng | null;
+  partner: LatLng;
+  destination: DestinationLike | null;
+  now: number;
+  force?: boolean;
+  /** My fix accuracy; a coarse jump must not refetch (case #30). */
+  myAccuracyMeters?: number | null;
+}): FetchDecision {
+  const { mode, last, me, partner, destination, now } = args;
+  if (args.force) return { action: 'fetch', reason: 'forced' };
+  if (!last) return { action: 'fetch', reason: 'initial' };
+  if (!tagMatchesDestination(last, destination)) {
+    // Destination set/change/clear always retargets immediately —
+    // the old journey is mislabelled from this instant (D4).
+    return { action: 'fetch', reason: 'destination' };
+  }
+  const partnerMoved =
+    distanceMeters(last.partner, partner) >= PARTNER_MOVE_METERS;
+  const meMoved =
+    mode === 'meet' && me != null &&
+    distanceMeters(last.origin, me) >= MEET_MY_MOVE_METERS;
+  if (!partnerMoved && !meMoved) return { action: 'skip' };
+  if (
+    meMoved && !partnerMoved &&
+    typeof args.myAccuracyMeters === 'number' &&
+    args.myAccuracyMeters > COARSE_ORIGIN_ACCURACY_METERS
+  ) {
+    // Only evidence of movement is a coarse cell-tower jump: wait
+    // for a trustworthy fix instead of routing from the wrong place.
+    return { action: 'skip' };
+  }
+  const sinceFetch = now - last.fetchedAt;
+  if (sinceFetch < PARTNER_ROUTE_THROTTLE_MS) {
+    // Trailing edge: the caller schedules a refetch for when the
+    // throttle expires, so movement-then-stop still catches up.
+    return { action: 'wait', retryInMs: PARTNER_ROUTE_THROTTLE_MS - sinceFetch };
+  }
+  return { action: 'fetch', reason: 'moved' };
+}
+
+/** Auto-retry backoff after a failed fetch (audit D2). */
+export function retryDelayMs(consecutiveFailures: number): number {
+  const steps = [5_000, 10_000, 20_000, 30_000];
+  const idx = Math.min(Math.max(consecutiveFailures, 1), steps.length) - 1;
+  return steps[idx];
+}
+
+// ── Entry gate (audit D7) ───────────────────────────────────────────
+
+export type MeetEntryBlock =
+  | 'no-partner-fix'
+  | 'no-my-fix'
+  | 'partner-offline'
+  | 'partner-stale'
+  | null;
+
+export function meetEntryBlock(args: {
+  partnerLocation: LatLng | null;
+  myLocation: LatLng | null;
+  partnerLastFixAt: number | null;
+  now: number;
+}): MeetEntryBlock {
+  if (!args.partnerLocation) return 'no-partner-fix';
+  const fresh = partnerFreshness(args.partnerLastFixAt, args.now);
+  if (fresh === 'offline' || fresh === 'none') return 'partner-offline';
+  if (!args.myLocation) return 'no-my-fix';
+  if (fresh === 'paused') return 'partner-stale';
+  return null;
+}
+
+// ── Arrival / met latch (audit D8) ──────────────────────────────────
+
+export interface ArrivalLatch {
+  /** Feed the smoothed partner distance; returns latched state. */
+  push: (distanceMeters: number | null, now: number) => boolean;
+  readonly met: boolean;
+  reset: () => void;
+}
+
+export function createArrivalLatch(): ArrivalLatch {
+  let met = false;
+  let insideSince: number | null = null;
+  return {
+    push(distance, now) {
+      if (distance == null || !isFinite(distance)) {
+        insideSince = null;
+        return met;
+      }
+      if (met) {
+        if (distance > TOGETHER_RELEASE_METERS) {
+          met = false;
+          insideSince = null;
+        }
+        return met;
+      }
+      if (distance <= TOGETHER_METERS) {
+        if (insideSince == null) insideSince = now;
+        if (now - insideSince >= TOGETHER_SUSTAIN_MS) met = true;
+      } else {
+        insideSince = null;
+      }
+      return met;
+    },
+    get met() {
+      return met;
+    },
+    reset() {
+      met = false;
+      insideSince = null;
+    },
+  };
+}
+
+// ── Navigation consequences of journey changes (audit D1/D4) ───────
+
+export type NavConsequence = 'continue' | 'retarget' | 'stop';
+
+/**
+ * Destination set/change/clear from ANY source (me, partner,
+ * reconcile) while navigating. Meet navigation retargets (via the
+ * partner, or to the partner when cleared); direct navigation
+ * retargets on set/change and stops on clear — exactly like a local
+ * clear always did. Guidance pauses until the new journey's tag
+ * matches (the screen enforces that), so HUD/voice never guide
+ * along a journey to a destination that no longer exists.
+ */
+export function navAfterDestinationChange(args: {
+  isNavigating: boolean;
+  mode: PartnerMapMode;
+  nextDestination: DestinationLike | null;
+}): NavConsequence {
+  if (!args.isNavigating) return 'continue';
+  if (args.mode === 'meet') return 'retarget';
+  return args.nextDestination ? 'retarget' : 'stop';
+}
+
+/** Leaving meet/theirs while navigating. */
+export function navAfterModeExit(args: {
+  isNavigating: boolean;
+  exitingMode: PartnerMapMode;
+  hasDestination: boolean;
+}): NavConsequence {
+  if (!args.isNavigating || args.exitingMode !== 'meet') return 'continue';
+  // Meet was the journey: with a destination, guidance retargets to
+  // the direct route; without one there is nothing left to guide to.
+  return args.hasDestination ? 'retarget' : 'stop';
+}
+
+// ── Android back unwinding (audit D9) ───────────────────────────────
+
+export type BackAction =
+  | 'close-end-confirm'
+  | 'close-panel'
+  | 'exit-partner-mode'
+  | 'minimise-nav'
+  | 'drive-tab'
+  | 'open-end-confirm';
+
+export function resolveBackAction(args: {
+  endConfirmOpen: boolean;
+  panelOpen: boolean;
+  mode: PartnerMapMode;
+  isNavigating: boolean;
+  navMinimized: boolean;
+  activeTab: 'drive' | 'music';
+}): BackAction {
+  if (args.endConfirmOpen) return 'close-end-confirm';
+  if (args.panelOpen) return 'close-panel';
+  if (args.mode !== 'none') return 'exit-partner-mode';
+  if (args.isNavigating && !args.navMinimized) return 'minimise-nav';
+  if (args.activeTab === 'music') return 'drive-tab';
+  return 'open-end-confirm';
+}
+
+// ── External maps (audit D11) ───────────────────────────────────────
+
+/**
+ * External-maps URL for the current journey. The partner's EXACT
+ * coordinates never leave the phone: any partner point in the URL
+ * is rounded to the PR #27 grid. In meet mode with a destination
+ * the partner rides as a waypoint (Google dir API — Apple Maps has
+ * no waypoint parameter, so meet+destination uses the Google URL on
+ * both platforms rather than silently dropping the stop).
+ */
+export function externalMapsUrl(args: {
+  platform: string;
+  mode: PartnerMapMode;
+  destination: DestinationLike | null;
+  partnerLocation: LatLng | null;
+}): string | null {
+  const { platform, mode, destination, partnerLocation } = args;
+  const roundedPartner = partnerLocation
+    ? roundToPartnerGrid(partnerLocation)
+    : null;
+  const partnerParam = roundedPartner
+    ? `${roundedPartner.latitude},${roundedPartner.longitude}`
+    : null;
+
+  if (mode === 'meet' && destination && partnerParam) {
+    return (
+      `https://www.google.com/maps/dir/?api=1` +
+      `&destination=${destination.lat},${destination.lng}` +
+      `&waypoints=${partnerParam}&travelmode=driving`
+    );
+  }
+  if (mode === 'meet' && !destination && partnerParam) {
+    return platform === 'ios'
+      ? `http://maps.apple.com/?daddr=${partnerParam}&dirflg=d`
+      : `https://www.google.com/maps/dir/?api=1&destination=${partnerParam}&travelmode=driving`;
+  }
+  if (destination) {
+    return platform === 'ios'
+      ? `http://maps.apple.com/?daddr=${destination.lat},${destination.lng}&dirflg=d`
+      : `https://www.google.com/maps/dir/?api=1&destination=${destination.lat},${destination.lng}&travelmode=driving`;
+  }
+  if (partnerParam) {
+    // No destination, not in meet: partner is the only target —
+    // still rounded, never exact.
+    return platform === 'ios'
+      ? `http://maps.apple.com/?daddr=${partnerParam}&dirflg=d`
+      : `https://www.google.com/maps/dir/?api=1&destination=${partnerParam}&travelmode=driving`;
+  }
+  return null;
+}
+
+// ── Chip copy (one builder; numbers only from a matching tag) ──────
+
+export type PartnerRouteStatus =
+  | 'idle'
+  | 'loading'
+  | 'ready'
+  | 'error'
+  | 'stale'
+  | 'together';
+
+export function meetChipText(args: {
+  partnerName: string;
+  status: PartnerRouteStatus;
+  /** Route numbers; only quoted when `tagCurrent` is true. */
+  durationSeconds: number | null;
+  distanceMeters: number | null;
+  detourSeconds: number | null;
+  hasDestination: boolean;
+  tagCurrent: boolean;
+  lastSeenLabel: string | null;
+}): string {
+  const name = args.partnerName;
+  if (args.status === 'together') return `Together with ${name}`;
+  if (args.status === 'stale') {
+    return args.lastSeenLabel
+      ? `${name} ${args.lastSeenLabel} — route paused`
+      : `Waiting for ${name}'s location — route paused`;
+  }
+  if (args.status === 'error') {
+    return `Route to ${name} unavailable — tap to retry`;
+  }
+  if (!args.tagCurrent || args.durationSeconds == null) {
+    return args.status === 'loading'
+      ? `Loading route to ${name}…`
+      : `Updating route to ${name}…`;
+  }
+  const mins = Math.max(1, Math.round(args.durationSeconds / 60));
+  if (args.hasDestination) {
+    const detour =
+      args.detourSeconds != null && args.detourSeconds >= 60
+        ? ` (+${Math.round(args.detourSeconds / 60)} min detour)`
+        : '';
+    const km =
+      args.distanceMeters != null
+        ? ` · ${(args.distanceMeters / 1000).toFixed(1)} km`
+        : '';
+    return `Via ${name} · total ${mins} min${km}${detour}`;
+  }
+  const km =
+    args.distanceMeters != null
+      ? ` · ${(args.distanceMeters / 1000).toFixed(1)} km away`
+      : '';
+  return `Meeting ${name} · ${mins} min${km}`;
+}
+
+export function theirsChipText(args: {
+  partnerName: string;
+  status: PartnerRouteStatus;
+  durationSeconds: number | null;
+  distanceMeters: number | null;
+  tagCurrent: boolean;
+  lastSeenLabel: string | null;
+}): string {
+  const name = args.partnerName;
+  if (args.status === 'stale') {
+    return args.lastSeenLabel
+      ? `${name} ${args.lastSeenLabel} — route paused`
+      : `Waiting for ${name}'s location — route paused`;
+  }
+  if (args.status === 'error') {
+    return `${name}'s route unavailable — tap to retry`;
+  }
+  if (!args.tagCurrent || args.durationSeconds == null) {
+    return args.status === 'loading'
+      ? `Loading ${name}'s route…`
+      : `Updating ${name}'s route…`;
+  }
+  const mins = Math.max(1, Math.round(args.durationSeconds / 60));
+  const km =
+    args.distanceMeters != null
+      ? ` · ${(args.distanceMeters / 1000).toFixed(1)} km`
+      : '';
+  return `${name}'s route · ${mins} min${km}`;
+}
+
+// ── Persisted journey intent (audit D14) ────────────────────────────
+
+export interface JourneyIntent {
+  version: 1;
+  sessionId: string;
+  mode: PartnerMapMode;
+  isNavigating: boolean;
+  navMinimized: boolean;
+  savedAt: number;
+}
+
+export function parseJourneyIntent(
+  raw: string | null | undefined,
+  sessionId: string | null | undefined
+): JourneyIntent | null {
+  if (!raw || !sessionId) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<JourneyIntent>;
+    if (
+      parsed.version !== 1 ||
+      parsed.sessionId !== sessionId ||
+      (parsed.mode !== 'none' && parsed.mode !== 'theirs' && parsed.mode !== 'meet') ||
+      typeof parsed.isNavigating !== 'boolean' ||
+      typeof parsed.navMinimized !== 'boolean'
+    ) {
+      return null;
+    }
+    return parsed as JourneyIntent;
+  } catch {
+    return null;
+  }
+}

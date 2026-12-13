@@ -31,12 +31,15 @@ test('partner-involving requests are single-provider with fallback only', () => 
 });
 
 test('call sites mark partner points; partner route is tap-gated, meet throttle widened', () => {
-  const s = read('frontend/src/screens/ActiveDriveScreen.tsx');
-  assert.ok(s.includes("{ purpose: 'partner', partnerPoint: 'origin' }"));
+  // PR #33: call sites live in the shared usePartnerRoute hook.
+  const s = read('frontend/src/hooks/usePartnerRoute.ts');
+  assert.ok(s.includes("purpose: 'partner'"));
+  assert.ok(s.includes("partnerPoint: 'origin'"));
   assert.ok(s.includes("partnerPoint: 'via' as const"));
   assert.ok(s.includes("partnerPoint: 'destination' as const"));
-  assert.ok(s.includes("if (!showPartnerRoute || !myDestination"));
-  assert.ok(s.includes('now - last.fetchedAt < 15_000'));
+  assert.ok(s.includes("mode === 'theirs' && !dest"));
+  const util = read('frontend/src/utils/partnerRoute.ts');
+  assert.ok(util.includes('PARTNER_ROUTE_THROTTLE_MS = 15_000'));
 });
 
 test('disclosure is honest about routing servers and re-acknowledged (v2)', () => {
