@@ -87,10 +87,14 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
     assert.ok(!host.includes("originWhitelist: ['*']"), 'no wildcard whitelist');
   });
 
-  await t.test('4. R2-2: Connect scoped to active device + started track', () => {
+  await t.test('4. R2-2/PR #35: Connect scoped to chosen device + started track', () => {
     const sp = readSrc('frontend/src/services/music/SpotifyProvider.ts');
     assert.ok(!sp.includes('return devices[0].id'), 'no devices[0] fallback');
-    assert.ok(sp.includes('const active = devices.find((d) => d.is_active);'));
+    // PR #35: active device, or the user's own inactive phone woken
+    // by transfer — selection rules live in spotifyConnect.ts and
+    // are behaviourally tested in music_reliability_latency.test.js.
+    assert.ok(sp.includes('selectConnectDevice(devices, lastUsed)'));
+    assert.ok(sp.includes("device_ids: [deviceId], play: false"), 'transfer pre-arms without playing');
     assert.ok(sp.includes('private canControlConnect(): boolean'), 'transport guard exists');
     assert.ok(sp.includes('this.connectStartedUri === this.confirmedTrack.uri'),
       'control scoped to the track we started');
@@ -98,24 +102,29 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
     assert.ok(sp.includes('seek?position_ms=') && sp.includes('&device_id='),
       'seek is device-scoped');
     const routing = readSrc('frontend/src/services/music/backgroundSafeRouting.ts');
-    assert.ok(routing.includes('devices.some((d) => d?.is_active)'),
-      'background-safe candidacy requires active device');
+    assert.ok(routing.includes('selectConnectDevice(devices).ok'),
+      'background-safe candidacy mirrors provider device rules');
   });
 
-  await t.test('5. R2-3: active-paired gate + quota budget + tighter limits', () => {
+  await t.test('5. R2-3/PR #35: browsing auth + layered quota protection', () => {
     const routes = readSrc('backend/src/routes/youtubeMusic.ts');
-    assert.ok(routes.includes(".eq('status', 'active')"), 'gate requires active session');
-    assert.ok(routes.includes(".not('partner_id', 'is', null)"), 'gate requires paired session');
-    assert.ok(!routes.includes(".in('status', ['waiting', 'active'])"),
-      'own waiting session no longer satisfies the gate');
+    // PR #35: browsing is not paired-gated (solo/waiting must work);
+    // protection is auth + per-user/per-IP limiters + service-layer
+    // cache/singleflight/per-user cap/global budget.
+    assert.ok(!routes.includes('requireLiveDrive'), 'no paired gate on browsing');
+    assert.equal((routes.match(/requireAuth,/g) || []).length, 3);
     assert.ok(routes.includes('youtubeSearchGate'), 'youtube-specific limiter applied');
+    assert.ok(routes.includes('youtubeSearchIpLimiter'), 'per-IP youtube limiter');
+    assert.ok(routes.includes('trendingIpLimiter'), 'per-IP trending limiter');
     const limits = readSrc('backend/src/middleware/rateLimit.ts');
     assert.ok(limits.includes('export const youtubeSearchLimiter'));
     const search = readSrc('backend/src/services/youtubeSearchService.ts');
     assert.ok(search.includes('reserveYouTubeQuota(YOUTUBE_SEARCH_COST_UNITS)'),
       'search reserves quota before upstream call');
     assert.ok(search.includes('YOUTUBE_DAILY_QUOTA_BUDGET'), 'budget env-tunable');
-    assert.ok(search.includes('degrading to Audius-only'), 'exhaustion degrades gracefully');
+    assert.ok(search.includes('reserveUserSearch'), 'per-user daily uncached cap');
+    assert.ok(search.includes('singleflight'), 'concurrent misses coalesce');
+    assert.ok(search.includes('readStale'), 'stale fallback on quota/upstream failure');
     const redis = readSrc('backend/src/services/redisService.ts');
     assert.ok(redis.includes('async incrementBy('), 'atomic counter for quota');
   });

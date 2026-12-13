@@ -19,6 +19,7 @@ import {
   AuthRequest,
   exchangeCodeAsync,
 } from 'expo-auth-session';
+import { fetchWithTimeoutRetry } from './musicNet';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -104,6 +105,7 @@ export async function getStoredSpotifyTokens(): Promise<SpotifyTokens | null> {
 export async function saveSpotifyTokens(tokens: SpotifyTokens): Promise<void> {
   const stamped: SpotifyTokens = { ...tokens, clientId: SPOTIFY_CLIENT_ID };
   memoryTokens = stamped;
+  summaryCache = null;
   try {
     await SecureStore.setItemAsync(SPOTIFY_STORAGE_KEY, JSON.stringify(stamped));
   } catch (err) {
@@ -113,6 +115,7 @@ export async function saveSpotifyTokens(tokens: SpotifyTokens): Promise<void> {
 
 export async function clearSpotifyTokens(): Promise<void> {
   memoryTokens = null;
+  summaryCache = null;
   try {
     await SecureStore.deleteItemAsync(SPOTIFY_STORAGE_KEY);
   } catch (err) {
@@ -131,21 +134,38 @@ export interface SpotifyAccountSummary {
   userEmail?: string;
 }
 
+// The summary is re-read on every Music-tab mount and Spotify tab
+// switch; each read was a /me round-trip in the tab-open path. The
+// profile (name/tier) changes rarely — cache it for 5 minutes, and
+// invalidate on connect/disconnect via clearSpotifyTokens below.
+let summaryCache: { value: SpotifyAccountSummary | null; atMs: number } | null = null;
+const SUMMARY_CACHE_TTL_MS = 5 * 60 * 1000;
+
 export async function getSpotifyAccountSummary(): Promise<SpotifyAccountSummary | null> {
+  if (summaryCache && Date.now() - summaryCache.atMs < SUMMARY_CACHE_TTL_MS) {
+    return summaryCache.value;
+  }
   const tokens = await getStoredSpotifyTokens();
-  if (!tokens || !tokens.refreshToken) return null;
+  if (!tokens || !tokens.refreshToken) {
+    summaryCache = { value: null, atMs: Date.now() };
+    return null;
+  }
   // The stored tier is only ever written at connect time and can be
   // wrong (older builds defaulted it to 'free' whenever the profile
   // fetch failed). Re-read the profile so a wrong stored value
   // self-heals instead of following the account forever; fall back to
   // the stored values when the fetch fails.
   const refreshed = await refreshSpotifyProfile();
-  if (refreshed) return refreshed;
-  return {
+  const value = refreshed ?? {
     displayName: tokens.displayName,
     product: tokens.product,
     userEmail: tokens.userEmail,
   };
+  // Only cache a profile Spotify actually confirmed; a fallback to
+  // stored values after a failed fetch must re-check next time so a
+  // wrong stored tier still self-heals promptly.
+  if (refreshed) summaryCache = { value, atMs: Date.now() };
+  return value;
 }
 
 /**
@@ -203,15 +223,20 @@ export async function refreshSpotifyProfile(): Promise<SpotifyAccountSummary | n
 export async function spotifyApiFetch(path: string): Promise<Response | null> {
   let token = await getValidSpotifyAccessToken();
   if (!token) return null;
-  let res = await fetch(`https://api.spotify.com/v1${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  // Timeout-bounded + one retry on network/5xx (PR #35): these GETs
+  // previously had no timeout at all, so a stalled connection hung
+  // the Spotify tab's top-tracks load indefinitely.
+  const attempt = (t: string) =>
+    fetchWithTimeoutRetry(
+      `https://api.spotify.com/v1${path}`,
+      { headers: { Authorization: `Bearer ${t}` } },
+      { timeoutMs: 6000, retries: 1 }
+    );
+  let res = await attempt(token);
   if (res.status === 401) {
     token = await getValidSpotifyAccessToken(true);
     if (!token) return null;
-    res = await fetch(`https://api.spotify.com/v1${path}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    res = await attempt(token);
   }
   return res;
 }

@@ -35,6 +35,16 @@ import {
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
 import { sanitizePartnerSong } from '../services/music/validation';
 import {
+  startMarginMs,
+  playbackPathKind,
+  clockOffsetUsable,
+  PlaybackPathKind,
+} from '../services/music/syncTiming';
+import {
+  resolveCrossMatch,
+  backendCrossMatchSearchers,
+} from '../services/music/crossMatch';
+import {
   getEffectivePlaybackPath,
   resolveBackgroundSafeCandidates,
   SafeTrackCandidate,
@@ -972,6 +982,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // is a warm-up (absorbs token fetch), then we keep the minimum-RTT
   // sample of the rest, which is the least-queued, most symmetric one.
   const lastClockSyncAtRef = useRef<number>(0);
+  const lastClockRttMsRef = useRef<number | null>(null);
   const syncServerClock = useCallback(async (sessionId: string) => {
     const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
@@ -1002,14 +1013,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       clockOffsetMsRef.current = best.offset;
       sharedClockOffsetMs = best.offset;
       lastClockSyncAtRef.current = Date.now();
+      lastClockRttMsRef.current = best.rtt;
       logMusicSync('clock_synced', { rtt: best.rtt, clockOffsetMs: best.offset });
     }
   }, [logMusicSync]);
 
-  // Refresh the offset if it has gone stale (>30s) — used right before a
-  // scheduled start is computed, where offset error IS start error.
+  // Scheduled-start clock freshness (PR #35): only a missing or
+  // >5min-old offset blocks the start for a re-sync. The old >30s
+  // rule made most starts pay two serial sample round-trips inside
+  // the music_ready handler — felt delay, not skew protection (the
+  // 90s background interval keeps the offset fresh; drift over
+  // minutes is tens of ms, far under the start margin).
   const ensureFreshClock = useCallback(async (sessionId: string) => {
-    if (Date.now() - lastClockSyncAtRef.current > 30_000) {
+    if (!clockOffsetUsable(lastClockSyncAtRef.current, Date.now())) {
       await syncServerClock(sessionId);
     }
   }, [syncServerClock]);
@@ -1589,6 +1605,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       songId: song.id,
                       receiverUserId: userRef.current?.id,
                       serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                      playbackPath: playbackPathKind(audioService.getActiveTrack()),
+                      clockRttMs: lastClockRttMsRef.current,
                     },
                   })
                   .catch(() => {});
@@ -1607,43 +1625,35 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // invite's audioUrl / song.audioUrl are attacker-controlled
             // strings that this phone would load in its media player
             // (IP beacon / parser exposure, auto-fetched under
-            // Always-Allow). Resolve only from the track identity:
-            // canonical Audius stream below, or the backend resolver.
+            // Always-Allow). Resolve only from the track identity.
             void suppliedUrl;
             let resolvedAudioUrl = '';
-            if (!resolvedAudioUrl && (song.source === 'audius' || !song.source)) {
-              // Receiver parity with the selector's fast path: an Audius
-              // track prepares against the public stream URL directly.
-              // The old flow ran a serial backend chain here (up to
-              // ~90s) and then a three-stage prepare, so music_ready
-              // could be minutes late — the sender sat in "Syncing…"
-              // the whole time.
+            let resolvedYoutubeVideoId = song.youtubeVideoId;
+            if (song.source === 'audius' || !song.source) {
+              // Receiver parity with the selector's fast path: an
+              // Audius track prepares against the public stream URL
+              // directly.
               resolvedAudioUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(song.id)}/stream?app_name=ParallelDrive`;
-            }
-            if (!resolvedAudioUrl && song.source !== 'youtube') {
-              try {
-                const resp = await authFetch(`/api/music/play/${encodeURIComponent(song.id)}`, { timeoutMs: 8000 }).catch(() => null);
-                if (resp && resp.ok) {
-                  const data = await resp.json();
-                  if (data.audioUrl) resolvedAudioUrl = data.audioUrl;
-                }
-              } catch {}
-
-              if (!resolvedAudioUrl && song.title) {
-                try {
-                  const q = `${song.title} ${song.artist || ''}`.trim();
-                  const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(q)}&source=audius`, { timeoutMs: 8000 }).catch(() => null);
-                  if (searchResp && searchResp.ok) {
-                    const songs = await searchResp.json();
-                    if (Array.isArray(songs) && songs.length > 0) {
-                      const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`, { timeoutMs: 8000 }).catch(() => null);
-                      if (playResp && playResp.ok) {
-                        const playData = await playResp.json();
-                        if (playData.audioUrl) resolvedAudioUrl = playData.audioUrl;
-                      }
-                    }
-                  }
-                } catch {}
+            } else if (song.source === 'spotify' && !resolvedYoutubeVideoId) {
+              // Spotify pick: resolve THIS device's playable copy.
+              // Parallel cached cross-match (PR #35) — the old chain
+              // first called the Audius play-resolver with the
+              // Spotify id (a namespace collision that could only
+              // 404 or, worse, resolve a stranger's track), then ran
+              // Audius search + play-resolution in series, all gated
+              // on the paired drive. If no stream matches, the
+              // prepare below falls back to Spotify Connect with
+              // the validated URI (inactive phone woken by transfer).
+              const match = await resolveCrossMatch(
+                song.title || '',
+                song.artist || '',
+                backendCrossMatchSearchers()
+              ).catch(() => null);
+              if (pendingInviteRef.current !== eventId) return;
+              if (match?.kind === 'audius' && match.audioUrl) {
+                resolvedAudioUrl = match.audioUrl;
+              } else if (match?.kind === 'youtube' && match.youtubeVideoId) {
+                resolvedYoutubeVideoId = match.youtubeVideoId;
               }
             }
 
@@ -1656,9 +1666,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               artist: song.artist || '',
               thumbnail: song.thumbnail || '',
               duration: song.duration || 0,
-              audioUrl: resolvedAudioUrl,
+              audioUrl: resolvedAudioUrl || undefined,
               uri: song.uri,
-              youtubeVideoId: song.youtubeVideoId,
+              youtubeVideoId: resolvedYoutubeVideoId,
             };
 
             // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
@@ -1673,7 +1683,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 // an error toast on the receiving device, after which
                 // everything worked on the manual retry. Absorb that
                 // first failure; only a second failure is a real error.
-                await new Promise((r) => setTimeout(r, 1200));
+                await new Promise((r) => setTimeout(r, 400));
                 if (pendingInviteRef.current === eventId) {
                   loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
                 }
@@ -1684,15 +1694,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 pendingInviteRef.current = null;
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+                const playbackError = audioService.getLastPlaybackError();
                 notify({
                   id: `sync-err-${Date.now()}`,
                   type: 'music',
                   priority: 'high',
-                  title: `${unifiedTrack.source === 'youtube' ? 'YouTube' : 'Spotify'} Error`,
+                  title:
+                    playbackError?.title ||
+                    `${unifiedTrack.source === 'youtube' ? 'YouTube' : 'Spotify'} Error`,
                   message:
-                    unifiedTrack.source === 'youtube'
+                    playbackError?.message ||
+                    (unifiedTrack.source === 'youtube'
                       ? `Could not cue YouTube video for "${song.title}". Please retry.`
-                      : `Could not connect to Spotify player for "${song.title}". Please ensure Spotify is active.`,
+                      : `Could not connect to Spotify player for "${song.title}". Please open Spotify and retry.`),
                   duration: 6000,
                   actions: [
                     {
@@ -1835,6 +1849,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   songId: song.id,
                   receiverUserId: userRef.current?.id,
                   serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                  playbackPath: playbackPathKind(audioService.getActiveTrack()),
+                  clockRttMs: lastClockRttMsRef.current,
                 },
               })
               .catch(() => {});
@@ -1932,7 +1948,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         { event: 'music_ready' },
         async ({ payload }: { payload: any }) => {
           if (!payload) return;
-          const { eventId, songId, eventSeq, receiverUserId } = payload;
+          const { eventId, songId, eventSeq, receiverUserId, playbackPath, clockRttMs } = payload;
           if (!isFromPartner(receiverUserId)) return;
           const currentSong = musicRef.current.currentSong;
 
@@ -1966,17 +1982,36 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             return;
           }
 
-          // Prepare synchronized future timestamp using server-skew-compensated time
+          // The invite now broadcasts while the sender prepares
+          // (PR #35), so music_ready can legitimately arrive before
+          // this device is ready. Wait for local readiness (bounded)
+          // instead of scheduling a start this player cannot meet;
+          // the sender's own failure path releases the partner if
+          // prepare ultimately fails.
+          {
+            const waitDeadline = Date.now() + 10000;
+            while (Date.now() < waitDeadline) {
+              const active = audioService.getActiveTrack();
+              if (
+                active &&
+                active.songId === songId &&
+                (active.status === 'ready' ||
+                  active.status === 'playing' ||
+                  active.status === 'paused')
+              ) {
+                break;
+              }
+              if (musicRef.current.activeEventId !== eventId) return;
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            const active = audioService.getActiveTrack();
+            if (!active || active.songId !== songId || active.status === 'error') {
+              console.warn('[music_ready] local track not ready in time for songId:', songId);
+              return;
+            }
+          }
+
           await ensureFreshClock(sessionId);
-          const nowServerMs = Date.now() + clockOffsetMsRef.current;
-          // 1000ms margin (was 350): some providers still do real start work
-          // when play fires (bridge seek, Connect PUT), and a too-tight
-          // margin made starts land at different real times per device.
-          // Both players are paused at the prepared position, so the target
-          // is that position itself — the old code added the delay to the
-          // position, silently skipping the first 350ms of every song.
-          const startDelay = 1000;
-          const startAtServerMs = nowServerMs + startDelay;
           // A paired background-safe migration (PR #23) stashes the
           // position the fragile player had reached before the safe
           // copy replaced it; getPosition() here would read the fresh
@@ -1997,6 +2032,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             ? migrationStash.positionMs
             : await audioService.getPosition();
           const targetPositionMs = currentPos;
+          // Margin sized to both players' start work + measured
+          // clock RTT (PR #35; was a flat 1000ms). The start instant
+          // is computed HERE, after the position read — previously
+          // it was computed before an awaited getPosition(), so the
+          // receiver's instant could already be in the past by the
+          // time the broadcast landed while the sender waited a
+          // full extra margin. Both timers now derive from the
+          // same startAtServerMs.
+          const receiverPath: PlaybackPathKind | null =
+            playbackPath === 'native' || playbackPath === 'connect' || playbackPath === 'youtube'
+              ? playbackPath
+              : null;
+          const startDelay = startMarginMs(
+            playbackPathKind(audioService.getActiveTrack()),
+            receiverPath,
+            Math.max(
+              typeof clockRttMs === 'number' ? clockRttMs : 0,
+              lastClockRttMsRef.current ?? 0
+            ) || null
+          );
+          const nowServerMs = Date.now() + clockOffsetMsRef.current;
+          const startAtServerMs = nowServerMs + startDelay;
           const newSeq = (musicEventSeqRef.current || 0) + 1;
           musicEventSeqRef.current = newSeq;
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
@@ -2051,7 +2108,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 duration: 5000,
               });
             }
-          }, startDelay);
+          }, Math.max(0, startAtServerMs - (Date.now() + clockOffsetMsRef.current)));
 
           // Persist authoritative music state to backend
           persistAuthoritativeMusicState(sessionId, {

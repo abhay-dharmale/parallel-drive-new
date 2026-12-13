@@ -17,6 +17,7 @@ import {
 } from './types';
 import { audiusProvider, AudiusProvider } from './AudiusProvider';
 import { spotifyProvider } from './SpotifyProvider';
+import type { PlaybackErrorInfo } from './spotifyConnect';
 import { youtubeProvider } from './YouTubeProvider';
 
 class UnifiedMusicService {
@@ -175,6 +176,20 @@ class UnifiedMusicService {
     for (const provider of this.providers.values()) {
       provider.setStatusCallback(cb);
     }
+  }
+
+  /** Typed reason the active provider's last start failed (PR #35). */
+  getLastPlaybackError(): PlaybackErrorInfo | null {
+    return this.getActiveProvider().getLastError?.() ?? null;
+  }
+
+  /**
+   * Pre-warm Spotify Connect (token + device list) while the user
+   * browses, so a tap doesn't pay discovery latency. No-op when
+   * Spotify isn't connected.
+   */
+  async warmSpotifyConnect(): Promise<void> {
+    await spotifyProvider.warmConnect();
   }
 }
 

@@ -12,6 +12,7 @@ import {
   BackHandler,
   Keyboard,
   AppState,
+  Linking,
 } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
 import MusicScrubber from './MusicScrubber';
@@ -47,10 +48,20 @@ import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
 import {
   fetchAudiusTrending,
+  fetchAudiusTrendingResult,
   fetchYouTubeTrending,
+  fetchYouTubeTrendingResult,
   fetchSpotifyTopTracks,
+  musicBackendGet,
   searchAudiusDirect,
 } from '../services/music/defaultTracks';
+import { resolveCrossMatch } from '../services/music/crossMatch';
+import {
+  MusicServiceError,
+  fetchWithTimeoutRetry,
+  musicErrorMessage,
+} from '../services/music/musicNet';
+import type { PlaybackErrorInfo } from '../services/music/spotifyConnect';
 import {
   isSpotifyConnected,
   getSpotifyAccountSummary,
@@ -63,9 +74,12 @@ import {
 
 export type MusicSource = 'audius' | 'spotify' | 'youtube';
 
-// In-memory query cache for instant search results
-const searchCache = new Map<string, Song[]>();
+// In-memory query cache for instant search results. TTL'd and
+// empty results are never cached (PR #35): an empty answer during a
+// network hiccup used to pin "no results" for that query all session.
+const searchCache = new Map<string, { data: Song[]; atMs: number }>();
 const MAX_SEARCH_CACHE = 120;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 // In-memory cache for top trending hits partitioned by source with 10-min TTL
 interface CacheEntry {
@@ -113,6 +127,9 @@ async function persistTopHits(source: MusicSource, list: Song[]): Promise<void> 
  * Called by ActiveDriveScreen on mount.
  */
 export async function prefetchTopHits(): Promise<void> {
+  // Warm Spotify Connect (token + device list) alongside the charts
+  // so a later top-track tap skips discovery latency (PR #35).
+  void audioService.warmSpotifyConnect().catch(() => {});
   try {
     const [audius, youtube] = await Promise.all([
       fetchAudiusTrending().catch(() => [] as Song[]),
@@ -186,6 +203,17 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // result is not a failure and must not render as the red banner.
   const [emptyNote, setEmptyNote] = useState<string | null>(null);
   const [spotifyAccount, setSpotifyAccount] = useState<SpotifyAccountSummary | null>(null);
+  // Actionable playback failure (PR #35): persistent banner with the
+  // real next step (Open Spotify / Reconnect) instead of only a
+  // vanishing generic toast.
+  const [playbackAction, setPlaybackAction] = useState<{
+    error: PlaybackErrorInfo;
+    song: Song;
+  } | null>(null);
+  // Shown when the backend served its stale chart copy (quota or
+  // upstream down) — honest, but not an error state.
+  const [staleNote, setStaleNote] = useState<string | null>(null);
+  const [loadNonce, setLoadNonce] = useState(0);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
 
@@ -295,6 +323,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       setSearching(true);
       setSearchError(null);
       setEmptyNote(null);
+      setStaleNote(null);
       setSpotifyForbidden(null);
 
       (async () => {
@@ -310,11 +339,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           }
           let songs: Song[] | null = [];
           let suppressEmptyError = false;
+          let servedStale = false;
           if (source === 'audius') {
-            songs = await fetchAudiusTrending();
+            const result = await fetchAudiusTrendingResult();
+            songs = result.songs;
+            servedStale = result.stale;
           } else if (source === 'youtube') {
-            songs = await fetchYouTubeTrending();
+            const result = await fetchYouTubeTrendingResult();
+            songs = result.songs;
+            servedStale = result.stale;
           } else {
+            // Warm Connect in parallel with the top-tracks load so
+            // the first tap doesn't pay device discovery (PR #35).
+            void audioService.warmSpotifyConnect().catch(() => {});
             const top = await fetchSpotifyTopTracks();
             if (top.kind === 'not_connected') {
               // Not connected: the Spotify connect card in the header is
@@ -352,6 +389,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           if (list.length > 0) {
             topHitsCache.set(source, { data: list, timestamp: Date.now() });
             setResults(list);
+            if (servedStale) {
+              setStaleNote('Showing the last loaded chart — fresh trending is unavailable right now.');
+            }
             if (source === 'audius' || source === 'youtube') {
               void persistTopHits(source, list);
             }
@@ -387,12 +427,20 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               // state, not the red failure banner.
               setEmptyNote('No top tracks yet on this account — search to play something');
             } else {
-              setSearchError('Could not load trending right now — pull a search or try again.');
+              setEmptyNote('No trending tracks right now — search to play something.');
             }
           }
-        } catch {
+        } catch (err) {
           if (gen !== defaultLoadGenRef.current) return;
-          setSearchError('Could not load trending right now — check your connection and try again.');
+          // A persisted list is already on screen: keep it and say
+          // so, instead of painting a red banner over usable rows.
+          if (resultsRef.current.length > 0) {
+            setStaleNote('Showing the last loaded chart — couldn’t refresh trending right now. Tap to retry.');
+          } else if (err instanceof MusicServiceError) {
+            setSearchError(musicErrorMessage(err.code, 'Trending'));
+          } else {
+            setSearchError('Could not load trending right now — check your connection and tap to retry.');
+          }
         } finally {
           if (gen === defaultLoadGenRef.current) {
             setSearching(false);
@@ -400,7 +448,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         }
       })();
     }
-  }, [selectedSource, results.length, query, spotifyLinked]);
+  }, [selectedSource, results.length, query, spotifyLinked, loadNonce]);
 
   // Stall hint: 'syncing' that outlasts a few seconds stops being a
   // loading state and starts being a mystery — the player card then
@@ -434,8 +482,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
       const cacheKey = `${selectedSource}:${trimmed.toLowerCase()}`;
       const cached = searchCache.get(cacheKey);
-      if (cached && cached.length > 0) {
-        setResults(cached);
+      if (cached && cached.data.length > 0 && Date.now() - cached.atMs < SEARCH_CACHE_TTL_MS) {
+        setResults(cached.data);
         setSearching(false);
         return;
       }
@@ -458,10 +506,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 const searchUrl = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
                   trimmed
                 )}&type=track&limit=25&market=IN`;
-                let res = await fetch(searchUrl, {
-                  headers: { Authorization: `Bearer ${token}` },
-                  signal: controller.signal,
-                });
+                let res = await fetchWithTimeoutRetry(
+                  searchUrl,
+                  { headers: { Authorization: `Bearer ${token}` } },
+                  { timeoutMs: 6000, retries: 1, signal: controller.signal }
+                );
 
                 if (reqId !== searchRequestIdRef.current) return;
 
@@ -471,10 +520,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 if (res.status === 401) {
                   token = await getValidSpotifyAccessToken(true);
                   if (token) {
-                    res = await fetch(searchUrl, {
-                      headers: { Authorization: `Bearer ${token}` },
-                      signal: controller.signal,
-                    });
+                    res = await fetchWithTimeoutRetry(
+                      searchUrl,
+                      { headers: { Authorization: `Bearer ${token}` } },
+                      { timeoutMs: 6000, retries: 1, signal: controller.signal }
+                    );
                   }
                 }
 
@@ -517,23 +567,28 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
                 trimmed
               )}&entity=song&limit=25&country=IN`;
-              const itunesRawPromise = fetch(itunesUrl, { signal: controller.signal })
-                .then((r) => (r.ok ? r.json() : null))
-                .catch(() => null);
-              const audiusRawPromise = authFetch(
-                `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`,
-                { signal: controller.signal }
+              const itunesRawPromise = fetchWithTimeoutRetry(
+                itunesUrl,
+                {},
+                { timeoutMs: 6000, retries: 0, signal: controller.signal }
               )
                 .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null);
+              const audiusRawPromise = musicBackendGet(
+                `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`,
+                { timeoutMs: 6000, signal: controller.signal }
+              )
+                .then(({ data }) => data)
                 .catch(() => null);
 
               // High-fidelity fallback: query YouTube backend catalog first for latest releases & movie soundtracks
               try {
-                const ytEndpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
-                const ytRes = await authFetch(ytEndpoint, { signal: controller.signal });
+                const { data: ytData } = await musicBackendGet(
+                  `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`,
+                  { timeoutMs: 6000, signal: controller.signal }
+                );
                 if (reqId !== searchRequestIdRef.current) return;
-                if (ytRes.ok) {
-                  const ytData = await ytRes.json();
+                {
                   if (Array.isArray(ytData) && ytData.length > 0) {
                     songs = ytData.map((item: any) => ({
                       id: item.id || item.youtubeVideoId,
@@ -567,7 +622,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                       duration: Math.round((item.trackTimeMillis || 180000) / 1000),
                       audioUrl: item.previewUrl || undefined,
                       source: 'spotify' as const,
-                      uri: `spotify:track:${item.trackId}`,
                     }));
                   }
                 } catch (itunesErr) {
@@ -583,19 +637,20 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                   songs = (Array.isArray(fallbackList) ? fallbackList : []).map((s: Song) => ({
                     ...s,
                     source: 'spotify' as const,
-                    uri: `spotify:track:${s.id}`,
+                    uri: undefined,
                   }));
                 } catch {}
               }
             }
           } else if (selectedSource === 'youtube') {
-            // Route through backend cached search service (server-side key + Redis cache)
-            const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`;
-            const res = await authFetch(endpoint, { signal: controller.signal });
+            // Route through backend cached search service (server-side
+            // key + shared cache; solo/waiting served, PR #35)
+            const { data, stale } = await musicBackendGet(
+              `/api/music/search?q=${encodeURIComponent(trimmed)}&source=youtube`,
+              { timeoutMs: 7000, signal: controller.signal }
+            );
             if (reqId !== searchRequestIdRef.current) return;
-            if (!res.ok) throw new Error('YouTube search error');
-
-            const data = await res.json();
+            if (stale) setStaleNote('Showing earlier results — fresh YouTube search is unavailable right now.');
             songs = (Array.isArray(data) ? data : []).map((item: any) => ({
               id: item.id || item.youtubeVideoId,
               youtubeVideoId: item.youtubeVideoId || item.id,
@@ -609,14 +664,15 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             // Audius via backend proxy, with a DIRECT Audius API fallback:
             // the backend→Audius hop failing (timeout/stale deploy) used to
             // mean "nothing loads" even though Audius itself was healthy.
-            const endpoint = `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`;
             let backendSongs: Song[] = [];
             let backendFailed = false;
             try {
-              const response = await authFetch(endpoint, { signal: controller.signal });
+              const { data } = await musicBackendGet(
+                `/api/music/search?q=${encodeURIComponent(trimmed)}&source=audius`,
+                { timeoutMs: 7000, signal: controller.signal }
+              );
               if (reqId !== searchRequestIdRef.current) return;
-              if (!response.ok) throw new Error('Search failed');
-              backendSongs = await response.json();
+              backendSongs = Array.isArray(data) ? data : [];
             } catch (backendErr) {
               if ((backendErr as Error).name === 'AbortError') throw backendErr;
               backendFailed = true;
@@ -631,18 +687,24 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
           if (reqId !== searchRequestIdRef.current) return;
 
-          if (searchCache.size >= MAX_SEARCH_CACHE) {
-            const firstKey = searchCache.keys().next().value;
-            if (firstKey) searchCache.delete(firstKey);
+          if (songs.length > 0) {
+            if (searchCache.size >= MAX_SEARCH_CACHE) {
+              const firstKey = searchCache.keys().next().value;
+              if (firstKey) searchCache.delete(firstKey);
+            }
+            searchCache.set(cacheKey, { data: songs, atMs: Date.now() });
           }
-          searchCache.set(cacheKey, songs);
 
           setResults(songs);
         } catch (err) {
           if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
             console.warn('[music-search] search error:', err);
-            const msg = (err as Error)?.message || 'Search failed — tap to retry';
-            setSearchError(msg.includes('Spotify') ? msg : 'Search failed — tap to retry');
+            if (err instanceof MusicServiceError) {
+              setSearchError(musicErrorMessage(err.code, 'Search'));
+            } else {
+              const msg = (err as Error)?.message || 'Search failed — tap to retry';
+              setSearchError(msg.includes('Spotify') ? msg : 'Search failed — tap to retry');
+            }
           }
         } finally {
           if (reqId === searchRequestIdRef.current) {
@@ -748,6 +810,37 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     topHitsCache.delete('spotify');
   }, []);
 
+  // Banner retry (PR #35): the error banner used to reconnect
+  // Spotify (wrong for a network/quota failure) or do nothing at
+  // all. It now re-runs exactly what failed.
+  const retryMusicLoad = useCallback(() => {
+    setSearchError(null);
+    setStaleNote(null);
+    if (query.trim().length >= 2) {
+      searchCache.delete(`${selectedSource}:${query.trim().toLowerCase()}`);
+      handleQueryChange(query);
+    } else {
+      topHitsCache.delete(selectedSource);
+      setResults([]);
+      setLoadNonce((n) => n + 1);
+    }
+  }, [query, selectedSource, handleQueryChange]);
+
+  const openSpotifyApp = useCallback(async () => {
+    // Deep-link the Spotify app so it registers a Connect device;
+    // fall back to the web player when the app is absent. This is a
+    // deliberate user tap on an actionable banner, never an
+    // automatic redirect mid-drive.
+    try {
+      const canOpen = await Linking.canOpenURL('spotify://');
+      await Linking.openURL(canOpen ? 'spotify://' : 'https://open.spotify.com');
+    } catch {
+      try {
+        await Linking.openURL('https://open.spotify.com');
+      } catch {}
+    }
+  }, []);
+
   const handleSelectSourceTab = useCallback(
     async (source: MusicSource) => {
       setSearchError(null);
@@ -772,6 +865,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         setSelectedSource('spotify');
         setResults([]);
         setQuery('');
+        void audioService.warmSpotifyConnect().catch(() => {});
 
         const summary = await getSpotifyAccountSummary();
         setSpotifyAccount(summary);
@@ -797,107 +891,104 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   );
 
   // Play / Select Track Handler
+  //
+  // Source decision (PR #35), after the solo-session evidence where a
+  // Spotify top-track tap spun and died with a generic toast:
+  // - Solo/waiting Spotify pick: Spotify Connect FIRST (exact
+  //   recording, background-safe, no quota; an inactive phone is
+  //   woken by transfer in prepare). The old order cross-matched
+  //   serially through the backend first — every leg gated on a
+  //   paired drive, so solo it was pure delay before the real
+  //   failure. Cross-match (parallel Audius/YouTube, cached) is now
+  //   the fallback when Connect is unavailable: no device, free
+  //   tier, no token, Spotify refusal.
+  // - Paired Spotify pick: shared in-app stream first, because the
+  //   partner may have no Spotify/Premium; both cars must be able
+  //   to play the same thing. Connect remains the sender fallback
+  //   if no stream matches, and the receiver resolves its own copy.
+  // - The invite broadcasts WHILE the sender prepares (the receiver's
+  //   prepare and the sender's prepare overlap instead of adding);
+  //   AppContext's music_ready handler waits for sender readiness
+  //   before scheduling the start.
   const handleSelectSong = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenerationRef.current;
       const statusGen = ++trackStatusGenerationRef.current;
       setLoadingAudioId(song.id);
+      setPlaybackAction(null);
       // A fresh user selection always routes normally (PR #23): any
       // background-safe override left over from the previous track
-      // dies here — even when the same song is re-tapped, since the
-      // reducer's same-song survival rule exists for the migration
-      // handshake's own re-dispatches, not for user picks.
+      // dies here — even when the same song is re-tapped.
       dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
       dispatch({ type: 'SET_CURRENT_SONG', payload: song });
       dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
-      // Remember the list this song was picked from — Skip next/prev must
-      // cycle THAT list. (Selection used to clear the results, after which
-      // skip cycled whatever trending list refilled the tab, and the
-      // tapped row vanished before its loading spinner could ever show.
-      // Results now stay put; only the keyboard is dismissed.)
+      // Remember the list this song was picked from — Skip next/prev
+      // must cycle THAT list.
       if (resultsRef.current.length > 0) {
         skipContextRef.current = resultsRef.current;
       }
 
-      // Dismiss search focus and keyboard on selection
       setIsSearchFocused(false);
       Keyboard.dismiss();
 
+      const partnerConnected = !!partner?.isConnected;
+      const isSpotifyPick = song.source === 'spotify';
+
       try {
-        // For non-YouTube tracks, prefer full-length Audius/YouTube streams over 30s previews
         let audioUrl = '';
         let resolvedYoutubeVideoId = song.youtubeVideoId;
         if (song.source === 'audius') {
           audioUrl = song.audioUrl || audioUrlCache.current[song.id] || '';
           if (!audioUrl) {
-            // AUDIUS FAST PATH: prepare immediately against the public
-            // Audius stream URL instead of the old serial chain of up to
-            // four 30s backend round-trips (play → search → play →
-            // YouTube cross-match) that ran BEFORE prepare and made a
-            // tap take 20s+. The provider resolves this same URL, and
-            // the invite below carries it so the partner prepares the
-            // identical stream. A cached backend-resolved URL (when one
-            // exists) still wins, as it points straight at a content
-            // node.
+            // AUDIUS FAST PATH: prepare immediately against the
+            // public Audius stream URL; a cached backend-resolved
+            // URL still wins when one exists.
             audioUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(song.id)}/stream?app_name=ParallelDrive`;
           }
-          // An Audius track must never be rerouted to the YouTube
-          // provider by a stray cross-match id.
           resolvedYoutubeVideoId = undefined;
         }
 
-        if (!audioUrl && song.source !== 'youtube' && song.source !== 'audius') {
-          const cleanTitle = cleanHtmlEntities(song.title).replace(/\([^)]*\)/g, '').trim();
-          const primaryArtist = cleanHtmlEntities(song.artist || '')
-            .split(/[,&]|feat\.?/i)[0]
-            .trim();
-          const cleanQuery = `${cleanTitle} ${primaryArtist}`.trim();
-
-          // (This chain now serves Spotify-source tracks only — Audius
-          // tracks take the direct-stream fast path above.)
-
-          // 2. Match full-length stream in Audius catalog
-          if (!audioUrl && cleanQuery) {
-            try {
-              const searchResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=audius`, { timeoutMs: 8000 });
-              if (searchResp.ok) {
-                const songs = await searchResp.json();
-                if (Array.isArray(songs) && songs.length > 0) {
-                  const playResp = await authFetch(`/api/music/play/${encodeURIComponent(songs[0].id)}`, { timeoutMs: 8000 });
-                  if (playResp.ok) {
-                    const playData = await playResp.json();
-                    if (playData.audioUrl) audioUrl = playData.audioUrl;
-                  }
-                }
-              }
-            } catch {}
-          }
-
-          // 3. Match full-length track in YouTube catalog
-          if (!audioUrl && !resolvedYoutubeVideoId && cleanQuery) {
-            try {
-              const ytResp = await authFetch(`/api/music/search?q=${encodeURIComponent(cleanQuery)}&source=youtube`, { timeoutMs: 8000 });
-              if (ytResp.ok) {
-                const ytSongs = await ytResp.json();
-                if (Array.isArray(ytSongs) && ytSongs.length > 0) {
-                  resolvedYoutubeVideoId = ytSongs[0].youtubeVideoId || ytSongs[0].id;
-                }
-              }
-            } catch {}
-          }
-
-          // 4. Last-resort fallback to preview clip URL if full-length resolution failed
-          if (!audioUrl && !resolvedYoutubeVideoId && song.audioUrl) {
-            audioUrl = song.audioUrl;
-          }
-
-          if (audioUrl) {
+        const crossMatch = async (): Promise<boolean> => {
+          const result = await resolveCrossMatch(song.title, song.artist || '', {
+            searchAudius: async (q) => {
+              const { data } = await musicBackendGet(
+                `/api/music/search?q=${encodeURIComponent(q)}&source=audius`,
+                { timeoutMs: 6000 }
+              );
+              return Array.isArray(data) ? data : [];
+            },
+            searchYouTube: async (q) => {
+              const { data } = await musicBackendGet(
+                `/api/music/search?q=${encodeURIComponent(q)}&source=youtube`,
+                { timeoutMs: 6000 }
+              );
+              return Array.isArray(data) ? data : [];
+            },
+          });
+          if (result?.kind === 'audius' && result.audioUrl) {
+            audioUrl = result.audioUrl;
             audioUrlCache.current[song.id] = audioUrl;
+            return true;
           }
+          if (result?.kind === 'youtube' && result.youtubeVideoId) {
+            resolvedYoutubeVideoId = result.youtubeVideoId;
+            return true;
+          }
+          // Last resort: a preview clip the row itself carries.
+          if (song.audioUrl) {
+            audioUrl = song.audioUrl;
+            return true;
+          }
+          return false;
+        };
+
+        if (isSpotifyPick && partnerConnected && !audioUrl && !resolvedYoutubeVideoId) {
+          await crossMatch();
+          if (gen !== selectionGenerationRef.current) return;
         }
 
-        const unifiedTrack = {
+        const makeUnifiedTrack = () => ({
           id: song.id,
           title: cleanHtmlEntities(song.title),
           artist: cleanHtmlEntities(song.artist || ''),
@@ -907,28 +998,19 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           audioUrl: audioUrl || undefined,
           youtubeVideoId: resolvedYoutubeVideoId,
           uri: song.uri,
-        };
-
-        // Ensure store song always carries resolved youtubeVideoId/audioUrl BEFORE player prepares/mounts
+        });
+        let unifiedTrack = makeUnifiedTrack();
         dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
 
         let reportedPlaybackErr = false;
         const onStatusUpdate = (status: any) => {
           if (statusGen !== trackStatusGenerationRef.current) return;
-          // Drop status events belonging to a different song: the
-          // providers share one native player + callback slot, and stale
-          // events used to leak the previous track's duration into this
-          // track's scrubber (the 4:58 → 2:55 → 2:05 artefact).
           if (status.songId && status.songId !== song.id) return;
           if (!status.isLoaded && !status.playing) {
             dispatch({ type: 'SET_PLAYING', payload: false });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
             if (!reportedPlaybackErr) {
               reportedPlaybackErr = true;
-              // Use the provider's actual error when there is one:
-              // every YouTube failure used to be labelled "uploader
-              // restricted the embed", including plain load timeouts,
-              // which sent diagnosis in the wrong direction.
               const errText = typeof status.error === 'string' ? status.error : '';
               const isEmbedBlock = /embed|101|150/i.test(errText);
               notify({
@@ -947,10 +1029,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             return;
           }
           if (status.isLoaded) {
-            // A confirmed 'playing' report clears any earlier error
-            // state: a slow-starting player that began at 3–4s used to
-            // leave the UI stuck on the red error dots forever, because
-            // nothing ever moved syncStatus back out of 'error'.
             if (status.playing === true) {
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
             }
@@ -958,8 +1036,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               type: 'UPDATE_POSITION',
               payload: {
                 positionMs: status.positionMillis,
-                // The confirmed track's own native duration wins; the
-                // metadata duration is only the pre-load placeholder.
                 durationMs:
                   status.durationMillis && status.durationMillis > 0
                     ? status.durationMillis
@@ -969,17 +1045,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             if (status.didJustFinish) {
               dispatch({ type: 'SET_PLAYING', payload: false });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
-              // The track ended: the background-safe copy's job is
-              // done (auto-advance below would clear the override
-              // via the song change anyway; this covers the
-              // end-of-list stop).
               dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
-              // Solo auto-advance: a finished track used to just stop,
-              // leaving the driver to reach for the phone at the end
-              // of every song. In solo mode, move to the next track
-              // of the list this one was picked from (no wrap-around:
-              // the end of the list is the end). Connected mode is
-              // owned by the sync flow and never advances locally.
               if (!partnerConnectedRef.current) {
                 const list =
                   skipContextRef.current.length > 0
@@ -999,137 +1065,192 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           }
         };
 
-        // If connected to a partner: prepare track first and broadcast invite.
-        // The authoritative 3-way handshake (music_invite -> music_ready -> music_start_at) starts both devices simultaneously!
-        if (partner?.isConnected) {
-          // 10s prepare budget in the connected flow (the provider
-          // default is 25s — most of the recorded "stuck syncing" wait).
-          const prepared = await audioService.prepareTrack(unifiedTrack, onStatusUpdate, 10000);
+        // Distinct, actionable failure surface (PR #35): the typed
+        // provider error drives the toast AND, when there is a real
+        // next step (open Spotify / reconnect), a persistent banner
+        // with that button — a toast alone disappears before a
+        // driver can act on it.
+        const surfaceStartFailure = (fallbackTitle: string) => {
+          const info = audioService.getLastPlaybackError();
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+          if (info && (info.action === 'open_spotify' || info.action === 'reconnect_spotify')) {
+            setPlaybackAction({ error: info, song });
+          }
+          notify({
+            id: `music-start-failed-${Date.now()}`,
+            type: 'music',
+            priority: 'normal',
+            title: info?.title || fallbackTitle,
+            message:
+              info?.message ||
+              (unifiedTrack.source === 'youtube'
+                ? 'The video did not start. Check your connection and tap it again.'
+                : 'That track did not start. Check your connection and try again.'),
+            duration: 5000,
+          });
+        };
+
+        if (partnerConnected) {
+          // Invite first, prepare in parallel (see header note).
+          const nextSeq = (eventSeq || 0) + 1;
+          const eventId = `music-sel-${Date.now()}`;
+          dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
+          dispatch({ type: 'SET_PLAYING', payload: false });
+          dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
+
+          if (channel && user) {
+            broadcastMusicInvite(
+              channel,
+              { ...song, audioUrl: audioUrl || undefined, youtubeVideoId: resolvedYoutubeVideoId },
+              0,
+              user.displayName || 'Driver',
+              user.id,
+              eventId,
+              nextSeq,
+              0
+            );
+          }
+
+          // 10s prepare budget in the connected flow.
+          const preparePromise = audioService.prepareTrack(unifiedTrack, onStatusUpdate, 10000);
+
+          const inviteSongId = song.id;
+          const startSoloFromInvite = async (announce: boolean) => {
+            if (gen !== selectionGenerationRef.current) return;
+            const m = musicStateRef.current;
+            if (
+              m.currentSong?.id !== inviteSongId ||
+              m.isPlaying ||
+              m.syncStatus !== 'syncing'
+            ) {
+              return;
+            }
+            if (announce) {
+              notify({
+                id: `music-invite-timeout-${Date.now()}`,
+                type: 'music',
+                priority: 'normal',
+                title: 'Partner Didn’t Respond',
+                message: `Playing on your device — ${
+                  partner?.displayName || 'your partner'
+                } can still join in from their Music tab.`,
+                duration: 5000,
+              });
+            }
+            const prepared = await preparePromise;
+            if (!prepared) return; // failure path below surfaces it
+            if (gen !== selectionGenerationRef.current) return;
+            const started = await audioService.playPreparedAudio(inviteSongId, 0);
+            if (started) {
+              dispatch({ type: 'SET_PLAYING', payload: true });
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+            } else {
+              surfaceStartFailure('Couldn’t Start That Track');
+            }
+          };
+          startSoloFromInviteRef.current = () => {
+            void startSoloFromInvite(false);
+          };
+          setTimeout(() => {
+            void startSoloFromInvite(true);
+          }, 8000);
+
+          const prepared = await preparePromise;
           if (gen !== selectionGenerationRef.current) return;
-
-          if (prepared) {
-            dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
-            dispatch({ type: 'SET_PLAYING', payload: false });
-            dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-            dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
-
+          if (gen === selectionGenerationRef.current) {
+            setLoadingAudioId(null);
+          }
+          if (!prepared) {
+            // Release the partner from a syncing state we caused:
+            // a pause for this event settles their player card.
             if (channel && user) {
-              const nextSeq = (eventSeq || 0) + 1;
-              const eventId = `music-sel-${Date.now()}`;
-              dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
-              dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
-
-              broadcastMusicInvite(
+              broadcastMusicPause(
                 channel,
-                { ...song, audioUrl: audioUrl || undefined, youtubeVideoId: resolvedYoutubeVideoId },
                 0,
                 user.displayName || 'Driver',
+                song.id,
+                user.id,
                 user.id,
                 eventId,
-                nextSeq,
-                0
+                nextSeq + 1,
+                session?.id,
+                getClockOffsetMs()
               );
-
-              // The spinner tracks PREPARE, not the whole handshake —
-              // it used to spin for the entire invite wait (and the
-              // serial chain before it), reading as "stuck loading".
-              if (gen === selectionGenerationRef.current) {
-                setLoadingAudioId(null);
-              }
-
-              // Solo-start escape hatch, shared by two paths so the
-              // sender NEVER hangs in 'syncing': the invite timeout
-              // below, and the player card's "Play now" button (via
-              // startSoloFromInviteRef) for a sender who doesn't want
-              // to wait at all. Guards are identical either way: same
-              // selection generation, same song, still syncing, not
-              // already playing (a music_ready may have landed first).
-              const inviteSongId = song.id;
-              const startSoloFromInvite = async (announce: boolean) => {
-                if (gen !== selectionGenerationRef.current) return;
-                const m = musicStateRef.current;
-                if (
-                  m.currentSong?.id !== inviteSongId ||
-                  m.isPlaying ||
-                  m.syncStatus !== 'syncing'
-                ) {
-                  return;
-                }
-                if (announce) {
-                  notify({
-                    id: `music-invite-timeout-${Date.now()}`,
-                    type: 'music',
-                    priority: 'normal',
-                    title: 'Partner Didn’t Respond',
-                    message: `Playing on your device — ${
-                      partner?.displayName || 'your partner'
-                    } can still join in from their Music tab.`,
-                    duration: 5000,
-                  });
-                }
-                const started = await audioService.playPreparedAudio(inviteSongId, 0);
-                if (started) {
-                  dispatch({ type: 'SET_PLAYING', payload: true });
-                  dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-                } else {
-                  dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-                }
-              };
-              startSoloFromInviteRef.current = () => {
-                void startSoloFromInvite(false);
-              };
-
-              // Invite timeout: if the partner dismisses or misses the
-              // invite, no music_ready ever arrives — previously this
-              // device sat in 'syncing' forever with a prepared track
-              // that never played. After 8s, fall back to playing solo;
-              // the partner can still join late from their Music tab.
-              setTimeout(() => {
-                void startSoloFromInvite(true);
-              }, 8000);
             }
-          } else {
-            dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-            if (gen === selectionGenerationRef.current) {
-              setLoadingAudioId(null);
-            }
-            notify({
-              id: `music-prep-err-${Date.now()}`,
-              type: 'music',
-              priority: 'normal',
-              title: 'Couldn’t Play That Track',
-              message: 'Preparing the stream failed. Check your connection and try another song.',
-              duration: 4000,
-            });
+            surfaceStartFailure('Couldn’t Play That Track');
           }
+          // Prepared: music_ready → scheduled start owns the rest.
         } else {
-          // Solo driving: start local playback immediately. For Audius,
-          // use the play-early path — play() is commanded as soon as
-          // the native player exists instead of after the JS readiness
-          // gate (readiness is confirmed in the background and failures
-          // still surface via onStatusUpdate).
-          //
-          // Hard 12s deadline: the chain underneath is bounded step by
-          // step, but the UI must NEVER sit in silent 'syncing' again
-          // — if the deadline passes, settle the UI as an error with a
-          // toast. If the player does start later, its status events
-          // (gated by track generation, not this one) still land and
-          // flip the card to playing on their own.
-          const playPromise = audioService.playTrack(
-            unifiedTrack,
-            0,
-            onStatusUpdate,
-            unifiedTrack.source === 'audius' ? { immediate: true } : undefined
-          );
-          const outcome = await Promise.race([
-            playPromise.then((ok) => ({ settled: true as const, ok })),
-            new Promise<{ settled: false }>((resolve) =>
-              setTimeout(() => resolve({ settled: false }), 12000)
-            ),
-          ]);
+          // Solo/waiting: start local playback immediately. Hard 12s
+          // deadline per attempt so the UI never sits in silent
+          // 'syncing'; a late-starting player still flips the card
+          // via its status events.
+          const attemptPlay = async (track: typeof unifiedTrack) => {
+            const playPromise = audioService.playTrack(
+              track,
+              0,
+              onStatusUpdate,
+              track.source === 'audius' ? { immediate: true } : undefined
+            );
+            return Promise.race([
+              playPromise.then((ok) => ({ settled: true as const, ok })),
+              new Promise<{ settled: false }>((resolve) =>
+                setTimeout(() => resolve({ settled: false }), 12000)
+              ),
+            ]);
+          };
+
+          let outcome = await attemptPlay(unifiedTrack);
+          if (gen !== selectionGenerationRef.current) return;
+
+          // Solo Spotify Connect failed: cross-match fallback before
+          // giving up (no device / free tier / refusal all land here).
+          if (
+            outcome.settled &&
+            !outcome.ok &&
+            isSpotifyPick &&
+            !audioUrl &&
+            !resolvedYoutubeVideoId
+          ) {
+            const connectError = audioService.getLastPlaybackError();
+            const matched = await crossMatch();
+            if (gen !== selectionGenerationRef.current) return;
+            if (matched) {
+              unifiedTrack = makeUnifiedTrack();
+              dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
+              outcome = await attemptPlay(unifiedTrack);
+              if (gen !== selectionGenerationRef.current) return;
+            } else if (connectError) {
+              // Both paths failed: surface the Connect cause — it is
+              // the one with an actionable next step.
+              if (gen === selectionGenerationRef.current) setLoadingAudioId(null);
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+              if (
+                connectError.action === 'open_spotify' ||
+                connectError.action === 'reconnect_spotify'
+              ) {
+                setPlaybackAction({ error: connectError, song });
+              }
+              notify({
+                id: `music-start-failed-${Date.now()}`,
+                type: 'music',
+                priority: 'normal',
+                title: connectError.title,
+                message: connectError.message,
+                duration: 5000,
+              });
+              return;
+            }
+          }
+
+          if (gen === selectionGenerationRef.current) {
+            setLoadingAudioId(null);
+          }
           if (!outcome.settled) {
             if (gen === selectionGenerationRef.current) {
-              setLoadingAudioId(null);
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
               notify({
                 id: `music-start-timeout-${Date.now()}`,
@@ -1145,48 +1266,23 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             }
             return;
           }
-          const success = outcome.ok;
-          if (gen === selectionGenerationRef.current) {
-            setLoadingAudioId(null);
-          }
-
-          if (gen !== selectionGenerationRef.current) return;
-
-          if (success) {
+          if (outcome.ok) {
+            setPlaybackAction(null);
             dispatch({ type: 'SET_PLAYING', payload: true });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
           } else {
-            dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-            // A failed start must SAY something: this branch used to
-            // stop at red dots, and device testing read that as "no
-            // explanation" — the 12s-deadline toast only fires when
-            // the promise never settles at all.
-            notify({
-              id: `music-start-failed-${Date.now()}`,
-              type: 'music',
-              priority: 'normal',
-              title: 'Couldn’t Start That Track',
-              message:
-                unifiedTrack.source === 'youtube'
-                  ? 'The video did not start. Check your connection and tap it again.'
-                  : 'That track did not start. Check your connection and try again.',
-              duration: 4000,
-            });
+            surfaceStartFailure('Couldn’t Start That Track');
           }
         }
       } catch (err) {
         console.warn('[music] track load error:', err);
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
       } finally {
-        // Clear THIS song's spinner regardless of generation: the old
-        // generation gate meant one interleaved tap (play/pause, a
-        // row re-tap) orphaned the spinner and the syncing state
-        // forever, with no code path left that would ever settle them.
         setLoadingAudioId((cur) => (cur === song.id ? null : cur));
       }
     },
-    [channel, user, session?.id, eventSeq, partner?.isConnected, dispatch]
+    [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, dispatch, notify]
   );
   handleSelectSongRef.current = handleSelectSong;
 
@@ -1199,7 +1295,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         // A pause must also cancel this device's own pending scheduled
         // resume — the pause branch used to leave the 600ms resume timer
         // armed (and the generation untouched), so play-then-pause
-        // within 600ms resumed itself.
+        // within the margin resumed itself.
         ++selectionGenerationRef.current;
         if (localResumeTimerRef.current) {
           clearTimeout(localResumeTimerRef.current);
@@ -1239,13 +1335,16 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         const nextSeq = (eventSeq || 0) + 1;
 
         if (channel && user && partner?.isConnected) {
-          // Scheduled resume: name a shared server instant 600ms ahead and
-          // resume locally at that same instant. Previously this device
-          // resumed immediately and the partner resumed whenever the
-          // broadcast landed — that gap was the audible resume skew.
+          // Scheduled resume: name a shared server instant ahead and
+          // resume locally at that same instant. Margin sized to the
+          // player (PR #35): YouTube's bridge needs more than a
+          // native/Connect resume; the old flat 600ms paid worst-case
+          // on every resume.
+          const resumeMarginMs =
+            currentSong.source === 'youtube' || currentSong.youtubeVideoId ? 700 : 500;
           const eventId = `music-res-${Date.now()}`;
           const clockOffset = getClockOffsetMs();
-          const startAtServerMs = Date.now() + clockOffset + 600;
+          const startAtServerMs = Date.now() + clockOffset + resumeMarginMs;
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
@@ -1275,7 +1374,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               return;
             }
             dispatch({ type: 'SET_PLAYING', payload: true });
-          }, 600);
+          }, resumeMarginMs);
         } else {
           const resumed = await audioService.resumeAudio();
           if (gen !== selectionGenerationRef.current) return;
@@ -1917,17 +2016,116 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           </View>
         )}
 
-        {/* ── Search / Connection Error Banner — shown for ALL sources
-            (Audius/YouTube errors used to be set into state and never
-            rendered, so failures looked like empty results). Spotify
-            errors keep their tap-to-connect behaviour. ── */}
+        {/* ── Actionable playback failure (PR #35): e.g. no Spotify
+            device — persistent banner with the real next step,
+            instead of a generic toast that vanishes. ── */}
+        {playbackAction && (
+          <View
+            style={[
+              styles.errorBanner,
+              {
+                backgroundColor: isDark ? 'rgba(239, 68, 68, 0.12)' : 'rgba(239, 68, 68, 0.08)',
+                borderColor: colors.error,
+              },
+            ]}
+          >
+            <Text style={[styles.errorText, { color: colors.error }]}>
+              {playbackAction.error.title}
+            </Text>
+            <Text style={[styles.forbiddenMeta, { color: colors.onSurfaceVariant }]}>
+              {playbackAction.error.message}
+            </Text>
+            <View style={{ flexDirection: 'row', marginTop: 10 }}>
+              {playbackAction.error.action === 'open_spotify' && (
+                <TouchableOpacity
+                  onPress={openSpotifyApp}
+                  style={[styles.spotifyConnectPill, { backgroundColor: '#1DB954', marginRight: 10 }]}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open Spotify app"
+                >
+                  <Text style={[styles.spotifyConnectPillText, { color: '#FFFFFF' }]}>
+                    Open Spotify
+                  </Text>
+                </TouchableOpacity>
+              )}
+              {playbackAction.error.action === 'reconnect_spotify' && (
+                <TouchableOpacity
+                  onPress={handleConnectSpotify}
+                  style={[styles.spotifyConnectPill, { backgroundColor: '#1DB954', marginRight: 10 }]}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reconnect Spotify account"
+                >
+                  <Text style={[styles.spotifyConnectPillText, { color: '#FFFFFF' }]}>
+                    Reconnect Spotify
+                  </Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                onPress={() => {
+                  const song = playbackAction.song;
+                  setPlaybackAction(null);
+                  void handleSelectSongRef.current?.(song);
+                }}
+                style={[
+                  styles.spotifyConnectPill,
+                  { backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(10,18,48,0.08)' },
+                ]}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="Retry playing this track"
+              >
+                <Text style={[styles.spotifyConnectPillText, { color: colors.onBackground }]}>
+                  Retry track
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+        {/* ── Offline / weak-network state (PR #35): named, not a
+            spinner. Cached rows stay usable underneath. ── */}
+        {appState.connectionQuality !== 'live' && (
+          <View
+            style={[
+              styles.errorBanner,
+              {
+                backgroundColor: isDark ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.10)',
+                borderColor: '#F59E0B',
+              },
+            ]}
+          >
+            <Text style={[styles.errorText, { color: colors.onBackground }]}>
+              {appState.connectionQuality === 'offline'
+                ? 'You appear to be offline — showing what’s already loaded. Playback will retry when the connection returns.'
+                : 'Weak connection — searches and starts may take a few seconds.'}
+            </Text>
+          </View>
+        )}
+
+        {/* ── Stale chart note: usable rows, honest freshness ── */}
+        {staleNote && !searchError && (
+          <TouchableOpacity
+            onPress={retryMusicLoad}
+            activeOpacity={0.8}
+            style={[
+              styles.errorBanner,
+              {
+                backgroundColor: isDark ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.10)',
+                borderColor: '#F59E0B',
+              },
+            ]}
+          >
+            <Text style={[styles.errorText, { color: colors.onBackground }]}>{staleNote}</Text>
+          </TouchableOpacity>
+        )}
+
+        {/* ── Search / Connection Error Banner — shown for ALL
+            sources, tap re-runs what failed (PR #35). ── */}
         {searchError && (
           <TouchableOpacity
-            onPress={() => {
-              if (selectedSource === 'spotify') {
-                handleConnectSpotify();
-              }
-            }}
+            onPress={retryMusicLoad}
             activeOpacity={0.8}
             style={[
               styles.errorBanner,

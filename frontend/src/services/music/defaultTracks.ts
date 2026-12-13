@@ -16,6 +16,13 @@
 import { Song } from '../../context/AppContext';
 import { authFetch } from '../supabaseClient';
 import { getStoredSpotifyTokens, spotifyApiFetch } from './spotifyAuthService';
+import {
+  MusicServiceError,
+  classifyHttpError,
+  fetchWithTimeoutRetry,
+  parseRetryAfterMs,
+  readBackendErrorCode,
+} from './musicNet';
 
 const AUDIUS_API = 'https://api.audius.co/v1';
 
@@ -59,35 +66,103 @@ function mapAudiusList(data: unknown): Song[] {
 /** Direct Audius search — used when the backend search fails or is empty. */
 export async function searchAudiusDirect(query: string): Promise<Song[]> {
   const url = `${AUDIUS_API}/tracks/search?query=${encodeURIComponent(query)}&app_name=ParallelDrive&limit=15&sort_method=relevant`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Audius search failed: ${res.status}`);
+  const res = await fetchWithTimeoutRetry(url, {}, { timeoutMs: 6000, retries: 1 });
+  if (!res.ok) throw classifyHttpError(res.status);
   return mapAudiusList(await res.json());
+}
+
+/**
+ * Backend music GET with a latency budget + one retry on transient
+ * failure, returning typed errors. authFetch's 30s default used to
+ * govern trending loads — a stalled backend meant a half-minute
+ * spinner; 7s + retry settles every load, success or typed failure.
+ */
+export async function musicBackendGet(
+  path: string,
+  opts?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<{ data: any; stale: boolean }> {
+  const timeoutMs = opts?.timeoutMs ?? 7000;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await authFetch(path, { timeoutMs, signal: opts?.signal });
+      if (res.ok) {
+        return {
+          data: await res.json(),
+          stale: res.headers?.get?.('x-music-cache') === 'stale',
+        };
+      }
+      const code = await readBackendErrorCode(res);
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+      const classified = classifyHttpError(res.status, code, retryAfterMs);
+      // Retry only what a retry can fix, and never a quota/auth answer.
+      if (classified.retryable && attempt === 0 && !opts?.signal?.aborted) {
+        lastError = classified;
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      throw classified;
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      if (err instanceof MusicServiceError) throw err;
+      // authFetch timeout / transport failure.
+      const msg = (err as Error)?.message || '';
+      lastError = new MusicServiceError(
+        /timed out/i.test(msg) ? 'timeout' : 'network',
+        msg || 'Network request failed'
+      );
+      if (attempt === 0 && !opts?.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      throw lastError;
+    }
+  }
+  throw lastError ?? new MusicServiceError('unknown', 'Music request failed');
+}
+
+export interface TrendingResult {
+  songs: Song[];
+  /** Backend served its stale copy (quota/upstream unavailable). */
+  stale: boolean;
 }
 
 /** Audius charts: backend first (cached), direct API as fallback. */
-export async function fetchAudiusTrending(): Promise<Song[]> {
+export async function fetchAudiusTrendingResult(): Promise<TrendingResult> {
   try {
-    const res = await authFetch('/api/music/trending?source=audius');
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) return data as Song[];
+    const { data, stale } = await musicBackendGet('/api/music/trending?source=audius');
+    if (Array.isArray(data) && data.length > 0) {
+      return { songs: data as Song[], stale };
     }
   } catch {
-    // fall through to direct
+    // fall through to direct — Audius itself may be healthy
   }
-  const res = await fetch(`${AUDIUS_API}/tracks/trending?app_name=ParallelDrive&limit=15&time=week`);
-  if (!res.ok) throw new Error(`Audius trending failed: ${res.status}`);
-  return mapAudiusList(await res.json());
+  const res = await fetchWithTimeoutRetry(
+    `${AUDIUS_API}/tracks/trending?app_name=ParallelDrive&limit=15&time=week`,
+    {},
+    { timeoutMs: 6000, retries: 1 }
+  );
+  if (!res.ok) throw classifyHttpError(res.status);
+  return { songs: mapAudiusList(await res.json()), stale: false };
 }
 
-/** YouTube charts: backend only (the Data API key lives server-side). */
+export async function fetchAudiusTrending(): Promise<Song[]> {
+  return (await fetchAudiusTrendingResult()).songs;
+}
+
+/**
+ * YouTube charts: backend only (the Data API key lives server-side).
+ * Solo/waiting sessions are served from the shared server cache —
+ * no paired drive required (PR #35). Failures throw typed
+ * MusicServiceError so the banner can name quota vs network vs auth.
+ */
+export async function fetchYouTubeTrendingResult(): Promise<TrendingResult> {
+  const { data, stale } = await musicBackendGet('/api/music/trending?source=youtube');
+  return { songs: Array.isArray(data) ? (data as Song[]) : [], stale };
+}
+
 export async function fetchYouTubeTrending(): Promise<Song[]> {
-  const res = await authFetch('/api/music/trending?source=youtube');
-  if (!res.ok) {
-    throw new Error('YouTube trending is unavailable right now');
-  }
-  const data = await res.json();
-  return Array.isArray(data) ? (data as Song[]) : [];
+  return (await fetchYouTubeTrendingResult()).songs;
 }
 
 function mapSpotifyTrack(item: any): Song {
@@ -163,7 +238,7 @@ export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
       console.warn('[spotify] /me/top/tracks 403 with scope present:', spotifyMessage || body.slice(0, 300));
       return { kind: 'forbidden', spotifyMessage };
     }
-    if (!res.ok) throw new Error(`Spotify top tracks failed: ${res.status}`);
+    if (!res.ok) throw classifyHttpError(res.status);
     const data = await res.json();
     const items: any[] = data.items || [];
     if (items.length > 0) {
