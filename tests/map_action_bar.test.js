@@ -22,7 +22,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.join(__dirname, '..');
-const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
 const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
 const destination = readSrc('frontend/src/screens/DestinationScreen.tsx');
