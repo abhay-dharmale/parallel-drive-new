@@ -43,6 +43,12 @@ import { formatDuration } from '../utils/proximity';
 import YouTubePlayerHost from './YouTubePlayerHost';
 import WaveformSyncVisual from './WaveformSyncVisual';
 import { youtubeProvider } from '../services/music/YouTubeProvider';
+import {
+  attemptBudgetMs,
+  shouldPrewarmYouTube,
+  ytPrepareBudgetMs,
+} from '../services/music/youtubeTimeouts';
+import { isValidYouTubeVideoId } from '../services/music/validation';
 import ProPaywallModal from './ProPaywallModal';
 import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
@@ -216,6 +222,13 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const [loadNonce, setLoadNonce] = useState(0);
   const [connectingSpotify, setConnectingSpotify] = useState(false);
   const [ytPlayerMode, setYtPlayerMode] = useState<'audio' | 'video'>('audio');
+  // Pre-warm target: first valid trending video, captured once when
+  // the YouTube tab first loads results. The hidden host cues it
+  // (play=false) so the WebView boots before the first tap.
+  const [prewarmVideoId, setPrewarmVideoId] = useState<string | null>(null);
+  // Progressive cold-start status ("Starting player…" → "Loading
+  // video…") so a legitimate 15s cold boot never reads as a hang.
+  const [startStatusText, setStartStatusText] = useState<string | null>(null);
 
   const { music, partner, user, alwaysAllowMusic, session } = appState;
   const currentSong = previewOverrides?.previewCurrentSong !== undefined ? previewOverrides.previewCurrentSong : music.currentSong;
@@ -386,6 +399,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           }
           if (gen !== defaultLoadGenRef.current) return;
           const list = (songs ?? []).slice(0, 15);
+          if (source === 'youtube' && list.length > 0) {
+            const firstValid = list.find((x) =>
+              isValidYouTubeVideoId(x.youtubeVideoId || x.id)
+            );
+            if (firstValid) {
+              setPrewarmVideoId((cur) => cur ?? (firstValid.youtubeVideoId || firstValid.id));
+            }
+          }
           if (list.length > 0) {
             topHitsCache.set(source, { data: list, timestamp: Date.now() });
             setResults(list);
@@ -1114,8 +1135,18 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             );
           }
 
-          // 10s prepare budget in the connected flow.
-          const preparePromise = audioService.prepareTrack(unifiedTrack, onStatusUpdate, 10000);
+          // Prepare budget from the shared timeout source: a cold
+          // YouTube boot legitimately needs the full ready window;
+          // other sources keep the 10s connected budget.
+          const prepareBudget =
+            unifiedTrack.source === 'youtube' || unifiedTrack.youtubeVideoId
+              ? ytPrepareBudgetMs(youtubeProvider.isColdStart())
+              : 10000;
+          const preparePromise = audioService.prepareTrack(
+            unifiedTrack,
+            onStatusUpdate,
+            prepareBudget
+          );
 
           const inviteSongId = song.id;
           const startSoloFromInvite = async (announce: boolean) => {
@@ -1184,23 +1215,38 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           }
           // Prepared: music_ready → scheduled start owns the rest.
         } else {
-          // Solo/waiting: start local playback immediately. Hard 12s
-          // deadline per attempt so the UI never sits in silent
-          // 'syncing'; a late-starting player still flips the card
-          // via its status events.
+          // Solo/waiting: start local playback immediately. The
+          // attempt deadline comes from the shared timeout source
+          // (youtubeTimeouts): it must exceed the host's cold ready
+          // window + play-confirm, or the UI gives up on a player
+          // that is still legitimately booting (the v1.0.27 first-
+          // tap failure). Non-YouTube keeps the historical 12s.
           const attemptPlay = async (track: typeof unifiedTrack) => {
+            const isYt = track.source === 'youtube' || Boolean(track.youtubeVideoId);
+            const cold = isYt && youtubeProvider.isColdStart();
+            const budget = attemptBudgetMs({ isYouTube: isYt, cold });
+            let statusTimer: ReturnType<typeof setTimeout> | null = null;
+            if (cold) {
+              setStartStatusText('Starting player…');
+              statusTimer = setTimeout(() => setStartStatusText('Loading video…'), 6000);
+            }
             const playPromise = audioService.playTrack(
               track,
               0,
               onStatusUpdate,
               track.source === 'audius' ? { immediate: true } : undefined
             );
-            return Promise.race([
-              playPromise.then((ok) => ({ settled: true as const, ok })),
-              new Promise<{ settled: false }>((resolve) =>
-                setTimeout(() => resolve({ settled: false }), 12000)
-              ),
-            ]);
+            try {
+              return await Promise.race([
+                playPromise.then((ok) => ({ settled: true as const, ok })),
+                new Promise<{ settled: false }>((resolve) =>
+                  setTimeout(() => resolve({ settled: false }), budget)
+                ),
+              ]);
+            } finally {
+              if (statusTimer) clearTimeout(statusTimer);
+              if (cold) setStartStatusText(null);
+            }
           };
 
           let outcome = await attemptPlay(unifiedTrack);
@@ -1696,7 +1742,13 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                 )}
 
               {/* 3. Persistent YouTube Host Stage (Always mounted at full dimensions for WebView stability) */}
-              {isYouTubeEngine && !previewOverrides && (
+              {(isYouTubeEngine ||
+                shouldPrewarmYouTube({
+                  selectedSource,
+                  prewarmVideoId,
+                  preview: Boolean(previewOverrides),
+                })) &&
+                !previewOverrides && (
                 <View
                   // The video is a canvas, never a control surface: taps
                   // inside the player page toggle the iframe internally
@@ -1716,7 +1768,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                       cachePolicy="memory-disk"
                     />
                   )}
-                  <YouTubePlayerHost collapsed={!showVideoCanvas} />
+                  <YouTubePlayerHost collapsed={!showVideoCanvas} prewarmVideoId={prewarmVideoId} />
                 </View>
               )}
 
@@ -1753,6 +1805,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     syncStatus={syncStatus === 'idle' ? undefined : syncStatus}
                     color="#FFFFFF"
                   />
+                  {startStatusText && (
+                    <Text style={styles.stallHintText}>{startStatusText}</Text>
+                  )}
                   {showStallHint && currentSong?.source === 'youtube' && (
                     <Text style={styles.stallHintText}>
                       Still starting — the player says “{youtubeProvider.getPlayerState()}”. If it
