@@ -65,7 +65,7 @@ function mapAudiusList(data: unknown): Song[] {
 
 /** Direct Audius search — used when the backend search fails or is empty. */
 export async function searchAudiusDirect(query: string): Promise<Song[]> {
-  const url = `${AUDIUS_API}/tracks/search?query=${encodeURIComponent(query)}&app_name=ParallelDrive&limit=15&sort_method=relevant`;
+  const url = `${AUDIUS_API}/tracks/search?query=${encodeURIComponent(query)}&app_name=ParallelDrive&limit=40&sort_method=relevant`;
   const res = await fetchWithTimeoutRetry(url, {}, { timeoutMs: 6000, retries: 1 });
   if (!res.ok) throw classifyHttpError(res.status);
   return mapAudiusList(await res.json());
@@ -138,7 +138,7 @@ export async function fetchAudiusTrendingResult(): Promise<TrendingResult> {
     // fall through to direct — Audius itself may be healthy
   }
   const res = await fetchWithTimeoutRetry(
-    `${AUDIUS_API}/tracks/trending?app_name=ParallelDrive&limit=15&time=week`,
+    `${AUDIUS_API}/tracks/trending?app_name=ParallelDrive&limit=40&time=week`,
     {},
     { timeoutMs: 6000, retries: 1 }
   );
@@ -214,7 +214,7 @@ export async function fetchSpotifyTopTracks(): Promise<SpotifyTopResult> {
   // next window; refusals and errors keep their exact meaning below.
   for (const timeRange of ['medium_term', 'long_term', 'short_term'] as const) {
     const res = await spotifyApiFetch(
-      `/me/top/tracks?limit=15&time_range=${timeRange}`
+      `/me/top/tracks?limit=50&time_range=${timeRange}`
     );
     if (!res) return { kind: 'not_connected' };
     if (res.status === 403) {

@@ -13,6 +13,8 @@ import {
   Keyboard,
   AppState,
   Linking,
+  Animated,
+  LayoutChangeEvent,
 } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
 import MusicScrubber from './MusicScrubber';
@@ -49,6 +51,13 @@ import {
   ytPrepareBudgetMs,
 } from '../services/music/youtubeTimeouts';
 import { isValidYouTubeVideoId } from '../services/music/validation';
+import {
+  dedupePool,
+  initialPage,
+  nextShufflePage,
+  nowPlayingScrollOffset,
+  songPoolKey,
+} from '../services/music/musicListUx';
 import ProPaywallModal from './ProPaywallModal';
 import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
@@ -94,6 +103,13 @@ interface CacheEntry {
 }
 const topHitsCache = new Map<MusicSource, CacheEntry>();
 const TOP_HITS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+// PR #37 shuffle pools: fetch a large pool ONCE (YouTube charges per
+// call, not per result — 40 results cost the same quota as 15), show
+// one page, and shuffle locally from the pool. Shuffle taps never
+// fetch, so they cannot burn quota or stall on a weak network.
+const POOL_MAX = 50;
+const VISIBLE_PAGE_SIZE = 10;
 
 // Persistent copy of the trending lists (metadata only). The in-memory
 // cache dies with the app process, so the first Music-tab open of
@@ -142,12 +158,12 @@ export async function prefetchTopHits(): Promise<void> {
       fetchYouTubeTrending().catch(() => [] as Song[]),
     ]);
     if (audius && audius.length > 0) {
-      const list = audius.slice(0, 15);
+      const list = dedupePool(audius).slice(0, POOL_MAX);
       topHitsCache.set('audius', { data: list, timestamp: Date.now() });
       void persistTopHits('audius', list);
     }
     if (youtube && youtube.length > 0) {
-      const list = youtube.slice(0, 15);
+      const list = dedupePool(youtube).slice(0, POOL_MAX);
       topHitsCache.set('youtube', { data: list, timestamp: Date.now() });
       void persistTopHits('youtube', list);
     }
@@ -229,6 +245,23 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // Progressive cold-start status ("Starting player…" → "Loading
   // video…") so a legitimate 15s cold boot never reads as a hang.
   const [startStatusText, setStartStatusText] = useState<string | null>(null);
+  // PR #37: `results` is the fetched POOL; only one page is visible.
+  // Shuffle draws the next page locally (no fetch, no quota).
+  const [visibleResults, setVisibleResults] = useState<Song[]>(
+    (previewOverrides?.previewResults ?? []).slice(0, VISIBLE_PAGE_SIZE)
+  );
+  const shuffleSeenRef = useRef<string[]>([]);
+  const poolSignatureRef = useRef<string>('');
+  const listRef = useRef<FlatList<Song> | null>(null);
+  const cardLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const listViewportRef = useRef<{ height: number; contentHeight: number; offset: number }>({
+    height: 0,
+    contentHeight: 0,
+    offset: 0,
+  });
+  const pendingCardScrollRef = useRef<string | null>(null);
+  const programmaticScrollRef = useRef(false);
+  const shuffleAnim = useRef(new Animated.Value(1)).current;
 
   const { music, partner, user, alwaysAllowMusic, session } = appState;
   const currentSong = previewOverrides?.previewCurrentSong !== undefined ? previewOverrides.previewCurrentSong : music.currentSong;
@@ -245,12 +278,103 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   useEffect(() => {
     resultsRef.current = results;
   }, [results]);
+
+  // A genuinely new pool (new source/query/load) resets to page one
+  // in chart order; identity-only re-renders keep the shuffled page.
+  useEffect(() => {
+    const signature = results.map(songPoolKey).join('|');
+    if (signature === poolSignatureRef.current) return;
+    poolSignatureRef.current = signature;
+    const first = initialPage(results, VISIBLE_PAGE_SIZE);
+    shuffleSeenRef.current = first.seenIds;
+    setVisibleResults(first.page);
+  }, [results]);
+
+  // Prefetch the visible page's thumbnails so shuffle/search paints
+  // are instant even on a slow link (expo-image disk cache).
+  useEffect(() => {
+    for (const song of visibleResults) {
+      if (song.thumbnail) void Image.prefetch(song.thumbnail).catch(() => {});
+    }
+  }, [visibleResults]);
   const skipContextRef = useRef<Song[]>([]);
   // Latest partner-connection truth for closures created at selection
   // time (the status callback below must not auto-advance a track the
   // connected sync flow owns, even if the partner joined mid-track).
   const partnerConnectedRef = useRef(false);
   partnerConnectedRef.current = !!partner?.isConnected;
+
+  // ── PR #37: whole now-playing card scroll ──────────────────────
+  // Measure the card (onLayout) and the viewport, then scroll the
+  // minimum amount that shows the ENTIRE card. If the card has not
+  // laid out yet (first selection mounts it), the request stays
+  // pending and onLayout completes it. A user drag cancels any
+  // in-flight programmatic scroll immediately — never fight them.
+  const scrollCardIntoView = useCallback((songId: string) => {
+    const card = cardLayoutRef.current;
+    const view = listViewportRef.current;
+    if (!card || view.height <= 0) {
+      pendingCardScrollRef.current = songId;
+      return;
+    }
+    const target = nowPlayingScrollOffset({
+      // +4 = resultsListContent paddingTop above the header.
+      cardY: card.y + 4,
+      cardHeight: card.height,
+      viewportHeight: view.height,
+      contentHeight: view.contentHeight,
+      currentOffset: view.offset,
+    });
+    pendingCardScrollRef.current = null;
+    if (target === null) return;
+    programmaticScrollRef.current = true;
+    listRef.current?.scrollToOffset({ offset: target, animated: true });
+  }, []);
+
+  const onPlayerCardLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { y, height } = event.nativeEvent.layout;
+      cardLayoutRef.current = { y, height };
+      const pending = pendingCardScrollRef.current;
+      if (pending) scrollCardIntoView(pending);
+    },
+    [scrollCardIntoView]
+  );
+
+  // Partner-initiated / auto-advance starts: when a new track becomes
+  // current and is playing or syncing, bring the whole card in view.
+  const lastScrolledSongRef = useRef<string | null>(null);
+  useEffect(() => {
+    const songId = currentSong?.id;
+    if (!songId || previewOverrides) return;
+    if (songId === lastScrolledSongRef.current) return;
+    if (!isPlaying && syncStatus !== 'syncing') return;
+    lastScrolledSongRef.current = songId;
+    scrollCardIntoView(songId);
+  }, [currentSong?.id, isPlaying, syncStatus, previewOverrides, scrollCardIntoView]);
+
+  // ── PR #37: section shuffle (local, quota-free) ────────────────
+  const handleShuffleSection = useCallback(() => {
+    const pool = resultsRef.current;
+    if (pool.length <= VISIBLE_PAGE_SIZE) return;
+    const pinKey =
+      currentSong && pool.some((item) => item.id === currentSong.id)
+        ? songPoolKey(currentSong)
+        : null;
+    const next = nextShufflePage(pool, shuffleSeenRef.current, VISIBLE_PAGE_SIZE, {
+      pinKey,
+    });
+    shuffleSeenRef.current = next.seenIds;
+    // Quick fade/slide so the swap reads as a shuffle, not a glitch;
+    // page size is constant, so there is no layout jump.
+    shuffleAnim.setValue(0.55);
+    setVisibleResults(next.page);
+    Animated.timing(shuffleAnim, {
+      toValue: 1,
+      duration: 220,
+      useNativeDriver: true,
+    }).start();
+  }, [currentSong, shuffleAnim]);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
@@ -327,7 +451,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     if (results.length === 0 && !query) {
       const cached = topHitsCache.get(selectedSource);
       if (cached && Date.now() - cached.timestamp < TOP_HITS_TTL_MS && cached.data.length > 0) {
-        setResults(cached.data);
+        setResults(dedupePool(cached.data).slice(0, POOL_MAX));
         return;
       }
 
@@ -346,7 +470,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           if (source === 'audius' || source === 'youtube') {
             const persisted = await readPersistedTopHits(source);
             if (persisted && gen === defaultLoadGenRef.current) {
-              setResults(persisted.slice(0, 15));
+              setResults(dedupePool(persisted).slice(0, POOL_MAX));
               setSearching(false);
             }
           }
@@ -398,7 +522,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             }
           }
           if (gen !== defaultLoadGenRef.current) return;
-          const list = (songs ?? []).slice(0, 15);
+          const list = dedupePool(songs ?? []).slice(0, POOL_MAX);
           if (source === 'youtube' && list.length > 0) {
             const firstValid = list.find((x) =>
               isValidYouTubeVideoId(x.youtubeVideoId || x.id)
@@ -526,7 +650,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               try {
                 const searchUrl = `https://api.spotify.com/v1/search?q=${encodeURIComponent(
                   trimmed
-                )}&type=track&limit=25&market=IN`;
+                )}&type=track&limit=50&market=IN`;
                 let res = await fetchWithTimeoutRetry(
                   searchUrl,
                   { headers: { Authorization: `Bearer ${token}` } },
@@ -587,7 +711,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               // non-empty source in priority order (YouTube > iTunes > Audius).
               const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
                 trimmed
-              )}&entity=song&limit=25&country=IN`;
+              )}&entity=song&limit=50&country=IN`;
               const itunesRawPromise = fetchWithTimeoutRetry(
                 itunesUrl,
                 {},
@@ -716,7 +840,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             searchCache.set(cacheKey, { data: songs, atMs: Date.now() });
           }
 
-          setResults(songs);
+          setResults(dedupePool(songs).slice(0, POOL_MAX));
         } catch (err) {
           if (reqId === searchRequestIdRef.current && (err as Error).name !== 'AbortError') {
             console.warn('[music-search] search error:', err);
@@ -952,6 +1076,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
       setIsSearchFocused(false);
       Keyboard.dismiss();
+      // Instant feedback + whole-card visibility (PR #37): scroll on
+      // tap, not after the (possibly slow) start settles. If the card
+      // mounts with this selection, onLayout completes the scroll.
+      lastScrolledSongRef.current = song.id;
+      scrollCardIntoView(song.id);
 
       const partnerConnected = !!partner?.isConnected;
       const isSpotifyPick = song.source === 'spotify';
@@ -1328,7 +1457,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         setLoadingAudioId((cur) => (cur === song.id ? null : cur));
       }
     },
-    [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, dispatch, notify]
+    [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, dispatch, notify, scrollCardIntoView]
   );
   handleSelectSongRef.current = handleSelectSong;
 
@@ -1561,6 +1690,32 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   );
   const showVideoCanvas = Boolean(isCurrentSourceActive && isYouTubeEngine && ytPlayerMode === 'video');
 
+  // PR #37 perf: stable list callbacks. Position ticks re-render this
+  // component ~2x/sec while playing; inline renderItem/keyExtractor/
+  // getItemLayout identities used to churn every mounted row with
+  // them. These only change when playing/loading identity changes.
+  const keyExtractor = useCallback((item: Song) => songPoolKey(item), []);
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<Song> | null | undefined, index: number) => ({
+      length: SONG_ROW_HEIGHT + 8,
+      offset: (SONG_ROW_HEIGHT + 8) * index,
+      index,
+    }),
+    []
+  );
+  const currentSongId = currentSong?.id;
+  const renderSongRow = useCallback(
+    ({ item }: { item: Song }) => (
+      <SongRow
+        song={item}
+        isPlaying={isPlaying && currentSongId === item.id}
+        isLoading={loadingAudioId === item.id}
+        onPress={handleSelectSong}
+      />
+    ),
+    [isPlaying, currentSongId, loadingAudioId, handleSelectSong]
+  );
+
   // Rendered as JSX element (not a changing function constructor) so FlatList reconciles
   // header views in place without unmounting images/WebView/touchables every 500ms tick.
   const listHeaderElement = (
@@ -1605,7 +1760,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
         {/* ── Unified Persistent Now Playing Stage (Never unmounts WebView across tabs or Audio/Video modes) ── */}
         {currentSong && (
-          <View style={styles.playerWrapper}>
+          <View style={styles.playerWrapper} onLayout={onPlayerCardLayout}>
             <LinearGradient
               colors={isDark ? ['#0A122A', '#111E3D', '#1B2E5C'] : ['#183B7E', '#204FB5', '#2B66E2']}
               start={{ x: 0, y: 0 }}
@@ -2194,7 +2349,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           </TouchableOpacity>
         )}
 
-        {/* ── Section Title ── */}
+        {/* ── Section Title + Shuffle (PR #37) ── */}
         <View style={styles.sectionHeaderBox}>
           <Text style={[styles.sectionHeaderText, { color: colors.onSurfaceVariant }]}>
             {query.trim().length >= 2
@@ -2205,6 +2360,22 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
               ? 'YOUR TOP TRACKS ON SPOTIFY'
               : 'TRENDING ON AUDIUS'}
           </Text>
+          {results.length > VISIBLE_PAGE_SIZE && (
+            <TouchableOpacity
+              onPress={handleShuffleSection}
+              activeOpacity={0.75}
+              style={[
+                styles.shuffleBtn,
+                { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(10,18,48,0.06)' },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Shuffle songs"
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <AppIcon name="shuffle" size={14} color={colors.cobalt} />
+              <Text style={[styles.shuffleBtnText, { color: colors.cobalt }]}>Shuffle</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </View>
   );
@@ -2363,9 +2534,26 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       </View>
 
       {/* ── Unified Full-Screen Scrollable List ── */}
+      <Animated.View
+        style={[
+          styles.resultsArea,
+          {
+            opacity: shuffleAnim,
+            transform: [
+              {
+                translateY: shuffleAnim.interpolate({
+                  inputRange: [0.55, 1],
+                  outputRange: [8, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
       <FlatList
-        data={results}
-        keyExtractor={(item) => `${item.source || 'song'}_${item.id}`}
+        ref={listRef}
+        data={visibleResults}
+        keyExtractor={keyExtractor}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
@@ -2373,25 +2561,39 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         contentContainerStyle={[styles.resultsListContent, { paddingBottom: 160 }]}
         scrollIndicatorInsets={{ bottom: 120 }}
         style={styles.resultsArea}
-        initialNumToRender={8}
-        maxToRenderPerBatch={10}
-        windowSize={5}
-        getItemLayout={(data, index) => ({
-          // Must equal the real row height: SONG_ROW_HEIGHT (68) + marginBottom (8).
-          // It previously declared 72, so scroll offsets drifted ~4px per row.
-          length: SONG_ROW_HEIGHT + 8,
-          offset: (SONG_ROW_HEIGHT + 8) * index,
-          index,
-        })}
+        initialNumToRender={VISIBLE_PAGE_SIZE}
+        maxToRenderPerBatch={VISIBLE_PAGE_SIZE}
+        updateCellsBatchingPeriod={40}
+        windowSize={3}
+        getItemLayout={getItemLayout}
         removeClippedSubviews={Platform.OS === 'android'}
-        renderItem={({ item }) => (
-          <SongRow
-            song={item}
-            isPlaying={isPlaying && currentSong?.id === item.id}
-            isLoading={loadingAudioId === item.id}
-            onPress={handleSelectSong}
-          />
-        )}
+        renderItem={renderSongRow}
+        scrollEventThrottle={16}
+        onLayout={(event) => {
+          listViewportRef.current.height = event.nativeEvent.layout.height;
+        }}
+        onContentSizeChange={(_width, height) => {
+          listViewportRef.current.contentHeight = height;
+        }}
+        onScroll={(event) => {
+          // Ref only — scrolling must never re-render the tab.
+          listViewportRef.current.offset = event.nativeEvent.contentOffset.y;
+        }}
+        onScrollBeginDrag={() => {
+          // User grabbed the list: cancel any pending/in-flight
+          // programmatic card scroll immediately.
+          pendingCardScrollRef.current = null;
+          if (programmaticScrollRef.current) {
+            programmaticScrollRef.current = false;
+            listRef.current?.scrollToOffset({
+              offset: listViewportRef.current.offset,
+              animated: false,
+            });
+          }
+        }}
+        onMomentumScrollEnd={() => {
+          programmaticScrollRef.current = false;
+        }}
         ListEmptyComponent={
           searching ? (
             <View style={styles.skeletonBox}>
@@ -2447,6 +2649,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           ) : null
         }
       />
+      </Animated.View>
 
       <ProPaywallModal
         visible={paywallOpen}
@@ -3042,6 +3245,22 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     marginTop: 6,
     marginBottom: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  shuffleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: BorderRadius.pill,
+  },
+  shuffleBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.3,
   },
   sectionHeaderText: {
     fontSize: 12,
