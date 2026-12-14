@@ -120,12 +120,12 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
     assert.ok(partnerUtil.includes("export type PartnerMapMode = 'none' | 'theirs' | 'meet'"), 'mutually exclusive mode state (PR #33: shared type)');
     // PR #32: the top-center partner action bar was annihilated;
-    // the map action panel is the one entry path for both actions.
-    assert.ok(screen.includes('mapPanelOpen'), 'map action panel state');
+    // the partner action sheet is the one entry path for both actions.
+    assert.ok(screen.includes('partnerSheetOpen'), 'partner sheet state');
     assert.ok(!screen.includes('partnerBarOpen'), 'old partner action bar state is gone');
     const actionBar = readSrc('frontend/src/components/MapActionBar.tsx');
-    assert.ok(actionBar.includes('Navigate to ${partnerName'), 'panel offers navigate-to-partner');
-    assert.ok(actionBar.includes('Their route'), 'panel keeps the PR #19 partner-route view');
+    assert.ok(actionBar.includes('Navigate to ${name}'), 'sheet offers navigate-to-partner');
+    assert.ok(actionBar.includes('Their route'), 'sheet keeps the PR #19 partner-route view');
     const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');
     assert.ok(hook.includes("purpose: 'meet'"), 'meet fetches use their own routing purpose');
     assert.ok(hook.includes('via: { latitude: partnerPoint.latitude, longitude: partnerPoint.longitude }'), 'partner is the via stop when a destination exists');
@@ -133,7 +133,7 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     assert.ok(partnerUtil.includes('Via ${name}'), 'via meet chip copy');
     assert.ok(partnerUtil.includes('min detour'), 'detour is surfaced when known');
     assert.ok(screen.includes('meetRouteGeometry={'), 'meet geometry reaches the map');
-    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the panel too');
+    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the sheet too');
 
     const map = readSrc('frontend/src/components/DriveMap.tsx');
     assert.ok(map.includes('meetRouteGeometry'), 'DriveMap accepts the meet geometry');
