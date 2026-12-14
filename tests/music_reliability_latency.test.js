@@ -423,7 +423,7 @@ test('PR #35 music reliability + latency', async (t) => {
 
     // Stale chart served when the budget is exhausted.
     const staleSeed = {
-      'pd:music:yt:trending:IN:stale': JSON.stringify([
+      'pd:music:yt:trending:v2:IN:stale': JSON.stringify([
         { id: 'x', youtubeVideoId: 'x', title: 'Old', artist: 'A', thumbnail: '', duration: 10, source: 'youtube' },
       ]),
     };

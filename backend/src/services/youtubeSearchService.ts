@@ -283,9 +283,9 @@ function mapVideoItems(items: any[], withDuration: boolean): YouTubeSongResult[]
  */
 export async function getTrendingYouTubeResult(
   regionCode = 'IN',
-  maxResults = 15
+  maxResults = 40
 ): Promise<YouTubeListResult> {
-  const cacheKey = `pd:music:yt:trending:${regionCode}`;
+  const cacheKey = `pd:music:yt:trending:v2:${regionCode}`;
   const fresh = await readFresh(cacheKey);
   if (fresh) return { results: fresh, stale: false };
 
@@ -345,7 +345,7 @@ export async function getTrendingYouTubeResult(
 
 export async function getTrendingYouTube(
   regionCode = 'IN',
-  maxResults = 15
+  maxResults = 40
 ): Promise<YouTubeSongResult[]> {
   return (await getTrendingYouTubeResult(regionCode, maxResults)).results;
 }
@@ -357,7 +357,7 @@ export async function searchYouTubeResult(
   const safe = query.trim().slice(0, 100);
   if (!safe) return { results: [], stale: false };
 
-  const cacheKey = `pd:music:yt:search:${safe.toLowerCase().replace(/\s+/g, ' ')}`;
+  const cacheKey = `pd:music:yt:search:v2:${safe.toLowerCase().replace(/\s+/g, ' ')}`;
   const fresh = await readFresh(cacheKey);
   if (fresh) return { results: fresh, stale: false };
 
@@ -397,7 +397,7 @@ export async function searchYouTubeResult(
     url.searchParams.set('videoCategoryId', '10'); // Music category
     url.searchParams.set('videoEmbeddable', 'true');
     url.searchParams.set('videoSyndicated', 'true');
-    url.searchParams.set('maxResults', '20');
+    url.searchParams.set('maxResults', '40');
     url.searchParams.set('q', `${safe} official audio music`);
     url.searchParams.set('key', apiKey);
 

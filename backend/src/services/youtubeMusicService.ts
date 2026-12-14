@@ -204,8 +204,8 @@ const trendingMemoryCache = new Map<string, SearchMemoryCacheEntry>();
  * default content, shared across all users via cache. Stale chart
  * is served when Audius is unreachable instead of an error.
  */
-export async function getTrendingTracksResult(limit = 15): Promise<AudiusListResult> {
-  const cacheKey = 'audius:trending:week:v1';
+export async function getTrendingTracksResult(limit = 40): Promise<AudiusListResult> {
+  const cacheKey = 'audius:trending:week:v2';
 
   const memCached = trendingMemoryCache.get(cacheKey);
   if (memCached && memCached.expiresAt > Date.now()) {
@@ -245,7 +245,7 @@ export async function getTrendingTracksResult(limit = 15): Promise<AudiusListRes
   });
 }
 
-export async function getTrendingTracks(limit = 15): Promise<SongResult[]> {
+export async function getTrendingTracks(limit = 40): Promise<SongResult[]> {
   return (await getTrendingTracksResult(limit)).results;
 }
 
@@ -254,7 +254,7 @@ export async function searchSongsResult(query: string): Promise<AudiusListResult
   if (!safe) return { results: [], stale: false };
 
   const lower = safe.toLowerCase().replace(/\s+/g, ' ');
-  const cacheKey = `audius:search:v3:${lower}`;
+  const cacheKey = `audius:search:v4:${lower}`;
 
   const memCached = searchMemoryCache.get(lower);
   if (memCached && memCached.expiresAt > Date.now()) {
@@ -275,7 +275,7 @@ export async function searchSongsResult(query: string): Promise<AudiusListResult
     try {
       const response = await audiusFetch<AudiusEnvelope<AudiusTrack[]>>('/tracks/search', {
         query: safe,
-        limit: '10',
+        limit: '40',
         sort_method: 'relevant',
       });
       const results = (response.data ?? [])
