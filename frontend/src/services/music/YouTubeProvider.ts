@@ -17,6 +17,12 @@ import {
   ActiveTrackInfo,
 } from './types';
 import { isValidYouTubeVideoId } from './validation';
+import {
+  YT_BRIDGE_WAIT_MS,
+  YT_CONFIRM_PLAY_MS,
+  shouldRetryCue,
+  ytPrepareBudgetMs,
+} from './youtubeTimeouts';
 
 export type YouTubePlayerState =
   | 'unstarted'
@@ -35,6 +41,7 @@ export interface YouTubePlayerBridge {
   getDuration: () => Promise<number>;
   cueVideo: (videoId: string, generation?: number) => Promise<boolean>;
   isReady: () => boolean;
+  hasEverBeenReady: () => boolean;
   getVideoId: () => string;
 }
 
@@ -74,6 +81,12 @@ export class YouTubeProvider implements IMusicProvider {
 
   isPlayDesired(): boolean {
     return this.desiredPlaying;
+  }
+
+  /** Cold = iframe has never reported ready this session (or no host
+   * mounted yet). Drives every start budget (youtubeTimeouts). */
+  isColdStart(): boolean {
+    return !this.bridge || !this.bridge.hasEverBeenReady();
   }
 
   /** The iframe's last reported state — surfaced in the player card
@@ -270,7 +283,7 @@ export class YouTubeProvider implements IMusicProvider {
     // Read through a fresh local each time: the field is mutated by
     // onPlayerStateChange between awaits, which TS's narrowing can't see.
     const state = (): YouTubePlayerState => this.lastKnownPlayerState;
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + YT_CONFIRM_PLAY_MS;
     let retried = false;
     while (Date.now() < deadline) {
       if (state() === 'playing') return 'confirmed';
@@ -290,7 +303,7 @@ export class YouTubeProvider implements IMusicProvider {
   async prepare(
     track: UnifiedTrack,
     onStatusUpdate?: StatusCallback,
-    timeoutMs = 5000
+    timeoutMs = ytPrepareBudgetMs(true)
   ): Promise<boolean> {
     const videoId = track.youtubeVideoId || track.id;
     // R2-1 defence in depth: the iframe library interpolates this
@@ -317,7 +330,7 @@ export class YouTubeProvider implements IMusicProvider {
     // bridge may register a moment after prepare() is called. Wait briefly
     // for it instead of declaring readiness with no player at all.
     let waitedMs = 0;
-    while (!this.bridge && waitedMs < 3000) {
+    while (!this.bridge && waitedMs < YT_BRIDGE_WAIT_MS) {
       await new Promise((r) => setTimeout(r, 150));
       waitedMs += 150;
       if (gen !== this.currentGeneration) return false;
@@ -330,7 +343,25 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     // Genuine readiness: resolve only when the video is actually cued.
-    const cued = await this.bridge.cueVideo(videoId, gen).catch(() => false);
+    // timeoutMs is a caller cap, never a fuse shorter than the cold
+    // window: a cap below the prepare budget is raised to it, so a
+    // connected-flow 10s budget cannot strangle a 22s cold boot.
+    const coldAtStart = this.isColdStart();
+    const budgetMs = Math.max(timeoutMs, ytPrepareBudgetMs(coldAtStart));
+    const cueWithBudget = () =>
+      Promise.race([
+        this.bridge!.cueVideo(videoId, gen).catch(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), budgetMs)),
+      ]);
+    let cued = await cueWithBudget();
+    if (gen !== this.currentGeneration) return false;
+    // One automatic retry on a cold cue failure: the first cue can
+    // race WebView boot; by retry time the iframe is usually ready
+    // and the warm cue path answers in seconds. Error surfaces only
+    // after the retry also fails.
+    if (shouldRetryCue({ cued, coldAtStart, alreadyRetried: false })) {
+      cued = await cueWithBudget();
+    }
     if (gen !== this.currentGeneration) return false;
     if (!cued) {
       if (this.confirmedTrack?.generation === gen) {

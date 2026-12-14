@@ -101,7 +101,11 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
     assert.ok(unloadBody.includes('this.stateWaiters = []'), 'unload settles and clears pending waiters');
 
     const host = readSrc('frontend/src/components/YouTubePlayerHost.tsx');
-    assert.ok(host.includes('hasEverBeenReadyRef.current ? 12000 : 22000'), 'Cold WebView ready watchdog allows 22s');
+    // PR #36: budgets live in youtubeTimeouts (single source of
+    // truth); the host consumes ytReadyWindowMs, cold window = 22s.
+    assert.ok(host.includes('ytReadyWindowMs(hasEverBeenReadyRef.current)'), 'watchdog uses shared ready window');
+    const timeouts = readSrc('frontend/src/services/music/youtubeTimeouts.ts');
+    assert.ok(timeouts.includes('YT_COLD_READY_WINDOW_MS = 22000'), 'Cold WebView ready watchdog allows 22s');
   });
 
   await t.test('6. PR #19/#20 hardening: silent Android channel, stale banner cleanup, partner route error, emptyNote reset', () => {

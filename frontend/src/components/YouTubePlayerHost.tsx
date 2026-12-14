@@ -18,12 +18,20 @@ import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
 import { useAppState } from '../context/AppContext';
 import { isValidYouTubeVideoId } from '../services/music/validation';
+import { ytCueBudgetMs, ytReadyWindowMs } from '../services/music/youtubeTimeouts';
 import { useTheme } from '../utils/theme';
 
 interface Props {
   collapsed?: boolean;
   width?: number;
   height?: number;
+  /**
+   * Pre-warm: a valid trending video id to cue (play=false, never
+   * autoplay) when the YouTube tab first opens, so the WebView boots
+   * before the first tap and that tap takes the warm path. Ignored
+   * once a real YouTube track is current.
+   */
+  prewarmVideoId?: string | null;
 }
 
 // Frozen static parameters: Prevents react-native-youtube-iframe from recreating the WebView
@@ -177,7 +185,7 @@ function withReadTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> 
   ]);
 }
 
-function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props): React.ReactElement | null {
+function YouTubePlayerHostComponent({ collapsed = false, width, height, prewarmVideoId }: Props): React.ReactElement | null {
   const playerRef = useRef<YoutubeIframeRef>(null);
   const { isDark } = useTheme();
   const appState = useAppState();
@@ -190,7 +198,15 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // R2-1: only a strict video ID may mount the iframe (the library
   // interpolates it into inline script on fresh mount).
   const rawTargetVideoId = isYouTubeActive ? currentSong?.youtubeVideoId || currentSong?.id || '' : '';
-  const targetVideoId = isValidYouTubeVideoId(rawTargetVideoId) ? rawTargetVideoId : '';
+  const songVideoId = isValidYouTubeVideoId(rawTargetVideoId) ? rawTargetVideoId : '';
+  // Pre-warm only fills the vacuum before any YouTube track is
+  // current; a real track always wins and the warm iframe is reused.
+  const prewarmId =
+    !songVideoId && prewarmVideoId && isValidYouTubeVideoId(prewarmVideoId)
+      ? prewarmVideoId
+      : '';
+  const targetVideoId = songVideoId || prewarmId;
+  const isPrewarmOnly = !songVideoId && Boolean(prewarmId);
 
   const [isIframeReady, setIsIframeReady] = useState(false);
   const [hasEmbedError, setHasEmbedError] = useState(false);
@@ -214,6 +230,12 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const activeVideoIdRef = useRef(targetVideoId);
   const isIframeReadyRef = useRef(false);
   const hasEverBeenReadyRef = useRef(false);
+  // When the current ready window began (first target video while
+  // not ready). cueVideo's budget is the REMAINING window, so cue
+  // and watchdog share one cold-start clock (youtubeTimeouts).
+  const readyWindowStartedAtRef = useRef<number | null>(null);
+  const isPrewarmOnlyRef = useRef(false);
+  isPrewarmOnlyRef.current = isPrewarmOnly;
   useEffect(() => {
     activeVideoIdRef.current = activeVideoId;
   }, [activeVideoId]);
@@ -400,12 +422,18 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
                 pendingCueRef.current = null;
                 resolve(false);
               }
-            }, isIframeReadyRef.current ? 5000 : 8000),
+            }, ytCueBudgetMs({
+              iframeReady: isIframeReadyRef.current,
+              hasEverBeenReady: hasEverBeenReadyRef.current,
+              readyWindowStartedAtMs: readyWindowStartedAtRef.current,
+              nowMs: Date.now(),
+            })),
           };
           pendingCueRef.current = entry;
         });
       },
       isReady: () => isIframeReady,
+      hasEverBeenReady: () => hasEverBeenReadyRef.current,
       getVideoId: () => activeVideoId,
     };
 
@@ -462,6 +490,17 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   const onError = useCallback((error?: string) => {
     const resolvedError = error || 'embed_restricted';
     console.warn('[YouTubePlayerHost] Player error:', resolvedError);
+    // Pre-warm failures are silent: nothing is playing, the user
+    // asked for nothing, and the first real tap simply takes the
+    // cold path with its full budget + retry.
+    if (isPrewarmOnlyRef.current) {
+      if (pendingCueRef.current) {
+        clearTimeout(pendingCueRef.current.timeoutId);
+        pendingCueRef.current.resolve(false);
+        pendingCueRef.current = null;
+      }
+      return;
+    }
     setHasEmbedError(true);
     youtubeProvider.onPlayerError(resolvedError);
     if (pendingCueRef.current) {
@@ -480,10 +519,17 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
   // track. If the player does become ready later, onReady clears the
   // error state again.
   useEffect(() => {
-    if (!targetVideoId || isIframeReady) return;
-    // Cold WebView sandbox startup on Android can take >12s on first load; allow 22s
-    // before flagging player_not_ready on the initial boot, and 12s on warm reloads.
-    const timeoutMs = hasEverBeenReadyRef.current ? 12000 : 22000;
+    if (!targetVideoId || isIframeReady) {
+      if (isIframeReady) readyWindowStartedAtRef.current = null;
+      return;
+    }
+    if (readyWindowStartedAtRef.current == null) {
+      readyWindowStartedAtRef.current = Date.now();
+    }
+    // Cold WebView sandbox startup on Android can take >12s on first
+    // load; the ready window (youtubeTimeouts) is shared with
+    // cueVideo's budget so neither gives up before the other.
+    const timeoutMs = ytReadyWindowMs(hasEverBeenReadyRef.current);
     const timer = setTimeout(() => {
       if (!isIframeReadyRef.current) {
         onError('player_not_ready');
@@ -492,7 +538,7 @@ function YouTubePlayerHostComponent({ collapsed = false, width, height }: Props)
     return () => clearTimeout(timer);
   }, [targetVideoId, isIframeReady, onError]);
 
-  if (!isYouTubeActive || !activeVideoId) {
+  if ((!isYouTubeActive && !isPrewarmOnly) || !activeVideoId) {
     return null;
   }
 
