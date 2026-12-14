@@ -18,7 +18,7 @@ import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
 import AppIcon from './AppIcon';
 import AppButton from './AppButton';
-import MapActionBar from './MapActionBar';
+import MapActionBar, { MemoPartnerActionSheet, nextMapStyleId } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
 
 // Safely load MapLibre v11 components with fallback isolation
@@ -114,8 +114,8 @@ export interface DriveMapProps {
   // the puck wears an amber stop badge. When the partner IS the
   // destination there is no stop badge (PR #33 badge nit).
   partnerIsMeetStop?: boolean;
-  // Panel-row availability (PR #33): rows stay tappable so the
-  // handler can explain, but render dimmed when unavailable.
+  // Partner-sheet row availability (PR #33): rows stay tappable so
+  // the handler can explain, but render dimmed when unavailable.
   meetAvailable?: boolean;
   theirsAvailable?: boolean;
   // True when the partner's feed has gone quiet (>15s without a
@@ -123,19 +123,21 @@ export interface DriveMapProps {
   // position never masquerades as a live one.
   partnerStale?: boolean;
   // Fired when the partner puck is tapped (the screen opens the
-  // map action panel: their route / navigate to them).
+  // partner action sheet: their route / navigate to them).
   onPartnerPress?: () => void;
-  // Basemap style override (the screen's style-filter pick). Defaults
+  // Basemap style override (the screen's style pick). Defaults
   // to the theme-derived style when absent.
   mapStyleUrl?: string;
-  // Map action bar (overview only): layers + recenter pill and its
-  // panel. Panel open state is controlled by the screen when the
-  // partner puck / partner card must open the same panel; when the
+  // Partner action sheet open state, controlled by the screen when
+  // the partner puck / partner card must open it; when the
   // controlled props are absent DriveMap holds the state itself.
-  mapPanelOpen?: boolean;
-  onMapPanelOpenChange?: (open: boolean) => void;
+  partnerSheetOpen?: boolean;
+  onPartnerSheetOpenChange?: (open: boolean) => void;
   activeMapStyleId?: string;
   onSelectMapStyle?: (id: string) => void;
+  /** Cycle to the next basemap style; returns the new id. Falls
+   *  back to nextMapStyleId + onSelectMapStyle when absent. */
+  onCycleMapStyle?: () => string;
   partnerMapMode?: 'none' | 'theirs' | 'meet';
   onNavigateToPartner?: () => void;
   onTheirRoute?: () => void;
@@ -231,10 +233,11 @@ function DriveMapComponent({
   partnerStale,
   onPartnerPress,
   mapStyleUrl,
-  mapPanelOpen,
-  onMapPanelOpenChange,
+  partnerSheetOpen,
+  onPartnerSheetOpenChange,
   activeMapStyleId,
   onSelectMapStyle,
+  onCycleMapStyle,
   partnerMapMode,
   onNavigateToPartner,
   onTheirRoute,
@@ -253,11 +256,25 @@ function DriveMapComponent({
   // automatic camera move may fight them; tapping recenter clears it and
   // restores the default framing.
   const userCameraRef = useRef<boolean>(false);
-  // Uncontrolled fallback for the action-bar panel (screens that
+  // Uncontrolled fallback for the partner sheet (screens that
   // don't need to open it from elsewhere, e.g. destination preview).
-  const [internalPanelOpen, setInternalPanelOpen] = useState(false);
-  const panelOpen = mapPanelOpen ?? internalPanelOpen;
-  const setPanelOpen = onMapPanelOpenChange ?? setInternalPanelOpen;
+  const [internalSheetOpen, setInternalSheetOpen] = useState(false);
+  const sheetOpen = partnerSheetOpen ?? internalSheetOpen;
+  const setSheetOpen = onPartnerSheetOpenChange ?? setInternalSheetOpen;
+
+  const resolvedStyleId = activeMapStyleId ?? (isDark ? 'dark' : 'liberty');
+  const handleCycleMapStyle = useCallback((): string => {
+    if (onCycleMapStyle) return onCycleMapStyle();
+    const next = nextMapStyleId(resolvedStyleId);
+    onSelectMapStyle?.(next);
+    return next;
+  }, [onCycleMapStyle, onSelectMapStyle, resolvedStyleId]);
+
+  // Basemap cross-fade: a brief surface veil softens the hard tile
+  // swap when the style cycles. Native-driver opacity only, skipped
+  // on first mount, pointer-transparent throughout.
+  const styleVeil = useRef(new Animated.Value(0)).current;
+  const prevStyleUrlRef = useRef<string | null>(null);
 
   const handleRegionChange = useCallback((event: any) => {
     if (event?.nativeEvent?.userInteraction) {
@@ -273,6 +290,20 @@ function DriveMapComponent({
     (isDark
       ? 'https://tiles.openfreemap.org/styles/dark'
       : 'https://tiles.openfreemap.org/styles/liberty');
+
+  useEffect(() => {
+    if (prevStyleUrlRef.current === null) {
+      prevStyleUrlRef.current = styleUrl;
+      return;
+    }
+    if (prevStyleUrlRef.current === styleUrl) return;
+    prevStyleUrlRef.current = styleUrl;
+    styleVeil.stopAnimation();
+    Animated.sequence([
+      Animated.timing(styleVeil, { toValue: 0.55, duration: 110, useNativeDriver: true }),
+      Animated.timing(styleVeil, { toValue: 0, duration: 320, useNativeDriver: true }),
+    ]).start();
+  }, [styleUrl, styleVeil]);
 
   // ── Open external navigation ──────────────────────────────────
   // Journey-aware (PR #33, audit D11): in meet mode the partner
@@ -796,7 +827,7 @@ function DriveMapComponent({
           )}
 
           {/* Partner Location Marker — avatar puck with sonar pulse.
-              Tappable: opens the map action panel with the partner actions. */}
+              Tappable: opens the partner action sheet. */}
           {partnerLocation && (
             <Marker
               id="partner-location-marker"
@@ -1060,13 +1091,16 @@ function DriveMapComponent({
                   accessibilityRole="button"
                   accessibilityLabel={`Select ${label}`}
                 >
+                  {isSelected && (
+                    <AppIcon name="confirm" size={13} color="#FFFFFF" style={{ marginRight: 4 }} />
+                  )}
                   <Text
                     style={[
                       styles.floatingRouteChipText,
                       { color: isSelected ? '#FFFFFF' : colors.onSurface },
                     ]}
                   >
-                    {isSelected ? `✓ ${label}` : label}
+                    {label}
                   </Text>
                 </TouchableOpacity>
               );
@@ -1097,28 +1131,42 @@ function DriveMapComponent({
           </TouchableOpacity>
         )}
 
-        {/* Map action bar (overview only): one vertical pill,
-            layers + recenter. The layers panel carries the style
-            thumbnails, partner actions and the external-maps row —
-            replacing the old style pill, the old dual toolbar and
-            the top-center partner action bar with one entry path.
-            Hidden in navigation, where the recenter button above
-            stays exactly as it was. */}
+        {/* Basemap cross-fade veil (style cycle only). */}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: isDark ? '#0B1220' : '#F5F1E4',
+              opacity: styleVeil,
+              zIndex: 39,
+            },
+          ]}
+        />
+
+        {/* Map action bar (Design A1, overview only): one vertical
+            pill, three buttons — layers cycles the basemap style,
+            external maps, recenter. Partner actions live in the
+            sheet below, opened from the partner puck/card. Hidden
+            in navigation, where the recenter button above stays. */}
         {!isNavigating && (
           <MapActionBar
-            panelOpen={panelOpen}
-            onPanelOpenChange={setPanelOpen}
-            activeMapStyleId={activeMapStyleId ?? (isDark ? 'dark' : 'liberty')}
-            onSelectMapStyle={onSelectMapStyle ?? (() => {})}
+            activeMapStyleId={resolvedStyleId}
+            onCycleMapStyle={handleCycleMapStyle}
+            onRecenter={handleRecenter}
+            onOpenExternalMaps={destination || partnerLocation ? openExternalMaps : null}
+          />
+        )}
+        {!isNavigating && onNavigateToPartner && onTheirRoute && (
+          <MemoPartnerActionSheet
+            open={sheetOpen}
+            onClose={() => setSheetOpen(false)}
             partnerName={partnerName}
-            partnerLocationKnown={!!partnerLocation}
             partnerMapMode={partnerMapMode}
             meetAvailable={meetAvailable}
             theirsAvailable={theirsAvailable}
             onNavigateToPartner={onNavigateToPartner}
             onTheirRoute={onTheirRoute}
-            onRecenter={handleRecenter}
-            onOpenExternalMaps={destination || partnerLocation ? openExternalMaps : null}
           />
         )}
 
@@ -1467,6 +1515,8 @@ const styles = StyleSheet.create({
     bottom: 110,
   },
   floatingRouteChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingVertical: 7,
     paddingHorizontal: 13,
     borderRadius: BorderRadius.full,

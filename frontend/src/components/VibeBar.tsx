@@ -324,7 +324,7 @@ export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}):
             accessibilityLabel="More vibes and options"
             activeOpacity={0.75}
           >
-            <AppIcon name="more" size={20} color={colors.primary} style={{ marginBottom: 4 }} />
+            <AppIcon name="more" size={24} color={colors.primary} style={{ marginBottom: 4 }} />
             <Text style={[styles.moreText, { color: colors.primary }]}>More</Text>
           </TouchableOpacity>
         </ScrollView>

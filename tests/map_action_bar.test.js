@@ -34,18 +34,26 @@ const icons = readSrc('frontend/src/components/iconRegistry.ts');
 const count = (haystack, needle) => haystack.split(needle).length - 1;
 
 describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
-  test('1. One vertical pill, exactly two round buttons: layers + recenter', () => {
-    assert.equal(count(bar, 'styles.barBtn'), 2, 'exactly two bar buttons render');
-    assert.ok(bar.includes('<AppIcon name="layers"'), 'layers button');
-    assert.ok(bar.includes('<AppIcon name="recenter"'), 'recenter button');
+  test('1. Design A1: one vertical pill, exactly three 44dp buttons', () => {
+    assert.equal(count(bar, 'styles.barBtn}'), 2, 'layers + recenter buttons');
+    assert.ok(bar.includes('[styles.barBtn, !onOpenExternalMaps && styles.barBtnDisabled]'), 'external button');
+    assert.ok(bar.includes('<AppIcon name="layers" size={20}'), 'layers cycle button');
+    assert.ok(bar.includes('name="external-link"'), 'external maps button');
+    assert.ok(bar.includes('<AppIcon name="recenter" size={20}'), 'recenter button');
+    assert.ok(bar.includes('width: 44,\n    height: 44,'), 'touch targets are 44dp');
     assert.ok(bar.includes('accessibilityLabel="Recenter map bounds"'), 'recenter label preserved');
-    assert.ok(bar.includes('accessibilityState={{ expanded: panelOpen }}'), 'layers exposes expanded state');
-    assert.ok(bar.includes('Map options. Current style ${activeLabel}.'), 'layers label names current style');
+    assert.ok(
+      bar.includes('accessibilityLabel={`Map style ${activeLabel}. Tap to change.`}'),
+      'layers label names current style'
+    );
     assert.ok(icons.includes("'layers': {"), 'layers icon is registered');
+    for (const gone of ['styleThumb', 'panelOpen', 'onPanelOpenChange', 'MAP_PANEL']) {
+      assert.ok(!bar.includes(gone), `${gone} is gone with the panel`);
+    }
   });
 
   test('2. Old clusters annihilated: style pill, dual toolbar, partner bar', () => {
-    for (const gone of ['mapStylePill', 'partnerActionBar', 'cycleMapStyle', 'partnerBarOpen']) {
+    for (const gone of ['mapStylePill', 'partnerActionBar', 'partnerBarOpen']) {
       assert.ok(!screen.includes(gone), `${gone} is gone from the drive screen`);
     }
     for (const gone of ['mapFloatingToolbar', 'mapToolBtn', 'mapToolDivider']) {
@@ -57,90 +65,68 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
     assert.ok(map.includes('onPress={handleRecenter}'), 'nav recenter still recenters');
   });
 
-  test('3. Panel springs/fades in beside the bar and animates out before unmount', () => {
-    assert.ok(bar.includes('Animated.spring(progress, {'), 'panel entry is a spring');
-    assert.ok(bar.includes('useNativeDriver: true'), 'panel animation on the native driver');
-    assert.ok(bar.includes('outputRange: [14, 0]'), 'slight translateX on entry');
-    assert.ok(bar.includes('opacity: panelOpacity'), 'panel fades with the spring');
-    assert.ok(bar.includes('right: 74'), 'panel sits beside the bar');
-    // Mounted through the closing animation, unmounted when it lands.
-    assert.ok(bar.includes('const [panelMounted, setPanelMounted] = useState(panelOpen);'));
-    assert.ok(bar.includes('if (finished) setPanelMounted(false);'), 'unmount after close animation');
-    assert.ok(bar.includes('accessibilityLabel="Close map options"'), 'tap-outside backdrop closes');
-    assert.ok(bar.includes('onPanelOpenChange(!panelOpen)'), 'layers again toggles closed');
+  test('3. Layers tap cycles style with a name toast; cross-fade veil on the map', () => {
+    assert.ok(bar.includes('export function nextMapStyleId'), 'pure cycle helper');
+    assert.ok(bar.includes('onCycleMapStyle'), 'bar cycles via the screen hook');
+    assert.ok(bar.includes('setToastLabel(mapStyleLabel(nextId))'), 'toast names the new style');
+    assert.ok(bar.includes('useNativeDriver: true'), 'toast animates on the native driver');
+    assert.ok(bar.includes('pointerEvents="none"'), 'toast never blocks the map');
+    assert.ok(map.includes('styleVeil'), 'DriveMap cross-fade veil on style change');
+    assert.ok(screen.includes('onCycleMapStyle={cycleMapStyle}'), 'drive screen wires the cycle');
+    assert.ok(destination.includes('onCycleMapStyle={cycleMapStyle}'), 'destination preview too');
   });
 
-  test('4. Style thumbnails: 2x2, gradient, selected ring + tint, persisted pick', () => {
+  test('4. Cycle order Dark/Light/Mono/Bright; persisted pick unchanged', () => {
     for (const label of ['Dark', 'Light', 'Mono', 'Bright']) {
-      assert.ok(bar.includes(`label: '${label}'`), `${label} thumbnail exists`);
+      assert.ok(bar.includes(`label: '${label}'`), `${label} style exists`);
     }
-    assert.ok(bar.includes('<LinearGradient'), 'gradient thumbnails');
-    assert.ok(bar.includes('borderColor: selected ? colors.cobalt : colors.line'), 'selected = blue border');
-    assert.ok(bar.includes('thumbSelectedTint'), 'selected = tint overlay');
-    assert.ok(bar.includes('accessibilityState={{ selected }}'), 'selected state exposed');
-    // Picking a style keeps the panel open (compare against live map).
-    assert.ok(
-      bar.includes('onPress={() => onSelectMapStyle(option.id)}'),
-      'style pick does not close the panel'
-    );
-    // Persistence unchanged: same storage key the old pill used.
+    const ids = [...bar.matchAll(/\{ id: '(\w+)', label:/g)].map((m) => m[1]);
+    assert.deepEqual(ids, ['dark', 'liberty', 'positron', 'bright'], 'cycle order');
     assert.ok(bar.includes("export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';"));
     assert.ok(bar.includes('AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, id)'), 'pick persists');
     assert.ok(bar.includes('AsyncStorage.getItem(MAP_STYLE_STORAGE_KEY)'), 'pick restores');
   });
 
-  test('5. Partner rows: only when location known, amber/teal, existing handlers', () => {
-    assert.ok(
-      bar.includes('const showPartnerRows = partnerLocationKnown && !!onNavigateToPartner && !!onTheirRoute;'),
-      'partner rows gated on a known partner location'
-    );
+  test('5. Partner sheet: amber/teal rows, existing handlers, dimmed-unavailable', () => {
+    assert.ok(bar.includes('PartnerActionSheet'), 'partner actions live in the sheet');
     assert.ok(bar.includes("'rgba(245, 158, 11,"), 'navigate row is amber');
     assert.ok(bar.includes("'rgba(45, 212, 167,"), 'their-route row is teal');
-    assert.ok(bar.includes("`Navigate to ${partnerName || 'partner'}`"), 'navigate row copy');
+    assert.ok(bar.includes('`Navigate to ${name}`'), 'navigate row copy');
     assert.ok(bar.includes("'Exit meet mode'"), 'active meet row toggles off (PR #33)');
     assert.ok(bar.includes('Their route'), 'their-route row copy');
-    // Wired to the existing handlers — meet/their-route logic untouched.
+    assert.ok(bar.includes('styles.grabHandle'), 'sheet grab handle');
+    assert.ok(bar.includes('accessibilityLabel="Close partner options"'), 'sheet close affordance');
     assert.ok(screen.includes('onNavigateToPartner={handleShowMeetRoute}'));
     assert.ok(screen.includes('onTheirRoute={handleShowPartnerRoute}'));
     assert.ok(screen.includes('partnerMapMode={partnerMapMode}'));
-    // Picking a partner action closes the panel (handlers close it),
-    // except the no-destination explanation, which keeps it open
-    // exactly like the old bar did.
     const theirs = screen.slice(screen.indexOf('const handleShowPartnerRoute'));
     assert.ok(
-      theirs.indexOf('No Destination Yet') < theirs.indexOf('setMapPanelOpen(false)'),
+      theirs.indexOf('No Destination Yet') < theirs.indexOf('setPartnerSheetOpen(false)'),
       'no-destination notify returns before closing'
     );
   });
 
-  test('6. One entry path: puck tap and partner card tap open the same panel', () => {
+  test('6. One entry path: puck tap and partner card tap open the same sheet', () => {
     assert.ok(map.includes('onPress={onPartnerPress}'), 'puck tap wired');
     assert.ok(screen.includes('onPartnerPress={handlePartnerPress}'), 'puck opens via screen handler');
-    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the same panel');
-    assert.ok(screen.includes('setMapPanelOpen(true);'), 'handler opens the one panel (open-only, PR #33 L1)');
-    assert.ok(screen.includes('mapPanelOpen={mapPanelOpen}'), 'panel state is controlled by the screen');
+    assert.ok(screen.includes('onPress={handlePartnerPress}'), 'partner card opens the same sheet');
+    assert.ok(screen.includes('setPartnerSheetOpen(true);'), 'handler opens the one sheet (open-only, PR #33 L1)');
+    assert.ok(screen.includes('partnerSheetOpen={partnerSheetOpen}'), 'sheet state is controlled by the screen');
     assert.ok(screen.includes('No Partner Location Yet'), 'no-location explanation preserved');
   });
 
-  test('7. External maps stays reachable as a small panel row, not a third button', () => {
-    // PR #34: visible copy shortened to fit the compact panel; the
-    // accessibility label below still says the full thing.
-    assert.ok(bar.includes('External maps'), 'external row copy');
+  test('7. External maps is a proper visible bar button (Design A1)', () => {
     assert.ok(
       bar.includes('accessibilityLabel="Open turn-by-turn navigation in external maps"'),
-      'external row label'
+      'external button label'
     );
-    const row = bar.slice(bar.indexOf('onOpenExternalMaps && ('));
-    assert.ok(row.indexOf('closePanel();') < row.indexOf('onOpenExternalMaps();'), 'panel closes, then maps open');
-    // Row hidden when there is no target to open (the old toolbar
-    // button silently no-opped in that case).
+    assert.ok(bar.includes('onPress={onOpenExternalMaps ?? undefined}'), 'external button wired');
+    assert.ok(bar.includes('disabled={!onOpenExternalMaps}'), 'dimmed+disabled with no target, bar shape fixed');
     assert.ok(
       map.includes('onOpenExternalMaps={destination || partnerLocation ? openExternalMaps : null}'),
-      'external row only with a target'
+      'external target only with destination/partner'
     );
-    // The map-failure fallback keeps its own external button.
     assert.ok(map.includes('title="Open in Google Maps"'), 'fallback external button kept');
-    // PR #33: URL built by externalMapsUrl (rounded partner, waypoint).
     const partnerUtil = readSrc('frontend/src/utils/partnerRoute.ts');
     assert.ok(partnerUtil.includes('https://www.google.com/maps/dir/?api=1'), 'external URL builder');
     assert.ok(map.includes('externalMapsUrl({'), 'DriveMap uses the journey-aware builder');
@@ -149,16 +135,13 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
   test('8. Hidden in full-screen navigation; destination preview keeps controls', () => {
     assert.ok(map.includes('{!isNavigating && (\n          <MapActionBar'), 'bar is overview-only');
     assert.ok(
-      screen.includes('if (isNavigating && !navMinimized) setMapPanelOpen(false);'),
-      'entering full-screen nav closes the panel'
+      screen.includes('if (isNavigating && !navMinimized) setPartnerSheetOpen(false);'),
+      'entering full-screen nav closes the sheet'
     );
-    // DestinationScreen depended on the old DriveMap toolbar for
-    // recenter/external; it now gets the same action bar + hook.
     assert.ok(destination.includes('useMapStyle(isDark)'), 'destination preview shares the style hook');
     assert.ok(destination.includes('onSelectMapStyle={selectMapStyle}'), 'destination preview can pick styles');
     assert.ok(destination.includes('mapStyleUrl={activeMapStyleUrl}'), 'destination preview applies the pick');
-    // Uncontrolled panel fallback inside DriveMap for such screens.
-    assert.ok(map.includes('const panelOpen = mapPanelOpen ?? internalPanelOpen;'));
+    assert.ok(map.includes('const sheetOpen = partnerSheetOpen ?? internalSheetOpen;'));
   });
 
   test('9. Vibes More is a bottom sheet: backdrop fade, spring up, grab handle', () => {

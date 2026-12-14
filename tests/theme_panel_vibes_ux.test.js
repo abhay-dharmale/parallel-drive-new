@@ -12,8 +12,10 @@
 //    failure was invisible: broadcastVibe/broadcastMessage
 //    discarded channel.send()'s promise.
 //
-// These tests pin the compact 2x2 panel arithmetic against both
-// map containers, the immediate slide-down close, failure
+// PR #38 (Design A1) deleted that panel entirely: layers tap now
+// cycles the style with a toast. Tests 1-4 pin the A1 bar, the
+// partner sheet, and the drive-screen icon refresh. The rest pin
+// the immediate slide-down close, failure
 // reopen/toast with the custom text preserved, and double-tap
 // protection. Source-contract tests, matching the repo's style;
 // layout numbers are parsed from the source and recomputed here
@@ -41,89 +43,52 @@ const numConst = (src, name) => {
 };
 
 describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
-  test('1. Panel grid cannot wrap: explicit rows of two flex cells, no flexWrap', () => {
-    assert.ok(!bar.includes('flexWrap:'), 'no flexWrap style anywhere in the panel');
-    assert.ok(
-      bar.includes('[MAP_STYLE_OPTIONS.slice(0, 2), MAP_STYLE_OPTIONS.slice(2, 4)]'),
-      'styles render as two explicit rows'
-    );
-    assert.ok(bar.includes('styleRow: {\n    flexDirection: \'row\','), 'each row is horizontal');
-    const wrap = bar.slice(bar.indexOf('styleThumbWrap: {'));
-    assert.ok(wrap.slice(0, 200).includes('flex: 1,'), 'thumbnail cells share the row width');
-    assert.ok(!bar.includes('width: 216'), 'old oversized panel width is gone');
-    assert.ok(!bar.includes('width: 94'), 'old hand-picked thumbnail width is gone');
-  });
-
-  test('2. Panel arithmetic: compact width, derived thumb width, fits both maps', () => {
-    const panelW = numConst(bar, 'MAP_PANEL_WIDTH');
-    const padding = numConst(bar, 'MAP_PANEL_PADDING');
-    const border = numConst(bar, 'MAP_PANEL_BORDER');
-    const gap = numConst(bar, 'MAP_PANEL_GAP');
-    const thumbH = numConst(bar, 'MAP_THUMB_HEIGHT');
-    const labelH = numConst(bar, 'MAP_THUMB_LABEL_HEIGHT');
-    const partnerH = numConst(bar, 'MAP_PARTNER_ROW_HEIGHT');
-    const externalH = numConst(bar, 'MAP_EXTERNAL_ROW_HEIGHT');
-
-    assert.ok(panelW <= 176, `panel is compact (${panelW} <= 176, was 216)`);
-    // The exact root-cause inequality, now satisfied with room:
-    // content width must hold two thumbnails + gap.
-    const contentW = panelW - 2 * border - 2 * padding;
-    const thumbW = (contentW - gap) / 2;
-    assert.ok(2 * thumbW + gap <= contentW, 'two thumbnails + gap fit the content width');
-    assert.ok(thumbW >= 56 && thumbW <= 84, `small thumbnails (${thumbW}px)`);
-    assert.ok(
-      bar.includes(
-        '(MAP_PANEL_WIDTH - 2 * MAP_PANEL_BORDER - 2 * MAP_PANEL_PADDING - MAP_PANEL_GAP) / 2'
-      ),
-      'thumbnail width is derived from the panel, never hand-picked'
-    );
-
-    // Height, recomputed from the same constants the styles use:
-    // cell = 2px thumb border top/bottom + thumb + label.
-    const cellH = 4 + thumbH + labelH;
-    const gridH = 2 * cellH + gap;
-    const dividerH = 1 + 2 * 7; // divider + marginVertical 7
-    const chromeH = 2 * border + 2 * padding;
-    const destinationH = chromeH + gridH + dividerH + externalH;
-    const fullH = destinationH + 2 * partnerH + 2 * 6; // rows + their marginBottom
-
-    // Destination preview map is 220 tall, panel anchored top:14.
+  test('1. Design A1 bar: three 44dp buttons, panel deleted, toast + veil', () => {
+    for (const gone of ['styleThumb', 'MAP_PANEL_WIDTH', 'mapPanelWidthForWindow', 'flexWrap:']) {
+      assert.ok(!bar.includes(gone), `${gone} gone with the panel`);
+    }
+    assert.ok(bar.includes('width: 44,\n    height: 44,'), '44dp touch targets');
+    assert.ok(bar.includes('setToastLabel(mapStyleLabel(nextId))'), 'toast names cycled style');
+    const map = readSrc('frontend/src/components/DriveMap.tsx');
+    assert.ok(map.includes('styleVeil'), 'cross-fade veil on style change');
+    // Bar fits both maps: 3 buttons + dividers + padding.
+    const barH = 3 * 44 + 2 * (1 + 4) + 8;
+    assert.ok(barH + 14 <= 220, `bar (${barH}) fits the 220 destination preview`);
     assert.ok(destination.includes('height: 220'), 'destination preview height pinned');
-    assert.ok(
-      destinationH + 14 <= 220,
-      `panel without partner rows (${destinationH}) fits the 220 destination preview`
-    );
-    // Drive map box is 352 tall.
     assert.ok(/driveMapBox: \{\s+width: '100%',\s+height: 352/.test(screen), 'drive map 352');
-    assert.ok(fullH + 14 <= 352, `full panel (${fullH}) fits the 352 drive map`);
-    // Content-sized: no fixed panel height to cover the map.
-    const panelStyle = bar.slice(bar.indexOf('  panel: {'), bar.indexOf('  styleGrid: {'));
-    assert.ok(!/\n    height:/.test(panelStyle), 'panel height is content-sized, never fixed');
-    assert.ok(panelStyle.includes('right: 74'), 'panel anchored beside the action bar');
-    assert.ok(panelStyle.includes('top: 14'), 'panel aligned with the bar top');
   });
 
-  test('3. Small/landscape safe: width clamps to the window, spring entry kept', () => {
-    assert.ok(bar.includes('useWindowDimensions'), 'panel reacts to window size');
-    assert.ok(
-      bar.includes('Math.max(132, Math.min(MAP_PANEL_WIDTH, windowWidth - 74 - 12))'),
-      'width clamped so a 12px left margin survives narrow screens'
-    );
-    assert.ok(bar.includes('width: mapPanelWidthForWindow(windowWidth)'), 'clamped width applied');
-    assert.ok(bar.includes('Animated.spring(progress, {'), 'smooth spring entry preserved');
-    assert.ok(bar.includes('useNativeDriver: true'), 'animation on the native driver');
+  test('2. Cycle order + persistence (pd.mapStyle.v1 unchanged)', () => {
+    const ids = [...bar.matchAll(/\{ id: '(\w+)', label:/g)].map((m) => m[1]);
+    assert.deepEqual(ids, ['dark', 'liberty', 'positron', 'bright']);
+    assert.ok(bar.includes("export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';"));
+    assert.ok(bar.includes('AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, id)'));
+    assert.ok(screen.includes('onCycleMapStyle={cycleMapStyle}'));
+    assert.ok(destination.includes('onCycleMapStyle={cycleMapStyle}'));
   });
 
-  test('4. Selected style is unmistakable: cobalt ring, tint, check badge, a11y', () => {
-    assert.ok(bar.includes('borderColor: selected ? colors.cobalt : colors.line'), 'cobalt ring');
-    assert.ok(bar.includes('thumbSelectedTint'), 'selected tint overlay');
-    assert.ok(bar.includes('styles.thumbCheck'), 'selected check badge');
-    assert.ok(bar.includes('<AppIcon name="confirm" size={10}'), 'check glyph in the badge');
-    assert.ok(bar.includes('accessibilityState={{ selected }}'), 'selected state exposed');
-    // Border is always 2px: selecting never shifts the layout.
-    const wrap = bar.slice(bar.indexOf('styleThumbWrap: {'));
-    assert.ok(wrap.slice(0, 400).includes('borderWidth: 2,'), 'constant border width');
-    assert.ok(!bar.includes('borderWidth: selected ? 2 : 1'), 'no layout-shifting border toggle');
+  test('3. Partner sheet: spring entry, grab handle, close paths', () => {
+    assert.ok(bar.includes('PartnerActionSheet'));
+    assert.ok(bar.includes('Animated.spring(progress, {'), 'sheet springs in');
+    assert.ok(bar.includes('useNativeDriver: true'), 'native driver');
+    assert.ok(bar.includes('styles.grabHandle'), 'grab handle');
+    assert.ok(bar.includes('accessibilityLabel="Close partner options"'));
+    assert.ok(screen.includes('setPartnerSheetOpen(true);'), 'puck/card open the sheet');
+  });
+
+  test('4. Icon refresh: no emoji/glyph icons on the drive screen', () => {
+    for (const gone of ['🔊', '🔇', '🍃', '`✓ ${', 'Tap to expand ↗']) {
+      assert.ok(!screen.includes(gone), `${gone} replaced by a pack icon`);
+    }
+    assert.ok(screen.includes("name={navVoiceEnabled ? 'volume' : 'mute'}"), 'voice toggle icon');
+    assert.ok(screen.includes('<AppIcon name="leaf"'), 'eco leaf icon');
+    assert.ok(screen.includes('<AppIcon name="swap"'), 'change-destination icon');
+    assert.ok(screen.includes('<AppIcon name="partner" size={20}'), 'waiting banner partner icon');
+    const icons = readSrc('frontend/src/components/iconRegistry.ts');
+    assert.ok(icons.includes("'leaf': {") && icons.includes("'swap': {"), 'new icons registered');
+    const appIcon = readSrc('frontend/src/components/AppIcon.tsx');
+    assert.ok(appIcon.includes('processedSvgCache'), 'perf: processed-SVG cache');
+    assert.ok(appIcon.includes('export default memo(AppIcon);'), 'perf: memoised icon');
   });
 
   test('5. Vibes sheet closes immediately on vibe tap, sliding down', () => {

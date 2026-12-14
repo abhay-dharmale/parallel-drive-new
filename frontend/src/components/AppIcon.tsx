@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { memo, useMemo } from 'react';
 import { View, StyleProp, ViewStyle } from 'react-native';
 import { SvgXml } from 'react-native-svg';
 import { useTheme } from '../utils/theme';
@@ -28,7 +28,12 @@ export interface AppIconProps {
  * Renders verified 2027 vector SVG icons in light/dark variants with exact 24x24 viewBox,
  * 1.7px rounded stroke, and proper semantic theme mapping.
  */
-export default function AppIcon({
+// Processed-SVG cache: tint/stroke string surgery runs once per
+// (icon, theme, colour, stroke) instead of on every render of every
+// icon instance. Bounded by the icon pack size in practice.
+const processedSvgCache = new Map<string, string>();
+
+function AppIcon({
   name,
   size = 24,
   theme,
@@ -81,3 +86,5 @@ export default function AppIcon({
     </View>
   );
 }
+
+export default memo(AppIcon);

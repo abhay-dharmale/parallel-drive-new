@@ -1,5 +1,5 @@
 // Auto-generated from frontend/assets/icons/manifest.json
-// Contains standalone SVG source for all 77 icons in light and dark variants.
+// Contains standalone SVG source for all 79 icons in light and dark variants.
 
 export type IconName =
   | 'home'
@@ -78,7 +78,9 @@ export type IconName =
   | 'speed'
   | 'external-link'
   | 'logout'
-  | 'end-drive';
+  | 'end-drive'
+  | 'leaf'
+  | 'swap';
 
 export interface IconDefinition {
   label: string;
@@ -471,5 +473,15 @@ export const ICON_REGISTRY: Record<IconName, IconDefinition> = {
     label: "End drive",
     light: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#0A1230\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"End drive\"><g><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"4\" stroke=\"#D94F62\"/></g></svg>",
     dark: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EEF2FF\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"End drive\"><g><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"4\" stroke=\"#FF7188\"/></g></svg>",
+  },
+  'leaf': {
+    label: "Eco route",
+    light: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#0A1230\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Eco route\"><g><path d=\"M5 19C5 11 10 5 20 4c-.5 10-6 15-13 15\"/><path d=\"M5 19c2-5 6-9 10-11\"/></g></svg>",
+    dark: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EEF2FF\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Eco route\"><g><path d=\"M5 19C5 11 10 5 20 4c-.5 10-6 15-13 15\"/><path d=\"M5 19c2-5 6-9 10-11\"/></g></svg>",
+  },
+  'swap': {
+    label: "Change",
+    light: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#0A1230\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Change\"><g><path d=\"M4 7h13m-3.5-3.5L17 7l-3.5 3.5\"/><path d=\"M20 17H7m3.5 3.5L7 17l3.5-3.5\"/></g></svg>",
+    dark: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EEF2FF\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" role=\"img\" aria-label=\"Change\"><g><path d=\"M4 7h13m-3.5-3.5L17 7l-3.5 3.5\"/><path d=\"M20 17H7m3.5 3.5L7 17l3.5-3.5\"/></g></svg>",
   },
 };

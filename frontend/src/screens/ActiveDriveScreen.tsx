@@ -311,7 +311,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // route, 'none' is the direct journey. Navigation consumes this
   // same value, so chip/line/HUD/voice can never disagree (D1).
   const [partnerMapMode, setPartnerMapMode] = useState<PartnerMapMode>('none');
-  const [mapPanelOpen, setMapPanelOpen] = useState(false);
+  const [partnerSheetOpen, setPartnerSheetOpen] = useState(false);
   const [appActive, setAppActive] = useState(RNAppState.currentState === 'active');
   const [locationDenied, setLocationDenied] = useState(false);
   useEffect(() => {
@@ -1047,9 +1047,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       : null;
 
   // Full-screen navigation hides the action bar; don't leave the
-  // panel open behind it.
+  // partner sheet open behind it.
   useEffect(() => {
-    if (isNavigating && !navMinimized) setMapPanelOpen(false);
+    if (isNavigating && !navMinimized) setPartnerSheetOpen(false);
   }, [isNavigating, navMinimized]);
 
   // ── Turn-by-turn controls (consume the journey, D1) ───────────────
@@ -1283,7 +1283,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       hasDestination: !!myDestination,
     });
     setPartnerMapMode('none');
-    setMapPanelOpen(false);
+    setPartnerSheetOpen(false);
     if (consequence === 'stop') {
       stopNavigation();
     } else if (consequence === 'retarget') {
@@ -1307,9 +1307,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    // Open-only (L1): a double-tap used to toggle the panel shut and
-    // read as broken. The panel has its own close affordances.
-    setMapPanelOpen(true);
+    // Open-only (L1): a double-tap used to toggle the sheet shut and
+    // read as broken. The sheet has its own close affordances.
+    setPartnerSheetOpen(true);
   }, [partnerMapLocation, activePartnerName, notify]);
 
   const handleShowPartnerRoute = useCallback(() => {
@@ -1340,7 +1340,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setMapPanelOpen(false);
+    setPartnerSheetOpen(false);
     setPartnerMapMode('theirs');
   }, [partnerMapMode, exitPartnerMode, myDestination, partnerMapLocation, freshness, activePartnerName, notify]);
 
@@ -1384,7 +1384,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setMapPanelOpen(false);
+    setPartnerSheetOpen(false);
     setPartnerMapMode('meet');
   }, [
     partnerMapMode, exitPartnerMode, partnerMapLocation, myLocation,
@@ -1403,13 +1403,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     freshness !== 'offline' && freshness !== 'none';
 
   // Android back unwinds layers before the end-drive confirm (D9):
-  // panel → meet/theirs → minimise nav → music tab → end confirm.
+  // partner sheet → meet/theirs → minimise nav → music tab → end confirm.
   useEffect(() => {
     if (previewOverrides) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const action = resolveBackAction({
         endConfirmOpen,
-        panelOpen: mapPanelOpen,
+        panelOpen: partnerSheetOpen,
         mode: partnerMapMode,
         isNavigating,
         navMinimized,
@@ -1420,7 +1420,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           if (!endingRef.current) setEndConfirmOpen(false);
           return true;
         case 'close-panel':
-          setMapPanelOpen(false);
+          setPartnerSheetOpen(false);
           return true;
         case 'exit-partner-mode':
           exitPartnerMode();
@@ -1439,7 +1439,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     });
     return () => sub.remove();
   }, [
-    previewOverrides, endConfirmOpen, mapPanelOpen, partnerMapMode,
+    previewOverrides, endConfirmOpen, partnerSheetOpen, partnerMapMode,
     isNavigating, navMinimized, activeTab, exitPartnerMode,
   ]);
 
@@ -1482,8 +1482,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     });
   }, [sessionId, previewOverrides, intentLoaded, partnerMapMode, isNavigating, navMinimized]);
 
-  // ── Map style (layers panel thumbnails; pick persists) ───────────
-  const { activeMapStyle, activeMapStyleUrl, selectMapStyle } = useMapStyle(isDark);
+  // ── Map style (layers button cycles; pick persists) ──────────────
+  const { activeMapStyle, activeMapStyleUrl, selectMapStyle, cycleMapStyle } = useMapStyle(isDark);
 
   const handleSelectRoute = useCallback((route: RouteOption) => {
     // Alternative selection is direct-journey UI (D16): while a
@@ -1919,10 +1919,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
               mapStyleUrl={activeMapStyleUrl}
-              mapPanelOpen={mapPanelOpen}
-              onMapPanelOpenChange={setMapPanelOpen}
+              partnerSheetOpen={partnerSheetOpen}
+              onPartnerSheetOpenChange={setPartnerSheetOpen}
               activeMapStyleId={activeMapStyle.id}
               onSelectMapStyle={selectMapStyle}
+              onCycleMapStyle={cycleMapStyle}
               partnerMapMode={partnerMapMode}
               meetAvailable={meetAvailable}
               theirsAvailable={theirsAvailable}
@@ -2125,7 +2126,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     style={{ marginLeft: 10 }}
                   >
-                    <Text style={{ fontSize: 20 }}>{navVoiceEnabled ? '🔊' : '🔇'}</Text>
+                    <AppIcon name={navVoiceEnabled ? 'volume' : 'mute'} size={20} color={colors.onBackground} />
                   </TouchableOpacity>
                 </View>
               </View>
@@ -2172,7 +2173,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km`
                         : `${activeDistanceKm} km`}
                     </Text>
-                    <Text style={styles.navEcoIcon}> 🍃</Text>
+                    <AppIcon name="leaf" size={15} color="#22C55E" style={{ marginLeft: 5 }} />
                   </View>
                   <Text style={[styles.navDistanceEtaSub, { color: colors.onSurfaceVariant }]}>
                     {navArrived
@@ -2300,6 +2301,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 <View style={[styles.waitingHeroBanner, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}>
                   <View style={styles.waitingHeroLeft}>
                     <View style={[styles.waitingPulseDot, { backgroundColor: colors.cobalt }]} />
+                    <AppIcon name="partner" size={20} color={colors.cobalt} style={{ marginRight: 10 }} />
                     <View style={{ flex: 1 }}>
                       <Text style={[styles.waitingHeroTitle, { color: colors.onBackground }]}>
                         Waiting for partner to join
@@ -2339,13 +2341,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <Text style={styles.navMinimizedBannerSub} numberOfLines={1}>
                       {navArrived
                         ? journeyKind === 'meet' && !myDestination
-                          ? `You have met ${activePartnerName} · Tap to expand ↗`
-                          : 'You have arrived · Tap to expand ↗'
+                          ? `You have met ${activePartnerName} · Tap to expand`
+                          : 'You have arrived · Tap to expand'
                         : `${activeSteps[navProgress?.currentStepIndex ?? 0]?.maneuver?.instruction || 'Follow route'}${
                             navProgress?.distanceToNextManeuverMeters != null
                               ? ` · in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`
                               : ''
-                          } · Tap to expand ↗`}
+                          } · Tap to expand`}
                     </Text>
                   </View>
                 </TouchableOpacity>
@@ -2377,7 +2379,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       onPress={() => setDestModalOpen(true)}
                       style={[styles.changeDestBtn, { borderColor: colors.line }]}
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Change destination"
                     >
+                      <AppIcon name="swap" size={13} color={colors.cobalt} style={{ marginRight: 5 }} />
                       <Text style={[styles.changeDestBtnText, { color: colors.cobalt }]}>Change</Text>
                     </TouchableOpacity>
                   </View>
@@ -2417,9 +2422,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                               accessibilityRole="button"
                               accessibilityLabel={`Route ${idx + 1}: ${km} km`}
                             >
-                              <Text style={[styles.multiRouteTime, { color: isSelected ? '#FFFFFF' : colors.onBackground }]}>
-                                {isSelected ? `✓ ${km} km` : `${km} km`}
-                              </Text>
+                              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                                {isSelected && (
+                                  <AppIcon name="confirm" size={13} color="#FFFFFF" style={{ marginRight: 4 }} />
+                                )}
+                                <Text style={[styles.multiRouteTime, { color: isSelected ? '#FFFFFF' : colors.onBackground }]}>
+                                  {`${km} km`}
+                                </Text>
+                              </View>
                               <Text style={[styles.multiRouteSub, { color: isSelected ? 'rgba(255,255,255,0.85)' : colors.onSurfaceVariant }]}>
                                 {`${labelTag} · ${km} km`}
                               </Text>
@@ -3301,6 +3311,8 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   changeDestBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: BorderRadius.pill,

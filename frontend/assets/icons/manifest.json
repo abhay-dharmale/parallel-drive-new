@@ -8,7 +8,7 @@
     "light",
     "dark"
   ],
-  "totalIcons": 77,
+  "totalIcons": 79,
   "icons": [
     {
       "name": "home",
@@ -471,6 +471,18 @@
       "label": "End drive",
       "light": "light/end-drive.svg",
       "dark": "dark/end-drive.svg"
+    },
+    {
+      "name": "leaf",
+      "label": "Eco route",
+      "light": "light/leaf.svg",
+      "dark": "dark/leaf.svg"
+    },
+    {
+      "name": "swap",
+      "label": "Change",
+      "light": "light/swap.svg",
+      "dark": "dark/swap.svg"
     }
   ]
 }
