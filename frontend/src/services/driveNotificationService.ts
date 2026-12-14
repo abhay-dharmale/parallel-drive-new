@@ -59,6 +59,21 @@ export function registerDriveTransportHandlers(
   transportHandlers = handlers;
 }
 
+/**
+ * Invoke the Music tab's registered transport handler from another
+ * surface (drive-screen mini-player, PR #39). Same handlers the
+ * notification actions call, so sync broadcasts can never diverge.
+ * Returns false when no handlers are registered (music tab never
+ * mounted) so the caller can fall back to opening the Music tab.
+ */
+export function invokeDriveTransport(
+  action: 'togglePlayPause' | 'next' | 'previous'
+): boolean {
+  if (!transportHandlers) return false;
+  transportHandlers[action]();
+  return true;
+}
+
 let setupDone = false;
 let lastPresentedSignature: string | null = null;
 

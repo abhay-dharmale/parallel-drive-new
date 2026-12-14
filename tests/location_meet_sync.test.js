@@ -156,9 +156,11 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     assert.ok(ctx.includes('myProximitySmootherRef'), 'own fixes are smoothed');
     assert.ok(ctx.includes('calculateProximity('), 'proximity computed from the smoothed points');
 
-    const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
-    assert.ok(screen.includes('bucketDistanceMeters(effectiveDistance)'), 'hero distance is bucketed');
-    assert.ok(screen.includes("distNumber: '<25'"), 'together range renders as <25');
+    // PR #39: hero distance retired with the partner card redesign;
+    // bucketing now lives in driveScreenFormat's gap distance.
+    const fmt = readSrc('frontend/src/utils/driveScreenFormat.ts');
+    assert.ok(fmt.includes('Math.round(distanceMeters / 5) * 5'), 'partner gap distance is bucketed');
+    assert.ok(fmt.includes("'Together · <25 m'"), 'together range renders as <25');
 
     // Functional: the buckets and the damping actually behave.
     const {
