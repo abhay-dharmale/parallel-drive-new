@@ -20,6 +20,7 @@ import AppIcon from './AppIcon';
 import AppButton from './AppButton';
 import MapActionBar, { MemoPartnerActionSheet, nextMapStyleId } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
+import { routeBadgeLabel } from '../utils/driveScreenFormat';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -884,7 +885,7 @@ function DriveMapComponent({
                   layout={{ visibility: altVisibility }}
                   paint={{
                     'line-color': '#000000',
-                    'line-width': 28,
+                    'line-width': 44,
                     'line-opacity': 0.001,
                   }}
                   onPress={() => {
@@ -1010,14 +1011,21 @@ function DriveMapComponent({
             const coords = route.geometry?.coordinates;
             if (!coords || coords.length < 2) return null;
             const badgeCoord = routeBadgeCoords[route.id] || coords[Math.floor(coords.length / 2)];
-            const kmLabel = `${(route.distanceMeters / 1000).toFixed(1)} km`;
+            const badgeLabel = routeBadgeLabel(route, isSelected);
 
             return (
               <Marker key={`route-badge-${route.id}`} id={`route-badge-${route.id}`} lngLat={badgeCoord}>
                 <TouchableOpacity
                   onPress={() => onSelectRoute?.(route)}
                   activeOpacity={0.8}
-                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
+                  accessibilityLabel={
+                    isSelected
+                      ? `Selected route, ${badgeLabel}`
+                      : `Select route, ${routeBadgeLabel(route, true)}`
+                  }
                   style={[
                     styles.mapRouteBadge,
                     isSelected ? styles.mapRouteBadgeActive : styles.mapRouteBadgeInactive,
@@ -1037,76 +1045,13 @@ function DriveMapComponent({
                       { color: isSelected ? '#FFFFFF' : colors.onSurface },
                     ]}
                   >
-                    {kmLabel}
+                    {badgeLabel}
                   </Text>
                 </TouchableOpacity>
               </Marker>
             );
           })}
         </Map>
-
-        {/* Floating Route Selection Chips on Map (Google Maps Style) */}
-        {alternativeRoutes && alternativeRoutes.length > 1 && (
-          <View
-            style={[
-              styles.floatingRoutesBar,
-              isNavigating ? styles.floatingRoutesBarNavigating : styles.floatingRoutesBarOverview,
-              {
-                backgroundColor: isDark
-                  ? 'rgba(15, 23, 42, 0.94)'
-                  : 'rgba(255, 255, 255, 0.96)',
-                borderColor: colors.line,
-              },
-            ]}
-          >
-            {alternativeRoutes.map((route, idx) => {
-              const isSelected = selectedRouteId
-                ? route.id === selectedRouteId
-                : route.isPrimary;
-              const kmLabel = `${(route.distanceMeters / 1000).toFixed(1)} km`;
-              const label = idx === 0 ? `${kmLabel} · Fastest` : `${kmLabel} · Alt ${idx}`;
-
-              return (
-                <TouchableOpacity
-                  key={`floating-route-${route.id}`}
-                  onPress={() => {
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                    onSelectRoute?.(route);
-                  }}
-                  activeOpacity={0.8}
-                  style={[
-                    styles.floatingRouteChip,
-                    isSelected
-                      ? {
-                          backgroundColor: colors.cobalt,
-                          borderColor: colors.cobalt,
-                        }
-                      : {
-                          backgroundColor: isDark
-                            ? 'rgba(255, 255, 255, 0.08)'
-                            : 'rgba(10, 18, 48, 0.05)',
-                          borderColor: colors.line,
-                        },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Select ${label}`}
-                >
-                  {isSelected && (
-                    <AppIcon name="confirm" size={13} color="#FFFFFF" style={{ marginRight: 4 }} />
-                  )}
-                  <Text
-                    style={[
-                      styles.floatingRouteChipText,
-                      { color: isSelected ? '#FFFFFF' : colors.onSurface },
-                    ]}
-                  >
-                    {label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        )}
 
         {/* Navigation-mode recenter (unchanged) */}
         {isNavigating && (
@@ -1496,35 +1441,5 @@ const styles = StyleSheet.create({
     ...Typography.labelLg,
     fontWeight: '700',
     fontSize: 13,
-  },
-  floatingRoutesBar: {
-    position: 'absolute',
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 5,
-    borderRadius: BorderRadius.full,
-    borderWidth: 1,
-    zIndex: 99,
-    elevation: 8,
-  },
-  floatingRoutesBarOverview: {
-    bottom: 20,
-  },
-  floatingRoutesBarNavigating: {
-    bottom: 110,
-  },
-  floatingRouteChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 7,
-    paddingHorizontal: 13,
-    borderRadius: BorderRadius.full,
-    marginHorizontal: 3,
-    borderWidth: 1,
-  },
-  floatingRouteChipText: {
-    fontSize: 12,
-    fontWeight: '700',
   },
 });

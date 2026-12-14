@@ -26,14 +26,12 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
       'stale threshold is 15s of fix age (PR #33: one freshness truth)'
     );
     assert.ok(screen.includes('partnerFreshness(partnerLastFixAt, nowTick)'), 'screen derives freshness from the watermark + tick');
-    assert.ok(screen.includes('Last seen ${ageSecs}s ago'), 'seconds last-seen copy');
-    assert.ok(
-      screen.includes('Last seen ${Math.floor(ageSecs / 60)}m ago'),
-      'minutes last-seen copy past 60s'
-    );
-    assert.ok(screen.includes('PartnerLastSeenText'), 'self-ticking last-seen component renders it');
+    // PR #39: last-seen copy derives from partnerLastSeenLabel on the
+    // screen tick and renders in the partner card subtitle.
+    assert.ok(screen.includes('last seen ${'), 'last-seen copy');
+    assert.ok(screen.includes('staleLabel: partnerStale ? partnerLastSeenLabel : null'), 'stale label reaches partner card');
     assert.ok(screen.includes('partnerStale={partnerStale}'), 'staleness reaches the map');
-    assert.ok(screen.includes('PARTNER · LAST SEEN'), 'card stops claiming LIVE when stale');
+    assert.ok(screen.includes("'Last seen'"), 'card stops claiming Live when stale');
     assert.ok(
       partnerUtil.includes('PARTNER_OFFLINE_MS = 120_000'),
       'the 2-minute marker hide threshold is kept'

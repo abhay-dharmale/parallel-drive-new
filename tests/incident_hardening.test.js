@@ -99,7 +99,7 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
   await t.test('4. ActiveDriveScreen: taller map, partner-route fetch, style filter', () => {
     const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     const box = drive.slice(drive.indexOf('driveMapBox:'));
-    assert.ok(/driveMapBox: \{\s+width: '100%',\s+height: 352/.test(drive), 'map box is 352 tall');
+    assert.ok(/embeddedMapContainer: \{\s+height: 416/.test(drive), 'map container 416 tall (PR #39)');
     assert.ok(box.length > 0, 'driveMapBox style exists');
     // PR #33: the fetch moved into usePartnerRoute (one lifecycle).
     const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');

@@ -55,7 +55,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     const barH = 3 * 44 + 2 * (1 + 4) + 8;
     assert.ok(barH + 14 <= 220, `bar (${barH}) fits the 220 destination preview`);
     assert.ok(destination.includes('height: 220'), 'destination preview height pinned');
-    assert.ok(/driveMapBox: \{\s+width: '100%',\s+height: 352/.test(screen), 'drive map 352');
+    assert.ok(/embeddedMapContainer: \{\s+height: 416/.test(screen), 'drive map 416 (PR #39)');
   });
 
   test('2. Cycle order + persistence (pd.mapStyle.v1 unchanged)', () => {
