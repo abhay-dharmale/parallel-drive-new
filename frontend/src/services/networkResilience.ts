@@ -151,6 +151,11 @@ export class OfflineQueue<T> {
     return fresh;
   }
 
+  /** Discard all queued items (e.g. on session end or unmount). */
+  clear(): void {
+    this.items = [];
+  }
+
   get size(): number {
     return this.items.length;
   }

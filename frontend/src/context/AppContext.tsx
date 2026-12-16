@@ -3684,6 +3684,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // Success clears the failure streak (PR #22).
           heartbeatFailuresRef.current = 0;
           deriveConnectionQuality();
+          if (channelSubscribedRef.current && channelRef.current) {
+            flushQueuedBroadcasts(channelRef.current);
+          }
           const data = (await res.json()) as {
             status: string;
             terminationReason?: string;
@@ -3930,6 +3933,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       connectionQualityRef.current = 'live';
       gpsWeakSinceRef.current = null;
       gpsWeakRef.current = false;
+      clearReceiverWatchdog();
+      clearQueuedBroadcasts();
       void locationService.stopLocationTracking();
     }
   }, [
@@ -4240,18 +4245,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     };
 
     // Immediate first tick (a fresh start/resume shouldn't wait a full
-    // interval for its first correction), then every 1s (was 2s — at
-    // 2s the authority's position could be a full tick stale before a
-    // drift was even measurable, and the offset stayed recognisable).
-    void sendTick();
-    const timer = setInterval(
-      () => void sendTick(),
-      tickIntervalMs(connectionQualityRef.current)
-    );
+    // interval for its first correction), then dynamically reschedule using
+    // tickIntervalMs(connectionQualityRef.current) so cadence adapts as
+    // connection quality shifts between 'live' and 'weak'.
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextTick = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        void sendTick().finally(() => {
+          scheduleNextTick();
+        });
+      }, tickIntervalMs(connectionQualityRef.current));
+    };
+    void sendTick().finally(() => {
+      scheduleNextTick();
+    });
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
     };
   }, [
     state.music.isPlaying,
@@ -4267,6 +4279,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // background task otherwise keeps writing GPS with no UI and
       // no session state to ever stop it. The task's own fail-closed
       // session check is the backstop; this is the clean path.
+      clearReceiverWatchdog();
+      clearQueuedBroadcasts();
       void locationService.stopLocationTracking();
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
@@ -4630,6 +4644,10 @@ export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
       .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
       .catch(() => {});
   }
+}
+
+export function clearQueuedBroadcasts(): void {
+  queuedBroadcasts.clear();
 }
 
 async function sendOrQueue(
