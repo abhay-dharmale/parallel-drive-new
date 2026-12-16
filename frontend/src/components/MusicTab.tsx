@@ -2710,6 +2710,8 @@ export default MusicTab;
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+    minHeight: 0,
+    overflow: 'hidden',
     paddingHorizontal: 26,
     paddingTop: Spacing.sm,
   },
@@ -3159,6 +3161,7 @@ const styles = StyleSheet.create({
   },
   resultsArea: {
     flex: 1,
+    minHeight: 0,
   },
   resultsListContent: {
     paddingTop: 4,

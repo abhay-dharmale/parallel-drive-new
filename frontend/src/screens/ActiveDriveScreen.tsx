@@ -1808,7 +1808,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       )}
 
       {/* ── Main Tab Content ────────────────────────────────────── */}
-      <View style={styles.content}>
+      <View style={styles.content} collapsable={false}>
         {/* Drive Tab Wrapper */}
         <View
           pointerEvents={activeTab === 'drive' ? 'auto' : 'none'}
@@ -2648,14 +2648,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
         {/* Music Tab: lazy-mounted on first visit, then kept mounted
             (persistent offscreen when on Drive tab, zero background audio
-            interruption). It used to be mounted from drive start, so its
-            ~2,100 lines re-rendered on every drive-screen render — a
-            constant lag tax while looking at the map. */}
+            interruption). Pinned to StyleSheet.absoluteFillObject so Yoga
+            always bounds MusicTab's FlatList to the visible viewport
+            instead of growing to unbounded intrinsic content height when
+            hidden (which caused Android ScrollView to freeze mid-list). */}
         <View
+          collapsable={false}
           pointerEvents={activeTab === 'music' ? 'auto' : 'none'}
           style={[
-            styles.tabContentWrap,
-            styles.musicContainer,
+            styles.musicLayer,
             activeTab !== 'music' && styles.hiddenTabContent,
           ]}
         >
@@ -3043,6 +3044,7 @@ const styles = StyleSheet.create({
   },
   content: {
     flex: 1,
+    overflow: 'hidden',
   },
   driveScroll: {
     flex: 1,
@@ -3641,12 +3643,15 @@ const styles = StyleSheet.create({
   tabContentWrap: {
     flex: 1,
   },
+  musicLayer: {
+    ...StyleSheet.absoluteFillObject,
+    overflow: 'hidden',
+    zIndex: 1,
+  },
   hiddenTabContent: {
-    position: 'absolute',
-    top: -99999,
-    left: -99999,
     opacity: 0,
     zIndex: -1,
+    transform: [{ translateX: -99999 }],
   },
   fullscreenMapContainer: {
     position: 'absolute',

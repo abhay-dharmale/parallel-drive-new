@@ -86,3 +86,20 @@ test('AppContext resets appSelectorStore on provider unmount only, not on sessio
   const unmountBlock = ctx.slice(unmountIdx, unmountEnd);
   assert.match(unmountBlock, /appSelectorStore\.setState\(initialState\)/);
 });
+
+test('ActiveDriveScreen and MusicTab bound FlatList viewport cleanly across tab switches', () => {
+  const drive = fs.readFileSync(
+    path.join(repoRoot, 'frontend/src/screens/ActiveDriveScreen.tsx'),
+    'utf8'
+  );
+  assert.match(drive, /musicLayer:\s*\{[\s\S]*?\.\.\.StyleSheet\.absoluteFillObject/);
+  assert.equal(/hiddenTabContent:\s*\{[^}]*top:\s*-99999/.test(drive), false);
+  assert.match(drive, /hiddenTabContent:\s*\{[\s\S]*?translateX:\s*-99999/);
+
+  const musicTab = fs.readFileSync(
+    path.join(repoRoot, 'frontend/src/components/MusicTab.tsx'),
+    'utf8'
+  );
+  assert.match(musicTab, /resultsArea:\s*\{[\s\S]*?minHeight:\s*0/);
+  assert.match(musicTab, /container:\s*\{[\s\S]*?minHeight:\s*0/);
+});
