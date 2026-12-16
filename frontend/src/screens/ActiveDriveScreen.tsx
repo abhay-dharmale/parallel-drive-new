@@ -28,7 +28,7 @@ import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { useNotification } from '../context/NotificationContext';
 import {
-  useAppState,
+  useAppSelector,
   useAppDispatch,
   useChannel,
   broadcastDestinationSet,
@@ -68,11 +68,13 @@ import NotificationSettingsModal from '../components/NotificationSettingsModal';
 import AppIcon, { IconName } from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
+import { musicSliceEqual } from '../utils/selectorStore';
+import { useRenderCounter } from '../utils/renderCounter';
 import {
   destinationSubtitle,
   partnerSubtitle,
-  SAGE_WASH_BUTTON,
-  GHOST_BUTTON,
+  sageWashButton,
+  ghostButton,
 } from '../utils/driveScreenFormat';
 import { invokeDriveTransport } from '../services/driveNotificationService';
 import {
@@ -223,7 +225,10 @@ const DriveMusicMiniPlayer = React.memo(function DriveMusicMiniPlayer(props: {
           >
             {props.title}
           </Text>
-          <Text style={styles.miniPlayerSub} numberOfLines={1}>
+          <Text
+            style={[styles.miniPlayerSub, { color: props.isDark ? '#93A3C4' : '#6B7391' }]}
+            numberOfLines={1}
+          >
             {props.subtitle}
           </Text>
         </View>
@@ -239,11 +244,20 @@ const DriveMusicMiniPlayer = React.memo(function DriveMusicMiniPlayer(props: {
       </TouchableOpacity>
       <TouchableOpacity
         onPress={props.onToggle}
-        style={styles.miniPlayerPlayBtn}
+        style={[
+          styles.miniPlayerPlayBtn,
+          props.isDark
+            ? null
+            : { backgroundColor: '#0A1230' },
+        ]}
         accessibilityRole="button"
         accessibilityLabel={props.isPlaying ? 'Pause music' : 'Play music'}
       >
-        <AppIcon name={props.isPlaying ? 'pause' : 'play'} size={17} color="#0A1230" />
+        <AppIcon
+          name={props.isPlaying ? 'pause' : 'play'}
+          size={17}
+          color={props.isDark ? '#0A1230' : '#FFFFFF'}
+        />
       </TouchableOpacity>
       <TouchableOpacity
         onPress={props.onNext}
@@ -260,9 +274,48 @@ const DriveMusicMiniPlayer = React.memo(function DriveMusicMiniPlayer(props: {
 
 export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
   const { colors, isDark, setMode, toggleTheme } = useTheme();
+  const sageBtn = sageWashButton(isDark);
+  const ghostBtn = ghostButton(isDark);
   const insets = useSafeAreaInsets();
 
-  const appState = useAppState();
+  useRenderCounter('ActiveDriveScreen');
+  // PR #41 narrow subscriptions: this screen legitimately needs
+  // location/partner slices for the map, but music position ticks
+  // (~2x/sec) and unrelated dispatches must not re-render it (and
+  // through it, the kept-alive MusicTab). appState is reassembled
+  // from slices so the body below is unchanged.
+  const musicSlice = useAppSelector((state) => state.music, musicSliceEqual);
+  const sessionSlice = useAppSelector((state) => state.session);
+  const partnerSlice = useAppSelector((state) => state.partner);
+  const partnerLocationSlice = useAppSelector((state) => state.partnerLocation);
+  const partnerLastFixAtSlice = useAppSelector((state) => state.partnerLastFixAt);
+  const connectionQualitySlice = useAppSelector((state) => state.connectionQuality);
+  const gpsWeakSlice = useAppSelector((state) => state.gpsWeak);
+  const myLocationSlice = useAppSelector((state) => state.myLocation);
+  const myDestinationSlice = useAppSelector((state) => state.myDestination);
+  const lastVibeSlice = useAppSelector((state) => state.lastVibe);
+  const routeProposalSlice = useAppSelector((state) => state.routeProposal);
+  const navInviteSlice = useAppSelector((state) => state.navInvite);
+  const userSlice = useAppSelector((state) => state.user);
+  const acceptedRouteSlice = useAppSelector(
+    (state) => state.acceptedAlternativeRoute
+  );
+  const appState = {
+    music: musicSlice,
+    session: sessionSlice,
+    partner: partnerSlice,
+    partnerLocation: partnerLocationSlice,
+    partnerLastFixAt: partnerLastFixAtSlice,
+    connectionQuality: connectionQualitySlice,
+    gpsWeak: gpsWeakSlice,
+    myLocation: myLocationSlice,
+    myDestination: myDestinationSlice,
+    lastVibe: lastVibeSlice,
+    routeProposal: routeProposalSlice,
+    navInvite: navInviteSlice,
+    user: userSlice,
+    acceptedAlternativeRoute: acceptedRouteSlice,
+  };
   const dispatch = useAppDispatch();
   const channel = useChannel();
   const { notify, registerNavigationHandler } = useNotification();
@@ -2258,9 +2311,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         }
                       }}
                       accessibilityLabel="Start in-app road navigation"
-                      textStyle={{ color: SAGE_WASH_BUTTON.color }}
+                      textStyle={{ color: sageBtn.color }}
                       style={[
                         styles.sageWashBtn,
+                        {
+                          backgroundColor: sageBtn.backgroundColor,
+                          borderColor: sageBtn.borderColor,
+                        },
                         !isNavigating && activeSteps.length === 0
                           ? styles.sageWashBtnDisabled
                           : null,
@@ -2318,9 +2375,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         }
                       }}
                       accessibilityLabel={`Start navigation to ${activePartnerName}`}
-                      textStyle={{ color: SAGE_WASH_BUTTON.color }}
+                      textStyle={{ color: sageBtn.color }}
                       style={[
                         styles.sageWashBtn,
+                        {
+                          backgroundColor: sageBtn.backgroundColor,
+                          borderColor: sageBtn.borderColor,
+                        },
                         !isNavigating && activeSteps.length === 0
                           ? styles.sageWashBtnDisabled
                           : null,
@@ -2432,7 +2493,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <TouchableOpacity
                       onPress={handleShowMeetRoute}
                       activeOpacity={0.85}
-                      style={[styles.partnerCardBtn, styles.sageWashSurface]}
+                      style={[styles.partnerCardBtn, { backgroundColor: sageBtn.backgroundColor, borderColor: sageBtn.borderColor, borderWidth: 1 }]}
                       accessibilityRole="button"
                       accessibilityState={{ selected: partnerMapMode === 'meet' }}
                       accessibilityLabel={
@@ -2441,7 +2502,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           : `Navigate to ${activePartnerName}`
                       }
                     >
-                      <Text style={styles.partnerCardBtnText} numberOfLines={1}>
+                      <Text style={[styles.partnerCardBtnText, { color: sageBtn.color }]} numberOfLines={1}>
                         {partnerMapMode === 'meet'
                           ? 'Exit meet'
                           : `Navigate to ${activePartnerName}`}
@@ -2450,7 +2511,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <TouchableOpacity
                       onPress={handleShowPartnerRoute}
                       activeOpacity={0.85}
-                      style={[styles.partnerCardBtn, styles.ghostSurface]}
+                      style={[styles.partnerCardBtn, { backgroundColor: ghostBtn.backgroundColor, borderColor: ghostBtn.borderColor, borderWidth: 1 }]}
                       accessibilityRole="button"
                       accessibilityState={{ selected: partnerMapMode === 'theirs' }}
                       accessibilityLabel={
@@ -2459,7 +2520,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           : `Show ${activePartnerName}'s route`
                       }
                     >
-                      <Text style={styles.partnerCardBtnText} numberOfLines={1}>
+                      <Text style={[styles.partnerCardBtnText, { color: ghostBtn.color }]} numberOfLines={1}>
                         {partnerMapMode === 'theirs' ? 'Hide route' : 'Their route'}
                       </Text>
                     </TouchableOpacity>
@@ -3783,22 +3844,10 @@ const styles = StyleSheet.create({
   // ── PR #39 approved redesign ──
   sageWashBtn: {
     flex: 1,
-    backgroundColor: SAGE_WASH_BUTTON.backgroundColor,
-    borderColor: SAGE_WASH_BUTTON.borderColor,
-    borderWidth: SAGE_WASH_BUTTON.borderWidth,
+    borderWidth: 1,
   },
   sageWashBtnDisabled: {
     opacity: 0.45,
-  },
-  sageWashSurface: {
-    backgroundColor: SAGE_WASH_BUTTON.backgroundColor,
-    borderColor: SAGE_WASH_BUTTON.borderColor,
-    borderWidth: SAGE_WASH_BUTTON.borderWidth,
-  },
-  ghostSurface: {
-    backgroundColor: GHOST_BUTTON.backgroundColor,
-    borderColor: GHOST_BUTTON.borderColor,
-    borderWidth: GHOST_BUTTON.borderWidth,
   },
   partnerSlotMinHeight: {
     minHeight: 132,

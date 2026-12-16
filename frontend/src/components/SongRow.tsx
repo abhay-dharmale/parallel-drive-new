@@ -5,6 +5,7 @@ import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { Song } from '../context/AppContext';
 import { formatDuration } from '../utils/proximity';
 import AppIcon from './AppIcon';
+import { useRenderCounter } from '../utils/renderCounter';
 
 interface SongRowProps {
   song: Song;
@@ -29,6 +30,7 @@ function cleanHtmlEntities(str: string): string {
 }
 
 function SongRow({ song, isPlaying, isLoading, onPress }: SongRowProps): React.ReactElement {
+  useRenderCounter('SongRow');
   const { colors, isDark } = useTheme();
 
   return (
@@ -66,7 +68,7 @@ function SongRow({ song, isPlaying, isLoading, onPress }: SongRowProps): React.R
             cachePolicy="memory-disk"
             priority="low"
             recyclingKey={song.id}
-            transition={150}
+            transition={0}
           />
         ) : (
           <View

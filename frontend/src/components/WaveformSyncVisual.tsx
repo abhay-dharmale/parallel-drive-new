@@ -26,29 +26,32 @@ function WaveBar({
   total: number;
   color: string;
 }): React.ReactElement {
-  const height = useSharedValue(index % 2 === 0 ? 14 : 26);
+  // PR #41: animate scaleY (transform, compositor-only) instead of
+  // height (layout). Nine bars animating height forced a layout
+  // pass every frame on the UI thread while the list scrolled.
+  const scale = useSharedValue(index % 2 === 0 ? 0.4 : 0.75);
 
   useEffect(() => {
     if (isPlaying) {
-      const minH = 8 + (index % 3) * 4;
-      const maxH = 28 + ((total - index) % 4) * 8;
+      const minS = 0.22 + (index % 3) * 0.1;
+      const maxS = 0.8 + ((total - index) % 4) * 0.18;
       const dur = 320 + (index % 4) * 80;
 
-      height.value = withRepeat(
+      scale.value = withRepeat(
         withSequence(
-          withTiming(maxH, { duration: dur, easing: Easing.inOut(Easing.ease) }),
-          withTiming(minH, { duration: dur, easing: Easing.inOut(Easing.ease) })
+          withTiming(maxS, { duration: dur, easing: Easing.inOut(Easing.ease) }),
+          withTiming(minS, { duration: dur, easing: Easing.inOut(Easing.ease) })
         ),
         -1,
         true
       );
     } else {
-      height.value = withTiming(10, { duration: 250 });
+      scale.value = withTiming(0.28, { duration: 250 });
     }
-  }, [isPlaying, index, total, height]);
+  }, [isPlaying, index, total, scale]);
 
   const barStyle = useAnimatedStyle(() => ({
-    height: height.value,
+    transform: [{ scaleY: scale.value }],
   }));
 
   return (
@@ -100,6 +103,7 @@ const styles = StyleSheet.create({
   },
   bar: {
     width: 6,
+    height: 36,
     borderRadius: 3,
   },
 });

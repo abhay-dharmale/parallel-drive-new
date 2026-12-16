@@ -139,9 +139,12 @@ describe('Drive screen layout (PR #39)', () => {
 
   test('sage wash on Start + Navigate-to-partner, ghost on Their route', () => {
     assert.ok(screen.includes('styles.sageWashBtn'));
-    assert.ok(screen.includes('styles.sageWashSurface'));
-    assert.ok(screen.includes('styles.ghostSurface'));
-    assert.ok(screen.includes("color: '#FFFFFF'"));
+    // PR #41: themed variants — dark keeps approved white text,
+    // light gets ink text (white on white card was unreadable).
+    assert.ok(screen.includes('sageWashButton(isDark)'));
+    assert.ok(screen.includes('ghostButton(isDark)'));
+    assert.ok(screen.includes('sageBtn.backgroundColor'));
+    assert.ok(screen.includes('ghostBtn.backgroundColor'));
   });
 
   test('partner card buttons use existing meet/theirs handlers', () => {
