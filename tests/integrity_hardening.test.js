@@ -174,7 +174,11 @@ test('Integrity & Hardening Contracts (PR #16)', async (t) => {
 
   await t.test('11. Heartbeat convergence interval is 20s', () => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
-    assert.ok(ctx.includes('}, 20000);'), 'heartbeat interval is 20000ms');
+    // PR #40: self-scheduling heartbeat — 20s healthy cadence,
+    // failure backoff via heartbeatDelayMs, in-flight guard.
+    assert.ok(ctx.includes('scheduleHeartbeat(20_000)'), 'healthy heartbeat cadence is 20s');
+    assert.ok(ctx.includes('heartbeatDelayMs(heartbeatFailuresRef.current)'), 'failure backoff wired');
+    assert.ok(ctx.includes('heartbeatInFlight'), 'overlapping heartbeats impossible');
     assert.ok(!ctx.includes('}, 45000);'), 'old 45s interval is gone');
   });
 });

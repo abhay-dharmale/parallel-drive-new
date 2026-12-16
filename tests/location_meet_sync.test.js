@@ -199,7 +199,7 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
 
   await t.test('D. Music sync tightening: 1s tick, narrower drift bands, 2s cooldown', () => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
-    assert.ok(ctx.includes('setInterval(() => void sendTick(), 1000)'), 'tick interval is 1s');
+    assert.ok(ctx.includes('tickIntervalMs(connectionQualityRef.current)'), 'tick interval is quality-aware (1s live, PR #40)');
     const thresholdIdx = ctx.indexOf('const threshold =');
     const thresholdBlock = ctx.slice(thresholdIdx, thresholdIdx + 220);
     assert.ok(thresholdBlock.includes('? 400'), 'YouTube band tightened to 400ms');

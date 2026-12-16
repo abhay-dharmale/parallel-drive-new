@@ -218,9 +218,9 @@ export async function authFetch(
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const controller = new AbortController();
-  // 30-second default for resilient mobile & cold-start requests; callers
-  // on a latency-critical path (music resolution) pass a shorter budget
-  // so one slow upstream can't stall playback for half a minute.
+  // 12-second default (PR #40, was 30s): on a dead link a 30s
+  // promise stacks behind every heartbeat/search/join and the UI
+  // reads as frozen. Callers on latency-critical paths pass less.
   // PR #35: combine the caller signal WITH the timeout — previously
   // `options.signal ?? controller.signal` meant any caller passing a
   // cancellation signal (every search) silently lost the timeout and
@@ -229,7 +229,7 @@ export async function authFetch(
   const timeout = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, callerTimeoutMs ?? 30_000);
+  }, callerTimeoutMs ?? 12_000);
   const callerSignal = options.signal;
   const onCallerAbort = () => controller.abort();
   if (callerSignal) {
@@ -255,7 +255,7 @@ export async function authFetch(
         if (freshToken) {
           headers['Authorization'] = `Bearer ${freshToken}`;
           const retryController = new AbortController();
-          const retryTimeout = setTimeout(() => retryController.abort(), 20_000);
+          const retryTimeout = setTimeout(() => retryController.abort(), 10_000);
           const onRetryCallerAbort = () => retryController.abort();
           if (callerSignal && !callerSignal.aborted) {
             callerSignal.addEventListener?.('abort', onRetryCallerAbort);
@@ -313,7 +313,9 @@ export function warmUpBackendAndAuth(): void {
       if (!existing) {
         await supabase.auth.signInAnonymously();
       }
-      await fetch(`${API_URL}/health`).catch(() => {});
+      await fetch(`${API_URL}/health`, {
+        signal: AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined,
+      }).catch(() => {});
       lastWarmUpAt = Date.now();
     } catch {
       // A failed warm-up simply leaves lastWarmUpAt stale, so the next

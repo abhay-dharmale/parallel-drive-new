@@ -153,7 +153,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     // Failure is detectable at all only because the broadcast
     // helpers now return channel.send()'s promise.
     assert.ok(ctx.includes('export type BroadcastSendResult'), 'send result type exported');
-    assert.equal(ctx.split('return channel.send({').length - 1, 2, 'both helpers return the promise');
+    assert.ok(ctx.includes('sendOrQueue('), 'both helpers route through send-or-queue (PR #40 offline queue)');
     assert.ok(sheet.includes("return result === 'ok';"), 'sheet checks the send result');
   });
 

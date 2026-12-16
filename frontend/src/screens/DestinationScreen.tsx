@@ -204,6 +204,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         // Start mode: create session via backend if not already created
         if (mode === 'start' && !activeSessionId) {
           const resp = await authFetch('/api/sessions/create', {
+          timeoutMs: 12000,
             method: 'POST',
             body: JSON.stringify({ displayName: trustedDisplayName }),
           });

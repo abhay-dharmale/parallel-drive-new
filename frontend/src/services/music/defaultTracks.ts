@@ -15,6 +15,7 @@
 
 import { Song } from '../../context/AppContext';
 import { authFetch } from '../supabaseClient';
+import { CircuitBreaker, backoffMs } from '../networkResilience';
 import { getStoredSpotifyTokens, spotifyApiFetch } from './spotifyAuthService';
 import {
   MusicServiceError,
@@ -77,16 +78,26 @@ export async function searchAudiusDirect(query: string): Promise<Song[]> {
  * govern trending loads — a stalled backend meant a half-minute
  * spinner; 7s + retry settles every load, success or typed failure.
  */
+// PR #40 circuit breaker: after 3 consecutive transport failures
+// the backend is demonstrably unreachable — fail fast for 15s so
+// trending/search serve cache/stale instantly instead of each
+// paying 7s + retry on a dead link.
+const musicBackendBreaker = new CircuitBreaker(3, 15_000);
+
 export async function musicBackendGet(
   path: string,
   opts?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<{ data: any; stale: boolean }> {
+  if (musicBackendBreaker.isOpen()) {
+    throw new MusicServiceError('network', 'Connection unavailable — showing saved results');
+  }
   const timeoutMs = opts?.timeoutMs ?? 7000;
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await authFetch(path, { timeoutMs, signal: opts?.signal });
       if (res.ok) {
+        musicBackendBreaker.recordSuccess();
         return {
           data: await res.json(),
           stale: res.headers?.get?.('x-music-cache') === 'stale',
@@ -98,7 +109,7 @@ export async function musicBackendGet(
       // Retry only what a retry can fix, and never a quota/auth answer.
       if (classified.retryable && attempt === 0 && !opts?.signal?.aborted) {
         lastError = classified;
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, backoffMs(attempt, 400, 2000)));
         continue;
       }
       throw classified;
@@ -112,9 +123,10 @@ export async function musicBackendGet(
         msg || 'Network request failed'
       );
       if (attempt === 0 && !opts?.signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, backoffMs(attempt, 400, 2000)));
         continue;
       }
+      musicBackendBreaker.recordFailure();
       throw lastError;
     }
   }
