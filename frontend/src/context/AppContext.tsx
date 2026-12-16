@@ -5,6 +5,8 @@ import React, {
   useRef,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useSyncExternalStore,
   ReactNode,
   useState,
 } from 'react';
@@ -67,6 +69,7 @@ import {
   locationUpdateIsNoop,
   OfflineQueue,
 } from '../services/networkResilience';
+import { createSelectorStore } from '../utils/selectorStore';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -724,8 +727,18 @@ const RetryRecoveryContext = createContext<() => Promise<void>>(async () => {});
 
 // ─── Provider Component ───────────────────────────────────────────────────────
 
+// PR #41 selector store: mirrors reducer state so components can
+// subscribe to a narrow slice (useAppSelector) instead of the whole
+// AppState object. Module singleton — there is exactly one provider.
+const appSelectorStore = createSelectorStore<AppState>(initialState);
+
 export function AppProvider({ children }: { children: ReactNode }): React.ReactElement {
   const [state, dispatch] = useReducer(reducer, initialState);
+  // Publish to selector subscribers before paint so a slice change
+  // and the context render land in the same frame.
+  useLayoutEffect(() => {
+    appSelectorStore.setState(state);
+  }, [state]);
   const [activeChannel, setActiveChannel] = useState<RealtimeChannel | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
   const { notify } = useNotification();
@@ -5240,4 +5253,44 @@ export function useOpenDestinationModal(): () => void {
 
 export function useRetrySessionRecovery(): () => Promise<void> {
   return useContext(RetryRecoveryContext);
+}
+
+/**
+ * Subscribe to a narrow slice of AppState (PR #41). Re-renders only
+ * when the selected value changes under `equality` (default
+ * Object.is). Use for hot components (MusicTab, ActiveDriveScreen)
+ * so GPS/partner/position dispatches that don't touch their slice
+ * cost them nothing. The selector may return primitives or stable
+ * sub-objects; pass shallowEqual/musicSliceEqual for derived shapes.
+ */
+export function useAppSelector<T>(
+  selector: (state: AppState) => T,
+  equality: (a: T, b: T) => boolean = Object.is
+): T {
+  const cacheRef = useRef<{ state: AppState; result: T } | null>(null);
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const equalityRef = useRef(equality);
+  equalityRef.current = equality;
+
+  const getSnapshot = useCallback((): T => {
+    const state = appSelectorStore.getState();
+    const cache = cacheRef.current;
+    if (cache && cache.state === state) return cache.result;
+    const next = selectorRef.current(state);
+    if (cache && equalityRef.current(cache.result, next)) {
+      // Slice unchanged under equality: keep the old identity so
+      // useSyncExternalStore sees no change and skips the render.
+      cacheRef.current = { state, result: cache.result };
+      return cache.result;
+    }
+    cacheRef.current = { state, result: next };
+    return next;
+  }, []);
+
+  return useSyncExternalStore(
+    appSelectorStore.subscribe,
+    getSnapshot,
+    getSnapshot
+  );
 }

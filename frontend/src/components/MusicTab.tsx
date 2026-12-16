@@ -13,7 +13,6 @@ import {
   Keyboard,
   AppState,
   Linking,
-  Animated,
   LayoutChangeEvent,
 } from 'react-native';
 import { Image, ImageStyle } from 'expo-image';
@@ -24,7 +23,7 @@ import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useNotification } from '../context/NotificationContext';
 import {
-  useAppState,
+  useAppSelector,
   useAppDispatch,
   useChannel,
   broadcastMusicInvite,
@@ -59,6 +58,8 @@ import {
   songPoolKey,
 } from '../services/music/musicListUx';
 import ProPaywallModal from './ProPaywallModal';
+import { musicSliceEqual } from '../utils/selectorStore';
+import { useRenderCounter } from '../utils/renderCounter';
 import AppIcon from './AppIcon';
 import { isProUser } from '../services/purchaseService';
 import {
@@ -192,9 +193,67 @@ export interface MusicTabPreviewProps {
   previewIsPro?: boolean;
 }
 
-export default function MusicTab({ previewOverrides }: { previewOverrides?: MusicTabPreviewProps } = {}): React.ReactElement {
+/**
+ * PR #41: the ONLY MusicTab subtree subscribed to playback position.
+ * Position ticks (~2x/sec) re-render this scrubber alone instead of
+ * the whole tab (header JSX + FlatList). Preview overrides bypass
+ * the store so visual-review fixtures stay deterministic.
+ */
+function LiveMusicScrubber(props: {
+  isPlaying: boolean;
+  fallbackDurationMs: number;
+  onSeekComplete: (value: number) => void;
+  previewPositionMs?: number;
+  previewDurationMs?: number;
+}): React.ReactElement {
+  const storePositionMs = useAppSelector((state) => state.music.positionMs);
+  const storeDurationMs = useAppSelector((state) => state.music.durationMs);
+  const positionMs = props.previewPositionMs ?? storePositionMs;
+  const durationMs =
+    props.previewDurationMs ??
+    (storeDurationMs > 0 ? storeDurationMs : props.fallbackDurationMs);
+  return (
+    <MusicScrubber
+      positionMs={positionMs}
+      isPlaying={props.isPlaying}
+      durationMs={durationMs}
+      onSeekComplete={props.onSeekComplete}
+      disabled={durationMs <= 0}
+    />
+  );
+}
+
+function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPreviewProps } = {}): React.ReactElement {
   const { colors, isDark } = useTheme();
-  const appState = useAppState();
+  useRenderCounter('MusicTab');
+  // PR #41 narrow subscriptions: GPS fixes, partner fixes and
+  // position ticks no longer re-render this tab. Music slice
+  // equality ignores positionMs/durationMs (LiveMusicScrubber owns
+  // those); partner is subscribed as primitives because the partner
+  // object identity churns on every partner location fix.
+  const music = useAppSelector((state) => state.music, musicSliceEqual);
+  const partnerId = useAppSelector((state) => state.partner?.id ?? null);
+  const partnerName = useAppSelector(
+    (state) => state.partner?.displayName ?? null
+  );
+  const partnerConnected = useAppSelector(
+    (state) => state.partner?.isConnected ?? false
+  );
+  const partner = useMemo(
+    () =>
+      partnerId
+        ? { id: partnerId, displayName: partnerName ?? '', isConnected: partnerConnected }
+        : null,
+    [partnerId, partnerName, partnerConnected]
+  );
+  const user = useAppSelector((state) => state.user);
+  const sessionId = useAppSelector((state) => state.session?.id ?? null);
+  const session = useMemo(
+    () => (sessionId ? { id: sessionId } : null),
+    [sessionId]
+  );
+  const alwaysAllowMusic = useAppSelector((state) => state.alwaysAllowMusic);
+  const connectionQuality = useAppSelector((state) => state.connectionQuality);
   const dispatch = useAppDispatch();
   const channel = useChannel();
   const { notify } = useNotification();
@@ -205,8 +264,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
-  const [seekDragging, setSeekDragging] = useState(false);
-  const [seekValue, setSeekValue] = useState(0);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
 
   const [isPro, setIsPro] = useState(previewOverrides?.previewIsPro ?? false);
@@ -261,13 +318,9 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   });
   const pendingCardScrollRef = useRef<string | null>(null);
   const programmaticScrollRef = useRef(false);
-  const shuffleAnim = useRef(new Animated.Value(1)).current;
 
-  const { music, partner, user, alwaysAllowMusic, session } = appState;
   const currentSong = previewOverrides?.previewCurrentSong !== undefined ? previewOverrides.previewCurrentSong : music.currentSong;
   const isPlaying = previewOverrides?.previewIsPlaying !== undefined ? previewOverrides.previewIsPlaying : music.isPlaying;
-  const positionMs = previewOverrides?.previewProgressMs !== undefined ? previewOverrides.previewProgressMs : music.positionMs;
-  const durationMs = previewOverrides?.previewDurationMs !== undefined ? previewOverrides.previewDurationMs : music.durationMs;
   const syncStatus = previewOverrides?.previewSyncStatus !== undefined ? previewOverrides.previewSyncStatus : music.syncStatus;
   const effectivePartnerName = previewOverrides?.previewPartnerName ?? partner?.displayName ?? 'Riya';
   const { activeEventId, tickAuthorityUserId, eventSeq } = music;
@@ -295,7 +348,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // link — on weak/offline, 10 thumbnail fetches compete with the
   // handshake/search traffic that actually matters and decode work
   // lands on the JS thread while the user is trying to scroll.
-  const connectionQuality = appState.connectionQuality;
   useEffect(() => {
     if (connectionQuality !== 'live') return;
     for (const song of visibleResults.slice(0, 6)) {
@@ -370,16 +422,10 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       pinKey,
     });
     shuffleSeenRef.current = next.seenIds;
-    // Quick fade/slide so the swap reads as a shuffle, not a glitch;
-    // page size is constant, so there is no layout jump.
-    shuffleAnim.setValue(0.55);
+    // Instant swap (PR #41): page size is constant, so no layout
+    // jump; the old whole-list fade ghosted during transitions.
     setVisibleResults(next.page);
-    Animated.timing(shuffleAnim, {
-      toValue: 1,
-      duration: 220,
-      useNativeDriver: true,
-    }).start();
-  }, [currentSong, shuffleAnim]);
+  }, [currentSong]);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
@@ -1594,7 +1640,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   // Scrub / Seek
   const handleSeekComplete = useCallback(
     async (value: number) => {
-      setSeekDragging(false);
       const ms = Math.round(value);
       if (!isFinite(ms) || ms < 0 || !currentSong) return;
 
@@ -1685,7 +1730,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     [dispatch, alwaysAllowMusic, notify]
   );
 
-  const progressMs = seekDragging ? seekValue : positionMs;
   const artworkUrl = getTrackArtwork(currentSong);
   const artworkSource = useMemo(() => (artworkUrl ? { uri: artworkUrl } : null), [artworkUrl]);
 
@@ -1950,7 +1994,8 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                           contentFit="cover"
                           cachePolicy="memory-disk"
                           priority="high"
-                          transition={200}
+                          transition={0}
+                          recyclingKey={currentSong.id}
                         />
                       ) : (
                         <View style={styles.artworkFallback}>
@@ -2047,18 +2092,14 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
                     )}
 
                   {/* 6. Zero-Jitter Scrub Slider */}
-                  <MusicScrubber
-                    positionMs={positionMs}
+                  <LiveMusicScrubber
                     isPlaying={isPlaying}
-                    durationMs={
-                      durationMs > 0
-                        ? durationMs
-                        : currentSong?.duration
-                        ? currentSong.duration * 1000
-                        : 0
+                    fallbackDurationMs={
+                      currentSong?.duration ? currentSong.duration * 1000 : 0
                     }
                     onSeekComplete={handleSeekComplete}
-                    disabled={durationMs === 0 && (!currentSong?.duration || currentSong.duration === 0)}
+                    previewPositionMs={previewOverrides?.previewProgressMs}
+                    previewDurationMs={previewOverrides?.previewDurationMs}
                   />
                 </>
               )}
@@ -2301,7 +2342,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
 
         {/* ── Offline / weak-network state (PR #35): named, not a
             spinner. Cached rows stay usable underneath. ── */}
-        {appState.connectionQuality !== 'live' && (
+        {connectionQuality !== 'live' && (
           <View
             style={[
               styles.errorBanner,
@@ -2312,7 +2353,7 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
             ]}
           >
             <Text style={[styles.errorText, { color: colors.onBackground }]}>
-              {appState.connectionQuality === 'offline'
+              {connectionQuality === 'offline'
                 ? 'You appear to be offline — showing what’s already loaded. Playback will retry when the connection returns.'
                 : 'Weak connection — searches and starts may take a few seconds.'}
             </Text>
@@ -2539,22 +2580,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
       </View>
 
       {/* ── Unified Full-Screen Scrollable List ── */}
-      <Animated.View
-        style={[
-          styles.resultsArea,
-          {
-            opacity: shuffleAnim,
-            transform: [
-              {
-                translateY: shuffleAnim.interpolate({
-                  inputRange: [0.55, 1],
-                  outputRange: [8, 0],
-                }),
-              },
-            ],
-          },
-        ]}
-      >
+      {/* PR #41: no Animated wrapper around the FlatList. Animating
+          opacity/translateY on the whole list (header included)
+          promoted it to a hardware layer whose stale copy ghosted
+          over the new page during track/shuffle transitions, and
+          taxed every scroll frame. Shuffle swap is instant. */}
       <FlatList
         ref={listRef}
         data={visibleResults}
@@ -2655,7 +2685,6 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           ) : null
         }
       />
-      </Animated.View>
 
       <ProPaywallModal
         visible={paywallOpen}
@@ -2671,6 +2700,12 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
     </View>
   );
 }
+
+// PR #41: memoised so ActiveDriveScreen re-renders (GPS, freshness
+// tick, nav state) never cascade into the music list. Its own
+// selector subscriptions still update it when music state changes.
+const MusicTab = React.memo(MusicTabInner);
+export default MusicTab;
 
 const styles = StyleSheet.create({
   container: {

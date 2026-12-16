@@ -16,7 +16,7 @@ import React, { useRef, useEffect, useState, useCallback, memo } from 'react';
 import { View, Text, StyleSheet, Dimensions, ActivityIndicator, Platform } from 'react-native';
 import YoutubePlayer, { YoutubeIframeRef } from 'react-native-youtube-iframe';
 import { youtubeProvider, YouTubePlayerBridge, YouTubePlayerState } from '../services/music/YouTubeProvider';
-import { useAppState } from '../context/AppContext';
+import { useAppSelector } from '../context/AppContext';
 import { isValidYouTubeVideoId } from '../services/music/validation';
 import { ytCueBudgetMs, ytReadyWindowMs } from '../services/music/youtubeTimeouts';
 import { useTheme } from '../utils/theme';
@@ -188,10 +188,10 @@ function withReadTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> 
 function YouTubePlayerHostComponent({ collapsed = false, width, height, prewarmVideoId }: Props): React.ReactElement | null {
   const playerRef = useRef<YoutubeIframeRef>(null);
   const { isDark } = useTheme();
-  const appState = useAppState();
-
-  const currentSong = appState.music.currentSong;
-  const isPlaying = appState.music.isPlaying;
+  // PR #41: narrow selectors — the WebView host must not re-render
+  // on GPS/partner/position dispatches.
+  const currentSong = useAppSelector((state) => state.music.currentSong);
+  const isPlaying = useAppSelector((state) => state.music.isPlaying);
 
   const isYouTubeActive =
     currentSong?.source === 'youtube' || Boolean(currentSong?.youtubeVideoId);

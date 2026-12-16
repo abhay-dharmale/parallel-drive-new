@@ -163,3 +163,32 @@ export const GHOST_BUTTON = {
   borderWidth: 1,
   color: '#FFFFFF',
 } as const;
+
+/**
+ * PR #41 light-mode variants. The approved T3 treatment (sage wash +
+ * white text) was designed on the dark navy card; on a white light
+ * card white text on a 22% sage wash is unreadable. Dark values are
+ * byte-identical to the approved constants; light keeps the same
+ * transparent sage idea with ink text and a firmer wash/border.
+ */
+export function sageWashButton(isDark: boolean) {
+  return isDark
+    ? SAGE_WASH_BUTTON
+    : {
+        backgroundColor: 'rgba(95,125,102,0.16)',
+        borderColor: 'rgba(95,125,102,0.45)',
+        borderWidth: 1,
+        color: '#22301F',
+      };
+}
+
+export function ghostButton(isDark: boolean) {
+  return isDark
+    ? GHOST_BUTTON
+    : {
+        backgroundColor: 'rgba(10,18,48,0.04)',
+        borderColor: 'rgba(10,18,48,0.16)',
+        borderWidth: 1,
+        color: '#0A1230',
+      };
+}

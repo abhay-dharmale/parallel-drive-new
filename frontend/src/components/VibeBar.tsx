@@ -18,7 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import {
-  useAppState,
+  useAppSelector,
   useChannel,
   broadcastVibe,
   broadcastMessage,
@@ -68,7 +68,14 @@ interface VibeBarProps {
 }
 
 export default function VibeBar({ initialExpanded = false }: VibeBarProps = {}): React.ReactElement {
-  const appState = useAppState();
+  const userSlice = useAppSelector((state) => state.user);
+  const partnerConnectedSlice = useAppSelector(
+    (state) => state.partner?.isConnected ?? false
+  );
+  const appState = {
+    user: userSlice,
+    partner: partnerConnectedSlice ? { isConnected: true } : null,
+  };
   const channel = useChannel();
   const { colors, isDark } = useTheme();
   const { notify } = useNotification();
