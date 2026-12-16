@@ -141,4 +141,11 @@ export interface IMusicProvider {
    * "Couldn't Start That Track" for every distinct cause.
    */
   getLastError?(): PlaybackErrorInfo | null;
+
+  /**
+   * PR #42: playback-rate nudge for inaudible drift correction.
+   * Only native players implement it; returns false when the
+   * provider cannot rate-nudge (YouTube WebView, Spotify Connect).
+   */
+  setRate?(rate: number): boolean;
 }

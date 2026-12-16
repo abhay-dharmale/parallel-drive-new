@@ -42,6 +42,8 @@ import {
   startMarginMs,
   playbackPathKind,
   clockOffsetUsable,
+  ClockOffsetEstimator,
+  driftCorrection,
   PlaybackPathKind,
 } from '../services/music/syncTiming';
 import {
@@ -183,6 +185,10 @@ export interface AppState {
     proximity: ProximityData | null;
     mocked: boolean;
     updatedAt: number;
+    // PR #42: sender speed/heading for receiver dead reckoning
+    // (display only). Null from old builds / persisted-row catch-up.
+    speedMps: number | null;
+    headingDeg: number | null;
   } | null;
   // Epoch ms of the newest partner fix, mirroring lastPartnerFixAtRef
   // into state so the drive screen can render staleness honestly:
@@ -277,6 +283,9 @@ export type AppAction =
         // never from receipt time (PR #33, audit D3: an hours-old
         // catch-up row used to stamp lastSeen=now and present live).
         fixAt?: number;
+        // PR #42: sender motion for dead reckoning (display only).
+        speedMps?: number | null;
+        headingDeg?: number | null;
       };
     }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
@@ -497,6 +506,14 @@ function reducer(state: AppState, action: AppAction): AppState {
             ? action.payload.mocked
             : state.partnerLocation?.mocked ?? false,
         updatedAt: fixAt,
+        speedMps:
+          typeof action.payload.speedMps === 'number'
+            ? action.payload.speedMps
+            : null,
+        headingDeg:
+          typeof action.payload.headingDeg === 'number'
+            ? action.payload.headingDeg
+            : null,
       };
       return {
         ...state,
@@ -849,6 +866,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastReceivedTickSeqRef = useRef<number>(0);
   const localTickSequenceRef = useRef<number>(0);
   const lastTickCorrectionAtRef = useRef<number>(0);
+  // PR #42: true while a rate nudge is applied, so it is reset to
+  // 1.0 the moment drift resolves (never leave playback sped up).
+  const rateNudgedRef = useRef<boolean>(false);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state.session?.id || null;
 
@@ -910,6 +930,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     if (quality !== connectionQualityRef.current) {
       connectionQualityRef.current = quality;
       dispatch({ type: 'SET_CONNECTION_QUALITY', payload: quality });
+      // PR #42: weak/offline links broadcast location more sparsely.
+      locationService.setLocationCadenceContext({ quality });
     }
   }, []);
 
@@ -981,7 +1003,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     (
       latitude: number,
       longitude: number,
-      opts?: { mocked?: boolean; accuracy?: number | null; fixAt?: number }
+      opts?: {
+        mocked?: boolean;
+        accuracy?: number | null;
+        fixAt?: number;
+        speedMps?: number | null;
+        headingDeg?: number | null;
+      }
     ) => {
       const smoothedPartner = partnerProximitySmootherRef.current?.push({
         latitude,
@@ -1007,8 +1035,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           proximity,
           ...(typeof opts?.mocked === 'boolean' ? { mocked: opts.mocked } : null),
           ...(typeof opts?.fixAt === 'number' ? { fixAt: opts.fixAt } : null),
+          speedMps: opts?.speedMps ?? null,
+          headingDeg: opts?.headingDeg ?? null,
         },
       });
+      // PR #42: partner gap drives my broadcast cadence.
+      if (proximity) {
+        locationService.setLocationCadenceContext({
+          partnerGapM: proximity.distanceMeters,
+        });
+      }
       // A fresh partner fix is positive evidence the pipe works —
       // it can clear the fix-age flavour of 'weak' immediately
       // instead of waiting for the next heartbeat to notice.
@@ -1049,6 +1085,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // sample of the rest, which is the least-queued, most symmetric one.
   const lastClockSyncAtRef = useRef<number>(0);
   const lastClockRttMsRef = useRef<number | null>(null);
+  // PR #42: sliding window of 8 clock samples, min-delay pick
+  // (Jellyfin SyncPlay pattern) + jitter estimate for start margins
+  // and drift dead-bands. Samples accumulate across the 90s refresh
+  // interval, so the window is warm when a start needs it.
+  const clockEstimatorRef = useRef<ClockOffsetEstimator | null>(null);
+  if (!clockEstimatorRef.current) {
+    clockEstimatorRef.current = new ClockOffsetEstimator();
+  }
+  const clockJitterMsRef = useRef<number>(0);
   const syncServerClock = useCallback(async (sessionId: string) => {
     const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
@@ -1068,21 +1113,35 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     };
     // Warm-up sample first (absorbs token fetch / cold function), then
-    // the two measured samples race in PARALLEL and the minimum-RTT one
-    // wins — the same estimate quality as the old serial loop for one
-    // round-trip less of channel-setup latency.
+    // the two measured samples race in PARALLEL into the estimator
+    // window (PR #42): the minimum-RTT sample across the last 8 wins,
+    // and the window spread gives a jitter estimate. Same round-trip
+    // count as before — no extra requests, no extra quota.
     await takeSample();
     const samples = await Promise.all([takeSample(), takeSample()]);
-    let best: { rtt: number; offset: number } | null = null;
-    for (const s of samples) {
-      if (s && (!best || s.rtt < best.rtt)) best = s;
+    const estimator = clockEstimatorRef.current!;
+    for (const sample of samples) {
+      if (sample) {
+        estimator.add({
+          rttMs: sample.rtt,
+          offsetMs: sample.offset,
+          atMs: Date.now(),
+        });
+      }
     }
+    const best = estimator.best();
     if (best) {
-      clockOffsetMsRef.current = best.offset;
-      sharedClockOffsetMs = best.offset;
+      clockOffsetMsRef.current = best.offsetMs;
+      sharedClockOffsetMs = best.offsetMs;
       lastClockSyncAtRef.current = Date.now();
-      lastClockRttMsRef.current = best.rtt;
-      logMusicSync('clock_synced', { rtt: best.rtt, clockOffsetMs: best.offset });
+      lastClockRttMsRef.current = best.rttMs;
+      clockJitterMsRef.current = estimator.jitterMs();
+      logMusicSync('clock_synced', {
+        rtt: best.rttMs,
+        clockOffsetMs: best.offsetMs,
+        jitterMs: clockJitterMsRef.current,
+        window: estimator.size,
+      });
     }
   }, [logMusicSync]);
 
@@ -1458,6 +1517,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           advancePartnerFixWatermark(fixTimestamp);
         }
         const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const rawSpeed = (payload as { speed?: unknown }).speed;
+        const rawHeading = (payload as { heading?: unknown }).heading;
         const fixAt =
           typeof fixTimestamp === 'number' && isFinite(fixTimestamp)
             ? fixTimestamp
@@ -1466,6 +1527,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           mocked: partnerMocked,
           accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
           fixAt,
+          speedMps:
+            typeof rawSpeed === 'number' && isFinite(rawSpeed) && rawSpeed >= 0 && rawSpeed <= 70
+              ? rawSpeed
+              : null,
+          headingDeg:
+            typeof rawHeading === 'number' && isFinite(rawHeading)
+              ? ((rawHeading % 360) + 360) % 360
+              : null,
         });
         schedulePartnerDisconnectCheck(fixAt);
       });
@@ -2204,7 +2273,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             Math.max(
               typeof clockRttMs === 'number' ? clockRttMs : 0,
               lastClockRttMsRef.current ?? 0
-            ) || null
+            ) || null,
+            clockJitterMsRef.current
           );
           const nowServerMs = Date.now() + clockOffsetMsRef.current;
           const startAtServerMs = nowServerMs + startDelay;
@@ -2488,17 +2558,40 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // projecting positions forward between bridge reads, both
         // sides of this comparison are fresh — a 400ms band corrects
         // real offsets without chasing read noise.
-        const threshold =
-          activeTrack.source === 'youtube'
-            ? 400
-            : activeTrack.source === 'spotify'
-              ? 600
-              : 250;
+        // PR #42 per-source drift policy (research item 4): native
+        // players rate-nudge small drift inaudibly and seek only
+        // large drift; YouTube/Spotify keep device-verified dead
+        // bands (400/600ms) widening toward 1.5s as measured jitter
+        // grows, so a jittery link is not chased with audible seeks.
+        const signedDrift = target - currentLocalPos;
+        const action = driftCorrection({
+          // Spotify tracks delegated to the native player (audioUrl
+          // present) rate-nudge like Audius; Connect cannot.
+          source: activeTrack.audioUrl ? 'audius' : activeTrack.source,
+          signedDriftMs: signedDrift,
+          jitterMs: clockJitterMsRef.current,
+        });
         const nowMs = Date.now();
-        if (drift > threshold && nowMs - lastTickCorrectionAtRef.current > 2000) {
-          lastTickCorrectionAtRef.current = nowMs;
-          await audioService.seekAudio(target);
-          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
+        if (action.kind === 'nudge') {
+          if (audioService.setRate(action.rate)) {
+            rateNudgedRef.current = true;
+          } else if (drift > 250 && nowMs - lastTickCorrectionAtRef.current > 2000) {
+            // Provider claimed native but cannot rate-nudge: fall
+            // back to the pre-#42 native seek band.
+            lastTickCorrectionAtRef.current = nowMs;
+            await audioService.seekAudio(target);
+            dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
+          }
+        } else {
+          if (rateNudgedRef.current) {
+            audioService.setRate(1);
+            rateNudgedRef.current = false;
+          }
+          if (action.kind === 'seek' && nowMs - lastTickCorrectionAtRef.current > 2000) {
+            lastTickCorrectionAtRef.current = nowMs;
+            await audioService.seekAudio(target);
+            dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
+          }
         }
       });
 

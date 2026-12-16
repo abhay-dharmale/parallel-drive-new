@@ -148,6 +148,12 @@ class UnifiedMusicService {
     await this.getActiveProvider().seek(positionMs);
   }
 
+  /** PR #42: rate nudge if the active provider supports it. */
+  setRate(rate: number): boolean {
+    const provider = this.getActiveProvider();
+    return provider.setRate ? provider.setRate(rate) : false;
+  }
+
   async getPosition(): Promise<number> {
     return this.getActiveProvider().getPosition();
   }
