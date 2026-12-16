@@ -15,7 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Spacing, BorderRadius, Typography } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
-import { useChannel, useAppState, broadcastVibe, broadcastMessage } from '../context/AppContext';
+import { useChannel, useAppSelector, broadcastVibe, broadcastMessage } from '../context/AppContext';
 import { useNotification } from '../context/NotificationContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 
@@ -130,7 +130,8 @@ export default function StatusSheet({
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const channel = useChannel();
-  const appState = useAppState();
+  const userSlice = useAppSelector((state) => state.user);
+  const appState = { user: userSlice };
   const { notify } = useNotification();
   const { keyboardHeight } = useKeyboardHeight();
 

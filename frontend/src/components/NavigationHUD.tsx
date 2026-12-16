@@ -12,7 +12,7 @@ import * as Speech from 'expo-speech';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
-import { useAppState } from '../context/AppContext';
+import { useAppSelector } from '../context/AppContext';
 import {
   RouteResult,
   RouteStep,
@@ -118,8 +118,7 @@ export default function NavigationHUD({
 }: Props): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
-  const appState = useAppState();
-  const userLoc = appState.myLocation;
+  const userLoc = useAppSelector((state) => state.myLocation);
 
   const [currentRoute, setCurrentRoute] = useState<RouteResult>(initialRoute);
   const [currentStepIndex, setCurrentStepIndex] = useState(0);

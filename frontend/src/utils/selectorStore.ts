@@ -79,12 +79,20 @@ export function musicSliceEqual(
   b: MusicSliceLike
 ): boolean {
   if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || a === null) return false;
+  if (typeof b !== 'object' || b === null) return false;
   const aKeys = Object.keys(a);
   const bKeys = Object.keys(b);
   if (aKeys.length !== bKeys.length) return false;
   for (const key of aKeys) {
     if (key === 'positionMs' || key === 'durationMs') continue;
-    if (!Object.is(a[key], b[key])) return false;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !Object.is(a[key], b[key])) {
+      return false;
+    }
+  }
+  for (const key of bKeys) {
+    if (key === 'positionMs' || key === 'durationMs') continue;
+    if (!Object.prototype.hasOwnProperty.call(a, key)) return false;
   }
   return true;
 }

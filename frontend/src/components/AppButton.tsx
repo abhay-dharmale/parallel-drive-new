@@ -95,6 +95,11 @@ export default function AppButton({
   }
 
   const typographyStyle = size === 'sm' ? Typography.labelSm : size === 'lg' ? Typography.titleMd : Typography.labelLg;
+  // Honor explicit textStyle color overrides (e.g. light-mode sage wash ink
+  // text) on icons and spinners so icon + label stay consistent in all themes.
+  const flattenedTextStyle = textStyle ? StyleSheet.flatten(textStyle) : undefined;
+  const contentColor =
+    typeof flattenedTextStyle?.color === 'string' ? flattenedTextStyle.color : textColor;
 
   return (
     <Pressable
@@ -122,14 +127,14 @@ export default function AppButton({
       ]}
     >
       {loading ? (
-        <ActivityIndicator size="small" color={textColor} />
+        <ActivityIndicator size="small" color={contentColor} />
       ) : (
         <View style={styles.contentRow}>
           {icon && iconPosition === 'left' && (
             <AppIcon
               name={icon}
               size={iconSize}
-              color={textColor}
+              color={contentColor}
               style={title && !iconOnly ? { marginRight: Spacing.sm } : undefined}
             />
           )}
@@ -151,7 +156,7 @@ export default function AppButton({
             <AppIcon
               name={icon}
               size={iconSize}
-              color={textColor}
+              color={contentColor}
               style={title ? { marginLeft: Spacing.sm } : undefined}
             />
           )}

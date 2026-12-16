@@ -4294,6 +4294,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // session check is the backstop; this is the clean path.
       clearReceiverWatchdog();
       clearQueuedBroadcasts();
+      appSelectorStore.setState(initialState);
       void locationService.stopLocationTracking();
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
