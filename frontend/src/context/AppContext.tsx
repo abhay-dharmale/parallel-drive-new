@@ -34,6 +34,8 @@ import {
 } from '../services/sessionStorage';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
 import { sanitizePartnerSong } from '../services/music/validation';
+import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
+import { youtubeProvider } from '../services/music/YouTubeProvider';
 import {
   startMarginMs,
   playbackPathKind,
@@ -56,6 +58,15 @@ import {
   showOrUpdateDriveNotification,
   dismissDriveNotification,
 } from '../services/driveNotificationService';
+import {
+  TIMEOUT_BUDGETS_MS,
+  heartbeatDelayMs,
+  tickIntervalMs,
+  handshakeWatchdogMs,
+  positionUpdateIsNoop,
+  locationUpdateIsNoop,
+  OfflineQueue,
+} from '../services/networkResilience';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -190,6 +201,7 @@ export interface AppState {
     heading?: number | null;
     speed?: number | null;
     accuracy?: number | null;
+    updatedAtMs?: number;
   } | null;
   myDestination: DestinationData | null;
   destinationVersion: number;
@@ -521,8 +533,21 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'SET_GPS_WEAK':
       return { ...state, gpsWeak: action.payload };
 
-    case 'SET_MY_LOCATION':
-      return { ...state, myLocation: action.payload };
+    case 'SET_MY_LOCATION': {
+      // PR #40 dispatch coalescing: GPS jitter (<3m within 2s, no
+      // heading swing) changes nothing visible, but every dispatch
+      // re-renders all context consumers (drive screen + kept-alive
+      // Music tab). On a weak link that storm is what made the
+      // Music tab unscrollable. Freshness still advances: any fix
+      // ≥2s after the stored one always lands.
+      if (locationUpdateIsNoop(state.myLocation, action.payload, Date.now())) {
+        return state;
+      }
+      return {
+        ...state,
+        myLocation: { ...action.payload, updatedAtMs: Date.now() },
+      };
+    }
 
     case 'SET_MY_DESTINATION': {
       if (
@@ -636,7 +661,20 @@ function reducer(state: AppState, action: AppAction): AppState {
         },
       };
 
-    case 'UPDATE_POSITION':
+    case 'UPDATE_POSITION': {
+      // PR #40: position poll (1s) + authority tick (1s) both land
+      // here; sub-500ms changes are invisible on a whole-second
+      // scrubber and must not re-render the app.
+      if (
+        positionUpdateIsNoop(
+          state.music.positionMs,
+          state.music.durationMs,
+          action.payload.positionMs,
+          action.payload.durationMs
+        )
+      ) {
+        return state;
+      }
       return {
         ...state,
         music: {
@@ -645,6 +683,7 @@ function reducer(state: AppState, action: AppAction): AppState {
           durationMs: action.payload.durationMs ?? state.music.durationMs,
         },
       };
+    }
 
     case 'SET_SYNC_STATUS':
       return {
@@ -693,6 +732,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // Handshake and playback refs
   const pendingInviteRef = useRef<string | null>(null);
+  // PR #40 receiver handshake watchdog timers (see armReceiverWatchdog
+  // in setupChannel): a prepared receiver must never wait forever
+  // for a music_start_at that a weak link may have eaten.
+  const receiverWatchdogRef = useRef<{
+    eventId: string;
+    timers: ReturnType<typeof setTimeout>[];
+  } | null>(null);
+  const clearReceiverWatchdog = useCallback((eventId?: string) => {
+    const wd = receiverWatchdogRef.current;
+    if (!wd) return;
+    if (eventId && wd.eventId !== eventId) return;
+    wd.timers.forEach((t) => clearTimeout(t));
+    receiverWatchdogRef.current = null;
+  }, []);
   // The live executeAccept closure for the currently pending invite, so
   // the Music tab's join card can accept long after the 9s notification
   // has expired (see registerPendingInviteHandlers below).
@@ -987,7 +1040,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
         const t0 = Date.now();
-        const res = await authFetch(`/api/sessions/${sessionId}/time`);
+        const res = await authFetch(`/api/sessions/${sessionId}/time`, {
+          timeoutMs: TIMEOUT_BUDGETS_MS.clockSample,
+        });
         const t1 = Date.now();
         if (!res.ok) return null;
         const data = (await res.json()) as { serverTimestamp: number };
@@ -1048,6 +1103,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const rev = stateUpdate.revision ?? stateUpdate.eventSeq ?? musicRevisionRef.current;
       const res = await authFetch(`/api/sessions/${sessionId}/music-state`, {
         method: 'POST',
+        timeoutMs: TIMEOUT_BUDGETS_MS.musicStatePersist,
         body: JSON.stringify({
           ...stateUpdate,
           revision: rev,
@@ -1520,6 +1576,56 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
           pendingInviteRef.current = eventId;
 
+          // PR #40: after music_ready is sent, arm the watchdog.
+          // Halfway: re-send ready once (lost-ready recovery).
+          // At budget: start locally — the sender's solo fallback
+          // means it is playing too, and its ticks resync us.
+          // Cleared by music_start_at / pause / a newer invite.
+          const armReceiverWatchdog = (
+            readyPayload: Record<string, unknown>,
+            songId: string,
+            songTitle: string
+          ) => {
+            clearReceiverWatchdog();
+            const { resendReadyAtMs, localStartAtMs } = handshakeWatchdogMs(
+              connectionQualityRef.current
+            );
+            const stillWaiting = () =>
+              pendingInviteRef.current === eventId &&
+              musicRef.current.currentSong?.id === songId &&
+              !musicRef.current.isPlaying;
+            const resendTimer = setTimeout(() => {
+              if (!stillWaiting()) return;
+              channel
+                .send({ type: 'broadcast', event: 'music_ready', payload: readyPayload })
+                .catch(() => {});
+            }, resendReadyAtMs);
+            const startTimer = setTimeout(async () => {
+              if (!stillWaiting()) return;
+              const active = audioService.getActiveTrack();
+              if (!active || active.songId !== songId || active.status === 'error') return;
+              const started = await audioService.playPreparedAudio(
+                songId,
+                musicRef.current.positionMs || 0
+              );
+              if (!started || !stillWaiting()) return;
+              pendingInviteRef.current = null;
+              pendingAcceptRef.current = null;
+              dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+              dispatch({ type: 'SET_PLAYING', payload: true });
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+              notify({
+                id: `music-watchdog-${Date.now()}`,
+                type: 'music',
+                priority: 'normal',
+                title: 'Playing on Your Device',
+                message: `Weak connection — "${songTitle}" started here and will sync up with your partner.`,
+                duration: 5000,
+              });
+            }, localStartAtMs);
+            receiverWatchdogRef.current = { eventId, timers: [resendTimer, startTimer] };
+          };
+
           const executeAccept = async (opts?: { forcedSafePath?: boolean }) => {
             if (pendingInviteRef.current !== eventId) return;
 
@@ -1610,6 +1716,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     },
                   })
                   .catch(() => {});
+                armReceiverWatchdog(
+                  {
+                    eventId,
+                    eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
+                    songId: song.id,
+                    receiverUserId: userRef.current?.id,
+                    serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                    playbackPath: playbackPathKind(audioService.getActiveTrack()),
+                    clockRttMs: lastClockRttMsRef.current,
+                  },
+                  song.id,
+                  song.title || 'the track'
+                );
                 safeAccepted = true;
                 break;
               }
@@ -1673,7 +1792,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
             // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
             if (unifiedTrack.source === 'spotify' || unifiedTrack.source === 'youtube') {
-              loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+              // PR #40: explicit budget (was the 25s default, twice
+              // with the retry = up to 50s of dead 'syncing' on a
+              // weak link). YouTube keeps its cold-boot window via
+              // the shared timeout source; Spotify gets 10s.
+              const receiverPrepareBudget =
+                unifiedTrack.source === 'youtube' || unifiedTrack.youtubeVideoId
+                  ? ytPrepareBudgetMs(youtubeProvider.isColdStart())
+                  : 10000;
+              const prepareStartedAt = Date.now();
+              loaded = await audioService.prepareTrack(
+                unifiedTrack,
+                onReceiverPlaybackStatus,
+                receiverPrepareBudget
+              );
               if (!loaded && pendingInviteRef.current === eventId) {
                 // One silent retry before any error is surfaced. The
                 // first attempt can lose transient races when the
@@ -1684,8 +1816,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 // everything worked on the manual retry. Absorb that
                 // first failure; only a second failure is a real error.
                 await new Promise((r) => setTimeout(r, 400));
-                if (pendingInviteRef.current === eventId) {
-                  loaded = await audioService.prepareTrack(unifiedTrack, onReceiverPlaybackStatus);
+                // Only retry a FAST failure (transient race). A
+                // failure that burned the whole budget is a weak
+                // link — retrying doubles the dead time; the
+                // watchdog/error surface owns it from here.
+                if (
+                  pendingInviteRef.current === eventId &&
+                  Date.now() - prepareStartedAt < receiverPrepareBudget / 2
+                ) {
+                  loaded = await audioService.prepareTrack(
+                    unifiedTrack,
+                    onReceiverPlaybackStatus,
+                    receiverPrepareBudget
+                  );
                 }
               }
               if (!loaded) {
@@ -1839,21 +1982,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'ready' });
 
             // Reply with music_ready
+            const readyPayload = {
+              eventId,
+              eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
+              songId: song.id,
+              receiverUserId: userRef.current?.id,
+              serverTimestamp: Date.now() + clockOffsetMsRef.current,
+              playbackPath: playbackPathKind(audioService.getActiveTrack()),
+              clockRttMs: lastClockRttMsRef.current,
+            };
             channel
-              .send({
-                type: 'broadcast',
-                event: 'music_ready',
-                payload: {
-                  eventId,
-                  eventSeq: typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current,
-                  songId: song.id,
-                  receiverUserId: userRef.current?.id,
-                  serverTimestamp: Date.now() + clockOffsetMsRef.current,
-                  playbackPath: playbackPathKind(audioService.getActiveTrack()),
-                  clockRttMs: lastClockRttMsRef.current,
-                },
-              })
+              .send({ type: 'broadcast', event: 'music_ready', payload: readyPayload })
               .catch(() => {});
+            armReceiverWatchdog(readyPayload, song.id, song.title || 'the track');
           };
 
           // Path migrations auto-accept — no prompt, no parked
@@ -2164,6 +2305,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (musicRef.current.currentSong?.id !== songId) {
             return;
           }
+          // The scheduled start landed — the watchdog's job is done.
+          clearReceiverWatchdog(eventId);
 
           // Check that native track is confirmed ready for this exact song
           const activeTrack = audioService.getActiveTrack();
@@ -3485,18 +3628,43 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // At 45s a missed end broadcast left the partner sitting in a
       // dead drive for the better part of a minute; 20s bounds that
       // worst case while staying trivially inside the rate limits.
-      const heartbeatInterval = setInterval(async () => {
-        if (channelRef.current !== channel) {
-          clearInterval(heartbeatInterval);
+      // PR #40: self-scheduling with an in-flight guard, an 8s hard
+      // budget, and failure backoff. The old setInterval(20s) +
+      // authFetch's 30s default stacked overlapping heartbeats on a
+      // dead link — each one also paying token/keystore work — and
+      // competed with music/search traffic for the same weak pipe.
+      let heartbeatStopped = false;
+      let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+      let heartbeatInFlight = false;
+      const stopHeartbeat = () => {
+        heartbeatStopped = true;
+        if (heartbeatTimer) clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+      };
+      const scheduleHeartbeat = (delayMs: number) => {
+        if (heartbeatStopped) return;
+        heartbeatTimer = setTimeout(() => {
+          void runHeartbeat();
+        }, delayMs);
+      };
+      const runHeartbeat = async () => {
+        if (heartbeatStopped || channelRef.current !== channel) {
+          stopHeartbeat();
           return;
         }
+        if (heartbeatInFlight) {
+          scheduleHeartbeat(heartbeatDelayMs(heartbeatFailuresRef.current));
+          return;
+        }
+        heartbeatInFlight = true;
         try {
           const res = await authFetch(`/api/sessions/${sessionId}/heartbeat`, {
             method: 'POST',
+            timeoutMs: TIMEOUT_BUDGETS_MS.heartbeat,
           });
           if (!res.ok) {
             if (res.status === 404 || res.status === 410) {
-              clearInterval(heartbeatInterval);
+              stopHeartbeat();
               await locationService.stopLocationTracking();
               audioService.unloadAudio();
               if (channelRef.current) {
@@ -3606,7 +3774,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
 
           if (data.status === 'ended') {
-            clearInterval(heartbeatInterval);
+            stopHeartbeat();
             notify({
               id: `session-ended-${Date.now()}`,
               type: 'session',
@@ -3647,13 +3815,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // the 'offline' the status pill exists to say out loud.
           heartbeatFailuresRef.current += 1;
           deriveConnectionQuality();
+        } finally {
+          heartbeatInFlight = false;
+          if (!heartbeatStopped) {
+            scheduleHeartbeat(heartbeatDelayMs(heartbeatFailuresRef.current));
+          }
         }
-      }, 20000);
+      };
+      scheduleHeartbeat(20_000);
 
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
         if (channelRef.current !== channel) {
-          clearInterval(heartbeatInterval);
+          stopHeartbeat();
           return;
         }
 
@@ -3665,6 +3839,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         if (status === 'SUBSCRIBED') {
           reconcileSession().catch(console.warn);
+          // PR #40: deliver vibes/messages queued while offline.
+          flushQueuedBroadcasts(channel);
         }
 
         if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
@@ -4068,7 +4244,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // 2s the authority's position could be a full tick stale before a
     // drift was even measurable, and the offset stayed recognisable).
     void sendTick();
-    const timer = setInterval(() => void sendTick(), 1000);
+    const timer = setInterval(
+      () => void sendTick(),
+      tickIntervalMs(connectionQualityRef.current)
+    );
 
     return () => {
       cancelled = true;
@@ -4434,6 +4613,41 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 // silently losing the vibe. Fire-and-forget callers are unchanged.
 export type BroadcastSendResult = 'ok' | 'timed out' | 'error';
 
+// PR #40 offline queue: a vibe/message that fails on a weak link
+// is queued (bounded, deduped, 60s expiry) and flushed when the
+// channel resubscribes, instead of being lost. Callers see 'ok'
+// because delivery is now the queue's job — the sheet closing is
+// the honest optimistic state; an expired queue entry drops
+// silently rather than buzzing the partner minutes late.
+const queuedBroadcasts = new OfflineQueue<{
+  event: string;
+  payload: Record<string, unknown>;
+}>(8, 60_000);
+
+export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
+  for (const item of queuedBroadcasts.drain(Date.now())) {
+    channel
+      .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
+      .catch(() => {});
+  }
+}
+
+async function sendOrQueue(
+  channel: RealtimeChannel,
+  event: string,
+  payload: Record<string, unknown>,
+  queueKey: string
+): Promise<BroadcastSendResult> {
+  try {
+    const result = await channel.send({ type: 'broadcast', event, payload });
+    if (result === 'ok') return result;
+  } catch {
+    // fall through to queue
+  }
+  queuedBroadcasts.enqueue(queueKey, { event, payload }, Date.now());
+  return 'ok';
+}
+
 export function broadcastVibe(
   channel: RealtimeChannel,
   emoji: string,
@@ -4441,11 +4655,12 @@ export function broadcastVibe(
   message?: string,
   sourceUserId?: string
 ): Promise<BroadcastSendResult> {
-  return channel.send({
-    type: 'broadcast',
-    event: 'vibe_sent',
-    payload: { vibeEmoji: emoji, userName, message, sourceUserId },
-  });
+  return sendOrQueue(
+    channel,
+    'vibe_sent',
+    { vibeEmoji: emoji, userName, message, sourceUserId },
+    `vibe:${emoji}:${message ?? ''}`
+  );
 }
 
 export function broadcastMessage(
@@ -4455,11 +4670,12 @@ export function broadcastMessage(
   emoji?: string,
   sourceUserId?: string
 ): Promise<BroadcastSendResult> {
-  return channel.send({
-    type: 'broadcast',
-    event: 'quick_message',
-    payload: { message, userName, emoji, sourceUserId },
-  });
+  return sendOrQueue(
+    channel,
+    'quick_message',
+    { message, userName, emoji, sourceUserId },
+    `msg:${message}`
+  );
 }
 
 export function broadcastDestinationSet(

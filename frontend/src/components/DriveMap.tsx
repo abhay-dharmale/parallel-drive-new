@@ -21,6 +21,7 @@ import AppButton from './AppButton';
 import MapActionBar, { MemoPartnerActionSheet, nextMapStyleId } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
+import { splitRouteAtWaypoint } from '../utils/routeSplit';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -590,22 +591,52 @@ function DriveMapComponent({
     };
   }, [partnerRouteGeometry]);
 
-  // Prepare GeoJSON for the meet route line (solid amber, same
-  // treatment as the partner route: before the main route source).
-  const meetRouteGeoJSON = useMemo(() => {
+  // Meet route legs (PR #40): only the leg TO the partner is
+  // amber; the leg after the partner (partner → destination, via
+  // mode) keeps the default route blue. Navigate-to-partner has
+  // no second leg — the partner is the destination. Split at the
+  // projection of the partner onto the polyline so both legs
+  // share the seam vertex (no gap/flicker as they move).
+  const meetLegs = useMemo(() => {
     if (
       !meetRouteGeometry ||
       !meetRouteGeometry.coordinates ||
       meetRouteGeometry.coordinates.length < 2
     ) {
-      return null;
+      return { toPartner: null, afterPartner: null };
     }
+    if (!partnerIsMeetStop || !partnerLocation) {
+      return {
+        toPartner: {
+          type: 'Feature' as const,
+          geometry: meetRouteGeometry,
+          properties: {},
+        },
+        afterPartner: null,
+      };
+    }
+    const legs = splitRouteAtWaypoint(
+      meetRouteGeometry.coordinates as [number, number][],
+      partnerLocation
+    );
+    const feature = (coords: [number, number][] | null) =>
+      coords
+        ? {
+            type: 'Feature' as const,
+            geometry: { type: 'LineString' as const, coordinates: coords },
+            properties: {},
+          }
+        : null;
     return {
-      type: 'Feature' as const,
-      geometry: meetRouteGeometry,
-      properties: {},
+      toPartner: feature(legs.toWaypoint) ?? {
+        type: 'Feature' as const,
+        geometry: meetRouteGeometry,
+        properties: {},
+      },
+      afterPartner: feature(legs.afterWaypoint),
     };
-  }, [meetRouteGeometry]);
+  }, [meetRouteGeometry, partnerIsMeetStop, partnerLocation]);
+  const meetRouteGeoJSON = meetLegs.toPartner;
 
   // Prepare GeoJSON for alternative road-route options.
   // ALL alternatives get a permanently mounted native source; the selected
@@ -967,6 +998,35 @@ function DriveMapComponent({
                 paint={{
                   'line-color': '#F59E0B',
                   'line-width': 5,
+                  'line-opacity': 1.0,
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+            </GeoJSONSource>
+          )}
+
+          {/* Via-partner second leg (partner → destination): default
+              route blue, same casing/width as the main route. */}
+          {meetLegs.afterPartner && (
+            <GeoJSONSource id="meet-route-after-source" data={meetLegs.afterPartner}>
+              <Layer
+                id="meet-route-after-line-casing"
+                type="line"
+                paint={{
+                  'line-color': isDark ? '#0A1E4A' : '#FFFFFF',
+                  'line-width': 7.5,
+                  'line-opacity': 0.85,
+                  'line-cap': 'round',
+                  'line-join': 'round',
+                }}
+              />
+              <Layer
+                id="meet-route-after-line"
+                type="line"
+                paint={{
+                  'line-color': colors.primary,
+                  'line-width': 5.5,
                   'line-opacity': 1.0,
                   'line-cap': 'round',
                   'line-join': 'round',

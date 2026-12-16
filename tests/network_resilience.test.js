@@ -129,9 +129,10 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
     assert.ok(svc.includes('Promise.allSettled(writes)'), 'broadcast batching is unchanged');
   });
 
-  await t.test('E. Already-good timeouts stay pinned: authFetch 30s, routing 8.5s', () => {
+  await t.test('E. Timeout budgets stay pinned: authFetch 12s, routing 8.5s', () => {
     const supa = readSrc('frontend/src/services/supabaseClient.ts');
-    assert.ok(supa.includes('callerTimeoutMs ?? 30_000'), 'authFetch keeps its 30s default timeout');
+    // PR #40: 30s default stacked dead-link promises; budget is 12s.
+    assert.ok(supa.includes('callerTimeoutMs ?? 12_000'), 'authFetch keeps its 12s default timeout');
     const routing = readSrc('frontend/src/services/routingService.ts');
     assert.ok(routing.includes('const REQUEST_TIMEOUT_MS = 8500'), 'routing keeps its 8.5s timeout');
   });

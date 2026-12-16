@@ -94,6 +94,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
 
     try {
       const response = await authFetch('/api/sessions/join', {
+        timeoutMs: 12000,
         method: 'POST',
         body: JSON.stringify({ displayName, code: cleanCode }),
       });

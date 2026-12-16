@@ -291,12 +291,17 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
   }, [results]);
 
   // Prefetch the visible page's thumbnails so shuffle/search paints
-  // are instant even on a slow link (expo-image disk cache).
+  // are instant (expo-image disk cache). PR #40: only on a healthy
+  // link — on weak/offline, 10 thumbnail fetches compete with the
+  // handshake/search traffic that actually matters and decode work
+  // lands on the JS thread while the user is trying to scroll.
+  const connectionQuality = appState.connectionQuality;
   useEffect(() => {
-    for (const song of visibleResults) {
+    if (connectionQuality !== 'live') return;
+    for (const song of visibleResults.slice(0, 6)) {
       if (song.thumbnail) void Image.prefetch(song.thumbnail).catch(() => {});
     }
-  }, [visibleResults]);
+  }, [visibleResults, connectionQuality]);
   const skipContextRef = useRef<Song[]>([]);
   // Latest partner-connection truth for closures created at selection
   // time (the status callback below must not auto-advance a track the
@@ -2566,7 +2571,11 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
         updateCellsBatchingPeriod={40}
         windowSize={3}
         getItemLayout={getItemLayout}
-        removeClippedSubviews={Platform.OS === 'android'}
+        // PR #40: removeClippedSubviews OFF. With only 10 mounted
+        // rows it bought nothing, and on Android it is a known
+        // cause of header/list content failing to reappear after
+        // scroll — indistinguishable from a frozen list.
+        removeClippedSubviews={false}
         renderItem={renderSongRow}
         scrollEventThrottle={16}
         onLayout={(event) => {
@@ -2580,16 +2589,13 @@ export default function MusicTab({ previewOverrides }: { previewOverrides?: Musi
           listViewportRef.current.offset = event.nativeEvent.contentOffset.y;
         }}
         onScrollBeginDrag={() => {
-          // User grabbed the list: cancel any pending/in-flight
-          // programmatic card scroll immediately.
+          // User grabbed the list: cancel any pending programmatic
+          // card scroll. PR #40: do NOT snap scrollToOffset back
+          // to the current offset — that fought the user's drag
+          // (each grab re-anchored the list), reading as 'cannot
+          // scroll at all' when a card scroll was in flight.
           pendingCardScrollRef.current = null;
-          if (programmaticScrollRef.current) {
-            programmaticScrollRef.current = false;
-            listRef.current?.scrollToOffset({
-              offset: listViewportRef.current.offset,
-              animated: false,
-            });
-          }
+          programmaticScrollRef.current = false;
         }}
         onMomentumScrollEnd={() => {
           programmaticScrollRef.current = false;

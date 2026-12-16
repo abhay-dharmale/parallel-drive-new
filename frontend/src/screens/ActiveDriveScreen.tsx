@@ -2466,7 +2466,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   </View>
                 </View>
               ) : (
-                <View style={[styles.waitingHeroBanner, styles.partnerSlotMinHeight, { backgroundColor: colors.surface, borderColor: colors.line }]}>
+                <View style={[styles.waitingHeroBanner, { backgroundColor: colors.surface, borderColor: colors.line }]}>
                   <View style={styles.waitingHeroLeft}>
                     <View style={[styles.waitingPulseDot, { backgroundColor: colors.cobalt }]} />
                     <AppIcon name="partner" size={20} color={colors.cobalt} style={{ marginRight: 10 }} />
@@ -3025,7 +3025,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: 14,
+    // PR #40: was pinned to the partner card's 132dp min-height,
+    // leaving cavernous vertical padding around one row of text.
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     borderRadius: BorderRadius.lg,
     borderWidth: 1,
     marginHorizontal: 20,
