@@ -1025,7 +1025,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const partnerModeEnteredAtRef = useRef(0);
   useEffect(() => {
     if (partnerMapMode !== 'none') partnerModeEnteredAtRef.current = Date.now();
+    // PR #42: meet mode gets the tightest broadcast cadence.
+    locationService.setLocationCadenceContext({
+      meeting: partnerMapMode === 'meet',
+    });
   }, [partnerMapMode]);
+  // PR #42: screen-off broadcasts sparsely (dead reckoning covers).
+  useEffect(() => {
+    locationService.setLocationCadenceContext({ screenOn: appActive });
+  }, [appActive]);
   useEffect(() => {
     if (partnerMapMode === 'none') {
       partnerOfflineNotifiedRef.current = false;
@@ -1885,6 +1893,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               myLocation={myLocation}
               // Puck hides after 2 min without a fix (freshness tick).
               partnerLocation={partnerMapLocation}
+              partnerFixMotion={
+                partnerLocationSlice
+                  ? {
+                      speedMps: partnerLocationSlice.speedMps,
+                      headingDeg: partnerLocationSlice.headingDeg,
+                      fixAtMs: partnerLocationSlice.updatedAt,
+                    }
+                  : null
+              }
               partnerProximity={partner?.proximity}
               partnerName={activePartnerName}
               destination={myDestination}

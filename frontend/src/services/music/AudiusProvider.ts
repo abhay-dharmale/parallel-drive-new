@@ -586,6 +586,17 @@ export class AudiusProvider implements IMusicProvider {
     return false;
   }
 
+  /** PR #42: rate nudge for drift correction (pitch-corrected). */
+  setRate(rate: number): boolean {
+    if (!this.player) return false;
+    try {
+      this.player.setPlaybackRate(rate, 'high');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async seek(positionMs: number): Promise<void> {
     if (!this.player || !this.confirmedTrack) return;
     const targetSecs = Math.max(0, positionMs / 1000);

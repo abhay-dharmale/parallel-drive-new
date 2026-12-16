@@ -200,12 +200,13 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
   await t.test('D. Music sync tightening: 1s tick, narrower drift bands, 2s cooldown', () => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
     assert.ok(ctx.includes('tickIntervalMs(connectionQualityRef.current)'), 'tick interval is quality-aware (1s live, PR #40)');
-    const thresholdIdx = ctx.indexOf('const threshold =');
-    const thresholdBlock = ctx.slice(thresholdIdx, thresholdIdx + 220);
-    assert.ok(thresholdBlock.includes('? 400'), 'YouTube band tightened to 400ms');
-    assert.ok(thresholdBlock.includes('? 600'), 'Spotify band tightened to 600ms');
-    assert.ok(thresholdBlock.includes(': 250'), 'native band tightened to 250ms');
-    assert.ok(!thresholdBlock.includes('900'), 'old 900ms Spotify band is gone');
+    // PR #42: bands moved into syncTiming.driftCorrection — YouTube
+    // 400 / Spotify 600 base dead-bands (jitter-widened), native
+    // rate-nudges small drift and seeks past 900ms.
+    const syncTiming = readSrc('frontend/src/services/music/syncTiming.ts');
+    assert.ok(syncTiming.includes("args.source === 'youtube' ? 400 : 600"), 'YouTube 400 / Spotify 600 base bands');
+    assert.ok(syncTiming.includes('NATIVE_SEEK_MS = 900'), 'native seek threshold');
+    assert.ok(ctx.includes('driftCorrection({'), 'tick handler uses the policy');
     assert.ok(
       ctx.includes('nowMs - lastTickCorrectionAtRef.current > 2000'),
       'correction cooldown is 2s'

@@ -157,3 +157,8 @@ export function getLastPlaybackError() {
 export async function warmSpotifyConnect(): Promise<void> {
   return unifiedMusicService.warmSpotifyConnect();
 }
+
+/** PR #42: rate nudge for drift correction; false = unsupported. */
+export function setRate(rate: number): boolean {
+  return unifiedMusicService.setRate(rate);
+}

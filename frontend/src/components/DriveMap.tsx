@@ -22,6 +22,11 @@ import MapActionBar, { MemoPartnerActionSheet, nextMapStyleId } from './MapActio
 import { externalMapsUrl } from '../utils/partnerRoute';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
 import { splitRouteAtWaypoint } from '../utils/routeSplit';
+import {
+  deadReckonedPosition,
+  easeTowardFix,
+  MAX_EXTRAPOLATE_MS,
+} from '../utils/deadReckoning';
 
 // Safely load MapLibre v11 components with fallback isolation
 let MapLibreComponents: {
@@ -92,6 +97,13 @@ export type MapFocusTarget = 'destination' | 'partner' | 'user';
 export interface DriveMapProps {
   myLocation: { latitude: number; longitude: number; heading?: number | null } | null;
   partnerLocation?: { latitude: number; longitude: number } | null;
+  // PR #42: last partner fix motion for dead-reckoned puck display.
+  // Display only — camera/routing keep using partnerLocation.
+  partnerFixMotion?: {
+    speedMps: number | null;
+    headingDeg: number | null;
+    fixAtMs: number;
+  } | null;
   partnerProximity?: ProximityData | null;
   partnerName?: string;
   destination: DestinationData | null;
@@ -218,6 +230,7 @@ function PartnerPuck({
 function DriveMapComponent({
   myLocation,
   partnerLocation,
+  partnerFixMotion,
   partnerProximity,
   partnerName,
   destination,
@@ -258,6 +271,71 @@ function DriveMapComponent({
   // automatic camera move may fight them; tapping recenter clears it and
   // restores the default framing.
   const userCameraRef = useRef<boolean>(false);
+
+  // ── Partner puck dead reckoning (PR #42) ─────────────────────
+  // Local 4Hz state inside DriveMap only: the puck glides between
+  // fixes on weak links without re-rendering the drive screen.
+  // Extrapolation caps at 10s; beyond that the puck holds and the
+  // existing staleness UI (>15s dim + last-seen) speaks. On a fresh
+  // fix the display eases onto it instead of snapping.
+  const [partnerDisplayPos, setPartnerDisplayPos] = useState<{
+    latitude: number;
+    longitude: number;
+  } | null>(null);
+  const partnerDisplayRef = useRef<typeof partnerDisplayPos>(null);
+  partnerDisplayRef.current = partnerDisplayPos;
+  useEffect(() => {
+    if (!partnerLocation) {
+      setPartnerDisplayPos(null);
+      return;
+    }
+    const fix = {
+      latitude: partnerLocation.latitude,
+      longitude: partnerLocation.longitude,
+      speedMps: partnerFixMotion?.speedMps ?? null,
+      headingDeg: partnerFixMotion?.headingDeg ?? null,
+      fixAtMs: partnerFixMotion?.fixAtMs ?? Date.now(),
+    };
+    const canExtrapolate =
+      fix.speedMps !== null && fix.headingDeg !== null;
+    if (!canExtrapolate) {
+      setPartnerDisplayPos({
+        latitude: fix.latitude,
+        longitude: fix.longitude,
+      });
+      return;
+    }
+    let lastFrameAt = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const target = deadReckonedPosition(fix, now);
+      const current = partnerDisplayRef.current;
+      const next = current
+        ? easeTowardFix(current, target, now - lastFrameAt)
+        : target;
+      lastFrameAt = now;
+      setPartnerDisplayPos(next);
+      // Stop ticking once past the cap and settled on the target.
+      if (
+        now - fix.fixAtMs > MAX_EXTRAPOLATE_MS + 1000 &&
+        Math.abs(next.latitude - target.latitude) < 1e-5 &&
+        Math.abs(next.longitude - target.longitude) < 1e-5
+      ) {
+        clearInterval(timer);
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    partnerLocation?.latitude,
+    partnerLocation?.longitude,
+    partnerFixMotion?.speedMps,
+    partnerFixMotion?.headingDeg,
+    partnerFixMotion?.fixAtMs,
+  ]);
+  const partnerMarkerPos = partnerDisplayPos ?? partnerLocation;
   // Uncontrolled fallback for the partner sheet (screens that
   // don't need to open it from elsewhere, e.g. destination preview).
   const [internalSheetOpen, setInternalSheetOpen] = useState(false);
@@ -860,10 +938,10 @@ function DriveMapComponent({
 
           {/* Partner Location Marker — avatar puck with sonar pulse.
               Tappable: opens the partner action sheet. */}
-          {partnerLocation && (
+          {partnerLocation && partnerMarkerPos && (
             <Marker
               id="partner-location-marker"
-              lngLat={[partnerLocation.longitude, partnerLocation.latitude]}
+              lngLat={[partnerMarkerPos.longitude, partnerMarkerPos.latitude]}
             >
               <TouchableOpacity
                 onPress={onPartnerPress}

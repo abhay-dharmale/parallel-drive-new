@@ -79,7 +79,13 @@ test('Integrity & Hardening Contracts (PR #16)', async (t) => {
     assert.equal(thresholdFor('spotify'), 900);
     assert.equal(thresholdFor('audius'), 350);
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
-    assert.ok(ctx.includes("activeTrack.source === 'youtube'"), 'tick handler branches on YouTube');
+    // PR #42: per-source drift policy lives in syncTiming.driftCorrection;
+    // the tick handler delegates with the active source.
+    assert.ok(ctx.includes('driftCorrection({'), 'tick handler delegates drift policy');
+    assert.ok(
+      readSrc('frontend/src/services/music/syncTiming.ts').includes("args.source === 'youtube'"),
+      'policy branches on YouTube'
+    );
     assert.ok(ctx.includes('projectedPositionMs') || readSrc('frontend/src/services/music/YouTubeProvider.ts').includes('projectedPositionMs'), 'provider projection exists');
   });
 

@@ -3,6 +3,11 @@ import * as TaskManager from 'expo-task-manager';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from './supabaseClient';
+import {
+  locationCadence,
+  shouldBroadcastFix,
+  type CadenceQuality,
+} from './locationCadence';
 
 let locationSubscription: Location.LocationSubscription | null = null;
 let lastPersistedAt = 0;
@@ -34,6 +39,72 @@ let activeTrackingArgs: {
   fallbackChannel: RealtimeChannel;
 } | null = null;
 let navigationMode = false;
+
+// ─── Adaptive broadcast cadence (PR #42) ─────────────────────────
+// The local callback still receives every fix (own puck/navigation
+// never degrade); only the partner broadcast is gated by policy.
+// Context (partner gap / link quality / meet / screen) is pushed in
+// by AppContext + ActiveDriveScreen via setLocationCadenceContext.
+let cadenceContext: {
+  partnerGapM: number | null;
+  meeting: boolean;
+  screenOn: boolean;
+  quality: CadenceQuality;
+} = { partnerGapM: null, meeting: false, screenOn: true, quality: 'live' };
+let lastBroadcastAtMs = 0;
+let lastBroadcastPos: { latitude: number; longitude: number } | null = null;
+
+export function setLocationCadenceContext(
+  patch: Partial<typeof cadenceContext>
+): void {
+  cadenceContext = { ...cadenceContext, ...patch };
+}
+
+function displacementM(
+  a: { latitude: number; longitude: number },
+  b: { latitude: number; longitude: number }
+): number {
+  const R = 6_371_000;
+  const dLat = ((b.latitude - a.latitude) * Math.PI) / 180;
+  const dLng = ((b.longitude - a.longitude) * Math.PI) / 180;
+  const lat1 = (a.latitude * Math.PI) / 180;
+  const lat2 = (b.latitude * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** True when this fix should go out on the broadcast channel. */
+function cadenceAllowsBroadcast(
+  latitude: number,
+  longitude: number,
+  speedMps: number | null,
+  screenOnOverride?: boolean
+): boolean {
+  const cadence = locationCadence({
+    speedMps,
+    partnerGapM: cadenceContext.partnerGapM,
+    navigating: navigationMode,
+    meeting: cadenceContext.meeting,
+    screenOn: screenOnOverride ?? cadenceContext.screenOn,
+    quality: cadenceContext.quality,
+  });
+  const now = Date.now();
+  const allowed = shouldBroadcastFix({
+    cadence,
+    nowMs: now,
+    lastBroadcastAtMs,
+    displacementM: lastBroadcastPos
+      ? displacementM(lastBroadcastPos, { latitude, longitude })
+      : null,
+  });
+  if (allowed) {
+    lastBroadcastAtMs = now;
+    lastBroadcastPos = { latitude, longitude };
+  }
+  return allowed;
+}
 
 // The live channel is resolved at SEND time through this provider, so
 // broadcasts always go out on the current channel even after the app
@@ -253,7 +324,14 @@ try {
       if (!(await verifySessionStillShareable(sessionId, userId))) return;
 
       const liveChannel = resolveChannel();
-      if (liveChannel) {
+      const bgSpeed =
+        latest.coords.speed != null && latest.coords.speed >= 0
+          ? latest.coords.speed
+          : null;
+      if (
+        liveChannel &&
+        cadenceAllowsBroadcast(latitude, longitude, bgSpeed, false)
+      ) {
         await Promise.resolve(
           liveChannel.send({
             type: 'broadcast',
@@ -265,6 +343,13 @@ try {
               timestamp: Date.now(),
               mocked: latest.mocked === true,
               accuracy: latest.coords.accuracy ?? null,
+              // PR #42: speed/heading ride the same message (no extra
+              // counted messages) so the receiver can dead-reckon.
+              speed: bgSpeed,
+              heading:
+                latest.coords.heading != null && latest.coords.heading >= 0
+                  ? latest.coords.heading
+                  : null,
             },
           })
         ).catch(() => {});
@@ -484,7 +569,14 @@ export function startLocationTracking(
 
       try {
         const liveChannel = resolveChannel();
-        if (liveChannel) {
+        if (
+          liveChannel &&
+          cadenceAllowsBroadcast(
+            latitude,
+            longitude,
+            speed != null && speed >= 0 ? speed : null
+          )
+        ) {
           writes.push(
             liveChannel.send({
               type: 'broadcast',
@@ -500,6 +592,10 @@ export function startLocationTracking(
                 // and a 60m cell fix must not move the quoted
                 // distance by the same amount.
                 accuracy: accuracy ?? null,
+                // PR #42: speed/heading for receiver dead reckoning,
+                // same message — zero extra counted messages.
+                speed: speed != null && speed >= 0 ? speed : null,
+                heading: heading != null && heading >= 0 ? heading : null,
               },
             })
           );
@@ -624,6 +720,8 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
     // Full stop only — the internal restart path (clearCallback=false) must preserve
     // navigation mode so setNavigationMode() can re-create the watcher with it applied.
     navigationMode = false;
+    lastBroadcastAtMs = 0;
+    lastBroadcastPos = null;
     currentLocationCallback = null;
     activeTrackingArgs = null;
   }
