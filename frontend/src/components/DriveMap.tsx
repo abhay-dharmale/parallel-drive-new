@@ -26,6 +26,7 @@ import {
   deadReckonedPosition,
   easeTowardFix,
   MAX_EXTRAPOLATE_MS,
+  MIN_EXTRAPOLATE_SPEED_MPS,
 } from '../utils/deadReckoning';
 
 // Safely load MapLibre v11 components with fallback isolation
@@ -297,7 +298,11 @@ function DriveMapComponent({
       fixAtMs: partnerFixMotion?.fixAtMs ?? Date.now(),
     };
     const canExtrapolate =
-      fix.speedMps !== null && fix.headingDeg !== null;
+      fix.speedMps !== null &&
+      Number.isFinite(fix.speedMps) &&
+      fix.speedMps >= MIN_EXTRAPOLATE_SPEED_MPS &&
+      fix.headingDeg !== null &&
+      Number.isFinite(fix.headingDeg);
     if (!canExtrapolate) {
       setPartnerDisplayPos({
         latitude: fix.latitude,

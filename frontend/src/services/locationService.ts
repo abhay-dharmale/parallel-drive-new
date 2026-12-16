@@ -720,6 +720,7 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
     // Full stop only — the internal restart path (clearCallback=false) must preserve
     // navigation mode so setNavigationMode() can re-create the watcher with it applied.
     navigationMode = false;
+    cadenceContext = { partnerGapM: null, meeting: false, screenOn: true, quality: 'live' };
     lastBroadcastAtMs = 0;
     lastBroadcastPos = null;
     currentLocationCallback = null;

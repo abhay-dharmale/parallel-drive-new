@@ -4041,6 +4041,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       gpsWeakRef.current = false;
       clearReceiverWatchdog();
       clearQueuedBroadcasts();
+      if (rateNudgedRef.current) {
+        audioService.setRate(1);
+        rateNudgedRef.current = false;
+      }
+      clockEstimatorRef.current = new ClockOffsetEstimator();
+      clockJitterMsRef.current = 0;
       void locationService.stopLocationTracking();
     }
   }, [
@@ -4320,7 +4326,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       !state.music.currentSong ||
       state.music.tickAuthorityUserId !== state.user?.id
     ) {
+      if (
+        (!state.music.isPlaying ||
+          state.music.tickAuthorityUserId === state.user?.id) &&
+        rateNudgedRef.current
+      ) {
+        audioService.setRate(1);
+        rateNudgedRef.current = false;
+      }
       return;
+    }
+    if (rateNudgedRef.current) {
+      audioService.setRate(1);
+      rateNudgedRef.current = false;
     }
 
     let cancelled = false;

@@ -50,6 +50,13 @@ export function deadReckonedPosition(
   nowMs: number
 ): { latitude: number; longitude: number; extrapolated: boolean } {
   const base = { latitude: fix.latitude, longitude: fix.longitude, extrapolated: false };
+  if (
+    !Number.isFinite(fix.latitude) ||
+    !Number.isFinite(fix.longitude) ||
+    !Number.isFinite(fix.fixAtMs)
+  ) {
+    return base;
+  }
   const speed = fix.speedMps;
   const heading = fix.headingDeg;
   if (
@@ -102,9 +109,11 @@ export function easeTowardFix(
 ): { latitude: number; longitude: number } {
   const dLat = target.latitude - displayed.latitude;
   const dLng = target.longitude - displayed.longitude;
+  if (!Number.isFinite(dLat) || !Number.isFinite(dLng)) return target;
   // ~1m in degrees latitude; below that, snap.
   if (Math.abs(dLat) < 1e-5 && Math.abs(dLng) < 1e-5) return target;
-  const alpha = 1 - Math.exp(-Math.max(0, dtMs) / 600);
+  const safeDt = Number.isFinite(dtMs) ? Math.max(0, dtMs) : 0;
+  const alpha = 1 - Math.exp(-safeDt / 600);
   return {
     latitude: displayed.latitude + dLat * alpha,
     longitude: displayed.longitude + dLng * alpha,

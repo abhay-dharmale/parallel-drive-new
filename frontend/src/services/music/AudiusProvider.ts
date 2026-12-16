@@ -280,6 +280,9 @@ export class AudiusProvider implements IMusicProvider {
     if (isSameLoadedSource && this.player) {
       try {
         this.player.pause();
+        try {
+          this.player.setPlaybackRate(1, 'high');
+        } catch {}
         this.confirmedTrack = {
           ...prevConfirmed,
           generation: gen,
@@ -299,6 +302,9 @@ export class AudiusProvider implements IMusicProvider {
     if (this.player) {
       try {
         this.player.pause();
+        try {
+          this.player.setPlaybackRate(1, 'high');
+        } catch {}
         this.player.replace({ uri: audioUrl });
         replaced = true;
       } catch (replaceErr) {
