@@ -460,7 +460,14 @@ router.post(
     try {
       const { data: session, error: findErr } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason')
+        // Both display names ride the same round-trip as an embed
+        // (was a separate users lookup on every heartbeat: 3 → 2 DB
+        // calls per heartbeat, the app's highest-volume request).
+        .select(
+          `id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason,
+           creator:users!sessions_creator_id_fkey(display_name),
+           partner:users!sessions_partner_id_fkey(display_name)`
+        )
         .eq('id', id)
         .single();
 
@@ -541,15 +548,9 @@ router.post(
       // forever even though the server knows the partner is there.
       // The 20s heartbeat now converges the UI to the server's truth.
       const otherId = isCreator ? session.partner_id : session.creator_id;
-      let partnerName: string | null = null;
-      if (session.partner_id) {
-        const { data: otherUser } = await supabase
-          .from('users')
-          .select('display_name')
-          .eq('id', otherId)
-          .maybeSingle();
-        partnerName = otherUser?.display_name ?? null;
-      }
+      const partnerName: string | null = session.partner_id
+        ? embeddedDisplayName(isCreator ? session.partner : session.creator)
+        : null;
 
       res.json({
         status: session.status,

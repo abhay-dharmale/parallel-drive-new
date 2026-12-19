@@ -300,3 +300,14 @@ test('M2 wiring: /time stamps receipt before auth; client single-flights syncs',
   assert.ok(ctx.includes('clockRefreshIntervalMs(Boolean(musicRef.current.currentSong))'));
   assert.ok(ctx.includes('serverReceivedAtMs: data.serverReceivedAt,'));
 });
+
+test('M3 heartbeat: partner name rides the session read (3 → 2 DB calls)', () => {
+  const sessions = readSrc('backend/src/routes/sessions.ts');
+  const start = sessions.indexOf("'/:id/heartbeat'");
+  const block = sessions.slice(start, sessions.indexOf('// ─── POST /api/sessions/:id/decision'));
+  assert.ok(block.includes('partner:users!sessions_partner_id_fkey(display_name)'));
+  assert.ok(block.includes('embeddedDisplayName(isCreator ? session.partner : session.creator)'));
+  assert.ok(!block.includes(".from('users')"), 'no separate users lookup per heartbeat');
+  // Calls: 1 select + 1 last-seen update (expiry path aside).
+  assert.equal(block.split("await supabase.from('sessions').update(").length - 1, 1);
+});
