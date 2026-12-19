@@ -10,6 +10,7 @@
  *   UPSTASH_REDIS_REST_TOKEN — Upstash REST token
  */
 import { Redis } from '@upstash/redis';
+import { raceTimeout, CACHE_CALL_TIMEOUT_MS } from '../lib/timeouts';
 
 let redis: Redis | null = null;
 
@@ -138,7 +139,7 @@ const redisService = {
     const r = getRedis();
     if (!r) return null;
     try {
-      const value = await r.get<T>(key);
+      const value = await raceTimeout(r.get<T>(key), CACHE_CALL_TIMEOUT_MS, 'redis get');
       if (value !== null && value !== undefined) {
         const strVal = typeof value === 'string' ? value : JSON.stringify(value);
         memoryCache.set(key, { value: strVal, expiresAt: Date.now() + 60_000 });
@@ -161,7 +162,7 @@ const redisService = {
     const r = getRedis();
     if (!r) return;
     try {
-      await r.set(key, value, { ex: ttlSeconds });
+      await raceTimeout(r.set(key, value, { ex: ttlSeconds }), CACHE_CALL_TIMEOUT_MS, 'redis set');
     } catch (err) {
       console.warn('[redis] set error:', (err as Error).message);
     }
@@ -181,10 +182,10 @@ const redisService = {
     const r = getRedis();
     if (r) {
       try {
-        const res = await r.eval(
-          ATOMIC_CAS_LUA_SCRIPT,
-          [key],
-          [strVal, newRevision, newEventId, ttlSeconds]
+        const res = await raceTimeout(
+          r.eval(ATOMIC_CAS_LUA_SCRIPT, [key], [strVal, newRevision, newEventId, ttlSeconds]),
+          CACHE_CALL_TIMEOUT_MS,
+          'redis eval'
         );
         const wasApplied = res === 1 || res === '1';
         if (wasApplied) {
@@ -213,9 +214,9 @@ const redisService = {
     const r = getRedis();
     if (r) {
       try {
-        const value = await r.incrby(key, amount);
+        const value = await raceTimeout(r.incrby(key, amount), CACHE_CALL_TIMEOUT_MS, 'redis incrby');
         if (value === amount) {
-          await r.expire(key, ttlSeconds).catch(() => {});
+          await raceTimeout(r.expire(key, ttlSeconds), CACHE_CALL_TIMEOUT_MS, 'redis expire').catch(() => {});
         }
         return value;
       } catch (err) {
@@ -242,7 +243,7 @@ const redisService = {
     const r = getRedis();
     if (!r) return;
     try {
-      await r.del(key);
+      await raceTimeout(r.del(key), CACHE_CALL_TIMEOUT_MS, 'redis del');
     } catch {
       // silent
     }

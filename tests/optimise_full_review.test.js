@@ -195,3 +195,42 @@ test('H3 wiring: authFetch refreshes before re-identifying; no unconditional ano
   assert.ok(!supa.includes('await supabase.auth.signOut();'), 'no global sign-out on 401');
   assert.ok(supa.includes("if (result === 'timeout') return { kind: 'transient' };"), 'storage stall is transient');
 });
+
+test('H4 backend upstream budgets: DB fetch aborts, cache calls time out as misses', async () => {
+  const { fetchWithTimeout, raceTimeout, DB_CALL_TIMEOUT_MS, CACHE_CALL_TIMEOUT_MS } = loadTsModule(
+    'backend/src/lib/timeouts.ts'
+  );
+  assert.ok(DB_CALL_TIMEOUT_MS < 8_000, 'DB budget sits under the client heartbeat budget (8s)');
+  assert.ok(CACHE_CALL_TIMEOUT_MS <= 1_500);
+
+  // A stalled upstream is aborted at the budget.
+  const hanging = (_input, init) =>
+    new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+  const t0 = Date.now();
+  await assert.rejects(fetchWithTimeout(hanging, 30)('https://db.example'), /aborted/);
+  assert.ok(Date.now() - t0 < 1_000);
+
+  // A caller's own cancellation still propagates.
+  const ctrl = new AbortController();
+  const p = fetchWithTimeout(hanging, 5_000)('https://db.example', { signal: ctrl.signal });
+  ctrl.abort();
+  await assert.rejects(p, /aborted/);
+
+  // Fast calls pass through untouched.
+  const ok = await fetchWithTimeout(async () => 'response', 1_000)('https://db.example');
+  assert.equal(ok, 'response');
+
+  await assert.rejects(raceTimeout(new Promise(() => {}), 20, 'redis get'), /redis get timed out/);
+  assert.equal(await raceTimeout(Promise.resolve(7), 20, 'x'), 7);
+});
+
+test('H4 wiring: Supabase client and every Redis op are bounded', () => {
+  const client = readSrc('backend/src/services/supabaseClient.ts');
+  assert.ok(client.includes('fetchWithTimeout(fetch, DB_CALL_TIMEOUT_MS)'));
+  assert.ok(client.includes('persistSession: false'));
+  const redis = readSrc('backend/src/services/redisService.ts');
+  for (const op of ['redis get', 'redis set', 'redis eval', 'redis incrby', 'redis del']) {
+    assert.ok(redis.includes(`'${op}'`), `${op} bounded`);
+  }
+  assert.equal(redis.split('await r.').length - 1, 0, 'no unbounded awaited redis call remains');
+});
