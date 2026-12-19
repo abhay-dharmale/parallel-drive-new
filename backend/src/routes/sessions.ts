@@ -1,11 +1,13 @@
 import { Router, Request, Response } from 'express';
+import { withAsyncErrors, bodyString } from '../lib/asyncRoutes';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
-const router = Router();
+// Async handler failures reach the global error handler (lib/asyncRoutes).
+const router = withAsyncErrors(Router());
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 router.param('id', (_req: Request, res: Response, next, rawId: string) => {
@@ -94,7 +96,9 @@ router.post(
   sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
-    const rawName = (req.body as { displayName?: string }).displayName ?? '';
+    // Non-string fields (numbers, arrays, objects) used to throw a
+    // TypeError in sanitizeDisplayName outside the try block.
+    const rawName = bodyString((req.body as { displayName?: unknown } | undefined)?.displayName, 200);
     const displayName = sanitizeDisplayName(rawName);
     const userId = req.userId!;
 
@@ -186,8 +190,9 @@ router.post(
   joinLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
-    const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
-    const rawCode = (req.body as { displayName?: string; code?: string }).code ?? '';
+    const joinBody = req.body as { displayName?: unknown; code?: unknown } | undefined;
+    const rawName = bodyString(joinBody?.displayName, 200);
+    const rawCode = bodyString(joinBody?.code, 32);
     const displayName = sanitizeDisplayName(rawName);
     const code = rawCode;
     const userId = req.userId!;
@@ -571,10 +576,9 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
-    const { action, checkinId } = req.body as {
-      action?: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now';
-      checkinId?: string;
-    };
+    const decisionBody = req.body as { action?: unknown; checkinId?: unknown } | undefined;
+    const action = bodyString(decisionBody?.action, 16) as 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now' | '';
+    const checkinId = bodyString(decisionBody?.checkinId, 64);
 
     if (!action || !['keep_6h', 'end_1h', 'end_2h', 'end_now'].includes(action)) {
       res.status(400).json({ error: 'Invalid decision action' });

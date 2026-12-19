@@ -5,6 +5,7 @@ import sessionsRouter from './routes/sessions';
 import musicRouter from './routes/youtubeMusic';
 import revenuecatWebhookRouter from './routes/revenuecatWebhook';
 import { authPreLimiter } from './middleware/rateLimit';
+import { errorStatus } from './lib/asyncRoutes';
 
 const app = express();
 // Behind Vercel's proxy, req.ip is the proxy's address unless Express is
@@ -295,9 +296,17 @@ app.use((_req, res) => {
 });
 
 // ─── GLOBAL ERROR HANDLER ────────────────────────────────────────────────────
-app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('[server error]', err.message);
-  res.status(500).json({ error: 'Internal server error' });
+app.use((err: Error, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  // Body-parser 4xx (malformed JSON 400, oversized 413) and CORS 403
+  // are client errors, not 500s; async handler failures arrive here
+  // via lib/asyncRoutes instead of hanging the request.
+  const status = errorStatus(err);
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (status >= 500) console.error('[server error]', err?.message);
+  res.status(status).json({ error: status >= 500 ? 'Internal server error' : 'Bad request' });
 });
 
 export default app;
