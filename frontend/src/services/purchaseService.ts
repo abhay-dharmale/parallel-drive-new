@@ -1,14 +1,19 @@
 /**
  * purchaseService.ts
  *
- * In-App Purchase and Entitlement Management powered by RevenueCat.
- * Seamlessly bridges Apple StoreKit 2 (iOS) and Google Play Billing (Android).
+ * RevenueCat entitlement management for Parallel Drive Pro.
  *
- * Features:
- * - Pro entitlement check ('pro' entitlement ID).
- * - Device keychain caching via expo-secure-store for instant offline access.
- * - Restore purchases flow (mandatory for Apple App Store approval).
- * - Developer sandbox toggle for offline local testing.
+ * Approved design (2026-12-19): host-only pays, partner free.
+ * One Play subscription product `pro`, four base plans:
+ * Trip Pass 3-day ₹79 / 1-week ₹149 (prepaid, top-ups stack),
+ * Monthly ₹149, Yearly ₹999 with 7-day trial (auto-renew).
+ * Catalogue + date mapping live in utils/tripPass.ts; console IDs
+ * there must match Play Console / RevenueCat exactly (checklist:
+ * research_notes/revenuecat-console-checklist.md).
+ *
+ * Fail-closed rules kept from audit F6: demo/missing keys never
+ * unlock Pro in production; offline cache honoured only inside its
+ * known expiry / bounded grace (see cachedEntitlementUsable).
  */
 
 import { Platform } from 'react-native';
@@ -17,14 +22,26 @@ import Purchases, {
   PurchasesPackage,
 } from 'react-native-purchases';
 import * as SecureStore from 'expo-secure-store';
+import {
+  CachedEntitlement,
+  PRO_CATALOGUE,
+  PRO_ENTITLEMENT_ID,
+  ProPackageId,
+  PurchaseOutcome,
+  cachedEntitlementUsable,
+  catalogueEntry,
+  mapPurchaseError,
+  partnerGrantExpiry,
+} from '../utils/tripPass';
 
 const REVENUECAT_APPLE_KEY =
   process.env.EXPO_PUBLIC_REVENUECAT_APPLE_KEY || 'appl_demo_key';
 const REVENUECAT_GOOGLE_KEY =
   process.env.EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY || 'goog_demo_key';
 
-const PRO_KEYCHAIN_KEY = 'parallel_drive_pro_entitlement';
-const ENTITLEMENT_ID = 'pro';
+const PRO_CACHE_KEY = 'parallel_drive_pro_entitlement_v2';
+const LEGACY_PRO_KEY = 'parallel_drive_pro_entitlement';
+const ENTITLEMENT_ID = PRO_ENTITLEMENT_ID;
 
 // Test-phase Pro unlock: while Play Store products do not exist yet,
 // EXPO_PUBLIC_PRO_TEST_UNLOCK=true treats the user as Pro so Pro
@@ -35,47 +52,149 @@ const ENTITLEMENT_ID = 'pro';
 const PRO_TEST_UNLOCK = process.env.EXPO_PUBLIC_PRO_TEST_UNLOCK === 'true';
 
 let isInitialized = false;
+let identifiedUserId: string | null = null;
 
 export interface ProPackageOption {
-  identifier: 'monthly' | 'yearly' | 'lifetime';
+  identifier: ProPackageId;
   title: string;
+  /** Play-localised price when the offering loaded; catalogue India
+   *  list price otherwise (display only, never purchasable). */
   priceString: string;
   period: string;
   badge?: string;
+  kind: 'prepaid' | 'auto-renew';
+  days: number;
+  /** True only when a real RevenueCat package backs this option. */
+  purchasable: boolean;
   rawPackage?: PurchasesPackage;
 }
 
-// ── Secure Storage Operations ─────────────────────────────────────────────────
+export interface ProEntitlement {
+  isPro: boolean;
+  expiresAtMs: number | null;
+  willRenew: boolean;
+  isTrial: boolean;
+  /** Where the answer came from, for honest UI copy. */
+  source: 'store' | 'cache' | 'test-unlock' | 'none';
+}
 
-async function getCachedProStatus(): Promise<boolean> {
+// ── Change listeners (paywall, Music tab, drive grant) ──────────────
+
+type ProListener = () => void;
+const listeners = new Set<ProListener>();
+
+export function subscribeProChanges(listener: ProListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function notifyProChanged(): void {
+  listeners.forEach((l) => {
+    try {
+      l();
+    } catch {
+      // A broken listener must not break purchases.
+    }
+  });
+}
+
+// ── Partner grant (host pays, partner free) ─────────────────────────
+// In-memory only, scoped to the current drive: the paying partner
+// broadcasts their expiry on the private session channel
+// (sender-bound in AppContext); this device honours it until then.
+// Never persisted — leaving the drive drops the grant.
+
+let partnerGrantExpiresAtMs: number | null = null;
+
+export function setPartnerProGrant(claimedExpiryMs: unknown): void {
+  const expiry = partnerGrantExpiry(claimedExpiryMs, Date.now());
+  if (expiry === partnerGrantExpiresAtMs) return;
+  partnerGrantExpiresAtMs = expiry;
+  notifyProChanged();
+}
+
+export function clearPartnerProGrant(): void {
+  if (partnerGrantExpiresAtMs === null) return;
+  partnerGrantExpiresAtMs = null;
+  notifyProChanged();
+}
+
+export function hasPartnerProGrant(nowMs: number = Date.now()): boolean {
+  return partnerGrantExpiresAtMs != null && partnerGrantExpiresAtMs > nowMs;
+}
+
+// ── Secure-store cache ──────────────────────────────────────────────
+
+async function readCache(): Promise<CachedEntitlement | null> {
   try {
-    const val = await SecureStore.getItemAsync(PRO_KEYCHAIN_KEY);
-    return val === 'true';
+    const raw = await SecureStore.getItemAsync(PRO_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as CachedEntitlement;
+      if (typeof parsed?.isPro === 'boolean') return parsed;
+    }
+    // Legacy boolean cache (pre-PR #43): no expiry known, so it only
+    // counts as a just-checked auto-renew inside the grace window.
+    const legacy = await SecureStore.getItemAsync(LEGACY_PRO_KEY);
+    if (legacy === 'true') {
+      return { isPro: true, expiresAtMs: null, checkedAtMs: Date.now() };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function setCachedProStatus(isPro: boolean): Promise<void> {
+async function writeCache(ent: CachedEntitlement): Promise<void> {
   try {
-    await SecureStore.setItemAsync(PRO_KEYCHAIN_KEY, isPro ? 'true' : 'false');
+    await SecureStore.setItemAsync(PRO_CACHE_KEY, JSON.stringify(ent));
   } catch (err) {
-    console.warn('[purchaseService] failed to cache pro status:', err);
+    console.warn('[purchaseService] failed to cache entitlement:', err);
   }
 }
 
-// ── RevenueCat Initialization ─────────────────────────────────────────────────
+function entitlementFromCustomerInfo(info: CustomerInfo): ProEntitlement {
+  const ent = info.entitlements.active[ENTITLEMENT_ID];
+  if (!ent) {
+    return { isPro: false, expiresAtMs: null, willRenew: false, isTrial: false, source: 'store' };
+  }
+  return {
+    isPro: true,
+    expiresAtMs: ent.expirationDateMillis ?? null,
+    willRenew: Boolean(ent.willRenew),
+    isTrial: ent.periodType === 'TRIAL',
+    source: 'store',
+  };
+}
+
+async function cacheEntitlement(ent: ProEntitlement): Promise<void> {
+  await writeCache({
+    isPro: ent.isPro,
+    expiresAtMs: ent.expiresAtMs,
+    checkedAtMs: Date.now(),
+  });
+}
+
+// ── RevenueCat initialization ───────────────────────────────────────
+
+function apiKeyForPlatform(): string {
+  return Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
+}
+
+function hasRealKey(): boolean {
+  const key = apiKeyForPlatform();
+  return Boolean(key) && !key.includes('demo_key');
+}
 
 export async function initPurchases(userId?: string): Promise<void> {
-  if (isInitialized) return;
+  if (isInitialized) {
+    if (userId) await identifyPurchasesUser(userId);
+    return;
+  }
 
-  const apiKey =
-    Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
-
-  // Skip native billing initialization if running in simulator with dummy keys.
-  // In production this means Pro stays locked (fail closed, audit F6)
+  // Skip native billing initialization with dummy keys. In
+  // production this means Pro stays locked (fail closed, audit F6)
   // and the misconfiguration is loud in the logs.
-  if (!apiKey || apiKey.includes('demo_key')) {
+  if (!hasRealKey()) {
     if (!__DEV__) {
       console.error('[purchaseService] RevenueCat keys missing in production build — Pro locked');
     } else {
@@ -86,15 +205,78 @@ export async function initPurchases(userId?: string): Promise<void> {
   }
 
   try {
-    Purchases.configure({ apiKey, appUserID: userId || undefined });
+    Purchases.configure({ apiKey: apiKeyForPlatform(), appUserID: userId || undefined });
+    if (userId) identifiedUserId = userId;
+    // Live entitlement changes (renewal, expiry, refund, top-up)
+    // update cache + listeners without a manual refresh.
+    Purchases.addCustomerInfoUpdateListener((info) => {
+      const ent = entitlementFromCustomerInfo(info);
+      void cacheEntitlement(ent).then(notifyProChanged);
+    });
     isInitialized = true;
   } catch (err) {
     console.warn('[purchaseService] Purchases.configure warning:', err);
   }
 }
 
+/**
+ * Bind RevenueCat's appUserID to the Supabase user id so the backend
+ * webhook can map purchases to the drive host. Anonymous-auth ids
+ * are stable per install; call once auth is ready.
+ */
+export async function identifyPurchasesUser(userId: string): Promise<void> {
+  if (!userId || identifiedUserId === userId) return;
+  if (!isInitialized) {
+    await initPurchases(userId);
+    return;
+  }
+  if (!hasRealKey()) return;
+  try {
+    await Purchases.logIn(userId);
+    identifiedUserId = userId;
+    notifyProChanged();
+  } catch (err) {
+    console.warn('[purchaseService] logIn warning:', err);
+  }
+}
+
 export async function resetProStatus(): Promise<void> {
-  await setCachedProStatus(false);
+  await writeCache({ isPro: false, expiresAtMs: null, checkedAtMs: Date.now() });
+  notifyProChanged();
+}
+
+// ── Entitlement checks ──────────────────────────────────────────────
+
+export async function getProEntitlement(): Promise<ProEntitlement> {
+  if (PRO_TEST_UNLOCK) {
+    return { isPro: true, expiresAtMs: null, willRenew: false, isTrial: false, source: 'test-unlock' };
+  }
+
+  if (isInitialized && hasRealKey()) {
+    try {
+      const info: CustomerInfo = await Purchases.getCustomerInfo();
+      const ent = entitlementFromCustomerInfo(info);
+      await cacheEntitlement(ent);
+      return ent;
+    } catch {
+      // Offline / store unreachable: fall through to cache honesty.
+    }
+  }
+
+  if (!hasRealKey() && !__DEV__) {
+    // Demo/missing keys FAIL CLOSED (audit F6).
+    return { isPro: false, expiresAtMs: null, willRenew: false, isTrial: false, source: 'none' };
+  }
+
+  const cached = await readCache();
+  const usable = cachedEntitlementUsable(cached, Date.now());
+  return {
+    isPro: usable,
+    expiresAtMs: usable ? cached?.expiresAtMs ?? null : null,
+    willRenew: false,
+    isTrial: false,
+    source: cached ? 'cache' : 'none',
+  };
 }
 
 export async function isProUser(): Promise<boolean> {
@@ -102,143 +284,139 @@ export async function isProUser(): Promise<boolean> {
   // to the keychain cache: a later build without the flag must not
   // inherit a cached Pro=true from a test build.
   if (PRO_TEST_UNLOCK) return true;
-
-  const apiKey =
-    Platform.OS === 'ios' ? REVENUECAT_APPLE_KEY : REVENUECAT_GOOGLE_KEY;
-  const isDemoKey = !apiKey || apiKey.includes('demo_key');
-
-  // 1. Check native RevenueCat customer info only if configured with real production key
-  if (isInitialized && !isDemoKey) {
-    try {
-      const info: CustomerInfo = await Purchases.getCustomerInfo();
-      const hasPro = Boolean(info.entitlements.active[ENTITLEMENT_ID]);
-      await setCachedProStatus(hasPro);
-      return hasPro;
-    } catch {
-      // Fall through to cached state
-    }
-  }
-
-  // 2. Demo/missing keys FAIL CLOSED (audit F6): a production build
-  // that shipped without real RevenueCat keys must not unlock Pro
-  // for every install. The dev sandbox toggle only works in __DEV__
-  // builds, where the cached flag is honoured for local testing.
-  if (isDemoKey) {
-    if (!__DEV__) return false;
-    try {
-      const raw = await SecureStore.getItemAsync(PRO_KEYCHAIN_KEY);
-      return raw === 'true';
-    } catch {
-      return false;
-    }
-  }
-  return getCachedProStatus();
+  const ent = await getProEntitlement();
+  return ent.isPro;
 }
 
-export async function getProPackages(): Promise<ProPackageOption[]> {
-  const fallbackOptions: ProPackageOption[] = [
-    {
-      identifier: 'monthly',
-      title: 'Monthly Pro',
-      priceString: '$2.99',
-      period: 'per month',
-    },
-    {
-      identifier: 'yearly',
-      title: 'Annual Pro',
-      priceString: '$19.99',
-      period: 'per year',
-      badge: 'Save 45%',
-    },
-    {
-      identifier: 'lifetime',
-      title: 'Lifetime Access',
-      priceString: '$39.99',
-      period: 'one-time payment',
-      badge: 'Best Value',
-    },
-  ];
+/**
+ * Pro access for this drive: my own entitlement OR the paying
+ * partner's grant (host-only payment). Music gates use this;
+ * paywall/upsell copy uses isProUser() so a granted partner is
+ * never told they personally own Pro.
+ */
+export async function hasProAccess(): Promise<boolean> {
+  if (hasPartnerProGrant()) return true;
+  return isProUser();
+}
 
-  if (!isInitialized) return fallbackOptions;
+// ── Offerings / purchase / restore ──────────────────────────────────
 
+function catalogueOptions(
+  rawByPackageId: Map<string, PurchasesPackage>
+): ProPackageOption[] {
+  return PRO_CATALOGUE.map((entry) => {
+    const raw = rawByPackageId.get(entry.packageId);
+    return {
+      identifier: entry.packageId,
+      title: entry.title,
+      priceString: raw?.product.priceString ?? `₹${entry.indiaPriceInr}`,
+      period: entry.periodLabel,
+      badge: entry.badge,
+      kind: entry.kind,
+      days: entry.days,
+      purchasable: Boolean(raw),
+      rawPackage: raw,
+    };
+  });
+}
+
+export interface ProPackagesResult {
+  packages: ProPackageOption[];
+  /** False when Play products/offering are not live yet — the
+   *  paywall shows an honest "not available yet" state. */
+  available: boolean;
+}
+
+export async function getProPackages(): Promise<ProPackagesResult> {
+  if (!isInitialized || !hasRealKey()) {
+    return { packages: catalogueOptions(new Map()), available: false };
+  }
   try {
     const offerings = await Purchases.getOfferings();
-    if (offerings.current && offerings.current.availablePackages.length > 0) {
-      return offerings.current.availablePackages.map((pkg) => {
-        let identifier: 'monthly' | 'yearly' | 'lifetime' = 'monthly';
-        let badge: string | undefined;
-
-        if (pkg.packageType === 'ANNUAL') {
-          identifier = 'yearly';
-          badge = 'Save 45%';
-        } else if (pkg.packageType === 'LIFETIME') {
-          identifier = 'lifetime';
-          badge = 'Best Value';
-        }
-
-        return {
-          identifier,
-          title: pkg.product.title || `${identifier} Pro`,
-          priceString: pkg.product.priceString,
-          period: pkg.product.description || '',
-          badge,
-          rawPackage: pkg,
-        };
-      });
+    const current = offerings.current;
+    if (current && current.availablePackages.length > 0) {
+      const byId = new Map<string, PurchasesPackage>();
+      for (const pkg of current.availablePackages) {
+        // Custom package identifiers (trip_3d/trip_1w) plus the
+        // standard $rc_monthly/$rc_annual fallbacks, so a console
+        // setup using either naming still maps to the catalogue.
+        byId.set(pkg.identifier, pkg);
+        if (pkg.identifier === '$rc_monthly') byId.set('monthly', pkg);
+        if (pkg.identifier === '$rc_annual') byId.set('yearly', pkg);
+      }
+      const packages = catalogueOptions(byId);
+      return { packages, available: packages.some((p) => p.purchasable) };
     }
   } catch (err) {
     console.warn('[purchaseService] getOfferings warning:', err);
   }
-
-  return fallbackOptions;
+  return { packages: catalogueOptions(new Map()), available: false };
 }
 
 export async function purchasePro(
   option: ProPackageOption
-): Promise<{ success: boolean; error?: string }> {
-  if (option.rawPackage && isInitialized) {
-    try {
-      const { customerInfo } = await Purchases.purchasePackage(option.rawPackage);
-      const isPro = Boolean(customerInfo.entitlements.active[ENTITLEMENT_ID]);
-      await setCachedProStatus(isPro);
-      return { success: isPro };
-    } catch (err: any) {
-      if (err.userCancelled) {
-        return { success: false, error: 'Purchase cancelled' };
-      }
-      return { success: false, error: err.message || 'Purchase failed' };
+): Promise<PurchaseOutcome & { entitlement?: ProEntitlement }> {
+  if (!option.rawPackage || !isInitialized || !hasRealKey()) {
+    // Products not live yet (or demo keys): honest unavailable,
+    // never a fake unlock — in any build type.
+    return {
+      kind: 'unavailable',
+      message: 'Pro plans are not available yet. They unlock once the store listing is live.',
+    };
+  }
+  try {
+    const { customerInfo } = await Purchases.purchasePackage(option.rawPackage);
+    const ent = entitlementFromCustomerInfo(customerInfo);
+    await cacheEntitlement(ent);
+    notifyProChanged();
+    if (ent.isPro) {
+      return { kind: 'success', message: 'Parallel Drive Pro unlocked!', entitlement: ent };
     }
+    // Prepaid top-up / pending payment can succeed at Play before
+    // the entitlement lands; the update listener will catch it.
+    return {
+      kind: 'pending',
+      message: 'Payment received. Pro unlocks in a moment — pull to refresh if needed.',
+      entitlement: ent,
+    };
+  } catch (err) {
+    return mapPurchaseError(err);
   }
-
-  // Demo / local sandbox fallback — development builds only. In
-  // production a missing offering is an error, never a free unlock.
-  if (!__DEV__) {
-    return { success: false, error: 'Purchases are unavailable in this build.' };
-  }
-  await setCachedProStatus(true);
-  return { success: true };
 }
 
 export async function restorePurchases(): Promise<{
   isPro: boolean;
+  entitlement?: ProEntitlement;
   error?: string;
 }> {
-  if (!isInitialized) {
-    const cached = await getCachedProStatus();
-    return { isPro: cached };
+  if (!isInitialized || !hasRealKey()) {
+    const ent = await getProEntitlement();
+    return {
+      isPro: ent.isPro,
+      entitlement: ent,
+      error: ent.isPro ? undefined : 'Purchases are not available in this build yet.',
+    };
   }
-
   try {
     const customerInfo = await Purchases.restorePurchases();
-    const isPro = Boolean(customerInfo.entitlements.active[ENTITLEMENT_ID]);
-    await setCachedProStatus(isPro);
-    return { isPro };
-  } catch (err: any) {
-    return { isPro: false, error: err.message || 'Restore failed' };
+    const ent = entitlementFromCustomerInfo(customerInfo);
+    await cacheEntitlement(ent);
+    notifyProChanged();
+    return { isPro: ent.isPro, entitlement: ent };
+  } catch (err) {
+    return { isPro: false, error: mapPurchaseError(err).message };
   }
 }
 
 /** Developer sandbox helper to instantly toggle Pro status in testing */
 export async function setDevProStatus(enabled: boolean): Promise<void> {
-  await setCachedProStatus(enabled);
+  if (!__DEV__) return;
+  await writeCache({
+    isPro: enabled,
+    expiresAtMs: enabled ? Date.now() + 7 * 24 * 60 * 60 * 1000 : null,
+    checkedAtMs: Date.now(),
+  });
+  notifyProChanged();
 }
+
+export { catalogueEntry };

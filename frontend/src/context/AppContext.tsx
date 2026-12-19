@@ -35,6 +35,12 @@ import {
   PersistedSessionContext,
 } from '../services/sessionStorage';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
+import {
+  clearPartnerProGrant,
+  getProEntitlement,
+  identifyPurchasesUser,
+  setPartnerProGrant,
+} from '../services/purchaseService';
 import { sanitizePartnerSong } from '../services/music/validation';
 import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
 import { youtubeProvider } from '../services/music/YouTubeProvider';
@@ -1464,6 +1470,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const isFromPartner = (senderId: unknown): boolean => {
         const partnerId = partnerRef.current?.id;
         return !!partnerId && typeof senderId === 'string' && senderId === partnerId;
+      };
+
+      // Announce my Pro expiry so a free partner gets Pro features
+      // for this drive. No-op when I am not Pro (nothing to grant);
+      // test-unlock builds announce a bounded 7-day grant so the
+      // partner flow is testable before Play products exist.
+      const announceProStatus = (ch: RealtimeChannel) => {
+        void getProEntitlement()
+          .then((ent) => {
+            if (!ent.isPro || !userRef.current?.id) return;
+            const expiresAtMs =
+              ent.expiresAtMs ?? Date.now() + 7 * 24 * 60 * 60 * 1000;
+            return ch.send({
+              type: 'broadcast',
+              event: 'pro_status',
+              payload: { sourceUserId: userRef.current.id, expiresAtMs },
+            });
+          })
+          .catch(() => {});
       };
 
       // ── location_update (strictly validated) ──────────────────
@@ -3078,6 +3103,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!payload) return;
         if (payload.sourceUserId === userRef.current?.id) return;
         reconcileSession().catch(console.warn);
+        announceProStatus(channel);
+      });
+
+      // ── Host Pro grant (PR #43: host pays, partner free) ─────
+      // The paying partner broadcasts only their Pro expiry on the
+      // private, RLS-restricted session channel. Sender-bound like
+      // every other handler: a free partner cannot forge the host's
+      // grant, and the grant is clamped + in-memory only (leaving
+      // the drive drops it). This mirrors the existing client-side
+      // music gate; server-side verification is the RevenueCat
+      // webhook path, not this broadcast.
+      channel.on('broadcast', { event: 'pro_status' }, ({ payload }: { payload: any }) => {
+        if (!payload || typeof payload !== 'object') return;
+        if (!isFromPartner(payload.sourceUserId)) return;
+        setPartnerProGrant(payload.expiresAtMs);
       });
 
       // ── Navigation ended (partner arrived or stopped) ───────────
@@ -3948,6 +3988,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         if (status === 'SUBSCRIBED') {
           reconcileSession().catch(console.warn);
+          announceProStatus(channel);
           // PR #40: deliver vibes/messages queued while offline.
           flushQueuedBroadcasts(channel);
         }
@@ -3974,6 +4015,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     setupChannelRef.current = setupChannel;
   }, [setupChannel]);
+
+  // PR #43: bind RevenueCat appUserID to the Supabase user id (so
+  // the backend webhook can map purchases to the host), and drop
+  // any partner Pro grant when the drive ends.
+  useEffect(() => {
+    if (state.user?.id) void identifyPurchasesUser(state.user.id);
+  }, [state.user?.id]);
+
+  useEffect(() => {
+    if (!state.session) clearPartnerProGrant();
+  }, [state.session]);
 
   // Keep the clock offset fresh for the whole session (offsets drift as
   // network conditions change; start/tick math is only as good as this).
