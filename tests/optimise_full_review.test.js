@@ -366,3 +366,21 @@ test('M5 touch targets: no Pressable/Touchable with a <44dp static style lacks h
   }
   assert.deepEqual(offenders, []);
 });
+
+test('M6 partner vibes/messages: non-string or oversized fields cannot crash the receiver', () => {
+  const { sanitizePartnerVibe } = loadTsModule('frontend/src/services/music/validation.ts');
+  assert.equal(sanitizePartnerVibe(null, 'vibeEmoji'), null);
+  assert.equal(sanitizePartnerVibe({ message: { $$typeof: 'x' }, vibeEmoji: 42 }, 'vibeEmoji'), null,
+    'object message / numeric emoji dropped (used to reach <Text>)');
+  const long = sanitizePartnerVibe({ message: 'a'.repeat(50_000), userName: 'n'.repeat(500), vibeEmoji: '🔥' }, 'vibeEmoji');
+  assert.equal(long.message.length, 120);
+  assert.equal(long.userName.length, 30);
+  assert.equal(long.emoji, '🔥');
+  assert.equal(sanitizePartnerVibe({ message: 'hi\u0000there', userName: 7 }, 'emoji').message, 'hi there');
+  assert.equal(sanitizePartnerVibe({ message: 'hi' }, 'emoji').userName, 'Driver');
+
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  assert.ok(ctx.includes("const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');"));
+  assert.ok(ctx.includes("const note = sanitizePartnerVibe(payload, 'emoji');"));
+  assert.ok(!ctx.includes('const { vibeEmoji, userName, message, sourceUserId } = payload as'));
+});

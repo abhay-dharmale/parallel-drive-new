@@ -42,7 +42,7 @@ import {
   setPartnerProGrant,
   subscribeProChanges,
 } from '../services/purchaseService';
-import { sanitizePartnerSong } from '../services/music/validation';
+import { sanitizePartnerSong, sanitizePartnerVibe } from '../services/music/validation';
 import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
 import { youtubeProvider } from '../services/music/YouTubeProvider';
 import {
@@ -3191,44 +3191,37 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        const { vibeEmoji, userName, message, sourceUserId } = payload as {
-          vibeEmoji: string;
-          userName: string;
-          message?: string;
-          sourceUserId?: string;
-        };
-        if (!isFromPartner(sourceUserId)) return;
-        playVibeSound(categorizeVibe(vibeEmoji, message));
+        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
+        const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
+        if (!vibe) return;
+        playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `vibe-${Date.now()}`,
-            type: message ? 'message' : 'vibe',
-            emoji: vibeEmoji,
-            message,
-            fromName: userName,
+            type: vibe.message ? 'message' : 'vibe',
+            emoji: vibe.emoji,
+            message: vibe.message || undefined,
+            fromName: vibe.userName,
           },
         });
       });
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        const { message, userName, emoji, sourceUserId } = payload as {
-          message: string;
-          userName: string;
-          emoji?: string;
-          sourceUserId?: string;
-        };
-        if (!isFromPartner(sourceUserId)) return;
-        playVibeSound(categorizeVibe(emoji, message));
+        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        const note = sanitizePartnerVibe(payload, 'emoji');
+        if (!note || !note.message) return;
+        playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `msg-${Date.now()}`,
             type: 'message',
-            emoji: emoji || '💬',
-            message,
-            fromName: userName,
+            emoji: note.emoji || '💬',
+            message: note.message,
+            fromName: note.userName,
           },
         });
       });

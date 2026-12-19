@@ -154,3 +154,26 @@ export function sanitizePartnerSong(raw: unknown): SanitizableSong | null {
 
   return clean;
 }
+
+/**
+ * Validate a partner-supplied vibe / quick message (vibe_sent,
+ * quick_message). The handlers destructured the payload with a type
+ * cast only: a non-string `message` (object/array) reached <Text> and
+ * crashed the receiver's render tree; a non-string truthy text made
+ * categorizeVibe's toLowerCase throw inside the channel callback; and
+ * nothing bounded length (the send UI caps notes at 80 chars, the
+ * backend caps names at 30). Returns a clean copy or null.
+ */
+export function sanitizePartnerVibe(
+  raw: unknown,
+  emojiKey: 'vibeEmoji' | 'emoji'
+): { emoji: string; message: string; userName: string } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Record<string, unknown>;
+  const clean = (v: unknown, max: number) =>
+    typeof v === 'string' ? v.replace(/[\x00-\x1F\x7F]/g, ' ').trim().slice(0, max) : '';
+  const emoji = clean(p[emojiKey], 16);
+  const message = clean(p.message, 120);
+  if (!emoji && !message) return null;
+  return { emoji, message, userName: clean(p.userName, 30) || 'Driver' };
+}
