@@ -313,7 +313,7 @@ export default function ProPaywallModal({
                     <Text style={[styles.packagePeriod, { color: colors.onSurfaceVariant }]}>
                       {pkg.period}
                       {pkg.identifier === 'yearly'
-                        ? ' · 7-day free trial, then ₹999/year'
+                        ? ` · 7-day free trial, then ${pkg.priceString}/year`
                         : ''}
                     </Text>
                   </TouchableOpacity>

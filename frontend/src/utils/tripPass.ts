@@ -137,6 +137,11 @@ export function planTripPass(
   const today = startOfDayMs(nowMs);
   if (endDay < startDay) return { error: 'Trip end is before its start.' };
   if (endDay < today) return { error: 'That trip is already over.' };
+  // Bound the search: absurd ranges (year 9999) must not turn the
+  // combo loop quadratic. Yearly is the right plan past this.
+  if (endDay - today > 366 * DAY_MS) {
+    return { error: 'That trip is over a year away — Yearly covers it better.' };
+  }
 
   // Inclusive day count: 21st → 30th is 10 days of driving.
   const tripDays = Math.round((endDay - startDay) / DAY_MS) + 1;
@@ -199,6 +204,8 @@ export function expiryAfterPurchase(
 
 export interface CachedEntitlement {
   isPro: boolean;
+  /** Supabase user id this cache belongs to (account-switch guard). */
+  userId?: string | null;
   /** Epoch ms access ends; null = no known expiry (auto-renew). */
   expiresAtMs: number | null;
   checkedAtMs: number;
@@ -218,14 +225,25 @@ export function cachedEntitlementUsable(
   nowMs: number
 ): boolean {
   if (!cached || !cached.isPro) return false;
-  if (cached.expiresAtMs != null) return cached.expiresAtMs > nowMs;
+  if (!Number.isFinite(cached.checkedAtMs) || !Number.isFinite(nowMs)) return false;
+  // A checkedAt far in the future means the device clock was moved
+  // back (or the cache was tampered with): fail closed beyond a
+  // small skew allowance instead of honouring grace forever.
+  if (cached.checkedAtMs > nowMs + 5 * 60 * 1000) return false;
+  if (cached.expiresAtMs != null) {
+    return Number.isFinite(cached.expiresAtMs) && cached.expiresAtMs > nowMs;
+  }
   return nowMs - cached.checkedAtMs <= OFFLINE_GRACE_MS;
 }
 
 /** Partner-grant rule (host pays, partner free): a partner's Pro
  *  broadcast unlocks this device only until the stated expiry, and
  *  never beyond a sane cap — a forged far-future expiry is clamped. */
-export const PARTNER_GRANT_MAX_MS = 366 * DAY_MS;
+// 48h, not the payer's full term: the grant only needs to cover
+// this drive (re-announced on reconnect / every 12h in AppContext).
+// A short cap also limits a forged claim and avoids revealing the
+// payer's exact subscription expiry date to the partner.
+export const PARTNER_GRANT_MAX_MS = 48 * 60 * 60 * 1000;
 
 export function partnerGrantExpiry(
   claimedExpiryMs: unknown,

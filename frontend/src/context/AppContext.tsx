@@ -764,6 +764,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [state]);
   const [activeChannel, setActiveChannel] = useState<RealtimeChannel | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
+  const lastProAnnounceRef = useRef(0);
   const { notify } = useNotification();
 
   // Handshake and playback refs
@@ -1477,11 +1478,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // test-unlock builds announce a bounded 7-day grant so the
       // partner flow is testable before Play products exist.
       const announceProStatus = (ch: RealtimeChannel) => {
+        // Dedupe reconnect storms: at most one announce per minute.
+        const nowMs = Date.now();
+        if (nowMs - lastProAnnounceRef.current < 60 * 1000) return;
+        lastProAnnounceRef.current = nowMs;
         void getProEntitlement()
           .then((ent) => {
             if (!ent.isPro || !userRef.current?.id) return;
-            const expiresAtMs =
-              ent.expiresAtMs ?? Date.now() + 7 * 24 * 60 * 60 * 1000;
+            // Cap at 48h: the grant only needs to cover this drive,
+            // and the partner never learns my exact expiry date.
+            // Re-announced on reconnect and every 12h (below).
+            const capMs = Date.now() + 48 * 60 * 60 * 1000;
+            const expiresAtMs = Math.min(ent.expiresAtMs ?? capMs, capMs);
             return ch.send({
               type: 'broadcast',
               event: 'pro_status',
@@ -4026,6 +4034,32 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     if (!state.session) clearPartnerProGrant();
   }, [state.session]);
+
+  // Partner grant is capped at 48h; re-announce every 12h so a
+  // multi-day drive never drops Pro mid-trip.
+  useEffect(() => {
+    if (!state.session?.id) return;
+    const timer = setInterval(() => {
+      const ch = channelRef.current;
+      if (!ch) return;
+      lastProAnnounceRef.current = 0;
+      void getProEntitlement()
+        .then((ent) => {
+          if (!ent.isPro || !userRef.current?.id) return;
+          const capMs = Date.now() + 48 * 60 * 60 * 1000;
+          return ch.send({
+            type: 'broadcast',
+            event: 'pro_status',
+            payload: {
+              sourceUserId: userRef.current.id,
+              expiresAtMs: Math.min(ent.expiresAtMs ?? capMs, capMs),
+            },
+          });
+        })
+        .catch(() => {});
+    }, 12 * 60 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [state.session?.id]);
 
   // Keep the clock offset fresh for the whole session (offsets drift as
   // network conditions change; start/tick math is only as good as this).

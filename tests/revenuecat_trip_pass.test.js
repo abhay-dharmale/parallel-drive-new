@@ -123,7 +123,8 @@ test('offline cached entitlement honesty', () => {
 });
 
 test('partner grant expiry is validated and clamped', () => {
-  assert.equal(tp.partnerGrantExpiry(NOW + 7 * DAY, NOW), NOW + 7 * DAY);
+  assert.equal(tp.partnerGrantExpiry(NOW + DAY, NOW), NOW + DAY);
+  assert.equal(tp.PARTNER_GRANT_MAX_MS, 48 * 60 * 60 * 1000, 'grant capped at 48h');
   assert.equal(tp.partnerGrantExpiry(NOW - DAY, NOW), null);
   assert.equal(tp.partnerGrantExpiry('tomorrow', NOW), null);
   assert.equal(tp.partnerGrantExpiry(NaN, NOW), null);
@@ -169,4 +170,36 @@ test('backend webhook fails closed and migration locks the table', () => {
   const mig = readSrc('supabase/migrations/20261219_pro_entitlements.sql');
   assert.ok(/enable row level security/i.test(mig));
   assert.ok(!/create policy/i.test(mig), 'no client policies: fail closed');
+});
+
+test('audit hardening: bounds, clock, webhook, cache', () => {
+  // Absurd trip range errors instead of quadratic combo loop.
+  assert.ok(tp.planTripPass(day(0), day(5000), NOW).error);
+  // Cache checked in the future (clock moved back) fails closed.
+  assert.equal(
+    tp.cachedEntitlementUsable({ isPro: true, expiresAtMs: null, checkedAtMs: NOW + 30 * DAY }, NOW),
+    false
+  );
+  assert.equal(
+    tp.cachedEntitlementUsable({ isPro: true, expiresAtMs: 'soon', checkedAtMs: NOW }, NOW),
+    false
+  );
+  const svc = readSrc('frontend/src/services/purchaseService.ts');
+  assert.ok(svc.includes('deleteItemAsync(LEGACY_PRO_KEY)'), 'legacy cache deleted, not honoured');
+  assert.ok(!svc.includes("legacy === 'true'"), 'no forever legacy grant');
+  assert.ok(svc.includes('ENTITLEMENT_TTL_MS'), 'in-memory entitlement TTL');
+  assert.ok(svc.includes('offeringsInFlight'), 'offerings singleflight');
+  assert.ok(svc.includes('parsed.userId !== identifiedUserId'), 'cache bound to account');
+  const hook = readSrc('backend/src/routes/revenuecatWebhook.ts');
+  assert.ok(hook.includes('webhookLimiter'), 'webhook rate-limited');
+  assert.ok(hook.includes("environment === 'SANDBOX'"), 'sandbox never grants in prod');
+  assert.ok(hook.includes('GRANTING_EVENTS'), 'event allowlist');
+  assert.ok(hook.includes('apply_pro_entitlement'), 'monotonic RPC apply');
+  assert.ok(hook.includes('UUID_RE'), 'app_user_id validated as UUID');
+  const mig = readSrc('supabase/migrations/20261219_pro_entitlements.sql');
+  assert.ok(mig.includes('last_event_at_ms >= pro_entitlements.last_event_at_ms'), 'replay guard in SQL');
+  assert.ok(/revoke all on function/i.test(mig), 'RPC service-role only');
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  assert.ok(ctx.includes('48 * 60 * 60 * 1000'), 'broadcast grant capped 48h');
+  assert.ok(ctx.includes('lastProAnnounceRef'), 'announce deduped');
 });

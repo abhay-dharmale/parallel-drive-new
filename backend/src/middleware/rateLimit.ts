@@ -146,3 +146,15 @@ export const playIpLimiter = rateLimit({
   message: { error: 'Too many play requests. Please wait a moment.', code: 'RATE_LIMITED' },
   keyGenerator: (req) => ipKey(req),
 });
+
+// RevenueCat webhook: server-to-server, sits before auth. 120/min/IP
+// is far above real RTDN burst rates for our scale and bounds flood
+// cost on the unauthenticated endpoint.
+export const webhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});

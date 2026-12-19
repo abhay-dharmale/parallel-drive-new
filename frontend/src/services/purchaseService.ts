@@ -53,6 +53,15 @@ const PRO_TEST_UNLOCK = process.env.EXPO_PUBLIC_PRO_TEST_UNLOCK === 'true';
 
 let isInitialized = false;
 let identifiedUserId: string | null = null;
+let initPromise: Promise<void> | null = null;
+let listenerAdded = false;
+// In-memory entitlement: music gates call hasProAccess() often; a
+// store round-trip + keychain write per call is waste on weak links.
+let memoryEntitlement: { ent: ProEntitlement; atMs: number } | null = null;
+let entitlementInFlight: Promise<ProEntitlement> | null = null;
+const ENTITLEMENT_TTL_MS = 60 * 1000;
+let lastCacheWrite: string | null = null;
+let lastCacheWriteAtMs = 0;
 
 export interface ProPackageOption {
   identifier: ProPackageId;
@@ -127,26 +136,43 @@ export function hasPartnerProGrant(nowMs: number = Date.now()): boolean {
 
 async function readCache(): Promise<CachedEntitlement | null> {
   try {
-    const raw = await SecureStore.getItemAsync(PRO_CACHE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as CachedEntitlement;
-      if (typeof parsed?.isPro === 'boolean') return parsed;
-    }
-    // Legacy boolean cache (pre-PR #43): no expiry known, so it only
-    // counts as a just-checked auto-renew inside the grace window.
+    // Legacy boolean cache (pre-PR #43) has no expiry: honouring it
+    // as "just checked" would grant Pro forever offline. Nobody has
+    // paid yet (no Play products), so delete it and fail closed.
     const legacy = await SecureStore.getItemAsync(LEGACY_PRO_KEY);
-    if (legacy === 'true') {
-      return { isPro: true, expiresAtMs: null, checkedAtMs: Date.now() };
+    if (legacy !== null) {
+      await SecureStore.deleteItemAsync(LEGACY_PRO_KEY).catch(() => {});
     }
-    return null;
+    const raw = await SecureStore.getItemAsync(PRO_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedEntitlement;
+    if (typeof parsed?.isPro !== 'boolean') return null;
+    if (!Number.isFinite(parsed.checkedAtMs)) return null;
+    if (parsed.expiresAtMs != null && !Number.isFinite(parsed.expiresAtMs)) return null;
+    // Account-switch guard: another user's cached Pro must not
+    // unlock this user (anonymous ids change on reinstall/reset).
+    if (parsed.userId && identifiedUserId && parsed.userId !== identifiedUserId) {
+      await SecureStore.deleteItemAsync(PRO_CACHE_KEY).catch(() => {});
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
 async function writeCache(ent: CachedEntitlement): Promise<void> {
+  // Skip redundant keychain writes: same state re-checked within
+  // the hour needs no write (checkedAt refresh for grace is hourly).
+  const fingerprint = `${ent.isPro}|${ent.expiresAtMs}|${ent.userId ?? ''}`;
+  const now = Date.now();
+  if (fingerprint === lastCacheWrite && now - lastCacheWriteAtMs < 60 * 60 * 1000) {
+    return;
+  }
   try {
     await SecureStore.setItemAsync(PRO_CACHE_KEY, JSON.stringify(ent));
+    lastCacheWrite = fingerprint;
+    lastCacheWriteAtMs = now;
   } catch (err) {
     console.warn('[purchaseService] failed to cache entitlement:', err);
   }
@@ -167,10 +193,12 @@ function entitlementFromCustomerInfo(info: CustomerInfo): ProEntitlement {
 }
 
 async function cacheEntitlement(ent: ProEntitlement): Promise<void> {
+  memoryEntitlement = { ent, atMs: Date.now() };
   await writeCache({
     isPro: ent.isPro,
     expiresAtMs: ent.expiresAtMs,
     checkedAtMs: Date.now(),
+    userId: identifiedUserId,
   });
 }
 
@@ -190,6 +218,20 @@ export async function initPurchases(userId?: string): Promise<void> {
     if (userId) await identifyPurchasesUser(userId);
     return;
   }
+  // Singleflight: App.tsx init and AppContext identify can race;
+  // configuring twice would stack duplicate update listeners.
+  if (initPromise) {
+    await initPromise;
+    if (userId) await identifyPurchasesUser(userId);
+    return;
+  }
+  initPromise = doInitPurchases(userId).finally(() => {
+    initPromise = null;
+  });
+  await initPromise;
+}
+
+async function doInitPurchases(userId?: string): Promise<void> {
 
   // Skip native billing initialization with dummy keys. In
   // production this means Pro stays locked (fail closed, audit F6)
@@ -209,10 +251,18 @@ export async function initPurchases(userId?: string): Promise<void> {
     if (userId) identifiedUserId = userId;
     // Live entitlement changes (renewal, expiry, refund, top-up)
     // update cache + listeners without a manual refresh.
-    Purchases.addCustomerInfoUpdateListener((info) => {
-      const ent = entitlementFromCustomerInfo(info);
-      void cacheEntitlement(ent).then(notifyProChanged);
-    });
+    if (!listenerAdded) {
+      listenerAdded = true;
+      Purchases.addCustomerInfoUpdateListener((info) => {
+        const ent = entitlementFromCustomerInfo(info);
+        const prev = memoryEntitlement?.ent;
+        void cacheEntitlement(ent).then(() => {
+          if (!prev || prev.isPro !== ent.isPro || prev.expiresAtMs !== ent.expiresAtMs) {
+            notifyProChanged();
+          }
+        });
+      });
+    }
     isInitialized = true;
   } catch (err) {
     console.warn('[purchaseService] Purchases.configure warning:', err);
@@ -234,6 +284,8 @@ export async function identifyPurchasesUser(userId: string): Promise<void> {
   try {
     await Purchases.logIn(userId);
     identifiedUserId = userId;
+    memoryEntitlement = null;
+    offeringsCache = null;
     notifyProChanged();
   } catch (err) {
     console.warn('[purchaseService] logIn warning:', err);
@@ -241,20 +293,46 @@ export async function identifyPurchasesUser(userId: string): Promise<void> {
 }
 
 export async function resetProStatus(): Promise<void> {
-  await writeCache({ isPro: false, expiresAtMs: null, checkedAtMs: Date.now() });
+  memoryEntitlement = null;
+  lastCacheWrite = null;
+  await writeCache({ isPro: false, expiresAtMs: null, checkedAtMs: Date.now(), userId: identifiedUserId });
   notifyProChanged();
 }
 
 // ── Entitlement checks ──────────────────────────────────────────────
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error('store timeout')), ms)
+    ),
+  ]);
+}
+
 export async function getProEntitlement(): Promise<ProEntitlement> {
+  if (
+    memoryEntitlement &&
+    Date.now() - memoryEntitlement.atMs < ENTITLEMENT_TTL_MS &&
+    !PRO_TEST_UNLOCK
+  ) {
+    return memoryEntitlement.ent;
+  }
+  if (entitlementInFlight) return entitlementInFlight;
+  entitlementInFlight = fetchProEntitlement().finally(() => {
+    entitlementInFlight = null;
+  });
+  return entitlementInFlight;
+}
+
+async function fetchProEntitlement(): Promise<ProEntitlement> {
   if (PRO_TEST_UNLOCK) {
     return { isPro: true, expiresAtMs: null, willRenew: false, isTrial: false, source: 'test-unlock' };
   }
 
   if (isInitialized && hasRealKey()) {
     try {
-      const info: CustomerInfo = await Purchases.getCustomerInfo();
+      const info: CustomerInfo = await withTimeout(Purchases.getCustomerInfo(), 8000);
       const ent = entitlementFromCustomerInfo(info);
       await cacheEntitlement(ent);
       return ent;
@@ -327,12 +405,35 @@ export interface ProPackagesResult {
   available: boolean;
 }
 
+let offeringsCache: { result: ProPackagesResult; atMs: number } | null = null;
+let offeringsInFlight: Promise<ProPackagesResult> | null = null;
+const OFFERINGS_TTL_MS = 5 * 60 * 1000;
+
 export async function getProPackages(): Promise<ProPackagesResult> {
+  if (
+    offeringsCache?.result.available &&
+    Date.now() - offeringsCache.atMs < OFFERINGS_TTL_MS
+  ) {
+    return offeringsCache.result;
+  }
+  if (offeringsInFlight) return offeringsInFlight;
+  offeringsInFlight = fetchProPackages()
+    .then((result) => {
+      offeringsCache = { result, atMs: Date.now() };
+      return result;
+    })
+    .finally(() => {
+      offeringsInFlight = null;
+    });
+  return offeringsInFlight;
+}
+
+async function fetchProPackages(): Promise<ProPackagesResult> {
   if (!isInitialized || !hasRealKey()) {
     return { packages: catalogueOptions(new Map()), available: false };
   }
   try {
-    const offerings = await Purchases.getOfferings();
+    const offerings = await withTimeout(Purchases.getOfferings(), 10000);
     const current = offerings.current;
     if (current && current.availablePackages.length > 0) {
       const byId = new Map<string, PurchasesPackage>();
@@ -411,6 +512,8 @@ export async function restorePurchases(): Promise<{
 /** Developer sandbox helper to instantly toggle Pro status in testing */
 export async function setDevProStatus(enabled: boolean): Promise<void> {
   if (!__DEV__) return;
+  memoryEntitlement = null;
+  lastCacheWrite = null;
   await writeCache({
     isPro: enabled,
     expiresAtMs: enabled ? Date.now() + 7 * 24 * 60 * 60 * 1000 : null,
