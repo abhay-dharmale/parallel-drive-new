@@ -49,6 +49,9 @@ import {
   startMarginMs,
   playbackPathKind,
   clockOffsetUsable,
+  clockSampleFromExchange,
+  clockSamplesNeeded,
+  clockRefreshIntervalMs,
   ClockOffsetEstimator,
   driftCorrection,
   PlaybackPathKind,
@@ -1102,19 +1105,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     clockEstimatorRef.current = new ClockOffsetEstimator();
   }
   const clockJitterMsRef = useRef<number>(0);
+  // Single-flight: channel setup, reconnect storms and the refresh
+  // timer used to stack overlapping 3-request syncs.
+  const clockSyncInFlightRef = useRef<Promise<void> | null>(null);
   const syncServerClock = useCallback(async (sessionId: string) => {
+    if (clockSyncInFlightRef.current) return clockSyncInFlightRef.current;
     const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
+        // The server's receive/send stamps remove its own processing
+        // (token verify + membership query) from the RTT
+        // (clockSampleFromExchange); local token work is near zero once
+        // the token is memoised, and the first sync's warm-up absorbs it.
         const t0 = Date.now();
         const res = await authFetch(`/api/sessions/${sessionId}/time`, {
           timeoutMs: TIMEOUT_BUDGETS_MS.clockSample,
         });
-        const t1 = Date.now();
+        const t3 = Date.now();
         if (!res.ok) return null;
-        const data = (await res.json()) as { serverTimestamp: number };
-        const rtt = Math.max(0, t1 - t0);
-        const serverEstimated = data.serverTimestamp + Math.round(rtt / 2);
-        return { rtt, offset: serverEstimated - t1 };
+        const data = (await res.json()) as { serverTimestamp: number; serverReceivedAt?: number };
+        const sample = clockSampleFromExchange({
+          t0,
+          t3,
+          serverSentAtMs: data.serverTimestamp,
+          serverReceivedAtMs: data.serverReceivedAt,
+        });
+        return sample ? { rtt: sample.rttMs, offset: sample.offsetMs } : null;
       } catch (err) {
         console.warn('[MusicSync] Clock sync error:', err);
         return null;
@@ -1125,9 +1140,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // window (PR #42): the minimum-RTT sample across the last 8 wins,
     // and the window spread gives a jitter estimate. Same round-trip
     // count as before — no extra requests, no extra quota.
-    await takeSample();
-    const samples = await Promise.all([takeSample(), takeSample()]);
+    const run = async () => {
     const estimator = clockEstimatorRef.current!;
+    // Warm-up + 2 samples only while the window is empty; afterwards
+    // one sample tops up the 8-sample window (was 3 requests per sync).
+    const plan = clockSamplesNeeded(estimator.size);
+    if (plan.warmUp) await takeSample();
+    const samples = await Promise.all(
+      Array.from({ length: plan.measured }, () => takeSample())
+    );
     for (const sample of samples) {
       if (sample) {
         estimator.add({
@@ -1151,6 +1172,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         window: estimator.size,
       });
     }
+    };
+    clockSyncInFlightRef.current = run().finally(() => {
+      clockSyncInFlightRef.current = null;
+    });
+    return clockSyncInFlightRef.current;
   }, [logMusicSync]);
 
   // Scheduled-start clock freshness (PR #35): only a missing or
@@ -4076,10 +4102,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     const sessionId = state.session?.id;
     if (!sessionId) return;
-    const timer = setInterval(() => {
-      void syncServerClock(sessionId);
-    }, 90_000);
-    return () => clearInterval(timer);
+    // 90s while a track is loaded, 240s otherwise (still inside the
+    // 5-minute clockOffsetUsable bound, so a start never blocks).
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const schedule = () => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        void syncServerClock(sessionId);
+        schedule();
+      }, clockRefreshIntervalMs(Boolean(musicRef.current.currentSong)));
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [state.session?.id, syncServerClock]);
 
   // ── Reactive location-tracking lifecycle ────────────────────────

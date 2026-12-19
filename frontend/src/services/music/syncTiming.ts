@@ -192,3 +192,60 @@ export function clockOffsetUsable(
 ): boolean {
   return lastSyncAtMs > 0 && nowMs - lastSyncAtMs <= maxAgeMs;
 }
+
+/**
+ * One clock sample from a request/response exchange (NTP four-
+ * timestamp form). t0/t3 are local send/receive; serverReceivedAtMs/
+ * serverSentAtMs are the server's receive/send stamps.
+ *
+ * The /time endpoint used to stamp only AFTER auth verification and a
+ * membership query, and the client assumed that stamp sat at the RTT
+ * midpoint. Server processing (token verify + DB, ~50–300ms and
+ * varying per request) was therefore counted as network delay: the
+ * offset was biased by half the processing time, differently on each
+ * device, and min-RTT selection favoured fast-auth samples rather than
+ * symmetric ones. With both server stamps the processing time is
+ * removed exactly: rtt is pure network time and the offset is the
+ * standard NTP estimate. Legacy responses (one stamp) keep the old
+ * midpoint math so a client never breaks against an older backend.
+ */
+export function clockSampleFromExchange(args: {
+  t0: number;
+  t3: number;
+  serverSentAtMs: number;
+  serverReceivedAtMs?: number | null;
+}): { rttMs: number; offsetMs: number } | null {
+  const { t0, t3, serverSentAtMs } = args;
+  if (![t0, t3, serverSentAtMs].every(Number.isFinite) || t3 < t0) return null;
+  const received = args.serverReceivedAtMs;
+  if (typeof received === 'number' && Number.isFinite(received) && received <= serverSentAtMs) {
+    const processing = serverSentAtMs - received;
+    const rttMs = Math.max(0, t3 - t0 - processing);
+    const offsetMs = Math.round((received - t0 + (serverSentAtMs - t3)) / 2);
+    return { rttMs, offsetMs };
+  }
+  const rttMs = t3 - t0;
+  return { rttMs, offsetMs: Math.round(serverSentAtMs + rttMs / 2 - t3) };
+}
+
+/**
+ * Background clock refresh cadence (request-rate reduction). The
+ * offset only needs to stay inside clockOffsetUsable's 5-minute bound
+ * so a start never blocks on a re-sync; 90s is kept while music is
+ * loaded (drift correction leans on it), 240s otherwise.
+ */
+export const CLOCK_REFRESH_ACTIVE_MS = 90_000;
+export const CLOCK_REFRESH_IDLE_MS = 240_000;
+
+export function clockRefreshIntervalMs(musicLoaded: boolean): number {
+  return musicLoaded ? CLOCK_REFRESH_ACTIVE_MS : CLOCK_REFRESH_IDLE_MS;
+}
+
+/**
+ * Samples per sync: a warm-up (absorbs the cold function / first token
+ * fetch) plus two measured samples only while the estimator window is
+ * empty; afterwards one sample tops up the 8-sample window.
+ */
+export function clockSamplesNeeded(windowSize: number): { warmUp: boolean; measured: number } {
+  return windowSize === 0 ? { warmUp: true, measured: 2 } : { warmUp: false, measured: 1 };
+}

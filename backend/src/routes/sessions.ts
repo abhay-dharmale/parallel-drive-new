@@ -803,8 +803,16 @@ async function getActiveSessionParticipant(
 
 // ─── GET /api/sessions/:id/time ──────────────────────────────────────────────
 // Authoritative server timestamp for client clock synchronization (NTP-style)
+// NTP four-timestamp form: serverReceivedAt is stamped BEFORE auth
+// and the membership query, serverTimestamp right before the reply,
+// so the client removes server processing from the RTT instead of
+// counting it as network delay (syncTiming.clockSampleFromExchange).
 router.get(
   '/:id/time',
+  (_req: Request, res: Response, next) => {
+    res.locals.receivedAt = Date.now();
+    next();
+  },
   requireAuth,
   sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
@@ -812,14 +820,20 @@ router.get(
     const userId = req.userId!;
 
     try {
-      const { isParticipant } = await getActiveSessionParticipant(id, userId);
-      if (!isParticipant) {
+      // Membership only: no user-name joins on the clock path.
+      const { data: session } = await supabase
+        .from('sessions')
+        .select('creator_id, partner_id')
+        .eq('id', id)
+        .maybeSingle();
+      if (!session || (session.creator_id !== userId && session.partner_id !== userId)) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
 
       const now = Date.now();
       res.json({
+        serverReceivedAt: res.locals.receivedAt as number,
         serverTimestamp: now,
         serverIso: new Date(now).toISOString(),
       });

@@ -245,3 +245,58 @@ test('M1 auth middleware: auth-server outage is 503, only a rejected token is 40
   assert.ok(auth.includes('authFailureStatus(error) === 503'));
   assert.ok(!auth.includes("res.status(500).json({ error: 'Auth verification failed' })"));
 });
+
+test('M2 clock sync: server processing no longer biases the offset (NTP four-stamp)', () => {
+  const sync = loadTsModule('frontend/src/services/music/syncTiming.ts');
+  const { clockSampleFromExchange, clockRefreshIntervalMs, clockSamplesNeeded, clockOffsetUsable } = sync;
+
+  // True offset 0; 40ms each way; server spends `proc` ms on token
+  // verification + membership query before stamping.
+  const exchange = (proc) => ({ t0: 1_000, serverReceivedAtMs: 1_040, serverSentAtMs: 1_040 + proc, t3: 1_080 + proc });
+  const errs = [];
+  for (const proc of [60, 200, 320]) {
+    const legacy = clockSampleFromExchange({ ...exchange(proc), serverReceivedAtMs: undefined });
+    const ntp = clockSampleFromExchange(exchange(proc));
+    assert.equal(ntp.offsetMs, 0, 'four-stamp offset is exact on a symmetric link');
+    assert.equal(ntp.rttMs, 80, 'rtt is network-only');
+    assert.equal(legacy.offsetMs, Math.round(proc / 2), 'legacy bias = half the processing time');
+    errs.push(legacy.offsetMs);
+  }
+  // Two devices whose requests saw 60ms vs 320ms processing used to
+  // disagree by 130ms on "server now" — almost half the 300ms skew target.
+  assert.equal(errs[2] - errs[0], 130);
+
+  // Malformed responses are rejected, not averaged in.
+  assert.equal(clockSampleFromExchange({ t0: 10, t3: 5, serverSentAtMs: 7 }), null);
+  assert.equal(clockSampleFromExchange({ t0: 0, t3: 5, serverSentAtMs: NaN }), null);
+  // A receive stamp after the send stamp is ignored (legacy math).
+  const odd = clockSampleFromExchange({ t0: 0, t3: 100, serverSentAtMs: 50, serverReceivedAtMs: 60 });
+  assert.equal(odd.rttMs, 100);
+
+  // Request rate: 3 req / 90s always → 3 on the first sync, then 1
+  // every 90s with music loaded, 1 every 240s otherwise.
+  assert.deepEqual(clockSamplesNeeded(0), { warmUp: true, measured: 2 });
+  assert.deepEqual(clockSamplesNeeded(5), { warmUp: false, measured: 1 });
+  assert.equal(clockRefreshIntervalMs(true), 90_000);
+  assert.equal(clockRefreshIntervalMs(false), 240_000);
+  // The idle cadence stays inside the 5-minute usability bound, so a
+  // music start never has to block on a fresh sync.
+  assert.ok(clockOffsetUsable(1, 1 + clockRefreshIntervalMs(false)));
+  const perHourBefore = (3_600_000 / 90_000) * 3;
+  const perHourIdleAfter = 3_600_000 / 240_000;
+  const perHourMusicAfter = 3_600_000 / 90_000;
+  assert.equal(perHourBefore, 120);
+  assert.equal(perHourIdleAfter, 15);
+  assert.equal(perHourMusicAfter, 40);
+});
+
+test('M2 wiring: /time stamps receipt before auth; client single-flights syncs', () => {
+  const sessions = readSrc('backend/src/routes/sessions.ts');
+  const timeRoute = sessions.slice(sessions.indexOf("'/:id/time'"), sessions.indexOf("'/:id/time'") + 400);
+  assert.ok(timeRoute.indexOf('res.locals.receivedAt = Date.now()') < timeRoute.indexOf('requireAuth'));
+  assert.ok(sessions.includes('serverReceivedAt: res.locals.receivedAt as number,'));
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  assert.ok(ctx.includes('if (clockSyncInFlightRef.current) return clockSyncInFlightRef.current;'));
+  assert.ok(ctx.includes('clockRefreshIntervalMs(Boolean(musicRef.current.currentSong))'));
+  assert.ok(ctx.includes('serverReceivedAtMs: data.serverReceivedAt,'));
+});
