@@ -158,3 +158,40 @@ test('H2 wiring: music-state route persists the allowlist, not the raw body', ()
   assert.ok(sessions.includes('...snapshotIdentity(metadata, row.song_id, safeMediaUrl),'));
   assert.ok(sessions.includes('...snapshotIdentity(metadata, cached.songId, safeMediaUrl),'));
 });
+
+test('H3 identity: transient auth failures never mint a new anonymous user', async () => {
+  const { isDefinitiveAuthFailure, mayMintIdentity, withTimeout } = loadTsModule(
+    'frontend/src/services/authIdentity.ts'
+  );
+  // Transport failures (offline, captive portal, timeout, 5xx, 429) keep the identity.
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthRetryableFetchError', status: 0 }), false);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthRetryableFetchError', status: 400 }), false);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthApiError', status: 503 }), false);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthApiError', status: 429 }), false);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthUnknownError' }), false);
+  assert.equal(isDefinitiveAuthFailure(null), false);
+  // A rejected refresh token is unrecoverable.
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthApiError', status: 400, code: 'refresh_token_not_found' }), true);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthApiError', status: 401 }), true);
+  assert.equal(isDefinitiveAuthFailure({ name: 'AuthSessionMissingError', status: 400 }), true);
+
+  assert.equal(mayMintIdentity({ kind: 'transient' }), false);
+  assert.equal(mayMintIdentity({ kind: 'token', token: 't' }), false);
+  assert.equal(mayMintIdentity({ kind: 'no_session' }), true);
+  assert.equal(mayMintIdentity({ kind: 'identity_lost' }), true);
+
+  assert.equal(await withTimeout(new Promise(() => {}), 10, 'fallback'), 'fallback');
+  assert.equal(await withTimeout(Promise.reject(new Error('x')), 50, 'fallback'), 'fallback');
+  assert.equal(await withTimeout(Promise.resolve('v'), 50, 'fallback'), 'v');
+});
+
+test('H3 wiring: authFetch refreshes before re-identifying; no unconditional anon sign-in', () => {
+  const supa = readSrc('frontend/src/services/supabaseClient.ts');
+  // The only signInAnonymously call left in the module is the gated minter.
+  assert.equal(supa.split('signInAnonymously()').length - 1, 1);
+  assert.ok(supa.includes('async function mintAnonymousIdentity('));
+  assert.ok(supa.includes("if (!token && mayMintIdentity(resolution))"));
+  assert.ok(supa.includes("} else if (refreshRes && isDefinitiveAuthFailure(refreshRes.error)) {"));
+  assert.ok(!supa.includes('await supabase.auth.signOut();'), 'no global sign-out on 401');
+  assert.ok(supa.includes("if (result === 'timeout') return { kind: 'transient' };"), 'storage stall is transient');
+});

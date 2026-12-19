@@ -1,6 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import {
+  isDefinitiveAuthFailure,
+  mayMintIdentity,
+  withTimeout,
+  type TokenResolution,
+} from './authIdentity';
 
 const supabaseUrl: string = process.env.EXPO_PUBLIC_SUPABASE_URL ?? '';
 const supabaseAnonKey: string =
@@ -137,49 +143,77 @@ function memoizeToken(token: string | null | undefined, expiresAtSec?: number): 
   return token;
 }
 
+/** Bound on each auth round-trip (refresh / anonymous sign-in). */
+const AUTH_CALL_TIMEOUT_MS = 6_000;
+
 /**
- * Get the current Supabase access token for backend API auth.
- * Protected with a 4-second timeout to prevent deadlocks from stale AsyncStorage locks.
- * Returns null if not authenticated or if getSession hangs.
+ * Resolve the access token WITHOUT ever replacing the identity on a
+ * transient failure (see authIdentity.ts). Refresh is attempted when
+ * the token is within 60s of expiry; a refresh that fails for a
+ * network reason keeps the current token while it is still valid.
  */
-export async function getAccessToken(): Promise<string | null> {
+async function resolveAccessToken(): Promise<TokenResolution> {
   if (tokenMemo && tokenMemo.expiresAtMs > Date.now() + 90_000) {
-    return tokenMemo.token;
+    return { kind: 'token', token: tokenMemo.token };
   }
   try {
-    const sessionPromise = supabase.auth.getSession();
-    const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
-      setTimeout(() => resolve({ data: { session: null } }), 4000)
-    );
-    const result = await Promise.race([sessionPromise, timeoutPromise]);
+    // 4s guard against stale storage locks. A stall is TRANSIENT —
+    // it used to read as "no session" and mint a new identity.
+    const result = await withTimeout(supabase.auth.getSession(), 4000, 'timeout' as const);
+    if (result === 'timeout') return { kind: 'transient' };
     const session = result?.data?.session;
-    if (!session) return null;
+    if (!session) return { kind: 'no_session' };
 
-    // Proactively refresh if token has expired or is expiring within 60s
     if (session.expires_at && session.expires_at * 1000 < Date.now() + 60_000) {
-      try {
-        const refreshRes = await supabase.auth.refreshSession();
-        if (refreshRes.data?.session?.access_token) {
-          return memoizeToken(
-            refreshRes.data.session.access_token,
-            refreshRes.data.session.expires_at
-          );
-        }
-      } catch {}
-      try {
-        const anonRes = await supabase.auth.signInAnonymously();
-        return memoizeToken(
-          anonRes.data?.session?.access_token,
-          anonRes.data?.session?.expires_at
-        );
-      } catch {}
+      const refreshRes = await withTimeout(
+        supabase.auth.refreshSession(),
+        AUTH_CALL_TIMEOUT_MS,
+        null
+      );
+      const fresh = refreshRes?.data?.session;
+      if (fresh?.access_token) {
+        return { kind: 'token', token: memoizeToken(fresh.access_token, fresh.expires_at)! };
+      }
+      if (refreshRes && isDefinitiveAuthFailure(refreshRes.error)) {
+        return { kind: 'identity_lost' };
+      }
+      // Transient refresh failure: the current token is still usable
+      // until it actually expires (refresh is attempted 60s early).
+      if (session.expires_at * 1000 > Date.now()) {
+        return { kind: 'token', token: session.access_token };
+      }
+      return { kind: 'transient' };
     }
 
-    return memoizeToken(session.access_token, session.expires_at);
+    return { kind: 'token', token: memoizeToken(session.access_token, session.expires_at)! };
   } catch (err) {
     console.warn('[supabaseClient] getAccessToken error:', err);
-    return null;
+    return { kind: 'transient' };
   }
+}
+
+/**
+ * Get the current Supabase access token for backend API auth, or
+ * null when none is available right now. Never mints an identity.
+ */
+export async function getAccessToken(): Promise<string | null> {
+  const resolution = await resolveAccessToken();
+  return resolution.kind === 'token' ? resolution.token : null;
+}
+
+/**
+ * Mint a new anonymous identity — ONLY for no_session/identity_lost
+ * (authIdentity.mayMintIdentity). Local sign-out first so a dead
+ * refresh token is not re-sent; bounded so a dead link cannot hang.
+ */
+async function mintAnonymousIdentity(clearExisting: boolean): Promise<string | null> {
+  clearAccessTokenMemo();
+  if (clearExisting) {
+    await withTimeout(supabase.auth.signOut({ scope: 'local' }), AUTH_CALL_TIMEOUT_MS, null);
+  }
+  const anon = await withTimeout(supabase.auth.signInAnonymously(), AUTH_CALL_TIMEOUT_MS, null);
+  const session = anon?.data?.session;
+  return session?.access_token ? memoizeToken(session.access_token, session.expires_at) : null;
 }
 
 /**
@@ -195,19 +229,15 @@ export async function authFetch(
 ): Promise<Response> {
   const { timeoutMs: callerTimeoutMs, ...fetchOptions } = options as RequestInit & { timeoutMs?: number };
   options = fetchOptions;
-  let token = await getAccessToken();
-
-  // If no token, provision an anonymous session immediately with timeout protection
-  if (!token) {
+  const resolution = await resolveAccessToken();
+  let token: string | null = resolution.kind === 'token' ? resolution.token : null;
+  // A new identity only when none exists or the old one is
+  // unrecoverable — never on a transient miss (authIdentity.ts).
+  if (!token && mayMintIdentity(resolution)) {
     try {
-      const anonPromise = supabase.auth.signInAnonymously();
-      const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
-        setTimeout(() => resolve({ data: { session: null } }), 4000)
-      );
-      const result = await Promise.race([anonPromise, timeoutPromise]);
-      token = (result as any)?.data?.session?.access_token ?? null;
+      token = await mintAnonymousIdentity(resolution.kind === 'identity_lost');
     } catch (e) {
-      console.warn('[authFetch] fallback signInAnonymously error:', e);
+      console.warn('[authFetch] anonymous sign-in error:', e);
     }
   }
 
@@ -244,14 +274,26 @@ export async function authFetch(
       signal: controller.signal,
     });
 
-    // If 401 Unauthorized, token is expired/invalid. Re-authenticate anonymously and retry once with fresh timeout.
+    // 401: the token was rejected (expired, or the phone clock is
+    // skewed so a memoised token looked fresh). Refresh FIRST — same
+    // identity, same drive membership, same Pro purchase. Only a
+    // definitive refresh-token rejection mints a new identity; the
+    // old path signed out and minted one on every 401.
     if (res.status === 401 && !path.includes('/auth/')) {
-      console.warn('[authFetch] 401 received. Provisioning fresh anonymous session and retrying...');
+      console.warn('[authFetch] 401 received. Refreshing session and retrying once...');
       clearAccessTokenMemo();
       try {
-        await supabase.auth.signOut();
-        const { data } = await supabase.auth.signInAnonymously();
-        const freshToken = data?.session?.access_token;
+        const refreshRes = await withTimeout(
+          supabase.auth.refreshSession(),
+          AUTH_CALL_TIMEOUT_MS,
+          null
+        );
+        let freshToken: string | null | undefined = refreshRes?.data?.session?.access_token;
+        if (freshToken) {
+          memoizeToken(freshToken, refreshRes?.data?.session?.expires_at);
+        } else if (refreshRes && isDefinitiveAuthFailure(refreshRes.error)) {
+          freshToken = await mintAnonymousIdentity(true);
+        }
         if (freshToken) {
           headers['Authorization'] = `Bearer ${freshToken}`;
           const retryController = new AbortController();
@@ -309,9 +351,10 @@ export function warmUpBackendAndAuth(): void {
   if (Date.now() - lastWarmUpAt < WARM_UP_FRESH_MS) return;
   warmUpPromise = (async () => {
     try {
-      const existing = await getAccessToken();
-      if (!existing) {
-        await supabase.auth.signInAnonymously();
+      // Never mint over an existing identity on a transient miss.
+      const resolution = await resolveAccessToken();
+      if (mayMintIdentity(resolution)) {
+        await mintAnonymousIdentity(resolution.kind === 'identity_lost');
       }
       await fetch(`${API_URL}/health`, {
         signal: AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined,
