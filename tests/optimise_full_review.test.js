@@ -93,3 +93,68 @@ test('H1 wiring: every router is wrapped and create/join/decision coerce body fi
   const app = readSrc('backend/src/app.ts');
   assert.ok(app.includes('const status = errorStatus(err);'), 'error handler maps 4xx');
 });
+
+test('H2 music-state metadata: bounded allowlist on write, identity kept for reconnect', () => {
+  const { sanitizeSongMetadata, snapshotIdentity, parseMusicStateBody } = loadTsModule(
+    'backend/src/lib/musicMetadata.ts'
+  );
+  const { sanitizePartnerSong } = loadTsModule('frontend/src/services/music/validation.ts');
+  const safeUrl = (v) => (typeof v === 'string' && v.startsWith('https://') ? v : null);
+
+  // Write side: unknown keys dropped, strings bounded, size capped.
+  const huge = 'x'.repeat(900_000);
+  const stored = sanitizeSongMetadata(
+    { id: 'D7ZBw', source: 'audius', title: huge, junk: huge, nested: { a: huge }, audioUrl: 'http://10.0.0.1/a' },
+    safeUrl
+  );
+  assert.equal(stored.junk, undefined);
+  assert.equal(stored.nested, undefined);
+  assert.equal(stored.audioUrl, undefined, 'non-https URL dropped');
+  assert.equal(stored.title.length, 200);
+  assert.ok(JSON.stringify(stored).length < 1_000, 'stored payload is bounded');
+  assert.deepEqual(sanitizeSongMetadata([1, 2], safeUrl), {});
+  assert.deepEqual(sanitizeSongMetadata('str', safeUrl), {});
+
+  // Read side: a YouTube pick survives write → snapshot → client
+  // validation. The old projection (title/artist/artworkUrl/...)
+  // had no id, so the client rejected it every time.
+  const picked = {
+    id: 'dQw4w9WgXcQ',
+    source: 'youtube',
+    youtubeVideoId: 'dQw4w9WgXcQ',
+    title: 'Song',
+    artist: 'Artist',
+    thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+    duration: 212,
+  };
+  const row = sanitizeSongMetadata(picked, safeUrl);
+  const oldProjection = { title: row.title, artist: row.artist, artworkUrl: null, durationMs: 0, streamUrl: null };
+  assert.equal(sanitizePartnerSong(oldProjection), null, 'old snapshot shape was always rejected');
+  const snapshot = { ...snapshotIdentity(row, picked.id, safeUrl), title: row.title, artist: row.artist };
+  const restored = sanitizePartnerSong(snapshot);
+  assert.ok(restored, 'new snapshot shape is accepted');
+  assert.equal(restored.id, 'dQw4w9WgXcQ');
+  assert.equal(restored.source, 'youtube');
+  assert.equal(restored.youtubeVideoId, 'dQw4w9WgXcQ');
+
+  // Legacy rows without a stored id fall back to the row's song_id.
+  assert.equal(snapshotIdentity({ title: 't' }, 'D7ZBw', safeUrl).id, 'D7ZBw');
+
+  // Scalars are type-checked (non-finite position used to reach the RPC).
+  assert.equal(parseMusicStateBody({ eventId: 'e', songId: 's', positionMs: 'abc' }).ok, false);
+  assert.equal(parseMusicStateBody({ eventId: {}, songId: 's' }).ok, false);
+  assert.equal(parseMusicStateBody({ eventId: 'e', songId: 's', startAtServerMs: 'soon' }).ok, false);
+  const ok = parseMusicStateBody({ eventId: 'e', songId: 's', positionMs: 1234.6, isPlaying: true, revision: 3 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.positionMs, 1235);
+  assert.equal(ok.expectedRevision, 3);
+  assert.equal(ok.startAtServerMs, null);
+});
+
+test('H2 wiring: music-state route persists the allowlist, not the raw body', () => {
+  const sessions = readSrc('backend/src/routes/sessions.ts');
+  assert.ok(sessions.includes('p_song_metadata: songMetadata,'));
+  assert.ok(!sessions.includes('body.songMetadata || {}'));
+  assert.ok(sessions.includes('...snapshotIdentity(metadata, row.song_id, safeMediaUrl),'));
+  assert.ok(sessions.includes('...snapshotIdentity(metadata, cached.songId, safeMediaUrl),'));
+});

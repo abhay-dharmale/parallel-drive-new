@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { withAsyncErrors, bodyString } from '../lib/asyncRoutes';
+import { sanitizeSongMetadata, snapshotIdentity, parseMusicStateBody } from '../lib/musicMetadata';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
@@ -832,6 +833,14 @@ router.get(
 // ─── Music Synchronization & Route Proposal DTOs ──────────────────────────────
 
 export interface SongMetadata {
+  // Track identity (lib/musicMetadata): the client's
+  // sanitizePartnerSong needs these to rebuild the track on reconnect.
+  id?: string;
+  source?: 'audius' | 'youtube' | 'spotify';
+  thumbnail?: string;
+  duration?: number;
+  uri?: string;
+  youtubeVideoId?: string;
   title: string;
   artist: string;
   artworkUrl?: string | null;
@@ -965,6 +974,7 @@ export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {
     revision: Number(row.revision ?? row.event_seq ?? 1),
     songId: row.song_id,
     songMetadata: {
+      ...snapshotIdentity(metadata, row.song_id, safeMediaUrl),
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
       artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
@@ -992,6 +1002,7 @@ export function normalizeMusicSnapshot(cached: any): MusicStateSnapshot {
     revision: Number(cached.revision ?? cached.eventSeq ?? 1),
     songId: cached.songId,
     songMetadata: {
+      ...snapshotIdentity(metadata, cached.songId, safeMediaUrl),
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
       artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
@@ -1267,21 +1278,19 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
-    const body = req.body as {
-      eventId?: string;
-      revision?: number;
-      expectedRevision?: number;
-      songId?: string;
-      songMetadata?: any;
-      positionMs?: number;
-      isPlaying?: boolean;
-      startAtServerMs?: number | null;
-    };
-
-    if (!body.songId || !body.eventId) {
-      res.status(400).json({ error: 'Missing required songId or eventId' });
+    // Every field is partner-controlled input: scalars are type- and
+    // range-checked, and songMetadata is shaped into a bounded
+    // allowlist before it is persisted (was stored verbatim, up to
+    // the 1MB body limit, in two tables).
+    const parsed = parseMusicStateBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error, code: 'VALIDATION_ERROR' });
       return;
     }
+    const songMetadata = sanitizeSongMetadata(
+      (req.body as { songMetadata?: unknown } | undefined)?.songMetadata,
+      safeMediaUrl
+    );
 
     try {
       const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
@@ -1290,15 +1299,13 @@ router.post(
         return;
       }
 
-      const expectedRevision = typeof body.expectedRevision === 'number'
-        ? body.expectedRevision
-        : (typeof body.revision === 'number' ? body.revision : null);
+      const expectedRevision = parsed.expectedRevision;
 
       const playbackAuthorityUserId = session.creator_id; // Creator is ALWAYS authoritative
       const lastRequestedByUserId = userId; // Requesting actor
-      const positionMs = Math.max(0, Math.round(body.positionMs ?? 0));
-      const isPlaying = Boolean(body.isPlaying);
-      const startAtServerMs = body.startAtServerMs ?? null;
+      const positionMs = parsed.positionMs;
+      const isPlaying = parsed.isPlaying;
+      const startAtServerMs = parsed.startAtServerMs;
 
       // 1. Authoritative persistence via PostgreSQL stored procedure (handles session lock & revision check)
       try {
@@ -1306,9 +1313,9 @@ router.post(
           p_session_id: id,
           p_actor_id: userId,
           p_expected_revision: expectedRevision,
-          p_event_id: body.eventId,
-          p_song_id: body.songId,
-          p_song_metadata: body.songMetadata || {},
+          p_event_id: parsed.eventId,
+          p_song_id: parsed.songId,
+          p_song_metadata: songMetadata,
           p_playback_authority_user_id: playbackAuthorityUserId,
           p_last_requested_by_user_id: lastRequestedByUserId,
           p_position_ms: positionMs,
