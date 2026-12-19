@@ -61,7 +61,7 @@ import ProPaywallModal from './ProPaywallModal';
 import { musicSliceEqual } from '../utils/selectorStore';
 import { useRenderCounter } from '../utils/renderCounter';
 import AppIcon from './AppIcon';
-import { isProUser } from '../services/purchaseService';
+import { hasProAccess, subscribeProChanges } from '../services/purchaseService';
 import {
   fetchAudiusTrending,
   fetchAudiusTrendingResult,
@@ -454,11 +454,13 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
 
   // Check Pro and Spotify connection on mount
   useEffect(() => {
-    isProUser().then(setIsPro);
+    hasProAccess().then(setIsPro);
+    const unsubPro = subscribeProChanges(() => { hasProAccess().then(setIsPro); });
     getSpotifyAccountSummary().then((summary) => {
       setSpotifyAccount(summary);
       setSpotifyLinked(Boolean(summary));
     });
+    return unsubPro;
   }, []);
 
   // Handle hardware Back button to dismiss search focus first
@@ -1051,7 +1053,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
       }
 
       if (source === 'spotify') {
-        const proActive = await isProUser();
+        const proActive = await hasProAccess();
         setIsPro(proActive);
         if (!proActive) {
           setPaywallOpen(true);
@@ -1070,7 +1072,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
       }
 
       if (source === 'youtube') {
-        const proActive = await isProUser();
+        const proActive = await hasProAccess();
         setIsPro(proActive);
         if (!proActive) {
           setPaywallOpen(true);

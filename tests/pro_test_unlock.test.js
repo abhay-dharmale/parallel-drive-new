@@ -47,7 +47,9 @@ test('purchaseService short-circuits entitlement only on exact true, without cac
   );
   const isPro = src.slice(src.indexOf('export async function isProUser'));
   const unlockAt = isPro.indexOf('if (PRO_TEST_UNLOCK) return true;');
-  const rcAt = isPro.indexOf('Purchases.getCustomerInfo');
+  // PR #43: isProUser delegates to getProEntitlement (which holds the
+  // RevenueCat check); the unlock must short-circuit before that too.
+  const rcAt = isPro.indexOf('getProEntitlement()');
   assert.ok(unlockAt !== -1 && rcAt !== -1 && unlockAt < rcAt,
     'unlock must short-circuit before the RevenueCat check so all callers inherit it');
   // The unlock path must not persist Pro=true to the keychain cache,

@@ -46,9 +46,12 @@ test('music browsing is authenticated + layered-limited, not paired-gated; force
 
 test('RevenueCat demo keys fail closed outside __DEV__', () => {
   const p = read('frontend/src/services/purchaseService.ts');
-  assert.ok(p.includes('if (!__DEV__) return false;'));
+  // PR #43 shape: demo/missing keys fail closed in production
+  // entitlement checks, and purchase with no live offering is an
+  // honest unavailable — never a fake unlock in any build type.
+  assert.ok(p.includes('if (!hasRealKey() && !__DEV__)'));
   assert.ok(!p.includes('default unlocked in demo-key builds'));
-  assert.ok(p.includes('Purchases are unavailable in this build.'));
+  assert.ok(p.includes('Pro plans are not available yet'));
   const cfg = read('frontend/app.config.js');
   assert.ok(cfg.includes("EAS_BUILD_PROFILE === 'production'"));
   assert.ok(cfg.includes('EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY'));

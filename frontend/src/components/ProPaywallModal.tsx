@@ -1,13 +1,16 @@
 /**
  * ProPaywallModal.tsx
  *
- * Parallel Drive Pro Paywall Modal.
- * Offers Monthly, Yearly, and Lifetime tiers.
- * Fully compliant with Apple App Store Review Guidelines (Guideline 3.1.1 & 3.1.2)
- * and Google Play Billing requirements.
+ * Parallel Drive Pro paywall (PR #43, approved 2026-12-19):
+ * host-only pays, partner free. Trip Pass prepaid tiers
+ * (3-day ₹79 / 1-week ₹149, top-ups stack, no auto-renew),
+ * Monthly ₹149, Yearly ₹999 with 7-day trial.
+ * Prices shown are Play-localised when the offering is live;
+ * until products exist the sheet says so honestly and the
+ * buy button stays disabled — never a fake checkout.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   View,
@@ -19,21 +22,38 @@ import {
   Linking,
 } from 'react-native';
 import { useTheme } from '../utils/theme';
-import { Typography, FontFamilies, Spacing, BorderRadius, Colors } from '../utils/tokens';
+import { FontFamilies, Spacing, BorderRadius } from '../utils/tokens';
 import {
+  ProPackageOption,
+  getProEntitlement,
   getProPackages,
   purchasePro,
-  restorePurchases,
   resetProStatus,
-  ProPackageOption,
+  restorePurchases,
 } from '../services/purchaseService';
+import { ProPackageId, planTripPass } from '../utils/tripPass';
 import AppIcon from './AppIcon';
+
+// Placeholder legal URLs — replace with the published pages before
+// the Play listing goes live (console checklist step).
+const TERMS_URL = 'https://parallel-drive-new.vercel.app/terms';
+const PRIVACY_URL = 'https://parallel-drive-new.vercel.app/privacy';
 
 interface Props {
   visible: boolean;
   onClose: () => void;
   onSuccess: () => void;
   onResetFree?: () => void;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function fmtDate(ms: number): string {
+  return new Date(ms).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
 }
 
 export default function ProPaywallModal({
@@ -44,34 +64,62 @@ export default function ProPaywallModal({
 }: Props): React.ReactElement {
   const { colors, isDark } = useTheme();
   const [packages, setPackages] = useState<ProPackageOption[]>([]);
-  const [selectedId, setSelectedId] = useState<'monthly' | 'yearly' | 'lifetime'>('yearly');
+  const [available, setAvailable] = useState(false);
+  const [selectedId, setSelectedId] = useState<ProPackageId>('trip_1w');
   const [loading, setLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusOk, setStatusOk] = useState(false);
+  const [alreadyProUntil, setAlreadyProUntil] = useState<number | null>(null);
+  // Trip picker: start offset from today + trip length in days.
+  const [startOffset, setStartOffset] = useState(0);
+  const [tripLength, setTripLength] = useState(7);
 
   useEffect(() => {
-    if (visible) {
-      getProPackages().then(setPackages);
-      setStatusMsg(null);
-    }
+    if (!visible) return;
+    setStatusMsg(null);
+    let cancelled = false;
+    getProPackages().then((res) => {
+      if (cancelled) return;
+      setPackages(res.packages);
+      setAvailable(res.available);
+    });
+    getProEntitlement().then((ent) => {
+      if (!cancelled) setAlreadyProUntil(ent.isPro ? ent.expiresAtMs : null);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [visible]);
 
-  const handlePurchase = async () => {
-    const chosen = packages.find((p) => p.identifier === selectedId);
-    if (!chosen) return;
+  const plan = useMemo(() => {
+    const now = Date.now();
+    return planTripPass(
+      now + startOffset * DAY_MS,
+      now + (startOffset + tripLength - 1) * DAY_MS,
+      now
+    );
+  }, [startOffset, tripLength, visible]);
 
+  const suggested = 'purchases' in plan ? plan.purchases : [];
+  const selected = packages.find((p) => p.identifier === selectedId);
+  const canBuy = available && Boolean(selected?.purchasable) && !loading && !restoring;
+
+  const applySuggestion = useCallback(() => {
+    if (suggested.length > 0) setSelectedId(suggested[0]);
+  }, [suggested]);
+
+  const handlePurchase = async () => {
+    if (!selected || !canBuy) return;
     setLoading(true);
     setStatusMsg(null);
     try {
-      const result = await purchasePro(chosen);
-      if (result.success) {
-        setStatusMsg('Parallel Drive Pro unlocked!');
+      const result = await purchasePro(selected);
+      setStatusOk(result.kind === 'success');
+      setStatusMsg(result.message);
+      if (result.kind === 'success') {
         onSuccess();
-        setTimeout(() => {
-          onClose();
-        }, 800);
-      } else if (result.error) {
-        setStatusMsg(result.error);
+        setTimeout(onClose, 900);
       }
     } finally {
       setLoading(false);
@@ -83,17 +131,16 @@ export default function ProPaywallModal({
     setStatusMsg(null);
     try {
       const res = await restorePurchases();
+      setStatusOk(res.isPro);
+      setStatusMsg(
+        res.isPro
+          ? 'Active Pro subscription restored!'
+          : res.error ?? 'No previous Pro purchases found for this account.'
+      );
       if (res.isPro) {
-        setStatusMsg('Active Pro subscription restored!');
         onSuccess();
-        setTimeout(() => {
-          onClose();
-        }, 800);
-      } else {
-        setStatusMsg('No previous Pro purchases found for this account.');
+        setTimeout(onClose, 900);
       }
-    } catch {
-      setStatusMsg('Failed to restore purchases.');
     } finally {
       setRestoring(false);
     }
@@ -101,84 +148,132 @@ export default function ProPaywallModal({
 
   const handleResetDemo = async () => {
     await resetProStatus();
-    setStatusMsg('Reset to Free tier. Pro features locked for demo.');
+    setStatusOk(true);
+    setStatusMsg('Reset to Free tier (dev only).');
     onResetFree?.();
-    setTimeout(() => {
-      onClose();
-    }, 900);
+    setTimeout(onClose, 900);
   };
 
+  const stepper = (
+    label: string,
+    value: string,
+    onMinus: () => void,
+    onPlus: () => void,
+    minusLabel: string,
+    plusLabel: string
+  ) => (
+    <View style={styles.stepperRow}>
+      <Text style={[styles.stepperLabel, { color: colors.onSurfaceVariant }]}>{label}</Text>
+      <View style={styles.stepperControls}>
+        <TouchableOpacity
+          onPress={onMinus}
+          style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
+          accessibilityRole="button"
+          accessibilityLabel={minusLabel}
+        >
+          <Text style={[styles.stepBtnText, { color: colors.onSurface }]}>−</Text>
+        </TouchableOpacity>
+        <Text style={[styles.stepperValue, { color: colors.onSurface }]}>{value}</Text>
+        <TouchableOpacity
+          onPress={onPlus}
+          style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
+          accessibilityRole="button"
+          accessibilityLabel={plusLabel}
+        >
+          <Text style={[styles.stepBtnText, { color: colors.onSurface }]}>+</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      onRequestClose={onClose}
-    >
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.backdrop}>
-        <View style={[styles.container, { backgroundColor: isDark ? '#111827' : '#FFFFFF' }]}>
-          {/* Header */}
+        <View style={[styles.container, { backgroundColor: colors.surface }]}>
           <View style={styles.header}>
             <TouchableOpacity
               onPress={onClose}
-              style={{ position: 'absolute', top: 0, right: 0, padding: 8 }}
+              style={styles.closeBtn}
               accessibilityRole="button"
               accessibilityLabel="Close Pro paywall"
             >
               <AppIcon name="close" size={20} color={colors.onSurface} />
             </TouchableOpacity>
-            <View style={styles.proBadge}>
-              <Text style={styles.proBadgeText}>PRO</Text>
+            <View style={[styles.proBadge, { backgroundColor: colors.mint }]}>
+              <Text style={[styles.proBadgeText, { color: colors.moss }]}>PRO</Text>
             </View>
-            <Text style={[styles.title, { color: colors.onSurface }]}>
-              Parallel Drive Pro
-            </Text>
+            <Text style={[styles.title, { color: colors.onSurface }]}>Parallel Drive Pro</Text>
             <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-              Drive in perfect sync with the world's largest music libraries
+              You pay, your partner rides free. Spotify & YouTube music sync for
+              both cars — core driving together stays free for everyone.
             </Text>
+            {alreadyProUntil != null && (
+              <Text style={[styles.alreadyPro, { color: colors.moss }]}>
+                Pro is active until {fmtDate(alreadyProUntil)}. A Trip Pass top-up
+                adds days on top.
+              </Text>
+            )}
           </View>
 
           <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-            {/* Feature Highlights */}
-            <View style={styles.features}>
-              <View style={styles.featureRow}>
-                <AppIcon name="music" size={22} color="#1DB954" style={{ marginRight: 12 }} />
-                <View style={styles.featureTextContainer}>
-                  <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
-                    Spotify Connect Sync
+            {/* Trip date picker → tier suggestion */}
+            <View
+              style={[
+                styles.tripCard,
+                { backgroundColor: colors.surfaceContainer, borderColor: colors.line },
+              ]}
+            >
+              <Text style={[styles.tripTitle, { color: colors.onSurface }]}>
+                Going on a trip?
+              </Text>
+              {stepper(
+                'Starts',
+                startOffset === 0 ? 'Today' : fmtDate(Date.now() + startOffset * DAY_MS),
+                () => setStartOffset((v) => Math.max(0, v - 1)),
+                () => setStartOffset((v) => Math.min(60, v + 1)),
+                'Trip starts a day earlier',
+                'Trip starts a day later'
+              )}
+              {stepper(
+                'Length',
+                `${tripLength} day${tripLength === 1 ? '' : 's'}`,
+                () => setTripLength((v) => Math.max(1, v - 1)),
+                () => setTripLength((v) => Math.min(30, v + 1)),
+                'One day shorter',
+                'One day longer'
+              )}
+              {'error' in plan ? (
+                <Text style={[styles.tripHint, { color: colors.error }]}>{plan.error}</Text>
+              ) : (
+                <>
+                  <Text style={[styles.tripHint, { color: colors.onSurfaceVariant }]}>
+                    {plan.tripDays}-day trip →{' '}
+                    {plan.purchases
+                      .map((id) => (id === 'trip_1w' ? '1-week pass' : '3-day pass'))
+                      .join(' + ')}{' '}
+                    (₹{plan.totalInr} list). Bought today, Pro runs until{' '}
+                    {fmtDate(plan.expiryMs)}. {plan.hint}
+                    {plan.purchases.length > 1
+                      ? ' Buy the first pass now, top up with the second any time — days stack.'
+                      : ''}
+                    {plan.tripDays > 14
+                      ? ' For trips this long, Monthly is usually cheaper.'
+                      : ''}
                   </Text>
-                  <Text style={[styles.featureDesc, { color: colors.onSurfaceVariant }]}>
-                    Full Spotify catalog in sync (requires Spotify Premium).
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.featureRow}>
-                <AppIcon name="play" size={22} color="#FF0000" style={{ marginRight: 12 }} />
-                <View style={styles.featureTextContainer}>
-                  <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
-                    YouTube Music Sync
-                  </Text>
-                  <Text style={[styles.featureDesc, { color: colors.onSurfaceVariant }]}>
-                    Zero extra subscription needed; powered by official player.
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.featureRow}>
-                <AppIcon name="sparkles" size={22} color="#F59E0B" style={{ marginRight: 12 }} />
-                <View style={styles.featureTextContainer}>
-                  <Text style={[styles.featureTitle, { color: colors.onSurface }]}>
-                    Driver Gold Accents & Badges
-                  </Text>
-                  <Text style={[styles.featureDesc, { color: colors.onSurfaceVariant }]}>
-                    Exclusive gold driver aura and high-bitrate streaming.
-                  </Text>
-                </View>
-              </View>
+                  <TouchableOpacity
+                    onPress={applySuggestion}
+                    accessibilityRole="button"
+                    accessibilityLabel="Select the suggested Trip Pass"
+                  >
+                    <Text style={[styles.suggestLink, { color: colors.cobalt }]}>
+                      Select suggested pass
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              )}
             </View>
 
-            {/* Pricing Packages */}
+            {/* Plans */}
             <View style={styles.packagesContainer}>
               {packages.map((pkg) => {
                 const isSelected = selectedId === pkg.identifier;
@@ -189,30 +284,26 @@ export default function ProPaywallModal({
                     style={[
                       styles.packageCard,
                       {
-                        borderColor: isSelected ? Colors.primary : isDark ? '#374151' : '#E5E7EB',
+                        borderColor: isSelected ? colors.cobalt : colors.line,
                         backgroundColor: isSelected
-                          ? isDark
-                            ? '#1E3A8A25'
-                            : '#EFF6FF'
-                          : isDark
-                          ? '#1F2937'
-                          : '#F9FAFB',
+                          ? colors.surfaceContainerHigh
+                          : colors.surfaceContainer,
                       },
                     ]}
                     onPress={() => setSelectedId(pkg.identifier)}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: isSelected }}
+                    accessibilityLabel={`${pkg.title}, ${pkg.priceString}, ${pkg.period}`}
                   >
                     {pkg.badge && (
-                      <View style={styles.packageBadge}>
-                        <Text style={styles.packageBadgeText}>{pkg.badge}</Text>
+                      <View style={[styles.packageBadge, { backgroundColor: colors.mint }]}>
+                        <Text style={[styles.packageBadgeText, { color: colors.moss }]}>
+                          {pkg.badge}
+                        </Text>
                       </View>
                     )}
                     <View style={styles.packageHeader}>
-                      <Text
-                        style={[
-                          styles.packageName,
-                          { color: isSelected ? Colors.primary : colors.onSurface },
-                        ]}
-                      >
+                      <Text style={[styles.packageName, { color: colors.onSurface }]}>
                         {pkg.title}
                       </Text>
                       <Text style={[styles.packagePrice, { color: colors.onSurface }]}>
@@ -221,52 +312,92 @@ export default function ProPaywallModal({
                     </View>
                     <Text style={[styles.packagePeriod, { color: colors.onSurfaceVariant }]}>
                       {pkg.period}
+                      {pkg.identifier === 'yearly'
+                        ? ` · 7-day free trial, then ${pkg.priceString}/year`
+                        : ''}
                     </Text>
                   </TouchableOpacity>
                 );
               })}
             </View>
 
+            {!available && (
+              <Text style={[styles.unavailable, { color: colors.onSurfaceVariant }]}>
+                Pro plans are not available yet — they unlock once the store
+                listing is live. Prices above are the planned India prices.
+                Everything free today stays free.
+              </Text>
+            )}
+
             {statusMsg && (
               <Text
                 style={[
                   styles.statusMsg,
-                  { color: statusMsg.includes('unlocked') || statusMsg.includes('restored') ? '#10B981' : '#EF4444' },
+                  { color: statusOk ? colors.success : colors.error },
                 ]}
               >
                 {statusMsg}
               </Text>
             )}
 
-            {/* Apple Mandatory Disclosures */}
             <Text style={[styles.disclosure, { color: colors.onSurfaceVariant }]}>
-              Subscribers can cancel anytime in App Store or Google Play settings.
-              Spotify API control requires an active Spotify Premium account.
+              Trip Passes are one payment with no auto-renew; access starts at
+              purchase and top-ups add days. Monthly/Yearly auto-renew until
+              cancelled in Google Play settings. Spotify control needs Spotify
+              Premium. Your partner never needs to pay.
             </Text>
+            <View style={styles.legalRow}>
+              <TouchableOpacity onPress={() => Linking.openURL(TERMS_URL).catch(() => {})}>
+                <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
+                  Terms
+                </Text>
+              </TouchableOpacity>
+              <Text style={{ color: colors.onSurfaceVariant }}>·</Text>
+              <TouchableOpacity onPress={() => Linking.openURL(PRIVACY_URL).catch(() => {})}>
+                <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
+                  Privacy
+                </Text>
+              </TouchableOpacity>
+            </View>
           </ScrollView>
 
-          {/* Action Buttons */}
           <View style={styles.footer}>
             <TouchableOpacity
-              style={[styles.purchaseBtn, { opacity: loading ? 0.7 : 1 }]}
+              style={[
+                styles.purchaseBtn,
+                {
+                  backgroundColor: canBuy ? colors.cobalt : colors.surfaceContainerHigh,
+                  opacity: loading ? 0.7 : 1,
+                },
+              ]}
               activeOpacity={0.85}
-              disabled={loading || restoring}
+              disabled={!canBuy}
               onPress={handlePurchase}
+              accessibilityRole="button"
+              accessibilityLabel={
+                selected
+                  ? `Buy ${selected.title} for ${selected.priceString}`
+                  : 'Buy Pro'
+              }
             >
               {loading ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
+                <ActivityIndicator color={isDark ? colors.ink : '#FFFFFF'} size="small" />
               ) : (
-                <Text style={styles.purchaseBtnText}>
-                  Unlock Parallel Drive Pro
+                <Text
+                  style={[
+                    styles.purchaseBtnText,
+                    { color: canBuy ? '#FFFFFF' : colors.onSurfaceVariant },
+                  ]}
+                >
+                  {available && selected
+                    ? `Get ${selected.title} · ${selected.priceString}`
+                    : 'Not available yet'}
                 </Text>
               )}
             </TouchableOpacity>
 
             <View style={styles.footerLinks}>
-              <TouchableOpacity
-                disabled={loading || restoring}
-                onPress={handleRestore}
-              >
+              <TouchableOpacity disabled={loading || restoring} onPress={handleRestore}>
                 {restoring ? (
                   <ActivityIndicator size="small" color={colors.onSurfaceVariant} />
                 ) : (
@@ -275,22 +406,22 @@ export default function ProPaywallModal({
                   </Text>
                 )}
               </TouchableOpacity>
-
-              <Text style={{ color: colors.onSurfaceVariant }}>•</Text>
-
+              <Text style={{ color: colors.onSurfaceVariant }}>·</Text>
               <TouchableOpacity onPress={onClose}>
                 <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
                   Keep Free Version
                 </Text>
               </TouchableOpacity>
-
-              <Text style={{ color: colors.onSurfaceVariant }}>•</Text>
-
-              <TouchableOpacity onPress={handleResetDemo}>
-                <Text style={[styles.linkText, { color: colors.cobalt }]}>
-                  Reset Demo (Free)
-                </Text>
-              </TouchableOpacity>
+              {__DEV__ && (
+                <>
+                  <Text style={{ color: colors.onSurfaceVariant }}>·</Text>
+                  <TouchableOpacity onPress={handleResetDemo}>
+                    <Text style={[styles.linkText, { color: colors.cobalt }]}>
+                      Reset (dev)
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              )}
             </View>
           </View>
         </View>
@@ -302,7 +433,7 @@ export default function ProPaywallModal({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
     justifyContent: 'flex-end',
   },
   container: {
@@ -310,22 +441,21 @@ const styles = StyleSheet.create({
     borderTopRightRadius: BorderRadius.xl,
     paddingTop: Spacing.xl,
     paddingBottom: Spacing.xl,
-    maxHeight: '85%',
+    maxHeight: '92%',
   },
   header: {
     alignItems: 'center',
     paddingHorizontal: Spacing.lg,
     marginBottom: Spacing.md,
   },
+  closeBtn: { position: 'absolute', top: 0, right: 8, padding: 8 },
   proBadge: {
-    backgroundColor: '#F59E0B',
     paddingHorizontal: Spacing.md,
     paddingVertical: 2,
     borderRadius: BorderRadius.full,
     marginBottom: Spacing.xs,
   },
   proBadgeText: {
-    color: '#000000',
     fontFamily: FontFamilies.bodyBold,
     fontSize: 12,
     letterSpacing: 1,
@@ -342,37 +472,42 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     paddingHorizontal: Spacing.md,
   },
-  content: {
-    paddingHorizontal: Spacing.lg,
-  },
-  features: {
-    marginVertical: Spacing.md,
-    gap: Spacing.sm,
-  },
-  featureRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: Spacing.sm,
-  },
-  featureIcon: {
-    fontSize: 20,
-    marginTop: 2,
-  },
-  featureTextContainer: {
-    flex: 1,
-  },
-  featureTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  featureDesc: {
+  alreadyPro: {
     fontSize: 12,
-    marginTop: 1,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginTop: Spacing.xs,
+    paddingHorizontal: Spacing.md,
   },
-  packagesContainer: {
+  content: { paddingHorizontal: Spacing.lg },
+  tripCard: {
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    padding: Spacing.md,
+    marginVertical: Spacing.sm,
     gap: Spacing.sm,
-    marginVertical: Spacing.md,
   },
+  tripTitle: { fontSize: 15, fontWeight: '700' },
+  stepperRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  stepperLabel: { fontSize: 13, fontWeight: '600' },
+  stepperControls: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  stepBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepBtnText: { fontSize: 18, fontWeight: '700', lineHeight: 20 },
+  stepperValue: { fontSize: 14, fontWeight: '700', minWidth: 84, textAlign: 'center' },
+  tripHint: { fontSize: 12, lineHeight: 17 },
+  suggestLink: { fontSize: 13, fontWeight: '700' },
+  packagesContainer: { gap: Spacing.sm, marginVertical: Spacing.md },
   packageCard: {
     borderRadius: BorderRadius.lg,
     borderWidth: 2,
@@ -383,32 +518,24 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: -10,
     right: 12,
-    backgroundColor: '#10B981',
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: BorderRadius.sm,
   },
-  packageBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '700',
-  },
+  packageBadgeText: { fontSize: 10, fontWeight: '700' },
   packageHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  packageName: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  packagePrice: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  packagePeriod: {
+  packageName: { fontSize: 16, fontWeight: '700' },
+  packagePrice: { fontSize: 16, fontWeight: '700' },
+  packagePeriod: { fontSize: 12, marginTop: 2 },
+  unavailable: {
     fontSize: 12,
-    marginTop: 2,
+    lineHeight: 17,
+    textAlign: 'center',
+    marginVertical: Spacing.xs,
   },
   statusMsg: {
     textAlign: 'center',
@@ -421,24 +548,22 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 15,
     marginVertical: Spacing.sm,
-    opacity: 0.8,
+    opacity: 0.85,
   },
-  footer: {
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.sm,
+  legalRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: Spacing.sm,
+    marginBottom: Spacing.sm,
   },
+  footer: { paddingHorizontal: Spacing.lg, paddingTop: Spacing.sm },
   purchaseBtn: {
-    backgroundColor: Colors.primary,
     borderRadius: BorderRadius.md,
     paddingVertical: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  purchaseBtnText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '700',
-  },
+  purchaseBtnText: { fontSize: 16, fontWeight: '700' },
   footerLinks: {
     flexDirection: 'row',
     justifyContent: 'center',
@@ -446,8 +571,5 @@ const styles = StyleSheet.create({
     gap: Spacing.md,
     marginTop: Spacing.md,
   },
-  linkText: {
-    fontSize: 13,
-    textDecorationLine: 'underline',
-  },
+  linkText: { fontSize: 13, textDecorationLine: 'underline' },
 });

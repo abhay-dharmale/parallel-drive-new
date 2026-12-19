@@ -26,7 +26,7 @@ import { authFetch } from '../services/supabaseClient';
 import * as audioService from '../services/audioPlayerService';
 import SongRow, { SONG_ROW_HEIGHT } from '../components/SongRow';
 import ProPaywallModal from '../components/ProPaywallModal';
-import { isProUser } from '../services/purchaseService';
+import { hasProAccess, subscribeProChanges } from '../services/purchaseService';
 import {
   fetchAudiusTrending,
   fetchYouTubeTrending,
@@ -93,8 +93,10 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
   // Check Pro and Spotify statuses on mount
   useEffect(() => {
-    isProUser().then(setIsPro);
+    hasProAccess().then(setIsPro);
+    const unsubPro = subscribeProChanges(() => { hasProAccess().then(setIsPro); });
     isSpotifyConnected().then(setSpotifyLinked);
+    return unsubPro;
   }, []);
 
   // Default per-source charts when not searching (parity with MusicTab —
@@ -140,7 +142,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     }
 
     // Check Pro entitlement for Spotify and YouTube
-    const proActive = await isProUser();
+    const proActive = await hasProAccess();
     setIsPro(proActive);
     if (!proActive) {
       pendingSourceTabRef.current = source;
