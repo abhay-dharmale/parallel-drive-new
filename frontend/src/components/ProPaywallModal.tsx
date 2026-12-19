@@ -10,7 +10,7 @@
  * buy button stays disabled — never a fake checkout.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   View,
@@ -74,9 +74,24 @@ export default function ProPaywallModal({
   // Trip picker: start offset from today + trip length in days.
   const [startOffset, setStartOffset] = useState(0);
   const [tripLength, setTripLength] = useState(7);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleClose = useCallback(() => {
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 900);
+  }, [onClose]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      return;
+    }
     setStatusMsg(null);
     let cancelled = false;
     getProPackages().then((res) => {
@@ -89,10 +104,17 @@ export default function ProPaywallModal({
     });
     return () => {
       cancelled = true;
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
     };
   }, [visible]);
 
   const plan = useMemo(() => {
+    if (!visible) {
+      return { error: 'Pick your trip dates.' } as const;
+    }
     const now = Date.now();
     return planTripPass(
       now + startOffset * DAY_MS,
@@ -119,7 +141,7 @@ export default function ProPaywallModal({
       setStatusMsg(result.message);
       if (result.kind === 'success') {
         onSuccess();
-        setTimeout(onClose, 900);
+        scheduleClose();
       }
     } finally {
       setLoading(false);
@@ -139,7 +161,7 @@ export default function ProPaywallModal({
       );
       if (res.isPro) {
         onSuccess();
-        setTimeout(onClose, 900);
+        scheduleClose();
       }
     } finally {
       setRestoring(false);
@@ -151,7 +173,7 @@ export default function ProPaywallModal({
     setStatusOk(true);
     setStatusMsg('Reset to Free tier (dev only).');
     onResetFree?.();
-    setTimeout(onClose, 900);
+    scheduleClose();
   };
 
   const stepper = (
@@ -208,7 +230,7 @@ export default function ProPaywallModal({
               both cars — core driving together stays free for everyone.
             </Text>
             {alreadyProUntil != null && (
-              <Text style={[styles.alreadyPro, { color: colors.moss }]}>
+              <Text style={[styles.alreadyPro, { color: isDark ? colors.mint : colors.moss }]}>
                 Pro is active until {fmtDate(alreadyProUntil)}. A Trip Pass top-up
                 adds days on top.
               </Text>

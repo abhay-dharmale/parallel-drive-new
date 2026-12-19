@@ -93,10 +93,16 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
 
   // Check Pro and Spotify statuses on mount
   useEffect(() => {
-    hasProAccess().then(setIsPro);
-    const unsubPro = subscribeProChanges(() => { hasProAccess().then(setIsPro); });
-    isSpotifyConnected().then(setSpotifyLinked);
-    return unsubPro;
+    let active = true;
+    hasProAccess().then((ok) => { if (active) setIsPro(ok); });
+    const unsubPro = subscribeProChanges(() => {
+      hasProAccess().then((ok) => { if (active) setIsPro(ok); });
+    });
+    isSpotifyConnected().then((linked) => { if (active) setSpotifyLinked(linked); });
+    return () => {
+      active = false;
+      unsubPro();
+    };
   }, []);
 
   // Default per-source charts when not searching (parity with MusicTab —

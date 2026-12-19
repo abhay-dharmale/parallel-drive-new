@@ -40,6 +40,7 @@ import {
   getProEntitlement,
   identifyPurchasesUser,
   setPartnerProGrant,
+  subscribeProChanges,
 } from '../services/purchaseService';
 import { sanitizePartnerSong } from '../services/music/validation';
 import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
@@ -1477,10 +1478,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // for this drive. No-op when I am not Pro (nothing to grant);
       // test-unlock builds announce a bounded 7-day grant so the
       // partner flow is testable before Play products exist.
-      const announceProStatus = (ch: RealtimeChannel) => {
-        // Dedupe reconnect storms: at most one announce per minute.
+      const announceProStatus = (ch: RealtimeChannel, opts?: { force?: boolean }) => {
+        // Dedupe reconnect storms unless forced (e.g. a partner just joined
+        // within 60s of the creator subscribing).
         const nowMs = Date.now();
-        if (nowMs - lastProAnnounceRef.current < 60 * 1000) return;
+        if (!opts?.force && nowMs - lastProAnnounceRef.current < 60 * 1000) return;
         lastProAnnounceRef.current = nowMs;
         void getProEntitlement()
           .then((ent) => {
@@ -3111,7 +3113,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!payload) return;
         if (payload.sourceUserId === userRef.current?.id) return;
         reconcileSession().catch(console.warn);
-        announceProStatus(channel);
+        announceProStatus(channel, { force: true });
       });
 
       // ── Host Pro grant (PR #43: host pays, partner free) ─────
@@ -4032,21 +4034,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [state.user?.id]);
 
   useEffect(() => {
-    if (!state.session) clearPartnerProGrant();
+    if (!state.session) {
+      lastProAnnounceRef.current = 0;
+      clearPartnerProGrant();
+    }
   }, [state.session]);
 
-  // Partner grant is capped at 48h; re-announce every 12h so a
-  // multi-day drive never drops Pro mid-trip.
+  // Partner grant is capped at 48h; re-announce every 12h (and whenever the
+  // host's own entitlement changes mid-drive) so the partner stays unlocked.
   useEffect(() => {
     if (!state.session?.id) return;
-    const timer = setInterval(() => {
+    const sendOwnPro = () => {
       const ch = channelRef.current;
-      if (!ch) return;
-      lastProAnnounceRef.current = 0;
+      if (!ch || !userRef.current?.id) return;
       void getProEntitlement()
         .then((ent) => {
           if (!ent.isPro || !userRef.current?.id) return;
           const capMs = Date.now() + 48 * 60 * 60 * 1000;
+          lastProAnnounceRef.current = Date.now();
           return ch.send({
             type: 'broadcast',
             event: 'pro_status',
@@ -4057,8 +4062,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           });
         })
         .catch(() => {});
-    }, 12 * 60 * 60 * 1000);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(sendOwnPro, 12 * 60 * 60 * 1000);
+    const unsubPro = subscribeProChanges(sendOwnPro);
+    return () => {
+      clearInterval(timer);
+      unsubPro();
+    };
   }, [state.session?.id]);
 
   // Keep the clock offset fresh for the whole session (offsets drift as

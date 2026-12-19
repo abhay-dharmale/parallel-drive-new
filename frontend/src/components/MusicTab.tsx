@@ -454,13 +454,20 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
 
   // Check Pro and Spotify connection on mount
   useEffect(() => {
-    hasProAccess().then(setIsPro);
-    const unsubPro = subscribeProChanges(() => { hasProAccess().then(setIsPro); });
+    let active = true;
+    hasProAccess().then((ok) => { if (active) setIsPro(ok); });
+    const unsubPro = subscribeProChanges(() => {
+      hasProAccess().then((ok) => { if (active) setIsPro(ok); });
+    });
     getSpotifyAccountSummary().then((summary) => {
+      if (!active) return;
       setSpotifyAccount(summary);
       setSpotifyLinked(Boolean(summary));
     });
-    return unsubPro;
+    return () => {
+      active = false;
+      unsubPro();
+    };
   }, []);
 
   // Handle hardware Back button to dismiss search focus first

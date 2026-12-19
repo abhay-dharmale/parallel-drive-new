@@ -280,12 +280,21 @@ export async function identifyPurchasesUser(userId: string): Promise<void> {
     await initPurchases(userId);
     return;
   }
-  if (!hasRealKey()) return;
+  identifiedUserId = userId;
+  memoryEntitlement = null;
+  entitlementInFlight = null;
+  offeringsCache = null;
+  if (!hasRealKey()) {
+    notifyProChanged();
+    return;
+  }
   try {
-    await Purchases.logIn(userId);
-    identifiedUserId = userId;
-    memoryEntitlement = null;
-    offeringsCache = null;
+    // Purchases.logIn returns customerInfo directly — cache it so listeners
+    // don't immediately fire a duplicate getCustomerInfo() round-trip.
+    const { customerInfo } = await Purchases.logIn(userId);
+    if (customerInfo) {
+      await cacheEntitlement(entitlementFromCustomerInfo(customerInfo));
+    }
     notifyProChanged();
   } catch (err) {
     console.warn('[purchaseService] logIn warning:', err);
@@ -294,6 +303,8 @@ export async function identifyPurchasesUser(userId: string): Promise<void> {
 
 export async function resetProStatus(): Promise<void> {
   memoryEntitlement = null;
+  entitlementInFlight = null;
+  offeringsCache = null;
   lastCacheWrite = null;
   await writeCache({ isPro: false, expiresAtMs: null, checkedAtMs: Date.now(), userId: identifiedUserId });
   notifyProChanged();
@@ -513,11 +524,13 @@ export async function restorePurchases(): Promise<{
 export async function setDevProStatus(enabled: boolean): Promise<void> {
   if (!__DEV__) return;
   memoryEntitlement = null;
+  entitlementInFlight = null;
   lastCacheWrite = null;
   await writeCache({
     isPro: enabled,
     expiresAtMs: enabled ? Date.now() + 7 * 24 * 60 * 60 * 1000 : null,
     checkedAtMs: Date.now(),
+    userId: identifiedUserId,
   });
   notifyProChanged();
 }

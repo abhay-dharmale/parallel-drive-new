@@ -72,11 +72,18 @@ interface RevenueCatEvent {
 }
 
 function secretMatches(header: string | undefined, secret: string): boolean {
-  if (!header) return false;
+  if (!header || !secret) return false;
   // Hash both sides: fixed-length compare, no length leak.
-  const a = crypto.createHash('sha256').update(header).digest();
-  const b = crypto.createHash('sha256').update(secret).digest();
-  return crypto.timingSafeEqual(a, b);
+  // Accept both exact raw secret and "Bearer <secret>" when the configured
+  // secret doesn't already include the "Bearer " prefix.
+  const h = crypto.createHash('sha256').update(header.trim()).digest();
+  const direct = crypto.createHash('sha256').update(secret).digest();
+  if (crypto.timingSafeEqual(h, direct)) return true;
+  if (!secret.startsWith('Bearer ')) {
+    const bearer = crypto.createHash('sha256').update(`Bearer ${secret}`).digest();
+    return crypto.timingSafeEqual(h, bearer);
+  }
+  return false;
 }
 
 function shortText(value: unknown, max = 128): string | null {
@@ -150,8 +157,10 @@ router.post(
       !REVOKING_EVENTS.has(type) &&
       (expiresAtMs === null || expiresAtMs > now);
 
+    const normalizedUserId = appUserId.trim().toLowerCase();
+
     const { error } = await supabase.rpc('apply_pro_entitlement', {
-      p_user_id: appUserId,
+      p_user_id: normalizedUserId,
       p_is_pro: isPro,
       p_expires_at_ms: expiresAtMs,
       p_product_id: shortText(event.product_id),
