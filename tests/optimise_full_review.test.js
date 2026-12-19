@@ -338,3 +338,31 @@ test('M4 offline queue: a vibe whose flush send fails is requeued, still TTL-bou
     'a session-end clear cannot be undone by a late requeue');
   assert.ok(ctx.includes('queuedBroadcastsGeneration += 1;'));
 });
+
+test('M5 touch targets: no Pressable/Touchable with a <44dp static style lacks hitSlop', () => {
+  const dirs = ['frontend/src/components', 'frontend/src/screens'];
+  const offenders = [];
+  for (const dir of dirs) {
+    for (const file of fs.readdirSync(path.join(repoRoot, dir))) {
+      if (!file.endsWith('.tsx') || file.startsWith('VisualReview')) continue;
+      const src = readSrc(`${dir}/${file}`);
+      const styles = {};
+      for (const m of src.matchAll(/\n\s+(\w+): \{([^{}]*)\}/g)) {
+        const w = /\bwidth: (\d+)/.exec(m[2]);
+        const h = /\bheight: (\d+)/.exec(m[2]);
+        const mh = /minHeight: (\d+)/.exec(m[2]);
+        styles[m[1]] = { w: w && +w[1], h: h && +h[1], mh: mh && +mh[1] };
+      }
+      for (const m of src.matchAll(/<(Pressable|TouchableOpacity|TouchableHighlight)\b([^>]*?)>/gs)) {
+        if (m[2].includes('hitSlop')) continue;
+        for (const [, name] of m[2].matchAll(/styles\.(\w+)/g)) {
+          const st = styles[name];
+          if (!st) continue;
+          const small = [st.w, st.h].some((v) => v != null && v < 44);
+          if (small && !(st.mh && st.mh >= 44)) offenders.push(`${file}: styles.${name}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(offenders, []);
+});

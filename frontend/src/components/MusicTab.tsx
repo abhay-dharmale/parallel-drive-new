@@ -1864,6 +1864,8 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
                   </View>
                   <TouchableOpacity
                     onPress={handlePlayPause}
+                    // 36dp visual, 44dp touch target.
+                    hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
                     style={styles.miniPlayBtnGlass}
                     activeOpacity={0.8}
                     accessibilityRole="button"
