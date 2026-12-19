@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import supabase from '../services/supabaseClient';
+import { authFailureStatus } from '../lib/asyncRoutes';
 
 
 
@@ -39,6 +40,11 @@ export async function requireAuth(
     } = await supabase.auth.getUser(token);
 
     if (error || !user) {
+      if (error && authFailureStatus(error) === 503) {
+        // Auth server unreachable/timed out: transient, not a bad token.
+        res.status(503).json({ error: 'Auth verification unavailable', code: 'AUTH_UNAVAILABLE' });
+        return;
+      }
       res.status(401).json({ error: 'Invalid or expired token' });
       return;
     }
@@ -47,6 +53,6 @@ export async function requireAuth(
     next();
   } catch (err) {
     console.error('[auth] token verification failed:', (err as Error).message);
-    res.status(500).json({ error: 'Auth verification failed' });
+    res.status(503).json({ error: 'Auth verification unavailable', code: 'AUTH_UNAVAILABLE' });
   }
 }

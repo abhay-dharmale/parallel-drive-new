@@ -234,3 +234,14 @@ test('H4 wiring: Supabase client and every Redis op are bounded', () => {
   }
   assert.equal(redis.split('await r.').length - 1, 0, 'no unbounded awaited redis call remains');
 });
+
+test('M1 auth middleware: auth-server outage is 503, only a rejected token is 401', () => {
+  const { authFailureStatus } = loadTsModule('backend/src/lib/asyncRoutes.ts');
+  assert.equal(authFailureStatus({ name: 'AuthRetryableFetchError', status: 0 }), 503);
+  assert.equal(authFailureStatus({ name: 'AuthApiError', status: 502 }), 503);
+  assert.equal(authFailureStatus({ name: 'AuthApiError', status: 401 }), 401);
+  assert.equal(authFailureStatus({ name: 'AuthApiError', status: 403, code: 'bad_jwt' }), 401);
+  const auth = readSrc('backend/src/middleware/auth.ts');
+  assert.ok(auth.includes('authFailureStatus(error) === 503'));
+  assert.ok(!auth.includes("res.status(500).json({ error: 'Auth verification failed' })"));
+});

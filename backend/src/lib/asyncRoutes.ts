@@ -68,3 +68,19 @@ export function errorStatus(err: unknown): number {
 export function bodyString(value: unknown, maxLength = 256): string {
   return typeof value === 'string' ? value.slice(0, maxLength) : '';
 }
+
+/**
+ * Status for a failed end-user token verification. Only a real
+ * rejection of the token is a 401: the client treats 401 as "my token
+ * is bad" and re-authenticates. An auth-server outage or timeout
+ * (supabase-js AuthRetryableFetchError, 5xx, status 0) is a 503 the
+ * client simply retries — answering 401 there pushed every client on a
+ * bad upstream day into a token refresh storm.
+ */
+export function authFailureStatus(error: unknown): 401 | 503 {
+  const e = error as { name?: unknown; status?: unknown } | null;
+  if (!e) return 401;
+  if (e.name === 'AuthRetryableFetchError') return 503;
+  if (typeof e.status === 'number' && (e.status === 0 || e.status >= 500)) return 503;
+  return 401;
+}
