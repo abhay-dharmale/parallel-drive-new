@@ -4898,14 +4898,33 @@ const queuedBroadcasts = new OfflineQueue<{
 }>(8, 60_000);
 
 export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
+  // A flush usually runs mid-reconnect, exactly when a send is most
+  // likely to fail; a failed send used to be dropped (drain had
+  // already removed it), losing the vibe the queue existed to save.
+  // Failures are requeued with their original timestamp, so the 60s
+  // TTL still bounds how late a vibe can land.
+  // A clear (session end) between drain and the send settling must
+  // not resurrect the item into the next drive: generation check.
+  const generation = queuedBroadcastsGeneration;
+  const requeue = (item: Parameters<typeof queuedBroadcasts.requeue>[0]) => {
+    if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());
+  };
   for (const item of queuedBroadcasts.drain(Date.now())) {
     channel
       .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
-      .catch(() => {});
+      .then(
+        (result) => {
+          if (result !== 'ok') requeue(item);
+        },
+        () => requeue(item)
+      );
   }
 }
 
+let queuedBroadcastsGeneration = 0;
+
 export function clearQueuedBroadcasts(): void {
+  queuedBroadcastsGeneration += 1;
   queuedBroadcasts.clear();
 }
 

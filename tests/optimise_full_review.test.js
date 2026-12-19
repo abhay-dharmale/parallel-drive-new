@@ -311,3 +311,30 @@ test('M3 heartbeat: partner name rides the session read (3 → 2 DB calls)', () 
   // Calls: 1 select + 1 last-seen update (expiry path aside).
   assert.equal(block.split("await supabase.from('sessions').update(").length - 1, 1);
 });
+
+test('M4 offline queue: a vibe whose flush send fails is requeued, still TTL-bounded', () => {
+  const { OfflineQueue } = loadTsModule('frontend/src/services/networkResilience.ts');
+  const q = new OfflineQueue(8, 60_000);
+  q.enqueue('vibe:🔥:', { n: 1 }, 1_000);
+  const [item] = q.drain(5_000);
+  assert.equal(q.size, 0);
+  q.requeue(item, 6_000);
+  assert.equal(q.size, 1, 'failed send is kept');
+  const again = q.drain(10_000);
+  assert.equal(again[0].enqueuedAtMs, 1_000, 'original timestamp kept, so TTL is not reset');
+  q.requeue(again[0], 62_000);
+  assert.equal(q.size, 0, 'expired items are not requeued');
+
+  // A newer item with the same key wins over a failed older one.
+  q.enqueue('msg:hi', { n: 2 }, 70_000);
+  q.requeue({ key: 'msg:hi', payload: { n: 1 }, enqueuedAtMs: 65_000 }, 71_000);
+  const drained = q.drain(72_000);
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].payload.n, 2);
+
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  assert.ok(ctx.includes("if (result !== 'ok') requeue(item);"));
+  assert.ok(ctx.includes('if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());'),
+    'a session-end clear cannot be undone by a late requeue');
+  assert.ok(ctx.includes('queuedBroadcastsGeneration += 1;'));
+});
