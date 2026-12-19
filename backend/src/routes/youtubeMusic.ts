@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { withAsyncErrors } from '../lib/asyncRoutes';
 import {
   searchSongsResult,
   getAudioUrl,
@@ -24,7 +25,8 @@ import {
   isMusicUpstreamError,
 } from '../services/musicUpstreamError';
 
-const router = Router();
+// Async handler failures reach the global error handler (lib/asyncRoutes).
+const router = withAsyncErrors(Router());
 
 /**
  * Music browsing entitlement (PR #35).

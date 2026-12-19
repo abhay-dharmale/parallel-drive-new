@@ -144,6 +144,20 @@ export class OfflineQueue<T> {
     while (this.items.length > this.maxSize) this.items.shift();
   }
 
+  /**
+   * Put back an item whose delivery failed during a flush, keeping its
+   * ORIGINAL enqueue time (the TTL still bounds total lateness). A
+   * newer item with the same key queued meanwhile wins: the failed
+   * one is dropped instead of overwriting it.
+   */
+  requeue(item: QueuedAction<T>, nowMs: number): void {
+    if (nowMs - item.enqueuedAtMs > this.ttlMs) return;
+    if (this.items.some((i) => i.key === item.key)) return;
+    this.items.push(item);
+    this.items.sort((a, b) => a.enqueuedAtMs - b.enqueuedAtMs);
+    while (this.items.length > this.maxSize) this.items.shift();
+  }
+
   /** Remove and return everything still fresh; expired items drop. */
   drain(nowMs: number): QueuedAction<T>[] {
     const fresh = this.items.filter((i) => nowMs - i.enqueuedAtMs <= this.ttlMs);

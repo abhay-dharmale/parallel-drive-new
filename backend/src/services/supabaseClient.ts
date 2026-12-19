@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import path from 'path';
+import { fetchWithTimeout, DB_CALL_TIMEOUT_MS } from '../lib/timeouts';
 
 dotenv.config();
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
@@ -24,5 +25,11 @@ function getSupabaseConfig(): { url: string; key: string } {
 }
 
 const { url, key } = getSupabaseConfig();
-export const supabase: SupabaseClient = createClient(url, key);
+// Every DB/Auth/RPC call is bounded (lib/timeouts) and the server
+// client never persists or auto-refreshes a session: it acts with the
+// service key and only verifies end-user tokens via auth.getUser().
+export const supabase: SupabaseClient = createClient(url, key, {
+  global: { fetch: fetchWithTimeout(fetch, DB_CALL_TIMEOUT_MS) as typeof fetch },
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
 export default supabase;

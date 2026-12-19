@@ -42,13 +42,16 @@ import {
   setPartnerProGrant,
   subscribeProChanges,
 } from '../services/purchaseService';
-import { sanitizePartnerSong } from '../services/music/validation';
+import { sanitizePartnerSong, sanitizePartnerVibe } from '../services/music/validation';
 import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
 import { youtubeProvider } from '../services/music/YouTubeProvider';
 import {
   startMarginMs,
   playbackPathKind,
   clockOffsetUsable,
+  clockSampleFromExchange,
+  clockSamplesNeeded,
+  clockRefreshIntervalMs,
   ClockOffsetEstimator,
   driftCorrection,
   PlaybackPathKind,
@@ -1102,19 +1105,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     clockEstimatorRef.current = new ClockOffsetEstimator();
   }
   const clockJitterMsRef = useRef<number>(0);
+  // Single-flight: channel setup, reconnect storms and the refresh
+  // timer used to stack overlapping 3-request syncs.
+  const clockSyncInFlightRef = useRef<Promise<void> | null>(null);
   const syncServerClock = useCallback(async (sessionId: string) => {
+    if (clockSyncInFlightRef.current) return clockSyncInFlightRef.current;
     const takeSample = async (): Promise<{ rtt: number; offset: number } | null> => {
       try {
+        // The server's receive/send stamps remove its own processing
+        // (token verify + membership query) from the RTT
+        // (clockSampleFromExchange); local token work is near zero once
+        // the token is memoised, and the first sync's warm-up absorbs it.
         const t0 = Date.now();
         const res = await authFetch(`/api/sessions/${sessionId}/time`, {
           timeoutMs: TIMEOUT_BUDGETS_MS.clockSample,
         });
-        const t1 = Date.now();
+        const t3 = Date.now();
         if (!res.ok) return null;
-        const data = (await res.json()) as { serverTimestamp: number };
-        const rtt = Math.max(0, t1 - t0);
-        const serverEstimated = data.serverTimestamp + Math.round(rtt / 2);
-        return { rtt, offset: serverEstimated - t1 };
+        const data = (await res.json()) as { serverTimestamp: number; serverReceivedAt?: number };
+        const sample = clockSampleFromExchange({
+          t0,
+          t3,
+          serverSentAtMs: data.serverTimestamp,
+          serverReceivedAtMs: data.serverReceivedAt,
+        });
+        return sample ? { rtt: sample.rttMs, offset: sample.offsetMs } : null;
       } catch (err) {
         console.warn('[MusicSync] Clock sync error:', err);
         return null;
@@ -1125,9 +1140,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // window (PR #42): the minimum-RTT sample across the last 8 wins,
     // and the window spread gives a jitter estimate. Same round-trip
     // count as before — no extra requests, no extra quota.
-    await takeSample();
-    const samples = await Promise.all([takeSample(), takeSample()]);
+    const run = async () => {
     const estimator = clockEstimatorRef.current!;
+    // Warm-up + 2 samples only while the window is empty; afterwards
+    // one sample tops up the 8-sample window (was 3 requests per sync).
+    const plan = clockSamplesNeeded(estimator.size);
+    if (plan.warmUp) await takeSample();
+    const samples = await Promise.all(
+      Array.from({ length: plan.measured }, () => takeSample())
+    );
     for (const sample of samples) {
       if (sample) {
         estimator.add({
@@ -1151,6 +1172,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         window: estimator.size,
       });
     }
+    };
+    clockSyncInFlightRef.current = run().finally(() => {
+      clockSyncInFlightRef.current = null;
+    });
+    return clockSyncInFlightRef.current;
   }, [logMusicSync]);
 
   // Scheduled-start clock freshness (PR #35): only a missing or
@@ -3165,44 +3191,37 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        const { vibeEmoji, userName, message, sourceUserId } = payload as {
-          vibeEmoji: string;
-          userName: string;
-          message?: string;
-          sourceUserId?: string;
-        };
-        if (!isFromPartner(sourceUserId)) return;
-        playVibeSound(categorizeVibe(vibeEmoji, message));
+        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
+        const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
+        if (!vibe) return;
+        playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `vibe-${Date.now()}`,
-            type: message ? 'message' : 'vibe',
-            emoji: vibeEmoji,
-            message,
-            fromName: userName,
+            type: vibe.message ? 'message' : 'vibe',
+            emoji: vibe.emoji,
+            message: vibe.message || undefined,
+            fromName: vibe.userName,
           },
         });
       });
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        const { message, userName, emoji, sourceUserId } = payload as {
-          message: string;
-          userName: string;
-          emoji?: string;
-          sourceUserId?: string;
-        };
-        if (!isFromPartner(sourceUserId)) return;
-        playVibeSound(categorizeVibe(emoji, message));
+        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        const note = sanitizePartnerVibe(payload, 'emoji');
+        if (!note || !note.message) return;
+        playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
             id: `msg-${Date.now()}`,
             type: 'message',
-            emoji: emoji || '💬',
-            message,
-            fromName: userName,
+            emoji: note.emoji || '💬',
+            message: note.message,
+            fromName: note.userName,
           },
         });
       });
@@ -4076,10 +4095,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   useEffect(() => {
     const sessionId = state.session?.id;
     if (!sessionId) return;
-    const timer = setInterval(() => {
-      void syncServerClock(sessionId);
-    }, 90_000);
-    return () => clearInterval(timer);
+    // 90s while a track is loaded, 240s otherwise (still inside the
+    // 5-minute clockOffsetUsable bound, so a start never blocks).
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const schedule = () => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        void syncServerClock(sessionId);
+        schedule();
+      }, clockRefreshIntervalMs(Boolean(musicRef.current.currentSong)));
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [state.session?.id, syncServerClock]);
 
   // ── Reactive location-tracking lifecycle ────────────────────────
@@ -4860,14 +4891,33 @@ const queuedBroadcasts = new OfflineQueue<{
 }>(8, 60_000);
 
 export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
+  // A flush usually runs mid-reconnect, exactly when a send is most
+  // likely to fail; a failed send used to be dropped (drain had
+  // already removed it), losing the vibe the queue existed to save.
+  // Failures are requeued with their original timestamp, so the 60s
+  // TTL still bounds how late a vibe can land.
+  // A clear (session end) between drain and the send settling must
+  // not resurrect the item into the next drive: generation check.
+  const generation = queuedBroadcastsGeneration;
+  const requeue = (item: Parameters<typeof queuedBroadcasts.requeue>[0]) => {
+    if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());
+  };
   for (const item of queuedBroadcasts.drain(Date.now())) {
     channel
       .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
-      .catch(() => {});
+      .then(
+        (result) => {
+          if (result !== 'ok') requeue(item);
+        },
+        () => requeue(item)
+      );
   }
 }
 
+let queuedBroadcastsGeneration = 0;
+
 export function clearQueuedBroadcasts(): void {
+  queuedBroadcastsGeneration += 1;
   queuedBroadcasts.clear();
 }
 

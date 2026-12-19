@@ -25,11 +25,13 @@
  */
 
 import { Router, Request, Response } from 'express';
+import { withAsyncErrors } from '../lib/asyncRoutes';
 import crypto from 'crypto';
 import { supabase } from '../services/supabaseClient';
 import { webhookLimiter } from '../middleware/rateLimit';
 
-const router = Router();
+// Async handler failures reach the global error handler (lib/asyncRoutes).
+const router = withAsyncErrors(Router());
 
 const PRO_ENTITLEMENT_ID = 'pro';
 const UUID_RE =

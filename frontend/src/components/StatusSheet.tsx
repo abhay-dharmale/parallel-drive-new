@@ -490,6 +490,7 @@ export default function StatusSheet({
             <TouchableOpacity
               onPress={handleSendCustomMessage}
               disabled={!canSend}
+              hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
               style={[
                 styles.noteSendBtn,
                 {

@@ -1,11 +1,14 @@
 import { Router, Request, Response } from 'express';
+import { withAsyncErrors, bodyString } from '../lib/asyncRoutes';
+import { sanitizeSongMetadata, snapshotIdentity, parseMusicStateBody } from '../lib/musicMetadata';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
-const router = Router();
+// Async handler failures reach the global error handler (lib/asyncRoutes).
+const router = withAsyncErrors(Router());
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 router.param('id', (_req: Request, res: Response, next, rawId: string) => {
@@ -94,7 +97,9 @@ router.post(
   sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
-    const rawName = (req.body as { displayName?: string }).displayName ?? '';
+    // Non-string fields (numbers, arrays, objects) used to throw a
+    // TypeError in sanitizeDisplayName outside the try block.
+    const rawName = bodyString((req.body as { displayName?: unknown } | undefined)?.displayName, 200);
     const displayName = sanitizeDisplayName(rawName);
     const userId = req.userId!;
 
@@ -186,8 +191,9 @@ router.post(
   joinLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const reqId = Math.random().toString(36).slice(2, 9);
-    const rawName = (req.body as { displayName?: string; code?: string }).displayName ?? '';
-    const rawCode = (req.body as { displayName?: string; code?: string }).code ?? '';
+    const joinBody = req.body as { displayName?: unknown; code?: unknown } | undefined;
+    const rawName = bodyString(joinBody?.displayName, 200);
+    const rawCode = bodyString(joinBody?.code, 32);
     const displayName = sanitizeDisplayName(rawName);
     const code = rawCode;
     const userId = req.userId!;
@@ -454,7 +460,14 @@ router.post(
     try {
       const { data: session, error: findErr } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason')
+        // Both display names ride the same round-trip as an embed
+        // (was a separate users lookup on every heartbeat: 3 → 2 DB
+        // calls per heartbeat, the app's highest-volume request).
+        .select(
+          `id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason,
+           creator:users!sessions_creator_id_fkey(display_name),
+           partner:users!sessions_partner_id_fkey(display_name)`
+        )
         .eq('id', id)
         .single();
 
@@ -535,15 +548,9 @@ router.post(
       // forever even though the server knows the partner is there.
       // The 20s heartbeat now converges the UI to the server's truth.
       const otherId = isCreator ? session.partner_id : session.creator_id;
-      let partnerName: string | null = null;
-      if (session.partner_id) {
-        const { data: otherUser } = await supabase
-          .from('users')
-          .select('display_name')
-          .eq('id', otherId)
-          .maybeSingle();
-        partnerName = otherUser?.display_name ?? null;
-      }
+      const partnerName: string | null = session.partner_id
+        ? embeddedDisplayName(isCreator ? session.partner : session.creator)
+        : null;
 
       res.json({
         status: session.status,
@@ -571,10 +578,9 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
-    const { action, checkinId } = req.body as {
-      action?: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now';
-      checkinId?: string;
-    };
+    const decisionBody = req.body as { action?: unknown; checkinId?: unknown } | undefined;
+    const action = bodyString(decisionBody?.action, 16) as 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now' | '';
+    const checkinId = bodyString(decisionBody?.checkinId, 64);
 
     if (!action || !['keep_6h', 'end_1h', 'end_2h', 'end_now'].includes(action)) {
       res.status(400).json({ error: 'Invalid decision action' });
@@ -798,8 +804,16 @@ async function getActiveSessionParticipant(
 
 // ─── GET /api/sessions/:id/time ──────────────────────────────────────────────
 // Authoritative server timestamp for client clock synchronization (NTP-style)
+// NTP four-timestamp form: serverReceivedAt is stamped BEFORE auth
+// and the membership query, serverTimestamp right before the reply,
+// so the client removes server processing from the RTT instead of
+// counting it as network delay (syncTiming.clockSampleFromExchange).
 router.get(
   '/:id/time',
+  (_req: Request, res: Response, next) => {
+    res.locals.receivedAt = Date.now();
+    next();
+  },
   requireAuth,
   sessionLimiter,
   async (req: Request, res: Response): Promise<void> => {
@@ -807,14 +821,20 @@ router.get(
     const userId = req.userId!;
 
     try {
-      const { isParticipant } = await getActiveSessionParticipant(id, userId);
-      if (!isParticipant) {
+      // Membership only: no user-name joins on the clock path.
+      const { data: session } = await supabase
+        .from('sessions')
+        .select('creator_id, partner_id')
+        .eq('id', id)
+        .maybeSingle();
+      if (!session || (session.creator_id !== userId && session.partner_id !== userId)) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
 
       const now = Date.now();
       res.json({
+        serverReceivedAt: res.locals.receivedAt as number,
         serverTimestamp: now,
         serverIso: new Date(now).toISOString(),
       });
@@ -828,6 +848,14 @@ router.get(
 // ─── Music Synchronization & Route Proposal DTOs ──────────────────────────────
 
 export interface SongMetadata {
+  // Track identity (lib/musicMetadata): the client's
+  // sanitizePartnerSong needs these to rebuild the track on reconnect.
+  id?: string;
+  source?: 'audius' | 'youtube' | 'spotify';
+  thumbnail?: string;
+  duration?: number;
+  uri?: string;
+  youtubeVideoId?: string;
   title: string;
   artist: string;
   artworkUrl?: string | null;
@@ -961,6 +989,7 @@ export function mapDbRowToMusicSnapshot(row: any): MusicStateSnapshot {
     revision: Number(row.revision ?? row.event_seq ?? 1),
     songId: row.song_id,
     songMetadata: {
+      ...snapshotIdentity(metadata, row.song_id, safeMediaUrl),
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
       artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
@@ -988,6 +1017,7 @@ export function normalizeMusicSnapshot(cached: any): MusicStateSnapshot {
     revision: Number(cached.revision ?? cached.eventSeq ?? 1),
     songId: cached.songId,
     songMetadata: {
+      ...snapshotIdentity(metadata, cached.songId, safeMediaUrl),
       title: metadata.title || 'Unknown Track',
       artist: metadata.artist || 'Unknown Artist',
       artworkUrl: safeMediaUrl(metadata.artworkUrl || metadata.thumbnail),
@@ -1263,21 +1293,19 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
-    const body = req.body as {
-      eventId?: string;
-      revision?: number;
-      expectedRevision?: number;
-      songId?: string;
-      songMetadata?: any;
-      positionMs?: number;
-      isPlaying?: boolean;
-      startAtServerMs?: number | null;
-    };
-
-    if (!body.songId || !body.eventId) {
-      res.status(400).json({ error: 'Missing required songId or eventId' });
+    // Every field is partner-controlled input: scalars are type- and
+    // range-checked, and songMetadata is shaped into a bounded
+    // allowlist before it is persisted (was stored verbatim, up to
+    // the 1MB body limit, in two tables).
+    const parsed = parseMusicStateBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error, code: 'VALIDATION_ERROR' });
       return;
     }
+    const songMetadata = sanitizeSongMetadata(
+      (req.body as { songMetadata?: unknown } | undefined)?.songMetadata,
+      safeMediaUrl
+    );
 
     try {
       const { isParticipant, session } = await getActiveSessionParticipant(id, userId);
@@ -1286,15 +1314,13 @@ router.post(
         return;
       }
 
-      const expectedRevision = typeof body.expectedRevision === 'number'
-        ? body.expectedRevision
-        : (typeof body.revision === 'number' ? body.revision : null);
+      const expectedRevision = parsed.expectedRevision;
 
       const playbackAuthorityUserId = session.creator_id; // Creator is ALWAYS authoritative
       const lastRequestedByUserId = userId; // Requesting actor
-      const positionMs = Math.max(0, Math.round(body.positionMs ?? 0));
-      const isPlaying = Boolean(body.isPlaying);
-      const startAtServerMs = body.startAtServerMs ?? null;
+      const positionMs = parsed.positionMs;
+      const isPlaying = parsed.isPlaying;
+      const startAtServerMs = parsed.startAtServerMs;
 
       // 1. Authoritative persistence via PostgreSQL stored procedure (handles session lock & revision check)
       try {
@@ -1302,9 +1328,9 @@ router.post(
           p_session_id: id,
           p_actor_id: userId,
           p_expected_revision: expectedRevision,
-          p_event_id: body.eventId,
-          p_song_id: body.songId,
-          p_song_metadata: body.songMetadata || {},
+          p_event_id: parsed.eventId,
+          p_song_id: parsed.songId,
+          p_song_metadata: songMetadata,
           p_playback_authority_user_id: playbackAuthorityUserId,
           p_last_requested_by_user_id: lastRequestedByUserId,
           p_position_ms: positionMs,

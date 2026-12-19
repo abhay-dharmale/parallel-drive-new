@@ -189,6 +189,7 @@ export default function ProPaywallModal({
       <View style={styles.stepperControls}>
         <TouchableOpacity
           onPress={onMinus}
+          hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
           style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
           accessibilityRole="button"
           accessibilityLabel={minusLabel}
@@ -198,6 +199,7 @@ export default function ProPaywallModal({
         <Text style={[styles.stepperValue, { color: colors.onSurface }]}>{value}</Text>
         <TouchableOpacity
           onPress={onPlus}
+          hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
           style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
           accessibilityRole="button"
           accessibilityLabel={plusLabel}
