@@ -199,3 +199,79 @@ test('C: categorizeVibe reads the shared table, no hardcoded emoji', () => {
   assert.doesNotMatch(src, /emoji === '🍔'/);
   assert.match(src, /hasOwnProperty\.call\(VIBE_SOUND_BY_EMOJI, emoji\)/);
 });
+
+// ── D: end-drive background cleanup races ──────────────────────────
+
+function loadLocationServiceWithFakeOs() {
+  const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+  const os = { started: false, starts: 0, stops: 0 };
+  const Location = {
+    Accuracy: { High: 4, BestForNavigation: 6 },
+    ActivityType: { AutomotiveNavigation: 2 },
+    getBackgroundPermissionsAsync: async () => ({ status: 'granted' }),
+    requestBackgroundPermissionsAsync: async () => ({ status: 'granted' }),
+    hasStartedLocationUpdatesAsync: async () => {
+      await tick();
+      return os.started;
+    },
+    startLocationUpdatesAsync: async () => {
+      await tick();
+      os.started = true;
+      os.starts += 1;
+    },
+    stopLocationUpdatesAsync: async () => {
+      await tick(15); // slow native stop: the race window
+      os.started = false;
+      os.stops += 1;
+    },
+    watchPositionAsync: async () => ({ remove() {} }),
+    getCurrentPositionAsync: () => Promise.reject(new Error('no fix')),
+  };
+  const store = new Map();
+  const AsyncStorage = {
+    multiSet: async (pairs) => pairs.forEach(([k, v]) => store.set(k, v)),
+    multiRemove: async (keys) => keys.forEach((k) => store.delete(k)),
+    getItem: async (k) => store.get(k) ?? null,
+    setItem: async (k, v) => store.set(k, v),
+    removeItem: async (k) => store.delete(k),
+  };
+  const svc = loadTsModule('frontend/src/services/locationService.ts', {
+    'expo-location': Location,
+    'expo-task-manager': { defineTask() {} },
+    '@react-native-async-storage/async-storage': { __esModule: true, default: AsyncStorage },
+    '@supabase/supabase-js': {},
+    './supabaseClient': { supabase: {} },
+    './locationCadence': loadTsModule('frontend/src/services/locationCadence.ts'),
+  });
+  return { svc, os, tick };
+}
+
+test('D: ending a drive then starting another keeps the new drive\'s background task', async () => {
+  const { svc, os, tick } = loadLocationServiceWithFakeOs();
+  const channel = { send: async () => {} };
+  svc.startLocationTracking('drive-A', 'u1', channel);
+  await tick(40);
+  assert.equal(os.started, true, 'drive A background task running');
+
+  // End Drive's stop passes its generation check and is inside the
+  // slow native stop when the user starts drive B from Home.
+  const endStop = svc.stopLocationTracking();
+  await tick(8);
+  svc.startLocationTracking('drive-B', 'u1', channel);
+  await endStop;
+  await tick(80);
+  assert.equal(os.started, true, 'drive B still has background sharing');
+});
+
+test('D: a superseded stop still waits for the task to be dead (F3 order)', async () => {
+  const { svc, os, tick } = loadLocationServiceWithFakeOs();
+  svc.startLocationTracking('drive-A', 'u1', { send: async () => {} });
+  await tick(40);
+  assert.equal(os.started, true);
+  const first = svc.stopLocationTracking();
+  const second = svc.stopLocationTracking(); // CLEAR_SESSION racing the end chain
+  await first;
+  assert.equal(os.started, false, 'task dead before the end chain clears the session');
+  await second;
+  assert.equal(os.started, false);
+});
