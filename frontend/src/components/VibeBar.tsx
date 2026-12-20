@@ -31,6 +31,7 @@ import {
 } from '../services/soundService';
 import { triggerHaptic } from '../services/notificationSettingsService';
 import { useNotification } from '../context/NotificationContext';
+import { VIBE_EMOJI } from '../utils/vibes';
 import AppIcon, { IconName } from './AppIcon';
 
 interface VibeAction {
@@ -40,22 +41,22 @@ interface VibeAction {
 }
 
 const DEFAULT_DRIVE_VIBES: VibeAction[] = [
-  { emoji: '🎶', label: 'Jamming', icon: 'jamming' },
-  { emoji: '⛽', label: 'Low fuel', icon: 'low-fuel' },
-  { emoji: '🛑', label: 'Pit stop', icon: 'pit-stop' },
-  { emoji: '☕', label: 'Coffee', icon: 'coffee' },
-  { emoji: '🍔', label: 'Food stop', icon: 'food-stop' },
+  { emoji: VIBE_EMOJI.jamming, label: 'Jamming', icon: 'jamming' },
+  { emoji: VIBE_EMOJI.lowFuel, label: 'Low fuel', icon: 'low-fuel' },
+  { emoji: VIBE_EMOJI.pitStop, label: 'Pit stop', icon: 'pit-stop' },
+  { emoji: VIBE_EMOJI.coffee, label: 'Coffee', icon: 'coffee' },
+  { emoji: VIBE_EMOJI.foodStop, label: 'Food stop', icon: 'food-stop' },
 ];
 
 const MORE_DRIVE_VIBES: VibeAction[] = [
-  { emoji: '👋', label: 'Hello', icon: 'hello' },
-  { emoji: '❤️', label: 'Love it', icon: 'heart' },
-  { emoji: '😂', label: 'Laugh', icon: 'laugh' },
-  { emoji: '🚻', label: 'Break', icon: 'restroom' },
-  { emoji: '🏁', label: 'Almost there', icon: 'finish-flag' },
-  { emoji: '📍', label: 'Meet here', icon: 'meet-here' },
-  { emoji: '⚠️', label: 'Heads up', icon: 'heads-up' },
-  { emoji: '✋', label: 'Slow down', icon: 'slow-down' },
+  { emoji: VIBE_EMOJI.wave, label: 'Hello', icon: 'hello' },
+  { emoji: VIBE_EMOJI.heart, label: 'Love it', icon: 'heart' },
+  { emoji: VIBE_EMOJI.laugh, label: 'Laugh', icon: 'laugh' },
+  { emoji: VIBE_EMOJI.break, label: 'Break', icon: 'restroom' },
+  { emoji: VIBE_EMOJI.almostThere, label: 'Almost there', icon: 'finish-flag' },
+  { emoji: VIBE_EMOJI.meetHere, label: 'Meet here', icon: 'meet-here' },
+  { emoji: VIBE_EMOJI.headsUp, label: 'Heads up', icon: 'heads-up' },
+  { emoji: VIBE_EMOJI.slowDown, label: 'Slow down', icon: 'slow-down' },
 ];
 
 const ALL_DRIVE_VIBES: VibeAction[] = [...DEFAULT_DRIVE_VIBES, ...MORE_DRIVE_VIBES];

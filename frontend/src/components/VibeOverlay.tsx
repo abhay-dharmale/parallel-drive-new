@@ -11,6 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { getVibeName } from '../utils/vibes';
 
 import AppIcon from './AppIcon';
 
@@ -26,22 +27,6 @@ interface VibeOverlayProps {
   vibe: VibeItem | null;
   onFinished?: () => void;
   isNavigating?: boolean;
-}
-
-function getVibeName(emoji?: string): string {
-  switch (emoji) {
-    case '🎶': return 'Jamming';
-    case '⛽': return 'Low Fuel';
-    case '🛑': return 'Pit Stop';
-    case '☕': return 'Coffee Break';
-    case '🍔': return 'Food Stop';
-    case '👋': return 'Wave';
-    case '❤️': return 'Love it';
-    case '😂': return 'Laughing';
-    case '🏁': return 'Almost There';
-    case '⚠️': return 'Heads Up';
-    default: return 'Vibe';
-  }
 }
 
 export default function VibeOverlay({

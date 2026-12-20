@@ -318,6 +318,38 @@ export async function authFetch(
       }
     }
 
+    // 503 AUTH_UNAVAILABLE: requireAuth rejected before the route
+    // handler ran, so NO side effect happened — retrying once is
+    // safe even for POST /sessions/create (no duplicate session).
+    // This is the cold-start case: first tap used to fail with
+    // 'Auth verification unavailable', second tap succeeded.
+    if (res.status === 503 && !callerSignal?.aborted) {
+      const code = await res
+        .clone()
+        .json()
+        .then((b: any) => b?.code)
+        .catch(() => null);
+      if (code === 'AUTH_UNAVAILABLE') {
+        await new Promise((r) => setTimeout(r, 400));
+        if (!callerSignal?.aborted) {
+          const retryController = new AbortController();
+          const retryTimeout = setTimeout(() => retryController.abort(), 10_000);
+          const onRetryCallerAbort = () => retryController.abort();
+          callerSignal?.addEventListener?.('abort', onRetryCallerAbort);
+          try {
+            return await fetch(`${API_URL}${path}`, {
+              ...options,
+              headers,
+              signal: retryController.signal,
+            });
+          } finally {
+            clearTimeout(retryTimeout);
+            callerSignal?.removeEventListener?.('abort', onRetryCallerAbort);
+          }
+        }
+      }
+    }
+
     return res;
   } catch (err: any) {
     if (err?.name === 'AbortError') {

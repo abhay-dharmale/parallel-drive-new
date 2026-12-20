@@ -211,7 +211,12 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
           if (!resp.ok) {
             const errData = await resp.json().catch(() => ({}));
-            throw new Error((errData as any).error || 'Failed to create drive');
+            // Never surface raw server auth copy to the user.
+            const friendly =
+              (errData as any).code === 'AUTH_UNAVAILABLE' || resp.status === 503
+                ? 'Connecting to the server — please tap Start driving again.'
+                : (errData as any).error || 'Failed to create drive';
+            throw new Error(friendly);
           }
 
           const data = await resp.json();
@@ -301,8 +306,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       } catch (err: any) {
         const rawMsg = err?.message || 'Something went wrong. Please try again.';
         const cleanMsg =
-          rawMsg.toLowerCase().includes('abort') || rawMsg.toLowerCase().includes('network')
-            ? 'Connection timed out. Please tap Start driving again.'
+          rawMsg.toLowerCase().includes('abort') ||
+          rawMsg.toLowerCase().includes('network') ||
+          rawMsg.toLowerCase().includes('auth verification')
+            ? 'Connecting to the server — please tap Start driving again.'
             : rawMsg;
         setError(cleanMsg);
       } finally {

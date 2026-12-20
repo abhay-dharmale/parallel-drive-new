@@ -76,7 +76,11 @@ import {
   sageWashButton,
   ghostButton,
 } from '../utils/driveScreenFormat';
-import { invokeDriveTransport } from '../services/driveNotificationService';
+import {
+  invokeDriveTransport,
+  dismissDriveNotification,
+} from '../services/driveNotificationService';
+import { VIBE_EMOJI } from '../utils/vibes';
 import {
   formatDistanceDisplay,
 } from '../utils/proximitySmoothing';
@@ -772,61 +776,74 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     });
   }, [appState.session?.code, appState.user?.displayName]);
 
-  // End drive confirmed handler
-  const handleConfirmEndDrive = useCallback(async () => {
+  // End drive confirmed handler — INSTANT (PR #45). Tap → Home
+  // never waits on network: the old handler awaited the acked
+  // partner broadcast (with retry) and local cleanup before
+  // navigating, so ending felt like it hung for moments.
+  const handleConfirmEndDrive = useCallback(() => {
     if (endingRef.current) return;
     endingRef.current = true;
     setEnding(true);
     setEndConfirmOpen(false);
-    // Nothing meet/nav-related outlives the drive (case #11):
-    // in-flight route requests cancelled, queued voice stopped,
-    // persisted journey intent dropped.
+    // Capture everything the background chain needs BEFORE state
+    // clears; CLEAR_SESSION does not tear the channel down, so the
+    // acked end decision still reaches the partner.
+    const endingChannel = channel;
+    const endingSessionId = appState.session?.id;
+    const endingName = appState.user?.displayName || 'Driver';
+    const endingUserId = appState.user?.id;
+    const endedAt = new Date().toISOString();
+
+    // Nothing meet/nav-related outlives the drive (case #11).
     cancelPendingRouteRequest();
     Speech.stop();
     void clearJourneyIntent();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+    // Notification dies with the tap, not after cleanup.
+    dismissDriveNotification();
 
-    // Stop local tracking/audio and clear persisted session IMMEDIATELY (never behind
-    // network I/O) so killing/reopening right after ending never recovers an ended drive
-    // or leaves the background location foreground service running.
-    const localCleanup = Promise.allSettled([
-      // Awaited (audit F3): the background task must be dead before
-      // we clear the session, or it can resurrect location rows
-      // after the drive ends.
-      locationService.stopLocationTracking(),
-      clearActiveSession(),
-      audioService.unloadAudio(),
-    ]);
+    // Background chain, started synchronously, never awaited by UI:
+    //  1. acked partner end decision (bounded: ack timeout + 1 retry)
+    //  2. F3 order preserved: background location task fully dead
+    //     BEFORE the persisted session is cleared, or it can
+    //     resurrect location rows after the drive ends
+    //  3. audio unload, then backend end PATCH
+    void (async () => {
+      const partnerNotified = endingChannel
+        ? broadcastSessionDecisionAcked(
+            endingChannel,
+            'end_now',
+            endedAt,
+            endedAt,
+            endedAt,
+            undefined,
+            endingName,
+            endingUserId
+          ).catch(() => false)
+        : Promise.resolve(false);
+      const localCleanup = (async () => {
+        await locationService.stopLocationTracking().catch(() => {});
+        await clearActiveSession().catch(() => {});
+      })();
+      await Promise.allSettled([
+        partnerNotified,
+        localCleanup,
+        audioService.unloadAudio(),
+      ]);
+      if (endingSessionId) {
+        await authFetch(`/api/sessions/${endingSessionId}/end`, {
+          method: 'PATCH',
+        }).catch(() => {});
+      }
+    })();
 
-    // The partner gets the end decision FIRST (they should learn
-    // immediately), then we leave. The send is ACKED with one retry.
-    if (channel) {
-      await broadcastSessionDecisionAcked(
-        channel,
-        'end_now',
-        new Date().toISOString(),
-        new Date().toISOString(),
-        new Date().toISOString(),
-        undefined,
-        appState.user?.displayName || 'Driver',
-        appState.user?.id
-      ).catch(() => false);
-    }
-
-    const endingSessionId = appState.session?.id;
-    await localCleanup;
+    // Home NOW — same frame as the tap.
     dispatch({ type: 'CLEAR_SESSION' });
     navigation.reset({
       index: 0,
       routes: [{ name: 'Home' }],
     });
-
-    if (endingSessionId) {
-      void authFetch(`/api/sessions/${endingSessionId}/end`, {
-        method: 'PATCH',
-      }).catch(() => {});
-    }
-  }, [channel, appState.session?.id, appState.user?.displayName, dispatch, navigation]);
+  }, [channel, appState.session?.id, appState.user?.displayName, appState.user?.id, dispatch, navigation]);
 
   // ── One journey (PR #33, audit §4) ────────────────────────────────
   // Direct (my route to destination), meet (my route to/via partner)
@@ -2599,7 +2616,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               {/* Standard Quick Vibes Bar (Bespoke Custom Vector Icon System) */}
               <View style={[styles.driverVibeBar, { backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)', borderColor: colors.line }]}>
                 <TouchableOpacity
-                  onPress={() => handleSendDriverVibe('🎶', 'Jamming')}
+                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.jamming, 'Jamming')}
                   style={styles.quickVibeBtn}
                   accessibilityRole="button"
                   accessibilityLabel="Send jamming vibe"
@@ -2611,7 +2628,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={() => handleSendDriverVibe('⛽', 'Low fuel')}
+                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.lowFuel, 'Low fuel')}
                   style={styles.quickVibeBtn}
                   accessibilityRole="button"
                   accessibilityLabel="Send fuel vibe"
@@ -2623,7 +2640,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={() => handleSendDriverVibe('🛑', 'Pit stop')}
+                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.pitStop, 'Pit stop')}
                   style={styles.quickVibeBtn}
                   accessibilityRole="button"
                   accessibilityLabel="Send pit stop vibe"
@@ -2635,7 +2652,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={() => handleSendDriverVibe('☕', 'Coffee')}
+                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.coffee, 'Coffee')}
                   style={styles.quickVibeBtn}
                   accessibilityRole="button"
                   accessibilityLabel="Send coffee vibe"

@@ -76,9 +76,16 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
     assert.ok(join.includes("routes: [{ name: 'ActiveDrive' }]"), 'Join resets stack to ActiveDrive');
     assert.ok(drive.includes("BackHandler.addEventListener('hardwareBackPress'"), 'ActiveDrive intercepts Android hardware Back');
     assert.ok(drive.includes('hadSessionRef'), 'Remote session end resets partner back to Home');
+    // PR #45: end-drive is instant — cleanup runs in a background
+    // chain (F3-ordered), navigation never waits on it or network.
     assert.ok(
-      /clearActiveSession\(\),\s+audioService\.unloadAudio\(\)/.test(drive),
-      'End Drive cleans storage/audio immediately without waiting on network PATCH'
+      drive.includes('await clearActiveSession().catch') &&
+        drive.includes('audioService.unloadAudio()'),
+      'End Drive cleans storage/audio in background chain'
+    );
+    assert.ok(
+      !drive.includes('await broadcastSessionDecisionAcked'),
+      'End Drive navigation does not wait on partner ack'
     );
 
     // Anchor inside the heartbeat monitor: the R2-8 end_now

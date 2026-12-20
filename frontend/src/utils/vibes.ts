@@ -1,0 +1,62 @@
+// Single source of truth for vibe emoji ↔ label. StatusSheet,
+// VibeBar and VibeOverlay all read from here so a tile can never
+// send an emoji the partner's overlay cannot name (PR #45: the
+// sheet sent 🍴/🌙, the overlay only knew 🍔 and had no 🌙 case,
+// so both popped up as the generic "Vibe").
+
+export const VIBE_EMOJI = {
+  jamming: '🎶',
+  lowFuel: '⛽',
+  pitStop: '🛑',
+  coffee: '☕',
+  foodStop: '🍴',
+  needBreak: '🌙',
+  wave: '👋',
+  heart: '❤️',
+  laugh: '😂',
+  break: '🚻',
+  almostThere: '🏁',
+  meetHere: '📍',
+  headsUp: '⚠️',
+  slowDown: '✋',
+} as const;
+
+export type VibeId = keyof typeof VIBE_EMOJI;
+
+/** Canonical popup label per vibe id. */
+export const VIBE_LABELS: Record<VibeId, string> = {
+  jamming: 'Jamming',
+  lowFuel: 'Low Fuel',
+  pitStop: 'Pit Stop',
+  coffee: 'Coffee Break',
+  foodStop: 'Food Stop',
+  needBreak: 'Need Break',
+  wave: 'Wave',
+  heart: 'Love it',
+  laugh: 'Laughing',
+  break: 'Break',
+  almostThere: 'Almost There',
+  meetHere: 'Meet Here',
+  headsUp: 'Heads Up',
+  slowDown: 'Slow Down',
+};
+
+/**
+ * Emoji → label for every emoji any surface can send, plus legacy
+ * aliases older builds may still broadcast (🍔 was VibeBar's food
+ * stop before the shared map; 👋 was labelled Hello there).
+ */
+export const VIBE_NAME_BY_EMOJI: Record<string, string> = {
+  ...Object.fromEntries(
+    (Object.keys(VIBE_EMOJI) as VibeId[]).map((id) => [
+      VIBE_EMOJI[id],
+      VIBE_LABELS[id],
+    ])
+  ),
+  '🍔': VIBE_LABELS.foodStop,
+};
+
+export function getVibeName(emoji?: string): string {
+  if (!emoji) return 'Vibe';
+  return VIBE_NAME_BY_EMOJI[emoji] ?? 'Vibe';
+}
