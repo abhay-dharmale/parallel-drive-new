@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import supabase from '../services/supabaseClient';
 import { authFailureStatus } from '../lib/asyncRoutes';
+import { verifyTokenWithRetry } from '../lib/authVerify';
 
 
 
@@ -34,10 +35,12 @@ export async function requireAuth(
   const token = authHeader.replace('Bearer ', '').trim();
 
   try {
-    const {
-      data: { user },
-      error,
-    } = await supabase.auth.getUser(token);
+    // One retry on transient failure: cold-start TLS to Supabase
+    // Auth must not surface as a user-visible 503 (PR #45).
+    const { user, error } = await verifyTokenWithRetry(async () => {
+      const { data, error: verifyError } = await supabase.auth.getUser(token);
+      return { user: data?.user ?? null, error: verifyError };
+    });
 
     if (error || !user) {
       if (error && authFailureStatus(error) === 503) {

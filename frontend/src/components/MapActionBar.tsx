@@ -38,6 +38,22 @@ export function nextMapStyleId(currentId: string): MapStyleId {
   return MAP_STYLE_CYCLE_ORDER[(idx + 1) % MAP_STYLE_CYCLE_ORDER.length];
 }
 
+/**
+ * Attribution pill colours keyed to the BASEMAP, not the app
+ * theme: Dark tiles need light text on a dark pill; Light/Mono/
+ * Bright tiles need dark text on a light pill. The old fixed
+ * dark pill + outline text hid/clashed on light maps (PR #45).
+ * Attribution itself is a licence requirement — never remove.
+ */
+export function attributionColorsForStyle(styleId: string): {
+  backgroundColor: string;
+  color: string;
+} {
+  return styleId === 'dark'
+    ? { backgroundColor: 'rgba(10,14,24,0.45)', color: 'rgba(255,255,255,0.75)' }
+    : { backgroundColor: 'rgba(255,255,255,0.55)', color: 'rgba(30,41,59,0.75)' };
+}
+
 export function mapStyleLabel(id: string): string {
   return MAP_STYLE_OPTIONS.find((s) => s.id === id)?.label ?? id;
 }

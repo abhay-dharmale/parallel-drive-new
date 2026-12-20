@@ -18,7 +18,11 @@ import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
 import AppIcon from './AppIcon';
 import AppButton from './AppButton';
-import MapActionBar, { MemoPartnerActionSheet, nextMapStyleId } from './MapActionBar';
+import MapActionBar, {
+  MemoPartnerActionSheet,
+  nextMapStyleId,
+  attributionColorsForStyle,
+} from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
 import { splitRouteAtWaypoint } from '../utils/routeSplit';
@@ -1258,10 +1262,23 @@ function DriveMapComponent({
           />
         )}
 
-        {/* Map Attribution (Only in overview mode) */}
+        {/* Map attribution — licence requirement, never remove.
+            Colours follow the basemap style so it stays readable
+            (and quiet) on Dark/Light/Mono/Bright alike. */}
         {!isNavigating && (
-          <View style={styles.attributionContainer} pointerEvents="none">
-            <Text style={[styles.attributionText, { color: colors.outline }]}>
+          <View
+            style={[
+              styles.attributionContainer,
+              { backgroundColor: attributionColorsForStyle(resolvedStyleId).backgroundColor },
+            ]}
+            pointerEvents="none"
+          >
+            <Text
+              style={[
+                styles.attributionText,
+                { color: attributionColorsForStyle(resolvedStyleId).color },
+              ]}
+            >
               © OpenFreeMap • © OpenStreetMap
             </Text>
           </View>
@@ -1380,14 +1397,12 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: Spacing.sm,
     bottom: Spacing.xs,
-    paddingHorizontal: Spacing.xs + 2,
-    paddingVertical: 2,
-    backgroundColor: 'rgba(0,0,0,0.35)',
+    paddingHorizontal: Spacing.xs,
+    paddingVertical: 1,
     borderRadius: 4,
   },
   attributionText: {
-    fontSize: 9,
-    color: '#FFFFFF',
+    fontSize: 8,
   },
   myMarker: {
     width: 26,

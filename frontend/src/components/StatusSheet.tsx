@@ -18,6 +18,7 @@ import { useTheme } from '../utils/theme';
 import { useChannel, useAppSelector, broadcastVibe, broadcastMessage } from '../context/AppContext';
 import { useNotification } from '../context/NotificationContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
+import { VIBE_EMOJI } from '../utils/vibes';
 
 import AppIcon, { IconName } from './AppIcon';
 
@@ -29,14 +30,14 @@ export interface StatusItem {
 }
 
 export const STATUS_TILES: StatusItem[] = [
-  { id: 'jamming', label: 'Jamming', icon: 'jamming', emoji: '🎶' },
-  { id: 'low_fuel', label: 'Low Fuel', icon: 'low-fuel', emoji: '⛽' },
-  { id: 'pit_stop', label: 'Pit Stop', icon: 'pit-stop', emoji: '🛑' },
-  { id: 'coffee', label: 'Coffee', icon: 'coffee', emoji: '☕' },
-  { id: 'food_stop', label: 'Food Stop', icon: 'food-stop', emoji: '🍴' },
-  { id: 'need_break', label: 'Need Break', icon: 'need-break', emoji: '🌙' },
-  { id: 'wave', label: 'Wave', icon: 'hello', emoji: '👋' },
-  { id: 'heart', label: 'Love It', icon: 'heart', emoji: '❤️' },
+  { id: 'jamming', label: 'Jamming', icon: 'jamming', emoji: VIBE_EMOJI.jamming },
+  { id: 'low_fuel', label: 'Low Fuel', icon: 'low-fuel', emoji: VIBE_EMOJI.lowFuel },
+  { id: 'pit_stop', label: 'Pit Stop', icon: 'pit-stop', emoji: VIBE_EMOJI.pitStop },
+  { id: 'coffee', label: 'Coffee', icon: 'coffee', emoji: VIBE_EMOJI.coffee },
+  { id: 'food_stop', label: 'Food Stop', icon: 'food-stop', emoji: VIBE_EMOJI.foodStop },
+  { id: 'need_break', label: 'Need Break', icon: 'need-break', emoji: VIBE_EMOJI.needBreak },
+  { id: 'wave', label: 'Wave', icon: 'hello', emoji: VIBE_EMOJI.wave },
+  { id: 'heart', label: 'Love It', icon: 'heart', emoji: VIBE_EMOJI.heart },
 ];
 
 // Per-vibe tint language, matching the quick-vibe bar on the drive

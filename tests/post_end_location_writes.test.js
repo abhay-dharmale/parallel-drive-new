@@ -55,8 +55,13 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
     assert.ok(ctx.includes('void locationService.stopLocationTracking();'),
       'provider unmount / reactive clear stops tracking');
     const ads = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
-    assert.ok(ads.includes('locationService.stopLocationTracking(),\n      clearActiveSession()'),
-      'manual end-drive awaits stop inside local cleanup');
+    // PR #45: sequential await inside the background chain — stop
+    // fully completes BEFORE the persisted session is cleared (F3),
+    // stronger than the old parallel allSettled.
+    assert.ok(
+      ads.includes('await locationService.stopLocationTracking().catch(() => {});\n        await clearActiveSession().catch(() => {});'),
+      'manual end-drive awaits stop before clearing session (F3 order)'
+    );
     const nav = readSrc('frontend/src/navigation/RootNavigator.tsx');
     assert.ok(nav.includes('await locationService.stopLocationTracking();'),
       'recovery-error leave-drive awaits stop');
