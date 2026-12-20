@@ -59,7 +59,7 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
     // fully completes BEFORE the persisted session is cleared (F3),
     // stronger than the old parallel allSettled.
     assert.ok(
-      ads.includes('await locationService.stopLocationTracking().catch(() => {});\n        await clearActiveSession().catch(() => {});'),
+      /await locationService\.stopLocationTracking\(\)\.catch\(\(\) => \{\}\);\s*(\/\/[^\n]*\s*)*await clearActiveSession\(endingSessionId\)\.catch\(\(\) => \{\}\);/.test(ads.replace(/\r\n/g, '\n')),
       'manual end-drive awaits stop before clearing session (F3 order)'
     );
     const nav = readSrc('frontend/src/navigation/RootNavigator.tsx');

@@ -275,3 +275,57 @@ test('D: a superseded stop still waits for the task to be dead (F3 order)', asyn
   await second;
   assert.equal(os.started, false);
 });
+
+function loadSessionStorage() {
+  return loadTsModule('frontend/src/services/sessionStorage.ts', {
+    '@react-native-async-storage/async-storage': { __esModule: true, default: {} },
+    '../utils/partnerRoute': { parseJourneyIntent: () => null },
+  });
+}
+
+test('D: scoped clear never wipes a newer drive\'s stored context', () => {
+  const s = loadSessionStorage();
+  const stored = (id) => JSON.stringify({ version: 1, sessionId: id, role: 'creator', userId: 'u' });
+  assert.equal(s.shouldClearStoredSession(stored('A'), 'A'), true);
+  assert.equal(s.shouldClearStoredSession(stored('B'), 'A'), false);
+  assert.equal(s.shouldClearStoredSession(null, 'A'), true);
+  assert.equal(s.shouldClearStoredSession('{bad json', 'A'), true);
+});
+
+test('D: pending-end marker parse, expiry and terminal statuses', () => {
+  const s = loadSessionStorage();
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const raw = JSON.stringify({ sessionId: 'A', endedAt: '2026-12-20T11:59:00Z' });
+  assert.deepEqual(s.parsePendingEnd(raw, now), { sessionId: 'A', endedAt: '2026-12-20T11:59:00Z' });
+  const old = JSON.stringify({ sessionId: 'A', endedAt: '2026-12-18T11:59:00Z' });
+  assert.equal(s.parsePendingEnd(old, now), null, 'expired marker dropped');
+  assert.equal(s.parsePendingEnd('nope', now), null);
+  assert.equal(s.parsePendingEnd(JSON.stringify({ sessionId: 5 }), now), null);
+  for (const st of [200, 204, 403, 404, 410]) assert.equal(s.isTerminalEndStatus(st), true, String(st));
+  for (const st of [401, 408, 429, 500, 503]) assert.equal(s.isTerminalEndStatus(st), false, String(st));
+});
+
+test('D: end chain marks pending end first, scoped clear, durable sender', () => {
+  const src = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  const start = src.indexOf('const handleConfirmEndDrive');
+  const handler = src.slice(start, src.indexOf('}, [channel, appState.session?.id', start));
+  const markIdx = handler.indexOf('markPendingEnd(');
+  assert.ok(markIdx !== -1 && markIdx < handler.indexOf('void (async () => {'));
+  assert.match(handler, /clearActiveSession\(endingSessionId\)/);
+  assert.match(handler, /await pendingEndMarked;\s*\/\/[^\n]*\n\s*await sendSessionEnd\(endingSessionId\)/);
+  assert.ok(handler.indexOf("dispatch({ type: 'CLEAR_SESSION' })") > markIdx);
+});
+
+test('D: launch recovery re-sends a pending end and never restores that drive', () => {
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  const rec = ctx.slice(ctx.indexOf('const runSessionRecovery'));
+  const pendingIdx = rec.indexOf('const pendingEnd = await getPendingEnd()');
+  assert.ok(pendingIdx !== -1);
+  assert.match(rec, /if \(pendingEnd\) void sendSessionEnd\(pendingEnd\.sessionId\)/);
+  const guardIdx = rec.indexOf('pendingEnd.sessionId === stored.sessionId');
+  // Guard runs before the backend fetch that would restore the drive.
+  assert.ok(guardIdx !== -1 && guardIdx < rec.indexOf('authFetch(`/api/sessions/${stored.sessionId}`)'));
+  const send = readSrc('frontend/src/services/sessionEnd.ts');
+  assert.match(send, /isTerminalEndStatus\(res\.status\)/);
+  assert.match(send, /clearPendingEnd\(sessionId\)/);
+});

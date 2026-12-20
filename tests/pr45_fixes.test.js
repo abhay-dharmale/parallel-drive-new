@@ -181,7 +181,8 @@ test('end drive: navigation is not behind any await; F3 order kept', () => {
   assert.match(handler, /await locationService\.stopLocationTracking\(\)\.catch/);
   // Partner decision + backend end still happen (background).
   assert.match(handler, /broadcastSessionDecisionAcked\(/);
-  assert.match(handler, /\/end`/);
+  // PATCH /end now goes through the durable sender (post-PR #45).
+  assert.match(handler, /sendSessionEnd\(endingSessionId\)/);
   // Nav reset present and after dispatch.
   assert.ok(
     handler.indexOf("dispatch({ type: 'CLEAR_SESSION' })") <

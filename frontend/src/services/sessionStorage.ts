@@ -71,9 +71,18 @@ export async function getActiveSession(): Promise<PersistedSessionContext | null
 /**
  * Removes the persisted active session context from durable storage.
  * Called when a session ends, participant leaves, or session expires.
+ *
+ * With `expectedSessionId`, only clears when the stored context still
+ * belongs to that drive (post-PR #45): end-drive cleanup runs in the
+ * background after Home is shown, and must never wipe a NEW drive the
+ * user started or joined in the meantime.
  */
-export async function clearActiveSession(): Promise<void> {
+export async function clearActiveSession(expectedSessionId?: string): Promise<void> {
   try {
+    if (expectedSessionId) {
+      const raw = await AsyncStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+      if (!shouldClearStoredSession(raw, expectedSessionId)) return;
+    }
     await AsyncStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
     await AsyncStorage.removeItem(JOURNEY_INTENT_STORAGE_KEY);
   } catch (err) {
@@ -81,6 +90,88 @@ export async function clearActiveSession(): Promise<void> {
   }
 }
 
+
+/** Pure: may a scoped clear remove this stored context? */
+export function shouldClearStoredSession(raw: string | null, expectedSessionId: string): boolean {
+  if (!raw) return true;
+  try {
+    const parsed = JSON.parse(raw) as { sessionId?: unknown };
+    // Unreadable/foreign-shaped context is garbage either way.
+    if (typeof parsed?.sessionId !== 'string') return true;
+    return parsed.sessionId === expectedSessionId;
+  } catch {
+    return true;
+  }
+}
+
+// ── Pending end (post-PR #45) ───────────────────────────────────────
+// End Drive returns to Home on the tap frame and sends PATCH /end in
+// the background. If the app is killed in that window the request is
+// lost: the server keeps the drive alive until expiry and the
+// persisted context could even restore the drive on next launch. The
+// marker is written on the tap and removed only once the server gives
+// a terminal answer; launch recovery honours and re-sends it.
+export const PENDING_END_STORAGE_KEY = '@parallel_drive_pending_end_v1';
+/** Past this the server has expired the drive on its own. */
+export const PENDING_END_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export interface PendingEnd {
+  sessionId: string;
+  endedAt: string;
+}
+
+/** Pure: parse a stored marker; null if absent, malformed or stale. */
+export function parsePendingEnd(raw: string | null, nowMs: number): PendingEnd | null {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw) as Partial<PendingEnd>;
+    if (typeof p?.sessionId !== 'string' || !p.sessionId) return null;
+    if (typeof p.endedAt !== 'string') return null;
+    const at = Date.parse(p.endedAt);
+    if (!Number.isFinite(at) || nowMs - at > PENDING_END_MAX_AGE_MS) return null;
+    return { sessionId: p.sessionId, endedAt: p.endedAt };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure: does this PATCH /end response settle the marker? 2xx (ended
+ * or already ended), 403 (not a participant) and 404 (gone) are
+ * final; 401/408/429/5xx and network failures retry next launch.
+ */
+export function isTerminalEndStatus(status: number): boolean {
+  return (status >= 200 && status < 300) || status === 403 || status === 404 || status === 410;
+}
+
+export async function markPendingEnd(marker: PendingEnd): Promise<void> {
+  try {
+    await AsyncStorage.setItem(PENDING_END_STORAGE_KEY, JSON.stringify(marker));
+  } catch {
+    // Best-effort: without the marker the session still expires server-side.
+  }
+}
+
+export async function getPendingEnd(): Promise<PendingEnd | null> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_END_STORAGE_KEY);
+    const marker = parsePendingEnd(raw, Date.now());
+    if (raw && !marker) await AsyncStorage.removeItem(PENDING_END_STORAGE_KEY);
+    return marker;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears the marker only if it is still the one for `sessionId`. */
+export async function clearPendingEnd(sessionId: string): Promise<void> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_END_STORAGE_KEY);
+    const marker = parsePendingEnd(raw, Date.now());
+    if (!raw || (marker && marker.sessionId !== sessionId)) return;
+    await AsyncStorage.removeItem(PENDING_END_STORAGE_KEY);
+  } catch {}
+}
 
 // ── Journey intent (PR #33, audit D14) ──────────────────────────────
 // Meet/their-route mode + navigation state used to be screen-local
