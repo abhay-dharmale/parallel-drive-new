@@ -204,13 +204,31 @@ test('C: categorizeVibe reads the shared table, no hardcoded emoji', () => {
 
 function loadLocationServiceWithFakeOs() {
   const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
-  const os = { started: false, starts: 0, stops: 0 };
+  const os = { started: false, starts: 0, stops: 0, gate: null, stopEntered: null };
+  let enteredResolve = () => {};
+  os.armStopGate = () => {
+    let release;
+    os.gate = new Promise((r) => (release = r));
+    os.stopEntered = new Promise((r) => (enteredResolve = r));
+    return () => {
+      os.gate = null;
+      release();
+    };
+  };
+  const waitFor = async (cond, label, ms = 2_000) => {
+    const until = Date.now() + ms;
+    while (!cond()) {
+      if (Date.now() > until) throw new Error(`timed out waiting for ${label}`);
+      await tick(2);
+    }
+  };
   const Location = {
     Accuracy: { High: 4, BestForNavigation: 6 },
     ActivityType: { AutomotiveNavigation: 2 },
     getBackgroundPermissionsAsync: async () => ({ status: 'granted' }),
     requestBackgroundPermissionsAsync: async () => ({ status: 'granted' }),
     hasStartedLocationUpdatesAsync: async () => {
+      os.hasStartedCalls = (os.hasStartedCalls ?? 0) + 1;
       await tick();
       return os.started;
     },
@@ -220,7 +238,10 @@ function loadLocationServiceWithFakeOs() {
       os.starts += 1;
     },
     stopLocationUpdatesAsync: async () => {
-      await tick(15); // slow native stop: the race window
+      // Slow native stop = the race window. Tests can hold it open.
+      enteredResolve();
+      if (os.gate) await os.gate;
+      else await tick(15);
       os.started = false;
       os.stops += 1;
     },
@@ -243,31 +264,37 @@ function loadLocationServiceWithFakeOs() {
     './supabaseClient': { supabase: {} },
     './locationCadence': loadTsModule('frontend/src/services/locationCadence.ts'),
   });
-  return { svc, os, tick };
+  return { svc, os, tick, waitFor };
 }
 
 test('D: ending a drive then starting another keeps the new drive\'s background task', async () => {
-  const { svc, os, tick } = loadLocationServiceWithFakeOs();
+  const { svc, os, tick, waitFor } = loadLocationServiceWithFakeOs();
   const channel = { send: async () => {} };
   svc.startLocationTracking('drive-A', 'u1', channel);
-  await tick(40);
-  assert.equal(os.started, true, 'drive A background task running');
+  await waitFor(() => os.started, 'drive A background task');
 
-  // End Drive's stop passes its generation check and is inside the
-  // slow native stop when the user starts drive B from Home.
+  // End Drive's stop is INSIDE the native stop (past its generation
+  // check) when the user starts drive B from Home.
+  const release = os.armStopGate();
   const endStop = svc.stopLocationTracking();
-  await tick(8);
+  await os.stopEntered;
+  const checksBefore = os.hasStartedCalls;
   svc.startLocationTracking('drive-B', 'u1', channel);
+  // Hold the native stop open until drive B has looked at the task
+  // (unserialised code does so immediately) — or 200ms if it can't
+  // (serialised code queues B behind the stop).
+  await waitFor(() => os.hasStartedCalls > checksBefore, 'drive B check', 200).catch(() => {});
+  await tick(10); // let that check resolve against the still-running task
+  release();
   await endStop;
-  await tick(80);
+  await waitFor(() => os.starts === 2 || os.stops > 1, 'drive B background settle');
   assert.equal(os.started, true, 'drive B still has background sharing');
 });
 
 test('D: a superseded stop still waits for the task to be dead (F3 order)', async () => {
-  const { svc, os, tick } = loadLocationServiceWithFakeOs();
+  const { svc, os, tick, waitFor } = loadLocationServiceWithFakeOs();
   svc.startLocationTracking('drive-A', 'u1', { send: async () => {} });
-  await tick(40);
-  assert.equal(os.started, true);
+  await waitFor(() => os.started, 'drive A background task');
   const first = svc.stopLocationTracking();
   const second = svc.stopLocationTracking(); // CLEAR_SESSION racing the end chain
   await first;
