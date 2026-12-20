@@ -1,0 +1,177 @@
+// Post-PR #45 hardening: auth time budget, unified authFetch retries,
+// shared transient-failure copy, vibe sound categories, end-drive
+// cleanup ordering.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const repoRoot = path.resolve(__dirname, '..');
+const ts = require(path.join(repoRoot, 'frontend/node_modules/typescript'));
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
+
+function loadTsModule(relPath, stubs = {}) {
+  const out = ts.transpileModule(readSrc(relPath), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      esModuleInterop: true,
+    },
+  }).outputText;
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'require', out)(mod, mod.exports, (name) => {
+    if (name in stubs) return stubs[name];
+    throw new Error(`unstubbed import ${name} in ${relPath}`);
+  });
+  return mod.exports;
+}
+
+const loadAuthVerify = () =>
+  loadTsModule('backend/src/lib/authVerify.ts', {
+    './asyncRoutes': loadTsModule('backend/src/lib/asyncRoutes.ts'),
+    './timeouts': loadTsModule('backend/src/lib/timeouts.ts'),
+  });
+
+// ── B: backend auth verification budget ─────────────────────────────
+
+test('B: worst-case auth verify answers inside the client request timeout', () => {
+  const v = loadAuthVerify();
+  const backoff = 250;
+  // Two full attempts + backoff fit the total budget.
+  assert.ok(v.AUTH_VERIFY_ATTEMPT_MS * 2 + backoff <= v.AUTH_VERIFY_TOTAL_MS);
+  // Leave ≥3s of the client's 12s for network + a serverless cold start.
+  assert.ok(v.AUTH_VERIFY_TOTAL_MS <= v.CLIENT_REQUEST_TIMEOUT_MS - 3_000);
+  const { REQUEST_TIMEOUT_MS } = loadTsModule('frontend/src/services/requestRetry.ts');
+  assert.equal(v.CLIENT_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS);
+});
+
+test('B: a hung getUser is cut at the attempt cap and retried once', async () => {
+  const v = loadAuthVerify();
+  let calls = 0;
+  const started = Date.now();
+  await assert.rejects(
+    v.verifyTokenWithRetry(
+      () => {
+        calls += 1;
+        return new Promise(() => {}); // never settles
+      },
+      { attemptMs: 30, totalMs: 1_200, backoffMs: 5 }
+    ),
+    /timed out/
+  );
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - started < 1_000);
+});
+
+test('B: no retry when the remaining budget cannot fit a useful attempt', async () => {
+  const v = loadAuthVerify();
+  let clock = 0;
+  let calls = 0;
+  const err = { status: 503 };
+  await assert.rejects(
+    v.verifyTokenWithRetry(
+      async () => {
+        calls += 1;
+        clock += 8_000; // first attempt ate most of the budget
+        return { user: null, error: err };
+      },
+      { now: () => clock, sleepFn: async () => {} }
+    ),
+    (e) => e === err
+  );
+  assert.equal(calls, 1);
+});
+
+test('B: definitive 401 still never retried; success passes through', async () => {
+  const v = loadAuthVerify();
+  let calls = 0;
+  const r = await v.verifyTokenWithRetry(async () => {
+    calls += 1;
+    return { user: null, error: { status: 401 } };
+  }, { sleepFn: async () => {} });
+  assert.equal(calls, 1);
+  assert.equal(r.user, null);
+  const ok = await v.verifyTokenWithRetry(async () => ({ user: { id: 'u' }, error: null }));
+  assert.deepEqual(ok.user, { id: 'u' });
+});
+
+// ── B: authFetch retry policy ───────────────────────────────────────
+
+test('B: 401 and 503 retries each happen at most once, in either order', () => {
+  const r = loadTsModule('frontend/src/services/requestRetry.ts');
+  const base = { code: null, refreshed: false, retriedUnavailable: false, isAuthPath: false };
+  assert.equal(r.nextRetryAction({ ...base, status: 401 }), 'refresh_auth');
+  // refresh → 503: the AUTH_UNAVAILABLE retry still runs
+  assert.equal(
+    r.nextRetryAction({ ...base, status: 503, code: 'AUTH_UNAVAILABLE', refreshed: true }),
+    'retry_auth_unavailable'
+  );
+  // 503 retry → 401: the refresh still runs
+  assert.equal(r.nextRetryAction({ ...base, status: 401, retriedUnavailable: true }), 'refresh_auth');
+  // both spent → done
+  assert.equal(
+    r.nextRetryAction({ ...base, status: 503, code: 'AUTH_UNAVAILABLE', refreshed: true, retriedUnavailable: true }),
+    'done'
+  );
+  assert.equal(r.nextRetryAction({ ...base, status: 401, refreshed: true }), 'done');
+  // a non-auth 503 (route failure) is never blindly retried
+  assert.equal(r.nextRetryAction({ ...base, status: 503, code: null }), 'done');
+  // auth endpoints never loop on 401
+  assert.equal(r.nextRetryAction({ ...base, status: 401, isAuthPath: true }), 'done');
+});
+
+test('B: retries fit one overall deadline (no more 22.4s worst case)', () => {
+  const r = loadTsModule('frontend/src/services/requestRetry.ts');
+  const deadline = r.requestDeadline(0, r.REQUEST_TIMEOUT_MS);
+  assert.equal(deadline, r.REQUEST_TIMEOUT_MS + r.RETRY_EXTRA_BUDGET_MS);
+  assert.ok(deadline <= 20_000);
+  // first attempt timed out at 12s: retry gets the remainder, capped
+  const t = r.retryTimeoutMs(deadline, 12_000, r.AUTH_UNAVAILABLE_BACKOFF_MS);
+  assert.equal(t, deadline - 12_000 - r.AUTH_UNAVAILABLE_BACKOFF_MS);
+  // fast 503 at 1s: retry is capped at the per-attempt ceiling
+  assert.equal(r.retryTimeoutMs(deadline, 1_000), r.RETRY_ATTEMPT_TIMEOUT_MS);
+  // almost no time left: skip
+  assert.equal(r.retryTimeoutMs(deadline, deadline - 500), null);
+});
+
+test('B: authFetch uses the shared policy and throws the shared timeout copy', () => {
+  const client = readSrc('frontend/src/services/supabaseClient.ts');
+  assert.match(client, /nextRetryAction\(/);
+  assert.match(client, /retryTimeoutMs\(deadline/);
+  assert.match(client, /throw new Error\(TIMEOUT_MESSAGE\)/);
+  assert.doesNotMatch(client, /setTimeout\(\(\) => retryController\.abort\(\), 10_000\)/);
+  // Safety argument for retrying POST /create stays pinned.
+  assert.match(client, /NO side effect happened/);
+});
+
+// ── B: user-facing copy ─────────────────────────────────────────────
+
+test('B: timeout, 503 and AUTH_UNAVAILABLE all map to the calm retry copy', () => {
+  const r = loadTsModule('frontend/src/services/requestRetry.ts');
+  const want = 'Connecting to the server — please tap Start driving again.';
+  assert.equal(r.transientFailureCopy({ message: r.TIMEOUT_MESSAGE }, 'Start driving'), want);
+  assert.equal(r.transientFailureCopy({ status: 503 }, 'Start driving'), want);
+  assert.equal(r.transientFailureCopy({ status: 502 }, 'Start driving'), want);
+  assert.equal(r.transientFailureCopy({ code: 'AUTH_UNAVAILABLE', status: 503 }, 'Start driving'), want);
+  assert.equal(r.transientFailureCopy({ message: 'Network request failed' }, 'Start driving'), want);
+  assert.equal(
+    r.transientFailureCopy({ status: 503 }, 'Join drive'),
+    'Connecting to the server — please tap Join drive again.'
+  );
+  // Real, specific errors are left for the caller.
+  assert.equal(r.transientFailureCopy({ status: 404 }, 'Join drive'), null);
+  assert.equal(r.transientFailureCopy({ message: 'Server did not return a valid session ID' }, 'x'), null);
+});
+
+test('B: Destination and Join screens share the copy helper', () => {
+  const dest = readSrc('frontend/src/screens/DestinationScreen.tsx');
+  assert.match(dest, /transientFailureCopy\(/);
+  assert.match(dest, /START_ACTION_LABEL = 'Start driving'/);
+  assert.doesNotMatch(dest, /includes\('abort'\)/);
+  const join = readSrc('frontend/src/screens/JoinScreen.tsx');
+  assert.match(join, /transientFailureCopy\(/);
+  assert.match(join, /JOIN_ACTION_LABEL = 'Join drive'/);
+  assert.doesNotMatch(join, /Couldn't reach the server/);
+  // A non-JSON gateway page must not crash into the generic catch.
+  assert.match(join, /response\.json\(\)\.catch\(\(\) => \(\{\}\)\)/);
+});

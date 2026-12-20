@@ -15,11 +15,14 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { authFetch } from '../services/supabaseClient';
+import { transientFailureCopy } from '../services/requestRetry';
 import { saveActiveSession } from '../services/sessionStorage';
 import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppContext';
 import SessionCodeInput from '../components/SessionCodeInput';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+
+const JOIN_ACTION_LABEL = 'Join drive';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Join'>;
@@ -99,7 +102,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         body: JSON.stringify({ displayName, code: cleanCode }),
       });
 
-      const data = (await response.json()) as {
+      const data = (await response.json().catch(() => ({}))) as {
         sessionId?: string;
         userId?: string;
         creatorId?: string;
@@ -132,9 +135,8 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
             break;
           default:
             setError(
-              response.status >= 500
-                ? "Couldn't reach the server. Check your connection and try again."
-                : 'No drive with that code. Check the letters and try again.'
+              transientFailureCopy({ status: response.status, code: data.code }, JOIN_ACTION_LABEL) ??
+                'No drive with that code. Check the letters and try again.'
             );
         }
         setLoading(false);
@@ -222,8 +224,11 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         mode: 'join',
         partnerName: data.partnerName,
       });
-    } catch {
-      setError('Connection error. Check your internet and try again.');
+    } catch (err: any) {
+      setError(
+        transientFailureCopy({ message: err?.message }, JOIN_ACTION_LABEL) ??
+          'Connection error. Check your internet and try again.'
+      );
     } finally {
       setLoading(false);
       isJoiningRef.current = false;

@@ -20,6 +20,7 @@ import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { authFetch, warmUpBackendAndAuth } from '../services/supabaseClient';
+import { transientFailureCopy } from '../services/requestRetry';
 import { saveActiveSession } from '../services/sessionStorage';
 import {
   getDistanceMeters,
@@ -39,6 +40,8 @@ import {
 } from '../context/AppContext';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+
+const START_ACTION_LABEL = 'Start driving';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -213,9 +216,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             const errData = await resp.json().catch(() => ({}));
             // Never surface raw server auth copy to the user.
             const friendly =
-              (errData as any).code === 'AUTH_UNAVAILABLE' || resp.status === 503
-                ? 'Connecting to the server — please tap Start driving again.'
-                : (errData as any).error || 'Failed to create drive';
+              transientFailureCopy(
+                { status: resp.status, code: (errData as any).code },
+                START_ACTION_LABEL
+              ) ?? ((errData as any).error || 'Failed to create drive');
             throw new Error(friendly);
           }
 
@@ -305,12 +309,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         });
       } catch (err: any) {
         const rawMsg = err?.message || 'Something went wrong. Please try again.';
-        const cleanMsg =
-          rawMsg.toLowerCase().includes('abort') ||
-          rawMsg.toLowerCase().includes('network') ||
-          rawMsg.toLowerCase().includes('auth verification')
-            ? 'Connecting to the server — please tap Start driving again.'
-            : rawMsg;
+        const cleanMsg = transientFailureCopy({ message: rawMsg }, START_ACTION_LABEL) ?? rawMsg;
         setError(cleanMsg);
       } finally {
         setLoading(false);
