@@ -14,17 +14,11 @@
 import { createAudioPlayer, AudioPlayer } from 'expo-audio';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeModules, Platform } from 'react-native';
+import { VIBE_SOUND_BY_EMOJI, type VibeSoundCategory } from '../utils/vibes';
 
 const { NotificationSoundModule } = NativeModules;
 
-export type VibeCategory =
-  | 'jamming'
-  | 'fuel'
-  | 'stop'
-  | 'coffee'
-  | 'food'
-  | 'friendly'
-  | 'general';
+export type VibeCategory = VibeSoundCategory;
 
 const VIBE_SOUNDS_KEY = '@parallel_drive_vibe_sounds_enabled';
 const NOTIFICATION_PREFS_KEY = '@parallel_drive_notification_preferences_v2';
@@ -47,13 +41,10 @@ let soundsEnabledCache: boolean | null = null;
  * Determine sound category from emoji or message
  */
 export function categorizeVibe(emoji?: string, text?: string): VibeCategory {
-  if (emoji) {
-    if (emoji === '🎶' || emoji === '⚡' || emoji === '🔥') return 'jamming';
-    if (emoji === '⛽' || emoji === '⚠️' || emoji === '🚨') return 'fuel';
-    if (emoji === '🛑' || emoji === '🏁' || emoji === '📍' || emoji === '✋') return 'stop';
-    if (emoji === '☕') return 'coffee';
-    if (emoji === '🍔' || emoji === '🚻') return 'food';
-    if (emoji === '👋' || emoji === '❤️' || emoji === '😂' || emoji === '👍') return 'friendly';
+  // Shared table (utils/vibes.ts) so every emoji a tile can send has
+  // a sound; own-property check so '__proto__'-style input is inert.
+  if (emoji && Object.prototype.hasOwnProperty.call(VIBE_SOUND_BY_EMOJI, emoji)) {
+    return VIBE_SOUND_BY_EMOJI[emoji];
   }
   if (text) {
     const lower = text.toLowerCase();
@@ -61,6 +52,7 @@ export function categorizeVibe(emoji?: string, text?: string): VibeCategory {
     if (lower.includes('stop') || lower.includes('pit') || lower.includes('pull over')) return 'stop';
     if (lower.includes('coffee') || lower.includes('cafe')) return 'coffee';
     if (lower.includes('food') || lower.includes('eat') || lower.includes('hungry')) return 'food';
+    if (lower.includes('break')) return 'food';
     if (lower.includes('jam') || lower.includes('music') || lower.includes('song')) return 'jamming';
   }
   return 'general';

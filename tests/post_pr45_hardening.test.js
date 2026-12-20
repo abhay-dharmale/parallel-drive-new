@@ -175,3 +175,27 @@ test('B: Destination and Join screens share the copy helper', () => {
   // A non-JSON gateway page must not crash into the generic catch.
   assert.match(join, /response\.json\(\)\.catch\(\(\) => \(\{\}\)\)/);
 });
+
+// ── C: vibe sound categories follow the shared vibe map ────────────
+
+test('C: every emoji any surface sends maps to a real sound (never general)', () => {
+  const v = loadTsModule('frontend/src/utils/vibes.ts');
+  for (const [id, emoji] of Object.entries(v.VIBE_EMOJI)) {
+    const cat = v.VIBE_SOUND_BY_EMOJI[emoji];
+    assert.ok(cat && cat !== 'general', `${id} (${emoji}) has a sound`);
+    assert.equal(cat, v.VIBE_SOUND_CATEGORY[id]);
+  }
+  assert.equal(v.VIBE_SOUND_BY_EMOJI[v.VIBE_EMOJI.foodStop], 'food');
+  assert.equal(v.VIBE_SOUND_BY_EMOJI[v.VIBE_EMOJI.needBreak], 'food');
+  assert.equal(v.VIBE_SOUND_BY_EMOJI[v.VIBE_EMOJI.break], 'food');
+  // Legacy food emoji from older builds keeps its sound.
+  assert.equal(v.VIBE_SOUND_BY_EMOJI['🍔'], 'food');
+});
+
+test('C: categorizeVibe reads the shared table, no hardcoded emoji', () => {
+  const src = readSrc('frontend/src/services/soundService.ts');
+  assert.match(src, /from '\.\.\/utils\/vibes'/);
+  assert.match(src, /VIBE_SOUND_BY_EMOJI\[emoji\]/);
+  assert.doesNotMatch(src, /emoji === '🍔'/);
+  assert.match(src, /hasOwnProperty\.call\(VIBE_SOUND_BY_EMOJI, emoji\)/);
+});
