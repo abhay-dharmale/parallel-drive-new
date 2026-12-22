@@ -51,7 +51,9 @@ import {
   saveJourneyIntent,
   getJourneyIntent,
   clearJourneyIntent,
+  markPendingEnd,
 } from '../services/sessionStorage';
+import { sendSessionEnd } from '../services/sessionEnd';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
 
@@ -801,6 +803,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
     // Notification dies with the tap, not after cleanup.
     dismissDriveNotification();
+    // Durable first: if the app is killed before the background PATCH
+    // lands, next launch re-sends it and refuses to restore this drive.
+    const pendingEndMarked = endingSessionId
+      ? markPendingEnd({ sessionId: endingSessionId, endedAt })
+      : Promise.resolve();
 
     // Background chain, started synchronously, never awaited by UI:
     //  1. acked partner end decision (bounded: ack timeout + 1 retry)
@@ -823,7 +830,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         : Promise.resolve(false);
       const localCleanup = (async () => {
         await locationService.stopLocationTracking().catch(() => {});
-        await clearActiveSession().catch(() => {});
+        // Scoped: a drive started/joined from Home while this chain
+        // was still running owns the stored context now.
+        await clearActiveSession(endingSessionId).catch(() => {});
       })();
       await Promise.allSettled([
         partnerNotified,
@@ -831,9 +840,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         audioService.unloadAudio(),
       ]);
       if (endingSessionId) {
-        await authFetch(`/api/sessions/${endingSessionId}/end`, {
-          method: 'PATCH',
-        }).catch(() => {});
+        await pendingEndMarked;
+        // PATCH /end; clears the pending-end marker on a terminal reply.
+        await sendSessionEnd(endingSessionId);
       }
     })();
 

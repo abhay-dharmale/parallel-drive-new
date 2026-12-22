@@ -60,3 +60,55 @@ export function getVibeName(emoji?: string): string {
   if (!emoji) return 'Vibe';
   return VIBE_NAME_BY_EMOJI[emoji] ?? 'Vibe';
 }
+
+/** Sound cue family (soundService picks the bundled WAV per family). */
+export type VibeSoundCategory =
+  | 'jamming'
+  | 'fuel'
+  | 'stop'
+  | 'coffee'
+  | 'food'
+  | 'friendly'
+  | 'general';
+
+/**
+ * Sound family per vibe id. Exhaustive on purpose: a new vibe fails
+ * the type check until it is given a sound, instead of silently
+ * falling back to 'general' on the partner's phone (post-PR #45: the
+ * shared map sent 🍴/🌙 but soundService only knew 🍔/🚻).
+ */
+export const VIBE_SOUND_CATEGORY: Record<VibeId, VibeSoundCategory> = {
+  jamming: 'jamming',
+  lowFuel: 'fuel',
+  headsUp: 'fuel',
+  pitStop: 'stop',
+  almostThere: 'stop',
+  meetHere: 'stop',
+  slowDown: 'stop',
+  coffee: 'coffee',
+  foodStop: 'food',
+  // Both break vibes share the calm break chime.
+  needBreak: 'food',
+  break: 'food',
+  wave: 'friendly',
+  heart: 'friendly',
+  laugh: 'friendly',
+};
+
+/**
+ * Emoji → sound family for every emoji any surface can send, plus
+ * legacy emoji older builds and quick messages may still broadcast.
+ */
+export const VIBE_SOUND_BY_EMOJI: Record<string, VibeSoundCategory> = {
+  ...Object.fromEntries(
+    (Object.keys(VIBE_EMOJI) as VibeId[]).map((id) => [
+      VIBE_EMOJI[id],
+      VIBE_SOUND_CATEGORY[id],
+    ])
+  ),
+  '🍔': 'food',
+  '⚡': 'jamming',
+  '🔥': 'jamming',
+  '🚨': 'fuel',
+  '👍': 'friendly',
+};
