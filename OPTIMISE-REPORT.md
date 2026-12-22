@@ -123,3 +123,34 @@ de9f483c fix(auth): never replace the anonymous identity on a transient failure
 1f8835bb fix(ui): extend four 36dp buttons to a 44dp touch target
 ba769c31 fix(vibes): validate partner vibe/message payloads before render
 ```
+
+---
+
+## Post-PR #45 pass (branch `fix/post-pr45-hardening`)
+
+Base: `2881cad7` (main after PR #45). Baseline: 317/318 tests (1 CRLF failure). After: 335/335, backend + frontend `tsc --noEmit` clean.
+
+| # | Severity | Issue | Fix | Test |
+|---|---|---|---|---|
+| A | High | `pr45_fixes` regex failed on CRLF checkouts | normalise `\r\n` in the source reader | suite itself |
+| B1 | High | Backend auth verify could take 14.25s (> client 12s), so the client never saw the JSON 503 | 4s per attempt, 8.5s total; skip retry if it can't fit | `post_pr45_hardening` B (hung getUser, budget) |
+| B2 | High | `authFetch` 401↔503 retries one-way; 22.4s worst case | one policy loop (`requestRetry.ts`), ≤1 refresh + ≤1 AUTH_UNAVAILABLE retry in any order, 20s overall deadline | B policy/deadline |
+| B3 | Medium | Destination's `'abort'` check dead; Join showed different copy and crashed on non-JSON 5xx | shared `transientFailureCopy()` | B copy |
+| C | Medium | 🍴/🌙 vibes played the generic sound | exhaustive `VIBE_SOUND_CATEGORY` in `vibes.ts` | C |
+| D1 | Medium | Stop racing a new drive killed its background task; superseded stop returned before task was dead (F3) | serialised background ops; only a newer *started* drive skips a stop | D race tests (fail on old code) |
+| D2 | Medium | Background end chain could clear a newer drive's stored context | `clearActiveSession(expectedSessionId)` | D scoped clear |
+| D3 | Low→Medium | App kill after End Drive lost PATCH /end and could restore the ended drive | durable pending-end marker, re-sent on launch, blocks restore | D pending end |
+
+### Decisions needed
+- **Two break vibes:** `needBreak 🌙 "Need Break"` (StatusSheet) and `break 🚻 "Break"` (VibeBar More). Both now play the same break chime. Unify or keep both? (product call; not changed)
+- **Faster auth (not done, needs sign-off):** caching verified tokens per warm instance for ≤60s would cut one Supabase Auth call per request, but a revoked session would stay valid for up to 60s. That's a security trade-off.
+
+### Device checks (not verified here)
+1. Cold start (backend idle ≥15 min) → Start driving succeeds first tap; if not, the copy reads "please tap Start driving again".
+2. End Drive → immediately Start a new drive → lock the phone; partner still sees updates (background task alive).
+3. End Drive → force-stop the app within 1s → relaunch: lands on Home, not the old drive; partner sees the drive end.
+4. Partner sends 🍴 and 🌙 → break chime, not the generic cue.
+5. Map attribution pill legible on the rounded corner in Dark/Light/Mono/Bright.
+
+### Remaining risk
+- The old drive's `unloadAudio()` in the end chain could unload music if a new drive loads audio within ~1s of ending. Very unlikely (it needs a partner join); not changed.

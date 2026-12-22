@@ -192,6 +192,19 @@ const BG_USER_KEY = 'pd.bg.userId';
 let lastBackgroundPersistAt = 0;
 let bgTrackingGen = 0;
 
+// Background start/stop are serialised (post-PR #45). Interleaved,
+// a stop could pass its generation check, then a new drive's ensure
+// saw the OLD task as "already started" and skipped starting it, and
+// the stop then killed the task — the new drive silently lost
+// background sharing. Each op still captures its generation at CALL
+// time, so a stop queued before a newer start stays a no-op for it.
+let bgOpChain: Promise<void> = Promise.resolve();
+function runBgExclusive(op: () => Promise<void>): Promise<void> {
+  const run = bgOpChain.then(op, op);
+  bgOpChain = run.catch(() => {});
+  return run;
+}
+
 
 // ─── Fail-closed session check for background writes (audit F3) ──
 // The headless task outlives the UI: if the drive ended while the app
@@ -374,10 +387,18 @@ try {
  * moment the user expects it. If the user declines, tracking simply
  * stays foreground-only; nothing nags and nothing throws.
  */
-async function ensureBackgroundUpdates(
+function ensureBackgroundUpdates(
   sessionId: string,
   userId: string,
   gen = ++bgTrackingGen
+): Promise<void> {
+  return runBgExclusive(() => ensureBackgroundUpdatesLocked(sessionId, userId, gen));
+}
+
+async function ensureBackgroundUpdatesLocked(
+  sessionId: string,
+  userId: string,
+  gen: number
 ): Promise<void> {
   const isStale = (): boolean =>
     !isTrackingActive ||
@@ -439,7 +460,8 @@ async function ensureBackgroundUpdates(
       },
     });
     if (isStale()) {
-      await stopBackgroundUpdates();
+      // Already inside the exclusive section: call the locked body.
+      await stopBackgroundUpdatesLocked(bgTrackingGen);
     }
   } catch (err) {
     console.warn('[location] background updates unavailable:', (err as Error).message);
@@ -447,22 +469,38 @@ async function ensureBackgroundUpdates(
 }
 
 /** Stop background updates and forget the persisted drive identity. */
-async function stopBackgroundUpdates(): Promise<void> {
+function stopBackgroundUpdates(): Promise<void> {
   const gen = bgTrackingGen;
+  return runBgExclusive(() => stopBackgroundUpdatesLocked(gen));
+}
+
+/**
+ * A newer generation only protects the task when it belongs to a
+ * newer STARTED drive. A newer stop (CLEAR_SESSION racing the end
+ * button) must not turn this stop into a no-op: the caller awaits it
+ * before clearing the persisted session (F3), so it has to have
+ * actually stopped the task.
+ */
+function supersededByNewerDrive(gen: number): boolean {
+  return bgTrackingGen !== gen && isTrackingActive;
+}
+
+async function stopBackgroundUpdatesLocked(gen: number): Promise<void> {
+  if (supersededByNewerDrive(gen)) return;
   try {
     const started = await Location.hasStartedLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(
       () => false
     );
     // A newer drive started while we were stopping: its background
     // updates and persisted identity are not ours to remove.
-    if (bgTrackingGen !== gen) return;
+    if (supersededByNewerDrive(gen)) return;
     if (started) {
       await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
     }
   } catch {
     // best-effort
   }
-  if (bgTrackingGen === gen) {
+  if (!supersededByNewerDrive(gen)) {
     await AsyncStorage.multiRemove([
       BG_SESSION_KEY,
       BG_USER_KEY,

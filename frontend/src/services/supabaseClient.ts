@@ -7,6 +7,14 @@ import {
   withTimeout,
   type TokenResolution,
 } from './authIdentity';
+import {
+  AUTH_UNAVAILABLE_BACKOFF_MS,
+  REQUEST_TIMEOUT_MS,
+  TIMEOUT_MESSAGE,
+  nextRetryAction,
+  requestDeadline,
+  retryTimeoutMs,
+} from './requestRetry';
 
 const supabaseUrl: string = process.env.EXPO_PUBLIC_SUPABASE_URL ?? '';
 const supabaseAnonKey: string =
@@ -220,8 +228,11 @@ async function mintAnonymousIdentity(clearExisting: boolean): Promise<string | n
  * Authenticated fetch wrapper — automatically attaches the Supabase JWT.
  * Resilient against expired or locked sessions:
  * - If token is missing/stale, provisions a fresh anonymous session.
- * - If 401 occurs, silently clears stale auth and retries once with a fresh token.
- * - Handles AbortController timeouts with user-friendly error messages.
+ * - 401: refreshes the session (same identity) and retries once.
+ * - 503 AUTH_UNAVAILABLE: retries once after a short backoff.
+ * Both retries can happen in either order, all inside one overall
+ * deadline (requestRetry.ts). Our own timeout surfaces as
+ * TIMEOUT_MESSAGE; caller cancellation propagates as AbortError.
  */
 export async function authFetch(
   path: string,
@@ -229,6 +240,13 @@ export async function authFetch(
 ): Promise<Response> {
   const { timeoutMs: callerTimeoutMs, ...fetchOptions } = options as RequestInit & { timeoutMs?: number };
   options = fetchOptions;
+  const startedAt = Date.now();
+  // 12-second default (PR #40, was 30s): on a dead link a 30s
+  // promise stacks behind every heartbeat/search/join and the UI
+  // reads as frozen. Callers on latency-critical paths pass less.
+  const firstAttemptMs = callerTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  const deadline = requestDeadline(startedAt, firstAttemptMs);
+
   const resolution = await resolveAccessToken();
   let token: string | null = resolution.kind === 'token' ? resolution.token : null;
   // A new identity only when none exists or the old one is
@@ -247,75 +265,100 @@ export async function authFetch(
   };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const controller = new AbortController();
-  // 12-second default (PR #40, was 30s): on a dead link a 30s
-  // promise stacks behind every heartbeat/search/join and the UI
-  // reads as frozen. Callers on latency-critical paths pass less.
-  // PR #35: combine the caller signal WITH the timeout — previously
-  // `options.signal ?? controller.signal` meant any caller passing a
-  // cancellation signal (every search) silently lost the timeout and
-  // could hang forever on a stalled connection.
-  let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, callerTimeoutMs ?? 12_000);
+  // PR #35: combine the caller signal WITH the timeout — a caller
+  // passing a cancellation signal (every search) must not lose the
+  // timeout and hang forever on a stalled connection.
   const callerSignal = options.signal;
-  const onCallerAbort = () => controller.abort();
-  if (callerSignal) {
-    if (callerSignal.aborted) controller.abort();
-    else callerSignal.addEventListener?.('abort', onCallerAbort);
-  }
+  const attempt = async (ms: number): Promise<Response> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ms);
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener?.('abort', onCallerAbort);
+    }
+    try {
+      return await fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: { ...headers },
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && timedOut) throw new Error(TIMEOUT_MESSAGE);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener?.('abort', onCallerAbort);
+    }
+  };
 
-  try {
-    const res = await fetch(`${API_URL}${path}`, {
-      ...options,
-      headers,
-      signal: controller.signal,
-    });
+  // A retry that fails outright (timeout, dropped link) returns the
+  // last real server response instead — the caller already knows how
+  // to show a 401/503. Caller cancellation still propagates.
+  const retryOr = async (prev: Response, ms: number): Promise<Response> => {
+    try {
+      return await attempt(ms);
+    } catch (err) {
+      if (callerSignal?.aborted) throw err;
+      console.warn('[authFetch] retry failed:', (err as Error)?.message);
+      return prev;
+    }
+  };
 
-    // 401: the token was rejected (expired, or the phone clock is
-    // skewed so a memoised token looked fresh). Refresh FIRST — same
-    // identity, same drive membership, same Pro purchase. Only a
-    // definitive refresh-token rejection mints a new identity; the
-    // old path signed out and minted one on every 401.
-    if (res.status === 401 && !path.includes('/auth/')) {
+  // Token resolution already spent part of the deadline; cap the
+  // first attempt so the whole call stays inside it.
+  let res = await attempt(Math.max(1, Math.min(firstAttemptMs, deadline - Date.now())));
+  let refreshed = false;
+  let retriedUnavailable = false;
+  const isAuthPath = path.includes('/auth/');
+
+  for (;;) {
+    if (callerSignal?.aborted) return res;
+    let code: string | null = null;
+    if (res.status === 503) {
+      code = await res
+        .clone()
+        .json()
+        .then((b: any) => (typeof b?.code === 'string' ? b.code : null))
+        .catch(() => null);
+    }
+    const action = nextRetryAction({ status: res.status, code, refreshed, retriedUnavailable, isAuthPath });
+    if (action === 'done') return res;
+
+    if (action === 'refresh_auth') {
+      // 401: the token was rejected (expired, or the phone clock is
+      // skewed so a memoised token looked fresh). Refresh FIRST — same
+      // identity, same drive membership, same Pro purchase. Only a
+      // definitive refresh-token rejection mints a new identity.
+      refreshed = true;
       console.warn('[authFetch] 401 received. Refreshing session and retrying once...');
       clearAccessTokenMemo();
+      let freshToken: string | null | undefined;
       try {
         const refreshRes = await withTimeout(
           supabase.auth.refreshSession(),
           AUTH_CALL_TIMEOUT_MS,
           null
         );
-        let freshToken: string | null | undefined = refreshRes?.data?.session?.access_token;
+        freshToken = refreshRes?.data?.session?.access_token;
         if (freshToken) {
           memoizeToken(freshToken, refreshRes?.data?.session?.expires_at);
         } else if (refreshRes && isDefinitiveAuthFailure(refreshRes.error)) {
           freshToken = await mintAnonymousIdentity(true);
         }
-        if (freshToken) {
-          headers['Authorization'] = `Bearer ${freshToken}`;
-          const retryController = new AbortController();
-          const retryTimeout = setTimeout(() => retryController.abort(), 10_000);
-          const onRetryCallerAbort = () => retryController.abort();
-          if (callerSignal && !callerSignal.aborted) {
-            callerSignal.addEventListener?.('abort', onRetryCallerAbort);
-          }
-          try {
-            return await fetch(`${API_URL}${path}`, {
-              ...options,
-              headers,
-              signal: retryController.signal,
-            });
-          } finally {
-            clearTimeout(retryTimeout);
-            callerSignal?.removeEventListener?.('abort', onRetryCallerAbort);
-          }
-        }
-      } catch (retryErr) {
-        console.warn('[authFetch] retry after 401 failed:', retryErr);
+      } catch (refreshErr) {
+        console.warn('[authFetch] session refresh after 401 failed:', refreshErr);
       }
+      if (!freshToken) return res;
+      headers['Authorization'] = `Bearer ${freshToken}`;
+      const ms = retryTimeoutMs(deadline, Date.now());
+      if (ms === null) return res;
+      res = await retryOr(res, ms);
+      continue;
     }
 
     // 503 AUTH_UNAVAILABLE: requireAuth rejected before the route
@@ -323,45 +366,12 @@ export async function authFetch(
     // safe even for POST /sessions/create (no duplicate session).
     // This is the cold-start case: first tap used to fail with
     // 'Auth verification unavailable', second tap succeeded.
-    if (res.status === 503 && !callerSignal?.aborted) {
-      const code = await res
-        .clone()
-        .json()
-        .then((b: any) => b?.code)
-        .catch(() => null);
-      if (code === 'AUTH_UNAVAILABLE') {
-        await new Promise((r) => setTimeout(r, 400));
-        if (!callerSignal?.aborted) {
-          const retryController = new AbortController();
-          const retryTimeout = setTimeout(() => retryController.abort(), 10_000);
-          const onRetryCallerAbort = () => retryController.abort();
-          callerSignal?.addEventListener?.('abort', onRetryCallerAbort);
-          try {
-            return await fetch(`${API_URL}${path}`, {
-              ...options,
-              headers,
-              signal: retryController.signal,
-            });
-          } finally {
-            clearTimeout(retryTimeout);
-            callerSignal?.removeEventListener?.('abort', onRetryCallerAbort);
-          }
-        }
-      }
-    }
-
-    return res;
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      // Caller cancellation propagates as AbortError (search
-      // superseded); only our own timeout becomes the timeout error.
-      if (callerSignal?.aborted && !timedOut) throw err;
-      throw new Error('Connection timed out. Please check your network and try again.');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeout);
-    callerSignal?.removeEventListener?.('abort', onCallerAbort);
+    retriedUnavailable = true;
+    const ms = retryTimeoutMs(deadline, Date.now(), AUTH_UNAVAILABLE_BACKOFF_MS);
+    if (ms === null) return res;
+    await new Promise((r) => setTimeout(r, AUTH_UNAVAILABLE_BACKOFF_MS));
+    if (callerSignal?.aborted) return res;
+    res = await retryOr(res, ms);
   }
 }
 

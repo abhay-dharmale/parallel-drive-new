@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
 const ts = require(path.join(repoRoot, 'frontend/node_modules/typescript'));
-const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
 function loadTsModule(relPath, stubs = {}) {
   const src = readSrc(relPath);
@@ -66,6 +66,7 @@ test('vibes: sheet, bar, overlay and drive screen share the one map', () => {
 test('auth: transient verify failure retries once, definitive never', async () => {
   const { verifyTokenWithRetry } = loadTsModule('backend/src/lib/authVerify.ts', {
     './asyncRoutes': loadTsModule('backend/src/lib/asyncRoutes.ts'),
+    './timeouts': loadTsModule('backend/src/lib/timeouts.ts'),
   });
   const noSleep = async () => {};
 
@@ -123,13 +124,16 @@ test('auth: transient verify failure retries once, definitive never', async () =
 
 test('auth: client retries 503 AUTH_UNAVAILABLE once; friendly copy only', () => {
   const client = readSrc('frontend/src/services/supabaseClient.ts');
+  // Retry decision moved to requestRetry.ts (post-PR #45).
   assert.match(client, /res\.status === 503/);
-  assert.match(client, /code === 'AUTH_UNAVAILABLE'/);
+  assert.match(readSrc('frontend/src/services/requestRetry.ts'), /s\.code === 'AUTH_UNAVAILABLE'/);
   // Safety argument pinned: requireAuth precedes handlers.
   assert.match(client, /NO side effect happened/);
 
   const dest = readSrc('frontend/src/screens/DestinationScreen.tsx');
-  assert.match(dest, /Connecting to the server — please tap Start driving again\./);
+  // Copy moved to the shared helper (post-PR #45); wording unchanged.
+  assert.match(dest, /START_ACTION_LABEL = 'Start driving'/);
+  assert.match(readSrc('frontend/src/services/requestRetry.ts'), /Connecting to the server — please tap \$\{actionLabel\} again\./);
   assert.doesNotMatch(dest, /throw new Error\(\(errData as any\)\.error \|\| 'Failed to create drive'\)/);
 });
 
@@ -177,7 +181,8 @@ test('end drive: navigation is not behind any await; F3 order kept', () => {
   assert.match(handler, /await locationService\.stopLocationTracking\(\)\.catch/);
   // Partner decision + backend end still happen (background).
   assert.match(handler, /broadcastSessionDecisionAcked\(/);
-  assert.match(handler, /\/end`/);
+  // PATCH /end now goes through the durable sender (post-PR #45).
+  assert.match(handler, /sendSessionEnd\(endingSessionId\)/);
   // Nav reset present and after dispatch.
   assert.ok(
     handler.indexOf("dispatch({ type: 'CLEAR_SESSION' })") <

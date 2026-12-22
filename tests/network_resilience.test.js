@@ -132,7 +132,9 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
   await t.test('E. Timeout budgets stay pinned: authFetch 12s, routing 8.5s', () => {
     const supa = readSrc('frontend/src/services/supabaseClient.ts');
     // PR #40: 30s default stacked dead-link promises; budget is 12s.
-    assert.ok(supa.includes('callerTimeoutMs ?? 12_000'), 'authFetch keeps its 12s default timeout');
+    assert.ok(supa.includes('callerTimeoutMs ?? REQUEST_TIMEOUT_MS'), 'authFetch uses the shared default timeout');
+    const retry = readSrc('frontend/src/services/requestRetry.ts');
+    assert.ok(retry.includes('export const REQUEST_TIMEOUT_MS = 12_000'), 'authFetch keeps its 12s default timeout');
     const routing = readSrc('frontend/src/services/routingService.ts');
     assert.ok(routing.includes('const REQUEST_TIMEOUT_MS = 8500'), 'routing keeps its 8.5s timeout');
   });

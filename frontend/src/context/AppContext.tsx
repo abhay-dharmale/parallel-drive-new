@@ -32,8 +32,10 @@ import { searchPlaces } from '../services/geocodingService';
 import {
   getActiveSession,
   clearActiveSession,
+  getPendingEnd,
   PersistedSessionContext,
 } from '../services/sessionStorage';
+import { sendSessionEnd } from '../services/sessionEnd';
 import { maybeRequestBatteryExemption } from '../services/batteryExemption';
 import {
   clearPartnerProGrant,
@@ -4575,7 +4577,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       let restored = false;
       try {
         const stored = await getActiveSession();
+        // An End Drive whose PATCH never landed (app killed right after
+        // the tap): re-send it, and never resurrect that drive.
+        const pendingEnd = await getPendingEnd();
+        if (pendingEnd) void sendSessionEnd(pendingEnd.sessionId);
         if (!stored) {
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+        if (pendingEnd && pendingEnd.sessionId === stored.sessionId) {
+          console.log('[SessionRecovery] Drive was ended locally before shutdown. Not restoring.');
+          await locationService.stopLocationTracking().catch(() => {});
+          await clearActiveSession(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }

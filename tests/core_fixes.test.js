@@ -79,7 +79,7 @@ test('Core Stability & Edge-Case Fixes (v1.0.21)', async (t) => {
     // PR #45: end-drive is instant — cleanup runs in a background
     // chain (F3-ordered), navigation never waits on it or network.
     assert.ok(
-      drive.includes('await clearActiveSession().catch') &&
+      drive.includes('await clearActiveSession(endingSessionId).catch') &&
         drive.includes('audioService.unloadAudio()'),
       'End Drive cleans storage/audio in background chain'
     );
