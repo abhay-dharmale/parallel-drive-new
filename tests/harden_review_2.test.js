@@ -298,3 +298,20 @@ test('U1 privacy disclosure names the place-search providers honestly', () => {
   const geo = readSrc('frontend/src/services/geocodingService.ts');
   assert.ok(geo.includes('Math.round(bias.latitude * 100) / 100'));
 });
+
+test('A1 deep-link ?code= gets the same [A-Z0-9]{6} check as the path form', () => {
+  const nav = readSrc('frontend/src/navigation/RootNavigator.tsx');
+  const start = nav.indexOf('export function extractSessionCodeFromUrl');
+  const end = nav.indexOf('export default function RootNavigator');
+  const out = ts.transpileModule(nav.slice(start, end), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'console', out)(mod, mod.exports, { warn() {} });
+  const parse = mod.exports.extractSessionCodeFromUrl;
+  assert.equal(parse('paralleldrive://join?code=ke8vfn'), 'KE8VFN');
+  assert.equal(parse('https://parallel-drive-new.vercel.app/join/KE8VFN'), 'KE8VFN');
+  assert.equal(parse('paralleldrive://join?code=<svg/>'), null, 'old code accepted any 6 chars');
+  assert.equal(parse('paralleldrive://join?code=AB%20CD1'), null);
+  assert.equal(parse('paralleldrive://payment-return?status=success'), null);
+});
