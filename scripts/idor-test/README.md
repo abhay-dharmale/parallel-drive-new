@@ -46,6 +46,9 @@ production project, never one holding real data). Then:
    9. `supabase/migrations/20261212_cleanup_function_fix.sql`
    10. `supabase/migrations/20261212_location_write_policies.sql`
    11. `supabase/migrations/20261219_pro_entitlements.sql`
+   12. `supabase/migrations/20261222_pro_entitlement_hardening.sql`
+   13. `supabase/migrations/20261222_razorpay_payments.sql`
+   14. `supabase/migrations/20261223_razorpay_env_isolation.sql`
 
    Do **not** run `supabase/local_test_setup.sql` (a plain-Postgres
    mock) on Supabase. The `v5_*`/`v6_*` files are production
