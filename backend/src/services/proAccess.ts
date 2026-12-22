@@ -15,6 +15,7 @@ import {
   proGateEnforced,
   rowIsPro,
 } from '../lib/proEntitlement';
+import { entitlementHonouredInMode, razorpayEnvironment } from '../lib/razorpay';
 
 const CACHE_TTL_MS = 60 * 1000;
 const CACHE_MAX = 2000;
@@ -42,12 +43,17 @@ function cacheSet<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): 
   cache.set(key, { value, atMs: Date.now() });
 }
 
-async function entitlementRow(userId: string): Promise<ProEntitlementRow | null> {
-  const cached = cacheGet(entitlementCache, userId);
-  if (cached !== undefined) return cached;
+async function entitlementRow(
+  userId: string,
+  opts: { fresh?: boolean } = {}
+): Promise<ProEntitlementRow | null> {
+  if (!opts.fresh) {
+    const cached = cacheGet(entitlementCache, userId);
+    if (cached !== undefined) return cached;
+  }
   const { data, error } = await supabase
     .from('pro_entitlements')
-    .select('is_pro, expires_at_ms')
+    .select('is_pro, expires_at_ms, environment')
     .eq('user_id', userId)
     .maybeSingle();
   if (error) {
@@ -56,7 +62,13 @@ async function entitlementRow(userId: string): Promise<ProEntitlementRow | null>
     console.error('[proAccess] entitlement read failed:', error.message);
     return null;
   }
-  const row = (data as ProEntitlementRow | null) ?? null;
+  const raw = (data as (ProEntitlementRow & { environment?: string | null }) | null) ?? null;
+  // A Razorpay test-mode grant (free test UPI) stops counting once the
+  // live key is configured: treat it as no entitlement everywhere.
+  const row =
+    raw && entitlementHonouredInMode(raw.environment, razorpayEnvironment(process.env.RAZORPAY_KEY_ID))
+      ? { is_pro: raw.is_pro, expires_at_ms: raw.expires_at_ms }
+      : null;
   cacheSet(entitlementCache, userId, row);
   return row;
 }
@@ -161,13 +173,19 @@ export interface OwnProStatus {
 
 /** Own entitlement for the paywall status/restore check. Pre-launch
  *  (gate not enforced) reports isPro from the row only — it never
- *  fabricates a grant; the app keeps its test-unlock behaviour. */
+ *  fabricates a grant; the app keeps its test-unlock behaviour.
+ *  Always a fresh read: the webhook that granted Pro usually ran on
+ *  another serverless instance, whose invalidateProCache cannot
+ *  reach this instance's 60s cache. Polling is rate-limited
+ *  (RAZORPAY_STATUS_RATE), so the DB cost is bounded. */
 export async function ownProStatus(
   userId: string,
   nowMs: number = Date.now()
 ): Promise<OwnProStatus> {
-  const row = await entitlementRow(userId);
+  const row = await entitlementRow(userId, { fresh: true });
   const isPro = rowIsPro(row, nowMs);
+  // Music gates on this instance must not keep a stale "no access".
+  if (isPro) sessionAccessCache.delete(userId);
   return {
     isPro,
     expiresAtMs: isPro ? (row!.expires_at_ms as number) : null,
