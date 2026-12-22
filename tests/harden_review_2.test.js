@@ -254,3 +254,47 @@ test('P7 IDOR script covers payment tables and payment RPCs', () => {
   assert.ok(readme.includes('20261222_razorpay_payments.sql'));
   assert.ok(readme.includes('20261223_razorpay_env_isolation.sql'));
 });
+
+// ── S1: persisted partner-location poll skipped while broadcasts flow ──
+
+test('S1 poll gate: skip while a broadcast arrived <25s ago (local clock)', () => {
+  const NR = loadTsModule('frontend/src/services/networkResilience.ts');
+  const gate = NR.shouldPollPersistedPartnerLocation;
+  const t = 1_000_000;
+  assert.equal(gate(t, 0), true, 'no broadcast yet: poll');
+  assert.equal(gate(t, t - 5_000), false, 'fresh broadcast: skip');
+  assert.equal(gate(t, t - 24_999), false);
+  assert.equal(gate(t, t - 25_000), true, 'stale: fallback poll resumes');
+  assert.equal(gate(t, t + 60_000), true, 'clock went backwards: poll (fail open)');
+  // 25s sits above the 15s broadcast cadence ceiling.
+  const cadence = loadTsModule('frontend/src/services/locationCadence.ts');
+  assert.ok(NR.PERSISTED_POLL_SKIP_FRESH_MS > cadence.CADENCE_CEILING_MS);
+  // Healthy drive-hour: 180 heartbeats/device -> 0 polls (was 180).
+  const heartbeatsPerHour = 3_600_000 / 20_000;
+  let polls = 0;
+  for (let i = 0; i < heartbeatsPerHour; i++) {
+    const now = t + i * 20_000;
+    if (gate(now, now - 8_000)) polls++;
+  }
+  assert.equal(polls, 0);
+});
+
+test('S1 wiring: receipt time stamped after sender check; reset with the drive', () => {
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  const handler = ctx.slice(ctx.indexOf("channel.on('broadcast', { event: 'location_update' }"),
+    ctx.indexOf("{ event: 'destination_set' }"));
+  const senderAt = handler.indexOf('if (!isFromPartner(senderUserId))');
+  const stampAt = handler.indexOf('partnerBroadcastRxAtRef.current = Date.now();');
+  assert.ok(senderAt > -1 && stampAt > senderAt, 'forged/stray senders cannot suppress the poll');
+  assert.ok(ctx.includes('shouldPollPersistedPartnerLocation(Date.now(), partnerBroadcastRxAtRef.current)'));
+  assert.ok(ctx.includes('partnerBroadcastRxAtRef.current = 0;'));
+});
+
+test('U1 privacy disclosure names the place-search providers honestly', () => {
+  const modal = readSrc('frontend/src/components/PrivacyDisclosureModal.tsx');
+  assert.ok(modal.includes('Photon (komoot) or Nominatim (OpenStreetMap)'));
+  assert.ok(modal.includes('rounded to about 1 km'));
+  // The claim matches the code: bias rounded to 2 decimals.
+  const geo = readSrc('frontend/src/services/geocodingService.ts');
+  assert.ok(geo.includes('Math.round(bias.latitude * 100) / 100'));
+});
