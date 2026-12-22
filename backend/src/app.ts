@@ -66,8 +66,11 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
         namespace: 'android_app',
         package_name: 'com.abhaydharmale.paralleldrive',
         sha256_cert_fingerprints: [
-          // EAS signing certificate — permanent identity since the local
-          // release keystore credentials were lost (2026-12-13).
+          // Local release signing certificate — the key GitHub-release
+          // APKs are signed with (main identity since the start).
+          '64:13:7A:F8:28:F1:3F:55:C2:30:92:1D:8C:90:A0:B6:E9:62:3E:07:F2:A4:AB:F2:B5:42:D0:0C:57:F0:F6:28',
+          // EAS cloud signing certificate — kept trusted so EAS-built
+          // installs also verify App Links.
           '6C:03:33:5A:26:92:A2:B1:43:8B:08:D8:5A:ED:AF:BE:49:E1:43:C4:59:4B:48:EE:08:41:8B:13:F3:96:6B:4C',
         ],
       },
