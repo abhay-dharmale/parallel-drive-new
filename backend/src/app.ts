@@ -14,6 +14,15 @@ const app = express();
 // together (and the limiters ran before auth, so per-user keying never
 // engaged either; routes now run requireAuth first).
 app.set('trust proxy', 1);
+// Don't advertise the framework/version to scanners.
+app.disable('x-powered-by');
+// Baseline headers on every response (JSON included): no MIME
+// sniffing, no referrer leak of join codes / order ids in URLs.
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 // ─── CORS ───────────────────────────────────────────────────────────────────
@@ -291,6 +300,15 @@ app.get(['/join', '/join/:code'], (req, res) => {
 </html>`;
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  // The join page is fully self-contained (inline style + one inline
+  // script, no network): lock it down and refuse framing.
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+      "img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  );
+  res.setHeader('Cache-Control', 'no-store');
   res.send(html);
 });
 
