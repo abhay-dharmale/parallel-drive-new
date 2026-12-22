@@ -59,6 +59,25 @@ export function backoffMs(
  * off on consecutive failures so a dead link is probed at most
  * every ~60s instead of stacking 30s requests every 20s.
  */
+/**
+ * Persisted partner-location poll gate (HARDEN-2 S1). The heartbeat
+ * reads the partner's session_locations row as the fallback for lost
+ * realtime broadcasts. While broadcasts are arriving (healthy drives:
+ * at least every CADENCE_CEILING_MS = 15s) that SELECT can never
+ * change anything, so skip it. Uses LOCAL receipt time, never the
+ * partner's fix timestamp (a skewed partner clock must not be able to
+ * suppress the fallback). A clock that went backwards polls.
+ */
+export const PERSISTED_POLL_SKIP_FRESH_MS = 25_000;
+
+export function shouldPollPersistedPartnerLocation(
+  nowMs: number,
+  lastBroadcastRxAtMs: number
+): boolean {
+  if (!(lastBroadcastRxAtMs > 0) || nowMs < lastBroadcastRxAtMs) return true;
+  return nowMs - lastBroadcastRxAtMs >= PERSISTED_POLL_SKIP_FRESH_MS;
+}
+
 export function heartbeatDelayMs(
   consecutiveFailures: number,
   rand: () => number = Math.random

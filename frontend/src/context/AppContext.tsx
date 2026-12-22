@@ -84,6 +84,7 @@ import {
   positionUpdateIsNoop,
   locationUpdateIsNoop,
   OfflineQueue,
+  shouldPollPersistedPartnerLocation,
 } from '../services/networkResilience';
 import { createSelectorStore } from '../utils/selectorStore';
 
@@ -902,6 +903,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // is NEWER than this, so the two paths can never fight or rewind
   // the partner marker.
   const lastPartnerFixAtRef = useRef<number>(0);
+  // Local receipt time of the last accepted partner broadcast (gates
+  // the heartbeat's persisted-location poll; see networkResilience).
+  const partnerBroadcastRxAtRef = useRef<number>(0);
 
   // Advance the partner-fix watermark and mirror it into state
   // (partnerLastFixAt) wherever the watermark moves — live broadcast,
@@ -1574,6 +1578,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!isFromPartner(senderUserId)) {
           return;
         }
+        partnerBroadcastRxAtRef.current = Date.now();
 
         // Advance the broadcast watermark first: the heartbeat poll
         // compares the persisted row against this and stays out of
@@ -3930,7 +3935,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // newer than the last broadcast fix — while broadcasts flow,
           // this is a single cheap SELECT that changes nothing.
           const pollPartnerId = data.partnerId ?? partnerRef.current?.id;
-          if (data.status === 'active' && pollPartnerId) {
+          if (
+            data.status === 'active' &&
+            pollPartnerId &&
+            shouldPollPersistedPartnerLocation(Date.now(), partnerBroadcastRxAtRef.current)
+          ) {
             try {
               const { data: locRow } = await supabase
                 .from('session_locations')
@@ -4173,6 +4182,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       myProximitySmootherRef.current?.reset();
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
+      partnerBroadcastRxAtRef.current = 0;
       // Freshness/quality bookkeeping resets with the drive, so a
       // stale "Last seen" or a dead-zone 'offline' can never leak
       // into the next session. (CLEAR_SESSION also resets the state
