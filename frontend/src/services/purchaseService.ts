@@ -1,7 +1,13 @@
 /**
  * purchaseService.ts
  *
- * RevenueCat entitlement management for Parallel Drive Pro.
+ * Pro entitlement management for Parallel Drive Pro.
+ *
+ * Two payment rails, one server truth (pro_entitlements):
+ * - Razorpay web checkout (GitHub build): backend order → hosted
+ *   Checkout.js page → signed webhook grants → app polls /status.
+ *   The browser callback never unlocks Pro by itself.
+ * - RevenueCat / Google Play (Play build, when products are live).
  *
  * Approved design (2026-12-19): host-only pays, partner free.
  * One Play subscription product `pro`, four base plans:
@@ -16,7 +22,8 @@
  * known expiry / bounded grace (see cachedEntitlementUsable).
  */
 
-import { Platform } from 'react-native';
+import { Linking, Platform } from 'react-native';
+import * as WebBrowser from 'expo-web-browser';
 import Purchases, {
   CustomerInfo,
   PurchasesPackage,
@@ -33,7 +40,7 @@ import {
   mapPurchaseError,
   partnerGrantExpiry,
 } from '../utils/tripPass';
-import { authFetch } from './supabaseClient';
+import { API_URL, authFetch } from './supabaseClient';
 
 const REVENUECAT_APPLE_KEY =
   process.env.EXPO_PUBLIC_REVENUECAT_APPLE_KEY || 'appl_demo_key';
@@ -85,7 +92,7 @@ export interface ProEntitlement {
   willRenew: boolean;
   isTrial: boolean;
   /** Where the answer came from, for honest UI copy. */
-  source: 'store' | 'cache' | 'test-unlock' | 'none';
+  source: 'store' | 'server' | 'cache' | 'test-unlock' | 'none';
 }
 
 // ── Change listeners (paywall, Music tab, drive grant) ──────────────
@@ -418,11 +425,29 @@ async function fetchProEntitlement(): Promise<ProEntitlement> {
     try {
       const info: CustomerInfo = await withTimeout(Purchases.getCustomerInfo(), 8000);
       const ent = entitlementFromCustomerInfo(info);
-      await cacheEntitlement(ent);
-      return ent;
+      if (ent.isPro) {
+        await cacheEntitlement(ent);
+        return ent;
+      }
+      // Store says free — a Razorpay web purchase may still grant.
     } catch {
-      // Offline / store unreachable: fall through to cache honesty.
+      // Offline / store unreachable: fall through to server/cache.
     }
+  }
+
+  // Server truth (Razorpay webhook grants live here). This is also
+  // the GitHub-build path, where RevenueCat keys are demo keys.
+  const server = await fetchServerProStatus();
+  if (server?.isPro) {
+    const ent: ProEntitlement = {
+      isPro: true,
+      expiresAtMs: server.expiresAtMs,
+      willRenew: false,
+      isTrial: false,
+      source: 'server',
+    };
+    await cacheEntitlement(ent);
+    return ent;
   }
 
   if (!hasRealKey() && !__DEV__) {
@@ -459,6 +484,202 @@ export async function isProUser(): Promise<boolean> {
 export async function hasProAccess(): Promise<boolean> {
   if (hasPartnerProGrant()) return true;
   return isProUser();
+}
+
+
+// ── Razorpay web checkout (GitHub build) ────────────────────────────
+// Backend order → hosted Checkout.js page in the browser → signed
+// webhook grants Pro server-side → app polls /status. Returning
+// from the browser (success deep link included) unlocks NOTHING by
+// itself; only a server-confirmed entitlement does.
+
+export interface ServerProStatus {
+  isPro: boolean;
+  expiresAtMs: number | null;
+  enforced: boolean;
+  orderStatus: string | null;
+}
+
+async function fetchServerProStatus(
+  orderId?: string
+): Promise<ServerProStatus | null> {
+  try {
+    const path = orderId
+      ? `/api/payments/razorpay/status?order_id=${encodeURIComponent(orderId)}`
+      : '/api/payments/razorpay/status';
+    const res = await authFetch(path, { timeoutMs: 6000 });
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as {
+      isPro?: unknown;
+      expiresAtMs?: unknown;
+      enforced?: unknown;
+      orderStatus?: unknown;
+    } | null;
+    if (!body || typeof body.isPro !== 'boolean') return null;
+    return {
+      isPro: body.isPro,
+      expiresAtMs:
+        typeof body.expiresAtMs === 'number' && Number.isFinite(body.expiresAtMs)
+          ? body.expiresAtMs
+          : null,
+      enforced: body.enforced === true,
+      orderStatus: typeof body.orderStatus === 'string' ? body.orderStatus : null,
+    };
+  } catch {
+    return null; // unreachable: caller falls back to store/cache honesty
+  }
+}
+
+/**
+ * paralleldrive://payment-return landed (or paywall closed early):
+ * re-check the server and refresh cache/listeners if Pro arrived.
+ */
+export async function refreshServerProEntitlement(): Promise<void> {
+  const server = await fetchServerProStatus();
+  if (server?.isPro) {
+    await cacheEntitlement({
+      isPro: true,
+      expiresAtMs: server.expiresAtMs,
+      willRenew: false,
+      isTrial: false,
+      source: 'server',
+    });
+    notifyProChanged();
+  } else if (server) {
+    // Server answered "not Pro (yet)": drop the in-memory memo so
+    // the next check re-asks instead of serving a stale answer.
+    memoryEntitlement = null;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function purchaseProViaRazorpay(
+  planId: ProPackageId
+): Promise<PurchaseOutcome & { entitlement?: ProEntitlement }> {
+  let orderId: string;
+  let checkoutPath: string;
+  try {
+    const res = await authFetch('/api/payments/razorpay/order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan: planId }),
+      timeoutMs: 15000,
+    });
+    const body = (await res.json().catch(() => null)) as {
+      orderId?: unknown;
+      checkoutPath?: unknown;
+      code?: unknown;
+      error?: unknown;
+    } | null;
+    if (!res.ok) {
+      if (res.status === 503) {
+        return {
+          kind: 'unavailable',
+          message:
+            typeof body?.error === 'string'
+              ? body.error
+              : 'Pro plans are not available yet.',
+        };
+      }
+      if (res.status === 429) {
+        return {
+          kind: 'error',
+          message: 'Too many payment attempts. Wait a minute and try again.',
+        };
+      }
+      return {
+        kind: 'error',
+        message: 'Could not start checkout. Nothing was charged — try again.',
+      };
+    }
+    if (
+      typeof body?.orderId !== 'string' ||
+      typeof body?.checkoutPath !== 'string' ||
+      !body.checkoutPath.startsWith('/api/payments/razorpay/checkout')
+    ) {
+      return {
+        kind: 'error',
+        message: 'Could not start checkout. Nothing was charged — try again.',
+      };
+    }
+    orderId = body.orderId;
+    checkoutPath = body.checkoutPath;
+  } catch {
+    return {
+      kind: 'error',
+      message: 'Network problem starting checkout. Nothing was charged — try again.',
+    };
+  }
+
+  // Capture the return deep link's status hint (success/cancelled/
+  // failed). It only tunes how long we poll — never unlocks Pro.
+  let returnStatus: string | null = null;
+  const sub = Linking.addEventListener('url', ({ url }) => {
+    if (url.startsWith('paralleldrive://payment-return')) {
+      const match = /[?&]status=([a-z]+)/.exec(url);
+      if (match) returnStatus = match[1];
+    }
+  });
+  try {
+    await WebBrowser.openBrowserAsync(`${API_URL}${checkoutPath}`);
+  } catch {
+    // Browser failed to open: fall through to one status check.
+  } finally {
+    // Keep listening through polling; removed below.
+  }
+
+  try {
+    // Poll the server: webhook usually lands in seconds. Cancelled
+    // checkouts bail early; a paid-but-unconfirmed order gets the
+    // full window, then an honest pending state (Restore re-checks).
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const server = await fetchServerProStatus(orderId);
+      if (server?.isPro) {
+        const ent: ProEntitlement = {
+          isPro: true,
+          expiresAtMs: server.expiresAtMs,
+          willRenew: false,
+          isTrial: false,
+          source: 'server',
+        };
+        await cacheEntitlement(ent);
+        notifyProChanged();
+        return { kind: 'success', message: 'Parallel Drive Pro unlocked!', entitlement: ent };
+      }
+      if (server?.orderStatus === 'refunded') {
+        return {
+          kind: 'error',
+          message: 'That payment was refunded, so Pro was not unlocked.',
+        };
+      }
+      if (server?.orderStatus === 'failed' && returnStatus !== 'success') {
+        return {
+          kind: 'declined',
+          message: 'Payment failed. Nothing was charged — try again.',
+        };
+      }
+      if (
+        (returnStatus === 'cancelled' || returnStatus === 'failed') &&
+        attempt >= 2 &&
+        server?.orderStatus !== 'paid'
+      ) {
+        return returnStatus === 'cancelled'
+          ? { kind: 'cancelled', message: 'Checkout cancelled. Nothing was charged.' }
+          : { kind: 'declined', message: 'Payment failed. Nothing was charged — try again.' };
+      }
+      if (attempt < 14) await sleep(2000);
+    }
+    return {
+      kind: 'pending',
+      message:
+        'Payment is still being confirmed. Pro unlocks automatically once our server verifies it — tap Restore purchases in a minute if it has not.',
+    };
+  } finally {
+    sub.remove();
+  }
 }
 
 // ── Offerings / purchase / restore ──────────────────────────────────
@@ -541,12 +762,17 @@ async function fetchProPackages(): Promise<ProPackagesResult> {
 export async function purchasePro(
   option: ProPackageOption
 ): Promise<PurchaseOutcome & { entitlement?: ProEntitlement }> {
+  // Web checkout first (the GitHub-build rail). Only an honest
+  // "unavailable" from the backend falls through to Google Play —
+  // a cancelled/failed web checkout never pops a second pay sheet.
+  const web = await purchaseProViaRazorpay(option.identifier);
+  if (web.kind !== 'unavailable') return web;
   if (!option.rawPackage || !isInitialized || !hasRealKey()) {
-    // Products not live yet (or demo keys): honest unavailable,
-    // never a fake unlock — in any build type.
+    // Neither rail live yet: honest unavailable, never a fake
+    // unlock — in any build type.
     return {
       kind: 'unavailable',
-      message: 'Pro plans are not available yet. They unlock once the store listing is live.',
+      message: 'Pro plans are not available yet. They unlock once payments go live.',
     };
   }
   try {
@@ -574,6 +800,21 @@ export async function restorePurchases(): Promise<{
   entitlement?: ProEntitlement;
   error?: string;
 }> {
+  // Restore = server check first (Razorpay grants live server-side),
+  // then the store restore for Play purchases.
+  const server = await fetchServerProStatus();
+  if (server?.isPro) {
+    const ent: ProEntitlement = {
+      isPro: true,
+      expiresAtMs: server.expiresAtMs,
+      willRenew: false,
+      isTrial: false,
+      source: 'server',
+    };
+    await cacheEntitlement(ent);
+    notifyProChanged();
+    return { isPro: true, entitlement: ent };
+  }
   if (!isInitialized || !hasRealKey()) {
     const ent = await getProEntitlement();
     return {

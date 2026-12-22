@@ -1,5 +1,10 @@
 import rateLimit from 'express-rate-limit';
 import type { Request } from 'express';
+import {
+  RAZORPAY_CHECKOUT_RATE,
+  RAZORPAY_ORDER_RATE,
+  RAZORPAY_STATUS_RATE,
+} from '../lib/razorpay';
 
 /**
  * Rate-limit key for an IP. IPv6 addresses are bucketed by their /64
@@ -153,6 +158,41 @@ export const playIpLimiter = rateLimit({
 export const webhookLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
+// ─── Razorpay Pro (web checkout) ─────────────────────────────────
+// Order creation: 10/min per authenticated user — a human taps a
+// plan a handful of times; beyond that is order-spam/abuse. Budgets
+// pinned in lib/razorpay.ts (unit-tested).
+
+export const razorpayOrderLimiter = rateLimit({
+  windowMs: RAZORPAY_ORDER_RATE.windowMs,
+  max: RAZORPAY_ORDER_RATE.max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many payment attempts. Please wait a moment.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+// Status polling after checkout: app polls ~every 2s for up to 30s.
+export const razorpayStatusLimiter = rateLimit({
+  windowMs: RAZORPAY_STATUS_RATE.windowMs,
+  max: RAZORPAY_STATUS_RATE.max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+// Hosted checkout page: unauthenticated (order id is the capability),
+// capped per IP.
+export const razorpayCheckoutLimiter = rateLimit({
+  windowMs: RAZORPAY_CHECKOUT_RATE.windowMs,
+  max: RAZORPAY_CHECKOUT_RATE.max,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },

@@ -142,3 +142,35 @@ export async function userHasProAccess(userId: string): Promise<boolean> {
   cacheSet(sessionAccessCache, userId, allowed);
   return allowed;
 }
+
+/**
+ * Drop cached entitlement/access for one user. The Razorpay webhook
+ * calls this after a grant/refund so the app's status polling sees
+ * the new state immediately instead of after the 60s cache TTL.
+ */
+export function invalidateProCache(userId: string): void {
+  entitlementCache.delete(userId);
+  sessionAccessCache.delete(userId);
+}
+
+export interface OwnProStatus {
+  isPro: boolean;
+  expiresAtMs: number | null;
+  enforced: boolean;
+}
+
+/** Own entitlement for the paywall status/restore check. Pre-launch
+ *  (gate not enforced) reports isPro from the row only — it never
+ *  fabricates a grant; the app keeps its test-unlock behaviour. */
+export async function ownProStatus(
+  userId: string,
+  nowMs: number = Date.now()
+): Promise<OwnProStatus> {
+  const row = await entitlementRow(userId);
+  const isPro = rowIsPro(row, nowMs);
+  return {
+    isPro,
+    expiresAtMs: isPro ? (row!.expires_at_ms as number) : null,
+    enforced: proGateEnforced(),
+  };
+}
