@@ -20,6 +20,7 @@ import {
   playIpLimiter,
 } from '../middleware/rateLimit';
 import { requireAuth } from '../middleware/auth';
+import { userHasProAccess } from '../services/proAccess';
 import {
   MusicUpstreamError,
   isMusicUpstreamError,
@@ -46,7 +47,42 @@ const router = withAsyncErrors(Router());
  * (youtubeSearchService), and per-user + per-IP rate limiters here.
  * Anonymous accounts are free to mint, so the per-IP and global
  * layers are the load-bearing ones.
+ *
+ * Pro gate (audit R3-1): YouTube trending/search are Pro features.
+ * Once payments are live (webhook secret configured — see
+ * lib/proEntitlement.proGateEnforced) they require own Pro or a
+ * live drive whose other participant is Pro, verified server-side
+ * from pro_entitlements. Audius stays free for everyone; /play
+ * resolves Audius streams only and stays free. Spotify is served
+ * client-side with the user's own token — no backend surface to
+ * gate; the client gate now uses the verified grant. Pre-launch
+ * (no webhook secret) the gate is open so test-unlock builds work;
+ * it fails closed the moment the secret is set.
  */
+
+async function youtubeProGate(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (req.query.source !== 'youtube') {
+    next();
+    return;
+  }
+  try {
+    if (await userHasProAccess(req.userId as string)) {
+      next();
+      return;
+    }
+  } catch (err) {
+    console.error('[music/pro-gate]', (err as Error).message);
+  }
+  res.status(403).json({
+    error: 'YouTube music is a Pro feature. The drive host can unlock it for both of you.',
+    code: 'PRO_REQUIRED',
+    retryable: false,
+  });
+}
 
 // YouTube searches cost 100 quota units each when uncached; apply
 // the tighter per-user + per-IP limiters only to that source.
@@ -116,6 +152,7 @@ function sendList(
 router.get(
   '/trending',
   requireAuth,
+  youtubeProGate,
   trendingIpLimiter,
   trendingLimiter,
   async (req: Request, res: Response): Promise<void> => {
@@ -140,6 +177,7 @@ router.get(
 router.get(
   '/search',
   requireAuth,
+  youtubeProGate,
   searchLimiter,
   youtubeSearchGate,
   async (req: Request, res: Response): Promise<void> => {

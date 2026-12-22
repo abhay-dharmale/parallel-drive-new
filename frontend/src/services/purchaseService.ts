@@ -33,6 +33,7 @@ import {
   mapPurchaseError,
   partnerGrantExpiry,
 } from '../utils/tripPass';
+import { authFetch } from './supabaseClient';
 
 const REVENUECAT_APPLE_KEY =
   process.env.EXPO_PUBLIC_REVENUECAT_APPLE_KEY || 'appl_demo_key';
@@ -108,21 +109,93 @@ function notifyProChanged(): void {
 }
 
 // ── Partner grant (host pays, partner free) ─────────────────────────
-// In-memory only, scoped to the current drive: the paying partner
-// broadcasts their expiry on the private session channel
-// (sender-bound in AppContext); this device honours it until then.
-// Never persisted — leaving the drive drops the grant.
+// Server-verified (audit R3-1): the pro_status broadcast is only a
+// HINT to ask the backend; authority is pro_entitlements via
+// GET /api/sessions/:id/pro-grant (participant-checked). A claimed
+// expiry alone never unlocks anything — two free users cannot
+// unlock each other. In-memory only, scoped to the current drive;
+// leaving the drive drops the grant. When the backend is
+// unreachable, the last VERIFIED grant is honoured until its
+// expiry (capped 48h by the server), then fail closed.
 
 let partnerGrantExpiresAtMs: number | null = null;
+let partnerGrantSessionId: string | null = null;
+let grantVerifyInFlight: Promise<void> | null = null;
+let lastGrantVerifyAtMs = 0;
+const GRANT_VERIFY_MIN_INTERVAL_MS = 30 * 1000;
 
-export function setPartnerProGrant(claimedExpiryMs: unknown): void {
-  const expiry = partnerGrantExpiry(claimedExpiryMs, Date.now());
+function applyVerifiedGrant(expiry: number | null): void {
   if (expiry === partnerGrantExpiresAtMs) return;
   partnerGrantExpiresAtMs = expiry;
   notifyProChanged();
 }
 
+/**
+ * Verify (or re-verify) the partner grant for a session against
+ * the backend. Called on the pro_status hint, on partner join /
+ * reconcile, and on the 12h re-announce cadence. Deduped: at most
+ * one in flight, at most one per 30s unless forced — no drive-loop
+ * traffic.
+ */
+export function verifyPartnerProGrant(
+  sessionId: string,
+  opts?: { force?: boolean }
+): void {
+  if (!sessionId) return;
+  if (partnerGrantSessionId !== sessionId) {
+    partnerGrantSessionId = sessionId;
+    partnerGrantExpiresAtMs = null;
+    lastGrantVerifyAtMs = 0;
+  }
+  const now = Date.now();
+  if (grantVerifyInFlight) return;
+  if (!opts?.force && now - lastGrantVerifyAtMs < GRANT_VERIFY_MIN_INTERVAL_MS) {
+    return;
+  }
+  lastGrantVerifyAtMs = now;
+  grantVerifyInFlight = (async () => {
+    try {
+      const res = await authFetch(`/api/sessions/${sessionId}/pro-grant`, {
+        timeoutMs: 8000,
+      });
+      if (partnerGrantSessionId !== sessionId) return; // drive changed
+      if (!res.ok) return; // keep last verified grant until expiry
+      const body = (await res.json().catch(() => null)) as {
+        granted?: boolean;
+        expiresAtMs?: number | null;
+        source?: string;
+      } | null;
+      if (!body || body.granted !== true) {
+        applyVerifiedGrant(null);
+        return;
+      }
+      if (body.source === 'pre-launch') {
+        // Payments not live yet: backend gate open, test-unlock
+        // partner flow keeps working. Bounded 48h, re-verified on
+        // cadence; fails closed the moment enforcement turns on.
+        applyVerifiedGrant(Date.now() + 48 * 60 * 60 * 1000);
+        return;
+      }
+      applyVerifiedGrant(partnerGrantExpiry(body.expiresAtMs, Date.now()));
+    } catch {
+      // Unreachable: honour last verified grant until its expiry.
+    } finally {
+      grantVerifyInFlight = null;
+    }
+  })();
+}
+
+/**
+ * pro_status broadcast received: a hint, never authority. Triggers
+ * backend verification for the current session.
+ */
+export function partnerProGrantHint(sessionId: string | null): void {
+  if (sessionId) verifyPartnerProGrant(sessionId, { force: true });
+}
+
 export function clearPartnerProGrant(): void {
+  partnerGrantSessionId = null;
+  lastGrantVerifyAtMs = 0;
   if (partnerGrantExpiresAtMs === null) return;
   partnerGrantExpiresAtMs = null;
   notifyProChanged();

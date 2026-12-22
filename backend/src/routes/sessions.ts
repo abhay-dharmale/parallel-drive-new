@@ -4,6 +4,7 @@ import { sanitizeSongMetadata, snapshotIdentity, parseMusicStateBody } from '../
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
+import { sessionProGrant } from '../services/proAccess';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
@@ -420,6 +421,21 @@ router.get(
         }
       }
 
+      // R3-5: an ended session answers status only — code,
+      // destination and names are not readable indefinitely by
+      // ex-participants. Clients only need status + reason here
+      // (recovery purge / reconcile ended path).
+      if (session.status === 'ended') {
+        res.json({
+          id: session.id,
+          status: session.status,
+          creatorId: session.creator_id,
+          partnerId: session.partner_id,
+          terminationReason: session.termination_reason,
+        });
+        return;
+      }
+
       res.json({
         id: session.id,
         code: session.code,
@@ -444,6 +460,48 @@ router.get(
     } catch (err) {
       console.error('[sessions/get] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to fetch session' });
+    }
+  }
+);
+
+// ─── GET /api/sessions/:id/pro-grant ──────────────────────────────────────────
+// Server-verified partner Pro grant (audit R3-1). The pro_status
+// broadcast is only a hint to call this; authority is the webhook-fed
+// pro_entitlements table. Participant-checked like every session
+// route; answers boolean + capped expiry over authenticated TLS.
+router.get(
+  '/:id/pro-grant',
+  requireAuth,
+  sessionLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+    try {
+      const { data: session, error } = await supabase
+        .from('sessions')
+        .select('creator_id, partner_id, status')
+        .eq('id', id)
+        .single();
+      if (error || !session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+      if (session.creator_id !== userId && session.partner_id !== userId) {
+        res.status(403).json({ error: 'Not a participant of this session' });
+        return;
+      }
+      const grant = await sessionProGrant(session, userId);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({
+        granted: grant.granted,
+        expiresAtMs: grant.expiresAtMs,
+        source: grant.source,
+        enforced: grant.enforced,
+        verifiedAtMs: Date.now(),
+      });
+    } catch (err) {
+      console.error('[sessions/pro-grant] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to verify Pro grant' });
     }
   }
 );
