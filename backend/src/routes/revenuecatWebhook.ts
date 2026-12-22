@@ -19,9 +19,14 @@
  *   the apply_pro_entitlement RPC only writes when the event is at
  *   least as new as the last applied one, so a replayed purchase
  *   cannot resurrect Pro after a refund, and a delayed expiration
- *   cannot revoke a renewal.
- * - Records state only; switching server music gates to this table
- *   is a deliberate follow-up once events are flowing.
+ *   cannot revoke a renewal. Same-timestamp replays dedup on event
+ *   id (migration 20261222).
+ * - R3-2 hardening: future-dated event timestamps are clamped to
+ *   now+5min (cannot poison the monotonic guard), null expiry never
+ *   grants (no lifetime product), TRANSFER revokes the old
+ *   appUserID and carries the entitlement to the new one.
+ * - This table is now read by the grant endpoint + music gates
+ *   (services/proAccess.ts, audit R3-1).
  */
 
 import { Router, Request, Response } from 'express';
@@ -29,6 +34,13 @@ import { withAsyncErrors } from '../lib/asyncRoutes';
 import crypto from 'crypto';
 import { supabase } from '../services/supabaseClient';
 import { webhookLimiter } from '../middleware/rateLimit';
+import {
+  clampEventAtMs,
+  isKnownEntitlementEvent,
+  mapEntitlementEvent,
+  rowIsPro,
+  transferUserIds,
+} from '../lib/proEntitlement';
 
 // Async handler failures reach the global error handler (lib/asyncRoutes).
 const router = withAsyncErrors(Router());
@@ -36,29 +48,10 @@ const router = withAsyncErrors(Router());
 const PRO_ENTITLEMENT_ID = 'pro';
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_EXPIRY_AHEAD_MS = 2 * 366 * 24 * 60 * 60 * 1000;
-
-// Events that grant/extend access (expiry still compared to now).
-const GRANTING_EVENTS = new Set([
-  'INITIAL_PURCHASE',
-  'RENEWAL',
-  'NON_RENEWING_PURCHASE',
-  'PRODUCT_CHANGE',
-  'SUBSCRIPTION_EXTENDED',
-  'TEMPORARY_ENTITLEMENT_GRANT',
-  'UNCANCELLATION',
-]);
-// Access continues until expires_at_ms (auto-renew off / billing
-// grace / pause at period end): record expiry, readers compare.
-const NEUTRAL_EVENTS = new Set([
-  'CANCELLATION',
-  'BILLING_ISSUE',
-  'SUBSCRIPTION_PAUSED',
-]);
-// Access ends now regardless of stated expiry.
-const REVOKING_EVENTS = new Set(['EXPIRATION', 'REFUND']);
-// Everything else (TEST, TRANSFER, SUBSCRIBER_ALIAS, unknown future
-// types) is acknowledged and ignored — never grants.
+// Event classification lives in lib/proEntitlement.ts (shared with
+// the readers, unit-tested). Everything not known there (TEST,
+// SUBSCRIBER_ALIAS, unknown future types) is acknowledged and
+// ignored — never grants.
 
 interface RevenueCatEvent {
   id?: string;
@@ -71,6 +64,8 @@ interface RevenueCatEvent {
   product_id?: string | null;
   period_type?: string | null;
   environment?: string | null;
+  transferred_from?: string[] | null;
+  transferred_to?: string[] | null;
 }
 
 function secretMatches(header: string | undefined, secret: string): boolean {
@@ -108,11 +103,7 @@ router.post(
 
     const event = (req.body?.event ?? {}) as RevenueCatEvent;
     const type = typeof event.type === 'string' ? event.type : '';
-    const known =
-      GRANTING_EVENTS.has(type) ||
-      NEUTRAL_EVENTS.has(type) ||
-      REVOKING_EVENTS.has(type);
-    if (!known) {
+    if (!isKnownEntitlementEvent(type)) {
       return res.json({ ok: true, ignored: true });
     }
 
@@ -121,12 +112,6 @@ router.post(
       event.environment === 'SANDBOX' &&
       process.env.NODE_ENV === 'production'
     ) {
-      return res.json({ ok: true, ignored: true });
-    }
-
-    const appUserId = event.app_user_id;
-    if (typeof appUserId !== 'string' || !UUID_RE.test(appUserId)) {
-      // Anonymous RC ids / malformed: cannot map to a host. Ignore.
       return res.json({ ok: true, ignored: true });
     }
 
@@ -141,41 +126,104 @@ router.post(
     }
 
     const now = Date.now();
-    const expiresAtMs =
-      typeof event.expiration_at_ms === 'number' &&
-      Number.isFinite(event.expiration_at_ms)
-        ? event.expiration_at_ms
-        : null;
-    if (expiresAtMs !== null && expiresAtMs > now + MAX_EXPIRY_AHEAD_MS) {
+    const eventId = shortText(event.id);
+    const apply = async (
+      userId: string,
+      isPro: boolean,
+      expiresAtMs: number | null,
+      eventAtMs: number
+    ): Promise<boolean> => {
+      const { error } = await supabase.rpc('apply_pro_entitlement', {
+        p_user_id: userId,
+        p_is_pro: isPro,
+        p_expires_at_ms: expiresAtMs,
+        p_product_id: shortText(event.product_id),
+        p_period_type: shortText(event.period_type, 32),
+        p_last_event_type: type,
+        p_environment: shortText(event.environment, 32),
+        p_event_at_ms: eventAtMs,
+        p_event_id: eventId,
+      });
+      if (error) {
+        console.error('[revenuecat-webhook] apply failed:', error.message);
+        return false;
+      }
+      return true;
+    };
+
+    if (type === 'TRANSFER') {
+      // Entitlement moved between appUserIDs (restore on a new
+      // identity). Revoke every source; grant each destination the
+      // source row's real expiry (same purchase, same window) —
+      // never a null-expiry permanent grant. No source row/expiry
+      // means fail closed until the next RENEWAL event.
+      const fromIds = transferUserIds(event.transferred_from);
+      const toIds = transferUserIds(event.transferred_to).filter(
+        (id) => !fromIds.includes(id)
+      );
+      if (fromIds.length === 0 && toIds.length === 0) {
+        return res.json({ ok: true, ignored: true });
+      }
+      const eventAtMs = clampEventAtMs(event.event_timestamp_ms, now);
+      let carriedExpiry: number | null = null;
+      for (const fromId of fromIds) {
+        const { data } = await supabase
+          .from('pro_entitlements')
+          .select('is_pro, expires_at_ms')
+          .eq('user_id', fromId)
+          .maybeSingle();
+        if (carriedExpiry === null && rowIsPro(data, now)) {
+          carriedExpiry = data!.expires_at_ms;
+        }
+        if (!(await apply(fromId, false, null, eventAtMs))) {
+          return res.status(500).json({ error: 'Entitlement store unavailable' });
+        }
+      }
+      const statedExpiry =
+        typeof event.expiration_at_ms === 'number' &&
+        Number.isFinite(event.expiration_at_ms) &&
+        event.expiration_at_ms > now
+          ? event.expiration_at_ms
+          : null;
+      const grantExpiry = statedExpiry ?? carriedExpiry;
+      for (const toId of toIds) {
+        const ok = await apply(
+          toId,
+          grantExpiry !== null,
+          grantExpiry,
+          eventAtMs
+        );
+        if (!ok) {
+          return res.status(500).json({ error: 'Entitlement store unavailable' });
+        }
+      }
+      return res.json({ ok: true });
+    }
+
+    const appUserId = event.app_user_id;
+    if (typeof appUserId !== 'string' || !UUID_RE.test(appUserId)) {
+      // Anonymous RC ids / malformed: cannot map to a host. Ignore.
       return res.json({ ok: true, ignored: true });
     }
-    const eventAtMs =
-      typeof event.event_timestamp_ms === 'number' &&
-      Number.isFinite(event.event_timestamp_ms)
-        ? event.event_timestamp_ms
-        : now;
 
-    const isPro =
-      !REVOKING_EVENTS.has(type) &&
-      (expiresAtMs === null || expiresAtMs > now);
+    const mapped = mapEntitlementEvent(
+      type,
+      event.expiration_at_ms,
+      event.event_timestamp_ms,
+      now
+    );
+    if (!mapped) {
+      return res.json({ ok: true, ignored: true });
+    }
 
-    const normalizedUserId = appUserId.trim().toLowerCase();
-
-    const { error } = await supabase.rpc('apply_pro_entitlement', {
-      p_user_id: normalizedUserId,
-      p_is_pro: isPro,
-      p_expires_at_ms: expiresAtMs,
-      p_product_id: shortText(event.product_id),
-      p_period_type: shortText(event.period_type, 32),
-      p_last_event_type: type,
-      p_environment: shortText(event.environment, 32),
-      p_event_at_ms: eventAtMs,
-      p_event_id: shortText(event.id),
-    });
-
-    if (error) {
+    const ok = await apply(
+      appUserId.trim().toLowerCase(),
+      mapped.isPro,
+      mapped.expiresAtMs,
+      mapped.eventAtMs
+    );
+    if (!ok) {
       // e.g. migration not applied yet: 500 makes RevenueCat retry.
-      console.error('[revenuecat-webhook] apply failed:', error.message);
       return res.status(500).json({ error: 'Entitlement store unavailable' });
     }
     return res.json({ ok: true });

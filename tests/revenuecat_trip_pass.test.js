@@ -193,7 +193,9 @@ test('audit hardening: bounds, clock, webhook, cache', () => {
   const hook = readSrc('backend/src/routes/revenuecatWebhook.ts');
   assert.ok(hook.includes('webhookLimiter'), 'webhook rate-limited');
   assert.ok(hook.includes("environment === 'SANDBOX'"), 'sandbox never grants in prod');
-  assert.ok(hook.includes('GRANTING_EVENTS'), 'event allowlist');
+  assert.ok(hook.includes('isKnownEntitlementEvent'), 'event allowlist');
+  const proLib = readSrc('backend/src/lib/proEntitlement.ts');
+  assert.ok(proLib.includes('GRANTING_EVENTS'), 'allowlist defined in shared lib');
   assert.ok(hook.includes('apply_pro_entitlement'), 'monotonic RPC apply');
   assert.ok(hook.includes('UUID_RE'), 'app_user_id validated as UUID');
   const mig = readSrc('supabase/migrations/20261219_pro_entitlements.sql');

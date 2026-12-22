@@ -261,6 +261,7 @@ async function main() {
       ['POST decision end_now', 'POST', `/api/sessions/${s1}/decision`, { action: 'end_now' }],
       ['PATCH end', 'PATCH', `/api/sessions/${s1}/end`, {}],
       ['GET time', 'GET', `/api/sessions/${s1}/time`, undefined],
+      ['GET pro-grant', 'GET', `/api/sessions/${s1}/pro-grant`, undefined],
       ['GET music-state', 'GET', `/api/sessions/${s1}/music-state`, undefined],
       ['POST music-state', 'POST', `/api/sessions/${s1}/music-state`, {
         eventId: 'idor-event-c1', songId: 'idor-pwned-song', positionMs: 0,
@@ -345,6 +346,7 @@ async function main() {
       ['POST decision', 'POST', `/api/sessions/${s1}/decision`, { action: 'end_now' }],
       ['PATCH end', 'PATCH', `/api/sessions/${s1}/end`, {}],
       ['GET time', 'GET', `/api/sessions/${s1}/time`, undefined],
+      ['GET pro-grant', 'GET', `/api/sessions/${s1}/pro-grant`, undefined],
       ['GET music-state', 'GET', `/api/sessions/${s1}/music-state`, undefined],
       ['POST music-state', 'POST', `/api/sessions/${s1}/music-state`, {
         eventId: 'idor-event-noauth', songId: 'x', expectedRevision: 0,

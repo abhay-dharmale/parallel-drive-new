@@ -39,9 +39,11 @@ import {
   clearPartnerProGrant,
   getProEntitlement,
   identifyPurchasesUser,
-  setPartnerProGrant,
+  partnerProGrantHint,
   subscribeProChanges,
+  verifyPartnerProGrant,
 } from '../services/purchaseService';
+import { createVibeThrottle } from '../utils/vibeThrottle';
 import { sanitizePartnerSong, sanitizePartnerVibe } from '../services/music/validation';
 import { ytPrepareBudgetMs } from '../services/music/youtubeTimeouts';
 import { youtubeProvider } from '../services/music/YouTubeProvider';
@@ -882,6 +884,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const rateNudgedRef = useRef<boolean>(false);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state.session?.id || null;
+  // R3-6: receive-side vibe/quick-message throttle (burst 3, 1/2s).
+  const vibeThrottleRef = useRef(createVibeThrottle());
 
   // Structured sanitized logging for music sync diagnostics
   const logMusicSync = useCallback((event: string, meta: Record<string, unknown>) => {
@@ -3140,20 +3144,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (payload.sourceUserId === userRef.current?.id) return;
         reconcileSession().catch(console.warn);
         announceProStatus(channel, { force: true });
+        // Partner may already be Pro without a fresh broadcast.
+        if (activeSessionIdRef.current) {
+          verifyPartnerProGrant(activeSessionIdRef.current, { force: true });
+        }
       });
 
-      // ── Host Pro grant (PR #43: host pays, partner free) ─────
-      // The paying partner broadcasts only their Pro expiry on the
-      // private, RLS-restricted session channel. Sender-bound like
-      // every other handler: a free partner cannot forge the host's
-      // grant, and the grant is clamped + in-memory only (leaving
-      // the drive drops it). This mirrors the existing client-side
-      // music gate; server-side verification is the RevenueCat
-      // webhook path, not this broadcast.
+      // ── Host Pro grant (host pays, partner free) ─────────────
+      // R3-1: the broadcast is only a HINT. Sender-bound like every
+      // other handler, then the backend verifies against the
+      // webhook-fed pro_entitlements table — a claimed expiry alone
+      // unlocks nothing, so two free users cannot unlock each other.
       channel.on('broadcast', { event: 'pro_status' }, ({ payload }: { payload: any }) => {
         if (!payload || typeof payload !== 'object') return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        setPartnerProGrant(payload.expiresAtMs);
+        partnerProGrantHint(activeSessionIdRef.current);
       });
 
       // ── Navigation ended (partner arrived or stopped) ───────────
@@ -3195,6 +3200,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
         const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
         if (!vibe) return;
+        if (!vibeThrottleRef.current.allow(Date.now())) return;
         playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -3213,6 +3219,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
         const note = sanitizePartnerVibe(payload, 'emoji');
         if (!note || !note.message) return;
+        if (!vibeThrottleRef.current.allow(Date.now())) return;
         playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -4063,6 +4070,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // host's own entitlement changes mid-drive) so the partner stays unlocked.
   useEffect(() => {
     if (!state.session?.id) return;
+    // R3-1: verify partner grant server-side on drive start and on
+    // the same 12h cadence as the re-announce (grant cap is 48h).
+    verifyPartnerProGrant(state.session.id, { force: true });
     const sendOwnPro = () => {
       const ch = channelRef.current;
       if (!ch || !userRef.current?.id) return;
@@ -4082,7 +4092,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         })
         .catch(() => {});
     };
-    const timer = setInterval(sendOwnPro, 12 * 60 * 60 * 1000);
+    const timer = setInterval(() => {
+      sendOwnPro();
+      if (activeSessionIdRef.current) {
+        verifyPartnerProGrant(activeSessionIdRef.current, { force: true });
+      }
+    }, 12 * 60 * 60 * 1000);
     const unsubPro = subscribeProChanges(sendOwnPro);
     return () => {
       clearInterval(timer);
