@@ -102,6 +102,7 @@ export default function PrivacyDisclosureModal({
                 • Destinations you set are shared with your partner according to your chosen synchronization preference.
                 {'\n'}• To calculate a driving route, coordinates are sent to public routing servers (OSRM and Valhalla, run by the OpenStreetMap community). For your own routes, your exact location is sent — that is how the route starts where you are.
                 {'\n'}• Your partner's location is treated more carefully: only an approximate position (rounded to about a 100-metre grid, never their exact spot) is sent, only to one routing server, and only when you tap to view their route or navigate to meet them. The same applies to your approximate position on their phone.
+                {'\n'}• Destination search sends what you type, plus your rough area (rounded to about 1 km), to Photon (komoot) or Nominatim (OpenStreetMap), so nearby places rank first. Your exact location is never sent for a search.
                 {'\n'}• Map tiles come from OpenFreeMap/OpenStreetMap servers, which see which map area you are viewing, like any map app.
               </Text>
             </View>

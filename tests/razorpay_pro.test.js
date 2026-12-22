@@ -196,7 +196,7 @@ test('rate budgets: orders 10/min, status+checkout 60/min', () => {
 test('routes: auth, kill switch, no client amount, raw-body webhook', () => {
   const route = readSrc('backend/src/routes/razorpay.ts');
   assert.ok(route.includes("'/order'") && route.includes('requireAuth'));
-  assert.ok(route.includes('razorpayOrdersEnabled()'));
+  assert.ok(route.includes('razorpayReadiness()')); // kill switch + full config (HARDEN-2 P1)
   assert.ok(route.includes('ORDERS_DISABLED'));
   assert.ok(!route.includes('req.body.amount'), 'client amount never read');
   assert.ok(!route.includes('body?.amount'), 'client amount never read');
@@ -243,7 +243,7 @@ test('app: web checkout first, server-verified unlock, honest states', () => {
   const svc = readSrc('frontend/src/services/purchaseService.ts');
   assert.ok(svc.includes('/api/payments/razorpay/order'));
   assert.ok(svc.includes('/api/payments/razorpay/status'));
-  assert.ok(svc.includes('openBrowserAsync'));
+  assert.ok(svc.includes('openAuthSessionAsync')); // HARDEN-2 P6
   assert.ok(svc.includes("kind: 'pending'"), 'pending state exists');
   assert.ok(svc.includes('refreshServerProEntitlement'));
   assert.ok(svc.includes("source: 'server'"));

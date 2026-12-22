@@ -188,6 +188,18 @@ export const razorpayStatusLimiter = rateLimit({
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
 });
 
+// Razorpay webhook: its own bucket, so RevenueCat deliveries (or a
+// flood against that endpoint from a shared egress IP) never consume
+// the budget Razorpay's retries need. Same 120/min/IP shape.
+export const razorpayWebhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) => ipKey(req),
+});
+
 // Hosted checkout page: unauthenticated (order id is the capability),
 // capped per IP.
 export const razorpayCheckoutLimiter = rateLimit({

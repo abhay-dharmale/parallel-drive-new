@@ -59,8 +59,11 @@ export function extractSessionCodeFromUrl(url: string | null): string | null {
       const queryString = url.slice(queryIdx + 1);
       const params = new URLSearchParams(queryString);
       const code = params.get('code');
-      if (code && code.trim().length === 6) {
-        return code.trim().toUpperCase();
+      // Same shape check as the path form below: a crafted link must
+      // not prefill the Join screen / notification with arbitrary text.
+      const candidate = code ? code.trim().toUpperCase() : '';
+      if (/^[A-Z0-9]{6}$/.test(candidate)) {
+        return candidate;
       }
     }
 

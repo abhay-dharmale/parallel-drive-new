@@ -468,6 +468,11 @@ async function main() {
       ['users (B)', `users?id=eq.${B.id}&select=display_name`],
       ['pro_entitlements (A)', `pro_entitlements?user_id=eq.${A.id}&select=is_pro`],
       ['pro_entitlements (self)', `pro_entitlements?user_id=eq.${C.id}&select=is_pro`],
+      // HARDEN-2: payment tables are backend-only (RLS, no policies).
+      ['razorpay_orders (A)', `razorpay_orders?user_id=eq.${A.id}&select=order_id,plan`],
+      ['razorpay_orders (any)', 'razorpay_orders?select=order_id&limit=5'],
+      ['razorpay_payments (any)', 'razorpay_payments?select=payment_id,user_id&limit=5'],
+      ['razorpay_refunds (any)', 'razorpay_refunds?select=refund_id&limit=5'],
     ];
     for (const [name, path] of directSelects) {
       res = await client.pgSelect(config, C, path);
@@ -517,6 +522,15 @@ async function main() {
         `pro_entitlements?user_id=eq.${A.id}`, { is_pro: false })],
       ['delete A pro_entitlements', () => client.pgDelete(config, C,
         `pro_entitlements?user_id=eq.${A.id}`)],
+      ['insert razorpay_orders for self (fake paid order)', () =>
+        client.pgInsert(config, C, 'razorpay_orders',
+          { order_id: 'order_IDORC1', user_id: C.id, plan: 'yearly', amount_paise: 1, status: 'paid' })],
+      ['insert razorpay_payments captured for self', () =>
+        client.pgInsert(config, C, 'razorpay_payments',
+          { payment_id: 'pay_IDORC1', order_id: 'order_IDORC1', user_id: C.id,
+            plan: 'yearly', amount_paise: 99900, status: 'captured' })],
+      ['update razorpay_orders status', () => client.pgUpdate(config, C,
+        'razorpay_orders?order_id=like.order_*', { status: 'paid' })],
     ];
     for (const [name, run] of directWrites) {
       res = await run();
@@ -592,6 +606,15 @@ async function main() {
         p_product_id: 'idor', p_period_type: 'NORMAL', p_last_event_type: 'INITIAL_PURCHASE',
         p_environment: 'SANDBOX', p_event_at_ms: Date.now(), p_event_id: 'idor-rpc-c',
       }],
+      ['apply_razorpay_payment (grant self Pro)', {
+        p_payment_id: 'pay_IDORRPC', p_order_id: 'order_IDORRPC', p_user_id: C.id,
+        p_plan: 'yearly', p_amount_paise: 99900, p_duration_ms: 365 * 86400000,
+        p_now_ms: Date.now(), p_event_at_ms: Date.now(), p_environment: 'live',
+      }],
+      ['apply_razorpay_refund (revoke A Pro)', {
+        p_refund_id: 'rfnd_IDORRPC', p_payment_id: 'pay_IDORRPC', p_amount_paise: 1,
+        p_shorten_ms: 365 * 86400000, p_now_ms: Date.now(), p_event_at_ms: Date.now(),
+      }],
       ['cleanup_expired_sessions', {}],
       ['cleanup_old_locations', {}],
       ['cleanup_expired_route_proposals', {}],
@@ -600,6 +623,11 @@ async function main() {
       res = await client.pgRpc(config, C, fn, args);
       check(`C rpc ${fn} denied`, res.status >= 400, `HTTP ${res.status}`);
     }
+    // Backend: another user's (or a guessed) order id never reveals
+    // status — 404 for any order the caller does not own.
+    res = await api('GET', '/api/payments/razorpay/status?order_id=order_IDORguess01', C);
+    check('C razorpay status for unowned order 404 (or payments off)',
+      res.status === 404 || res.status === 503, `HTTP ${res.status}`);
     res = await client.pgRpc(config, null, 'cleanup_expired_sessions', {});
     check('anon-key rpc cleanup_expired_sessions denied', res.status >= 400, `HTTP ${res.status}`);
     res = await client.pgRpc(config, C, 'is_live_session_member',

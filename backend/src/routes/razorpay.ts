@@ -30,7 +30,7 @@ import {
   razorpayCheckoutLimiter,
   razorpayOrderLimiter,
   razorpayStatusLimiter,
-  webhookLimiter,
+  razorpayWebhookLimiter,
 } from '../middleware/rateLimit';
 import {
   DAY_MS,
@@ -38,10 +38,9 @@ import {
   clampRazorpayEventAtMs,
   decideCapturedPayment,
   decideRefund,
-  isRazorpayKeyId,
   razorpayEnvironment,
-  razorpayOrdersEnabled,
   razorpayPlan,
+  razorpayReadiness,
   refundShortenMs,
   verifyRazorpayWebhookSignature,
 } from '../lib/razorpay';
@@ -71,22 +70,22 @@ razorpayRouter.post(
   requireAuth,
   razorpayOrderLimiter,
   async (req: Request, res: Response): Promise<void> => {
-    if (!razorpayOrdersEnabled()) {
-      res.status(503).json({
-        error: 'Pro payments are paused right now. Existing Pro stays active.',
-        code: 'ORDERS_DISABLED',
-      });
+    // Kill switch + key pair + webhook secret, all or nothing: a key
+    // without the webhook secret would take money and never grant.
+    const ready = razorpayReadiness();
+    if (!ready.ok) {
+      res.status(503).json(
+        ready.code === 'ORDERS_DISABLED'
+          ? {
+              error: 'Pro payments are paused right now. Existing Pro stays active.',
+              code: 'ORDERS_DISABLED',
+            }
+          : { error: 'Pro payments are not available yet.', code: 'PAYMENTS_NOT_CONFIGURED' }
+      );
       return;
     }
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!isRazorpayKeyId(keyId) || !keySecret) {
-      res.status(503).json({
-        error: 'Pro payments are not available yet.',
-        code: 'PAYMENTS_NOT_CONFIGURED',
-      });
-      return;
-    }
+    const keyId = ready.keyId;
+    const keySecret = process.env.RAZORPAY_KEY_SECRET as string;
     // Plan allowlist only. A client-sent amount is never read.
     const plan = razorpayPlan((req.body as { plan?: unknown } | undefined)?.plan);
     if (!plan) {
@@ -241,16 +240,32 @@ razorpayPublicRouter.get(
   '/checkout',
   razorpayCheckoutLimiter,
   async (req: Request, res: Response): Promise<void> => {
-    const keyId = process.env.RAZORPAY_KEY_ID;
     const orderId = typeof req.query.order_id === 'string' ? req.query.order_id : '';
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (!isRazorpayKeyId(keyId) || !ORDER_ID_RE.test(orderId)) {
+    // Anti-clickjacking: the Pay button must never be framed by a
+    // third-party page. Checkout.js opens its own frames inside this
+    // page, which frame-ancestors does not restrict.
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    if (!ORDER_ID_RE.test(orderId)) {
       res.status(400).send(checkoutMessageHtml('This checkout link is not valid.'));
       return;
     }
+    // Same readiness as /order: the kill switch (or a missing webhook
+    // secret) also stops payment of orders created before it.
+    const ready = razorpayReadiness();
+    if (!ready.ok) {
+      res.status(503).send(checkoutMessageHtml(
+        ready.code === 'ORDERS_DISABLED'
+          ? 'Pro payments are paused right now. Nothing was charged. Existing Pro stays active.'
+          : 'Pro payments are not available yet. Nothing was charged.'
+      ));
+      return;
+    }
+    const keyId = ready.keyId;
     const { data: order, error } = await supabase
       .from('razorpay_orders')
       .select('order_id, user_id, plan, amount_paise, status')
@@ -350,7 +365,7 @@ p{font-size:14px;line-height:1.5;color:#4a554e}a{color:#14532d;font-weight:600}<
 
 razorpayPublicRouter.post(
   '/webhook',
-  webhookLimiter,
+  razorpayWebhookLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     if (!webhookSecret) {
