@@ -52,6 +52,44 @@ export function razorpayOrdersEnabled(
   return env.RAZORPAY_ORDERS_ENABLED !== 'false';
 }
 
+export type RazorpayReadiness =
+  | { ok: true; keyId: string }
+  | { ok: false; code: 'ORDERS_DISABLED' | 'PAYMENTS_NOT_CONFIGURED' };
+
+/**
+ * Can a buyer be sent to checkout right now? All three must hold:
+ * kill switch on, a valid key pair, AND the webhook secret. Without
+ * the webhook secret Razorpay would capture the money but every
+ * webhook answers 503, so Pro is never granted (half-configured
+ * deploy). Both the order route and the hosted checkout page use
+ * this, so a kill switch also stops payment of already-created
+ * orders.
+ */
+export function razorpayReadiness(
+  env: NodeJS.ProcessEnv = process.env
+): RazorpayReadiness {
+  if (!razorpayOrdersEnabled(env)) return { ok: false, code: 'ORDERS_DISABLED' };
+  const keyId = env.RAZORPAY_KEY_ID;
+  if (!isRazorpayKeyId(keyId) || !env.RAZORPAY_KEY_SECRET || !env.RAZORPAY_WEBHOOK_SECRET) {
+    return { ok: false, code: 'PAYMENTS_NOT_CONFIGURED' };
+  }
+  return { ok: true, keyId };
+}
+
+/**
+ * Test-mode isolation. Test payments are free (public test UPI ids),
+ * so once the live key is configured a grant recorded in test mode
+ * must stop counting as Pro, and live purchases must not stack on
+ * top of test days. Rows from other rails (RevenueCat writes
+ * SANDBOX/PRODUCTION) and pre-launch rows are unaffected.
+ */
+export function entitlementHonouredInMode(
+  rowEnvironment: unknown,
+  keyEnvironment: 'test' | 'live' | 'unknown'
+): boolean {
+  return !(keyEnvironment === 'live' && rowEnvironment === 'test');
+}
+
 /** Key id shape: rzp_test_… / rzp_live_… (public id, safe on the page). */
 export function isRazorpayKeyId(value: unknown): value is string {
   return typeof value === 'string' && /^rzp_(test|live)_[A-Za-z0-9]+$/.test(value);
