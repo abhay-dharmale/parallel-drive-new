@@ -552,6 +552,15 @@ export async function refreshServerProEntitlement(): Promise<void> {
   }
 }
 
+const PAYMENT_RETURN_URL = 'paralleldrive://payment-return';
+
+/** Status hint from our own return deep link; anything else is null. */
+export function paymentReturnStatusFromUrl(url: string | null | undefined): string | null {
+  if (typeof url !== 'string' || !url.startsWith(PAYMENT_RETURN_URL)) return null;
+  const match = /[?&]status=(success|cancelled|failed)(?:&|$)/.exec(url);
+  return match ? match[1] : null;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -616,19 +625,29 @@ async function purchaseProViaRazorpay(
 
   // Capture the return deep link's status hint (success/cancelled/
   // failed). It only tunes how long we poll — never unlocks Pro.
+  // A deep-link status always wins over 'closed' (the tab was shut
+  // without a redirect), even if it arrives a moment later.
   let returnStatus: string | null = null;
   const sub = Linking.addEventListener('url', ({ url }) => {
-    if (url.startsWith('paralleldrive://payment-return')) {
-      const match = /[?&]status=([a-z]+)/.exec(url);
-      if (match) returnStatus = match[1];
-    }
+    const hinted = paymentReturnStatusFromUrl(url);
+    if (hinted) returnStatus = hinted;
   });
   try {
-    await WebBrowser.openBrowserAsync(`${API_URL}${checkoutPath}`);
+    // Auth-session, not openBrowserAsync: on Android openBrowserAsync
+    // resolves the instant the tab OPENS, so the 30s poll window used
+    // to run while the buyer was still typing their UPI id and ended
+    // in a false "still being confirmed". This waits for the
+    // payment-return redirect or for the buyer to close the tab.
+    const result = await WebBrowser.openAuthSessionAsync(
+      `${API_URL}${checkoutPath}`,
+      PAYMENT_RETURN_URL
+    );
+    const hinted =
+      result.type === 'success' ? paymentReturnStatusFromUrl(result.url) : null;
+    if (hinted) returnStatus = hinted;
+    else if (!returnStatus) returnStatus = 'closed';
   } catch {
-    // Browser failed to open: fall through to one status check.
-  } finally {
-    // Keep listening through polling; removed below.
+    // Browser failed to open: fall through to the status checks.
   }
 
   try {
@@ -662,10 +681,20 @@ async function purchaseProViaRazorpay(
         };
       }
       if (
-        (returnStatus === 'cancelled' || returnStatus === 'failed') &&
+        (returnStatus === 'cancelled' ||
+          returnStatus === 'failed' ||
+          returnStatus === 'closed') &&
         attempt >= 2 &&
         server?.orderStatus !== 'paid'
       ) {
+        if (returnStatus === 'closed') {
+          // Tab shut without a redirect: we can't know if they paid.
+          return {
+            kind: 'cancelled',
+            message:
+              'Checkout closed. If you completed a payment, Pro unlocks once our server confirms it — tap Restore purchases in a minute.',
+          };
+        }
         return returnStatus === 'cancelled'
           ? { kind: 'cancelled', message: 'Checkout cancelled. Nothing was charged.' }
           : { kind: 'declined', message: 'Payment failed. Nothing was charged — try again.' };
