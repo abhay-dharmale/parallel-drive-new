@@ -49,14 +49,19 @@ export function partnerGrantExpiresAtMs(
 
 /**
  * Server Pro enforcement is live only once payments are: the webhook
- * secret being configured is the switch (or PRO_GATE_ENFORCED=true
+ * secret being configured is the switch — RevenueCat or Razorpay
+ * (RAZORPAY_WEBHOOK_SECRET) — (or PRO_GATE_ENFORCED=true
  * to force it on staging). Before that there are no Play products,
  * no revenue to protect, and test-unlock builds must keep working —
  * gates stay open and grants report source 'pre-launch'. The moment
  * the secret is set for launch, every gate below fails closed.
  */
 export function proGateEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.PRO_GATE_ENFORCED === 'true' || Boolean(env.REVENUECAT_WEBHOOK_SECRET);
+  return (
+    env.PRO_GATE_ENFORCED === 'true' ||
+    Boolean(env.REVENUECAT_WEBHOOK_SECRET) ||
+    Boolean(env.RAZORPAY_WEBHOOK_SECRET)
+  );
 }
 
 // ── Webhook event mapping (R3-2) ────────────────────────────────────

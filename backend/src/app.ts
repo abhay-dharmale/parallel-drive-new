@@ -4,6 +4,7 @@ import cors from 'cors';
 import sessionsRouter from './routes/sessions';
 import musicRouter from './routes/youtubeMusic';
 import revenuecatWebhookRouter from './routes/revenuecatWebhook';
+import { razorpayPublicRouter, razorpayRouter } from './routes/razorpay';
 import { authPreLimiter } from './middleware/rateLimit';
 import { errorStatus } from './lib/asyncRoutes';
 
@@ -49,6 +50,13 @@ app.use(
 );
 
 // ─── BODY PARSING ────────────────────────────────────────────────────────────
+// Razorpay webhook signature is HMAC over the RAW bytes: parse that
+// one path as a Buffer before the JSON parser sees it (body-parser
+// marks the body parsed, so express.json then skips it).
+app.use(
+  '/api/payments/razorpay/webhook',
+  express.raw({ type: 'application/json', limit: '256kb' })
+);
 app.use(express.json({ limit: '1mb' }));
 
 // ─── HEALTH ──────────────────────────────────────────────────────────────────
@@ -289,7 +297,11 @@ app.get(['/join', '/join/:code'], (req, res) => {
 // ─── ROUTES ──────────────────────────────────────────────────────────────────
 // Bound garbage-token verification cost before any router runs auth.
 app.use('/api', revenuecatWebhookRouter);
+// Razorpay webhook + hosted checkout page: not user-authenticated,
+// each route carries its own limiter (see routes/razorpay.ts).
+app.use('/api/payments/razorpay', razorpayPublicRouter);
 app.use('/api', authPreLimiter);
+app.use('/api/payments/razorpay', razorpayRouter);
 app.use('/api/sessions', sessionsRouter);
 app.use('/api/music', musicRouter);
 

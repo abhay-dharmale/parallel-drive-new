@@ -4,10 +4,12 @@
  * Parallel Drive Pro paywall (PR #43, approved 2026-12-19):
  * host-only pays, partner free. Trip Pass prepaid tiers
  * (3-day ₹79 / 1-week ₹149, top-ups stack, no auto-renew),
- * Monthly ₹149, Yearly ₹999 with 7-day trial.
- * Prices shown are Play-localised when the offering is live;
- * until products exist the sheet says so honestly and the
- * buy button stays disabled — never a fake checkout.
+ * Monthly ₹149, Yearly ₹999.
+ * Checkout is Razorpay web checkout (UPI/cards) opened in the
+ * browser; Pro unlocks only after our server verifies payment.
+ * Web plans are one payment — no auto-renew, no trial. If the
+ * backend says payments are unavailable, the sheet says so
+ * honestly — never a fake checkout.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -125,7 +127,9 @@ export default function ProPaywallModal({
 
   const suggested = 'purchases' in plan ? plan.purchases : [];
   const selected = packages.find((p) => p.identifier === selectedId);
-  const canBuy = available && Boolean(selected?.purchasable) && !loading && !restoring;
+  // Web checkout needs no store package: the backend order call is
+  // the availability check and answers honestly when paused.
+  const canBuy = Boolean(selected) && !loading && !restoring;
 
   const applySuggestion = useCallback(() => {
     if (suggested.length > 0) setSelectedId(suggested[0]);
@@ -322,7 +326,7 @@ export default function ProPaywallModal({
                     {pkg.badge && (
                       <View style={[styles.packageBadge, { backgroundColor: colors.mint }]}>
                         <Text style={[styles.packageBadgeText, { color: colors.moss }]}>
-                          {pkg.badge}
+                          {pkg.identifier === 'yearly' ? 'Best value' : pkg.badge}
                         </Text>
                       </View>
                     )}
@@ -335,10 +339,11 @@ export default function ProPaywallModal({
                       </Text>
                     </View>
                     <Text style={[styles.packagePeriod, { color: colors.onSurfaceVariant }]}>
-                      {pkg.period}
-                      {pkg.identifier === 'yearly'
-                        ? ` · 7-day free trial, then ${pkg.priceString}/year`
-                        : ''}
+                      {pkg.identifier === 'monthly'
+                        ? '30 days · one payment, no auto-renew'
+                        : pkg.identifier === 'yearly'
+                          ? '365 days · one payment, no auto-renew'
+                          : pkg.period}
                     </Text>
                   </TouchableOpacity>
                 );
@@ -347,9 +352,9 @@ export default function ProPaywallModal({
 
             {!available && (
               <Text style={[styles.unavailable, { color: colors.onSurfaceVariant }]}>
-                Pro plans are not available yet — they unlock once the store
-                listing is live. Prices above are the planned India prices.
-                Everything free today stays free.
+                Secure web checkout (UPI, cards, netbanking) opens in your
+                browser. Pro unlocks after our server verifies the payment —
+                usually a few seconds. Everything free today stays free.
               </Text>
             )}
 
@@ -365,10 +370,11 @@ export default function ProPaywallModal({
             )}
 
             <Text style={[styles.disclosure, { color: colors.onSurfaceVariant }]}>
-              Trip Passes are one payment with no auto-renew; access starts at
-              purchase and top-ups add days. Monthly/Yearly auto-renew until
-              cancelled in Google Play settings. Spotify control needs Spotify
-              Premium. Your partner never needs to pay.
+              Every plan here is one payment with no auto-renew and no trial;
+              access starts once payment is verified and top-ups add days on
+              top. (Yearly bought through Google Play, where offered, includes
+              a 7-day free trial and auto-renews there instead.) Spotify
+              control needs Spotify Premium. Your partner never needs to pay.
             </Text>
             <View style={styles.legalRow}>
               <TouchableOpacity onPress={() => Linking.openURL(TERMS_URL).catch(() => {})}>
@@ -413,7 +419,7 @@ export default function ProPaywallModal({
                     { color: canBuy ? '#FFFFFF' : colors.onSurfaceVariant },
                   ]}
                 >
-                  {available && selected
+                  {selected
                     ? `Get ${selected.title} · ${selected.priceString}`
                     : 'Not available yet'}
                 </Text>

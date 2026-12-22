@@ -30,6 +30,7 @@ import {
 } from '../context/AppContext';
 import { useNotification } from '../context/NotificationContext';
 import { clearActiveSession } from '../services/sessionStorage';
+import { refreshServerProEntitlement } from '../services/purchaseService';
 import * as locationService from '../services/locationService';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 
@@ -153,6 +154,13 @@ export default function RootNavigator(): React.ReactElement {
     const handleIncomingUrl = (url: string | null) => {
       if (!url || url === lastProcessedUrlRef.current) return;
       lastProcessedUrlRef.current = url;
+
+      // Razorpay checkout return: no navigation, no client unlock —
+      // just re-check the server entitlement (webhook is authority).
+      if (url.startsWith('paralleldrive://payment-return')) {
+        void refreshServerProEntitlement();
+        return;
+      }
 
       const code = extractSessionCodeFromUrl(url);
       if (__DEV__ && url.includes('preview')) {
