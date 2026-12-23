@@ -107,7 +107,7 @@ razorpayRouter.post(
           currency: 'INR',
           receipt: `pd_${userId.replace(/-/g, '').slice(0, 12)}_${Date.now().toString(36)}`,
           payment_capture: 1,
-          notes: { user_id: userId, plan: plan.planId },
+          notes: { user_id: userId, plan: plan.planId, env: razorpayEnvironment(keyId) },
         }),
         signal: AbortSignal.timeout(10_000),
       });
@@ -441,7 +441,10 @@ razorpayPublicRouter.post(
           p_duration_ms: decision.plan.days * DAY_MS,
           p_now_ms: now,
           p_event_at_ms: eventAtMs,
-          p_environment: razorpayEnvironment(process.env.RAZORPAY_KEY_ID),
+          p_environment:
+            decision.environment !== 'unknown'
+              ? decision.environment
+              : razorpayEnvironment(process.env.RAZORPAY_KEY_ID),
         }
       );
       if (rpcError) {
