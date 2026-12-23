@@ -192,7 +192,7 @@ export interface RazorpayPaymentEntity {
 }
 
 export type CapturedDecision =
-  | { action: 'grant'; userId: string; plan: RazorpayPlan; paymentId: string; orderId: string }
+  | { action: 'grant'; userId: string; plan: RazorpayPlan; paymentId: string; orderId: string; environment: 'test' | 'live' | 'unknown' }
   | { action: 'ignore'; reason: string };
 
 function notesRecord(notes: unknown): Record<string, unknown> {
@@ -232,7 +232,13 @@ export function decideCapturedPayment(
   if (notes.plan !== undefined && notes.plan !== order.plan) {
     return { action: 'ignore', reason: 'plan_mismatch' };
   }
-  return { action: 'grant', userId: order.user_id, plan, paymentId, orderId };
+  // Environment binds to the order (notes.env set server-side at
+  // order creation), never to the currently configured key: a delayed
+  // test-mode webhook retry arriving after the live-key swap must
+  // still record a test grant, which the reader then ignores.
+  const environment =
+    notes.env === 'test' || notes.env === 'live' ? notes.env : 'unknown';
+  return { action: 'grant', userId: order.user_id, plan, paymentId, orderId, environment };
 }
 
 export interface RazorpayRefundEntity {

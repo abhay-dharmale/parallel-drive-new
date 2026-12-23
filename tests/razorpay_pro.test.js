@@ -200,7 +200,7 @@ test('routes: auth, kill switch, no client amount, raw-body webhook', () => {
   assert.ok(route.includes('ORDERS_DISABLED'));
   assert.ok(!route.includes('req.body.amount'), 'client amount never read');
   assert.ok(!route.includes('body?.amount'), 'client amount never read');
-  assert.ok(route.includes('notes: { user_id: userId, plan: plan.planId }'));
+  assert.ok(route.includes('notes: { user_id: userId, plan: plan.planId, env: razorpayEnvironment(keyId) }'));
   assert.ok(route.includes('verifyRazorpayWebhookSignature'));
   assert.ok(route.includes("req.header('x-razorpay-signature')"));
   assert.ok(route.includes('Buffer.isBuffer(rawBody)'));
@@ -268,4 +268,16 @@ test('docs + env example: names only, webhook path, no secret values', () => {
   const envExample = readSrc('backend/.env.example');
   assert.ok(envExample.includes('RAZORPAY_KEY_ID='));
   assert.ok(!/rzp_(test|live)_[A-Za-z0-9]{8,}/.test(envExample), 'no key literal in env example');
+});
+
+test('captured: environment binds to order notes, not current key (HARDEN-2 verify)', () => {
+  const testOrder = { ...captured, notes: { user_id: USER, plan: 'trip_1w', env: 'test' } };
+  assert.equal(rz.decideCapturedPayment(orderRow, testOrder).environment, 'test');
+  const liveOrder = { ...captured, notes: { user_id: USER, plan: 'trip_1w', env: 'live' } };
+  assert.equal(rz.decideCapturedPayment(orderRow, liveOrder).environment, 'live');
+  const forged = { ...captured, notes: { user_id: USER, plan: 'trip_1w', env: 'prod' } };
+  assert.equal(rz.decideCapturedPayment(orderRow, forged).environment, 'unknown');
+  const route = readSrc('backend/src/routes/razorpay.ts');
+  assert.ok(route.includes('env: razorpayEnvironment(keyId)'), 'order creation stamps env in notes');
+  assert.ok(route.includes("decision.environment !== 'unknown'"), 'webhook prefers order env');
 });
