@@ -158,6 +158,9 @@ export interface DriveMapProps {
    *  back to nextMapStyleId + onSelectMapStyle when absent. */
   onCycleMapStyle?: () => string;
   partnerMapMode?: 'none' | 'theirs' | 'meet';
+  // Tap on the partner's dashed route line (theirs view-only:
+  // the screen explains instead of switching onto their route).
+  onPartnerRoutePress?: () => void;
   onNavigateToPartner?: () => void;
   onTheirRoute?: () => void;
 }
@@ -259,6 +262,7 @@ function DriveMapComponent({
   onSelectMapStyle,
   onCycleMapStyle,
   partnerMapMode,
+  onPartnerRoutePress,
   onNavigateToPartner,
   onTheirRoute,
   meetAvailable,
@@ -1036,7 +1040,23 @@ function DriveMapComponent({
           {/* Partner's Route Line (dashed mint — reads as "theirs"
               against the user's solid route below) */}
           {partnerRouteGeoJSON && (
-            <GeoJSONSource id="partner-route-source" data={partnerRouteGeoJSON}>
+            <GeoJSONSource
+              id="partner-route-source"
+              data={partnerRouteGeoJSON}
+              onPress={onPartnerRoutePress}
+            >
+              {/* Wide invisible casing for finger tap hit-testing;
+                  the tap is inert (view-only toast), never a switch. */}
+              <Layer
+                id="partner-route-hit"
+                type="line"
+                paint={{
+                  'line-color': '#000000',
+                  'line-width': 28,
+                  'line-opacity': 0.001,
+                }}
+                onPress={onPartnerRoutePress}
+              />
               <Layer
                 id="partner-route-line-casing"
                 type="line"

@@ -95,8 +95,11 @@ import {
   navAfterModeExit,
   partnerFreshness,
   partnerPuckVisible,
+  partnerModeControls,
   resolveBackAction,
   theirsChipText,
+  theirsViewBannerText,
+  theirsViewOnlyToast,
 } from '../utils/partnerRoute';
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
 
@@ -1033,6 +1036,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     now: nowTick,
   });
   const showPartnerRoute = partnerMapMode === 'theirs';
+  // View-only theirs (plan §5): one policy drives alternatives,
+  // the Start button and route taps for every partner mode.
+  const modeControls = partnerModeControls(partnerMapMode, isNavigating);
   const meetRetry = meet.retry;
 
   // Arrival/met latch (D8): sustained togetherness, with hysteresis.
@@ -1136,6 +1142,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // ── Turn-by-turn controls (consume the journey, D1) ───────────────
   const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
+    // View-only theirs: never start (mine or theirs) straight out
+    // of the partner-route view — exit the view first, then start
+    // deliberately. Also covers nav-invite accept while viewing.
+    if (partnerMapMode === 'theirs') {
+      const toast = theirsViewOnlyToast(activePartnerName);
+      notify({
+        id: `theirs-view-only-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: toast.title,
+        message: toast.message,
+        duration: 3500,
+      });
+      return;
+    }
     if (navStartGuardRef.current || isNavigating) return; // double-tap (L1)
     if (activeSteps.length === 0) return;
     navStartGuardRef.current = true;
@@ -1159,7 +1180,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (channel && partner?.isConnected && appState.user) {
       broadcastNavigationStarted(channel, appState.user.displayName || 'Driver', appState.user.id);
     }
-  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user]);
+  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user, partnerMapMode, activePartnerName, notify]);
 
   const stopNavigation = useCallback(
     (reason: 'stopped' | 'arrived' = 'stopped') => {
@@ -1580,7 +1601,20 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const handleSelectRoute = useCallback((route: RouteOption) => {
     // Alternative selection is direct-journey UI (D16): while a
     // partner overlay is active it must not silently change the
-    // blue line or broadcast a proposal mid-meet.
+    // blue line or broadcast a proposal mid-meet. In theirs view
+    // the tap is inert but explained (view-only, plan §5).
+    if (partnerMapMode === 'theirs') {
+      const toast = theirsViewOnlyToast(activePartnerName);
+      notify({
+        id: `theirs-route-tap-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: toast.title,
+        message: toast.message,
+        duration: 3500,
+      });
+      return;
+    }
     if (partnerMapMode !== 'none') return;
     setSelectedRouteId(route.id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -1618,7 +1652,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 3000,
       });
     }
-  }, [partnerMapMode, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+  }, [partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+
+  // Tapping the partner's dashed line in theirs view: inert, with
+  // the view-only explanation — never a switch onto their route.
+  const handlePartnerRoutePress = useCallback(() => {
+    if (partnerMapMode !== 'theirs') return;
+    const toast = theirsViewOnlyToast(activePartnerName);
+    notify({
+      id: `theirs-line-tap-${Date.now()}`,
+      type: 'route',
+      priority: 'normal',
+      title: toast.title,
+      message: toast.message,
+      duration: 3500,
+    });
+  }, [partnerMapMode, activePartnerName, notify]);
 
   const handleAcceptRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
@@ -1967,12 +2016,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               // my direct route; geometry only from a current tag.
               routeGeometry={journeyKind === 'meet' ? null : activeRouteGeometry}
               alternativeRoutes={
-                partnerMapMode === 'none' && myRouteTagCurrent
+                modeControls.alternativesVisible && myRouteTagCurrent
                   ? myRoute?.alternatives
                   : undefined
               }
               selectedRouteId={selectedRouteOption?.id}
               onSelectRoute={handleSelectRoute}
+              onPartnerRoutePress={handlePartnerRoutePress}
               isNavigating={isNavigating && !navMinimized}
               focusedTarget={
                 partnerMapMode !== 'none'
@@ -2365,29 +2415,53 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </TouchableOpacity>
                   </View>
 
-                  {/* Start / Expand Navigation Button */}
+                  {modeControls.viewOnly && (
+                    <Text
+                      style={[styles.routeMetricsText, { color: colors.onSurfaceVariant, marginTop: 8 }]}
+                      accessibilityLabel={theirsViewBannerText(activePartnerName)}
+                    >
+                      {theirsViewBannerText(activePartnerName)}
+                    </Text>
+                  )}
+
+                  {/* Start / Expand Navigation Button. In theirs
+                      view it relabels to exit-the-view-first: one
+                      tap exits, a second deliberate tap starts
+                      mine — never a switch onto their route. */}
                   <View style={styles.routeActionRow}>
                     <AppButton
                       title={
-                        isNavigating
+                        modeControls.startButton === 'expand'
                           ? 'Expand Navigation'
-                          : journeyKind === 'meet'
-                            ? `Start Navigation via ${activePartnerName}`
-                            : 'Start Navigation'
+                          : modeControls.startButton === 'exit-view-to-start'
+                            ? 'Exit view to start yours'
+                            : journeyKind === 'meet'
+                              ? `Start Navigation via ${activePartnerName}`
+                              : 'Start Navigation'
                       }
-                      disabled={!isNavigating && activeSteps.length === 0}
+                      disabled={
+                        modeControls.startButton !== 'exit-view-to-start' &&
+                        !isNavigating &&
+                        activeSteps.length === 0
+                      }
                       size="md"
                       variant="primary"
                       icon="navigate"
                       onPress={() => {
-                        if (isNavigating) {
+                        if (modeControls.startButton === 'expand') {
                           LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                           setNavMinimized(false);
+                        } else if (modeControls.startButton === 'exit-view-to-start') {
+                          exitPartnerMode();
                         } else {
                           startNavigation();
                         }
                       }}
-                      accessibilityLabel="Start in-app road navigation"
+                      accessibilityLabel={
+                        modeControls.startButton === 'exit-view-to-start'
+                          ? `Exit viewing ${activePartnerName}'s route to start your own navigation`
+                          : 'Start in-app road navigation'
+                      }
                       textStyle={{ color: sageBtn.color }}
                       style={[
                         styles.sageWashBtn,
@@ -2395,7 +2469,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           backgroundColor: sageBtn.backgroundColor,
                           borderColor: sageBtn.borderColor,
                         },
-                        !isNavigating && activeSteps.length === 0
+                        modeControls.startButton !== 'exit-view-to-start' &&
+                        !isNavigating &&
+                        activeSteps.length === 0
                           ? styles.sageWashBtnDisabled
                           : null,
                       ]}
