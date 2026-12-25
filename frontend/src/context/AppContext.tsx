@@ -75,7 +75,20 @@ import {
   requestDriveNotificationPermission,
   showOrUpdateDriveNotification,
   dismissDriveNotification,
+  lastDriveTransportActionAtMs,
 } from '../services/driveNotificationService';
+import {
+  InterruptionNotificationPolicy,
+  PARTNER_QUIET_MS,
+  type InterruptionKind,
+  type InterruptionNotice,
+} from '../services/interruptionNotifications';
+import {
+  ensureInterruptionNotificationSetup,
+  presentInterruptionNotice,
+  dismissInterruptionNotice,
+  dismissInterruptionNotices,
+} from '../services/interruptionNotificationService';
 import {
   TIMEOUT_BUDGETS_MS,
   heartbeatDelayMs,
@@ -853,6 +866,41 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   myLocationRef.current = state.myLocation;
   const myDestinationRef = useRef(state.myDestination);
   myDestinationRef.current = state.myDestination;
+  // ── Interruption notifications (background-hours) ─────────────
+  // Pure policy decides, platform service presents. Foreground =
+  // not backgrounded: in-app toasts/state own the foreground, so
+  // notices only ever fire while minimised/screen-off. Local only,
+  // zero network. Reset per drive in the drive-surface effect.
+  const interruptionPolicyRef = useRef(new InterruptionNotificationPolicy());
+  const presentInterruption = useCallback((notice: InterruptionNotice | null) => {
+    if (!notice) return;
+    // A recovery supersedes its alert in the shade.
+    if (notice.kind === 'partner_recovered') dismissInterruptionNotice('partner_quiet');
+    if (notice.kind === 'sync_recovered') dismissInterruptionNotice('sync_lost');
+    void presentInterruptionNotice(notice);
+  }, []);
+  const interruptionEvent = useCallback(
+    (
+      kind: Exclude<
+        InterruptionKind,
+        'partner_quiet' | 'partner_recovered' | 'sync_lost' | 'sync_recovered'
+      >,
+      detail?: string | null,
+      dedupeKey?: string | null
+    ) => {
+      presentInterruption(
+        interruptionPolicyRef.current.event({
+          kind,
+          foreground: RNAppState.currentState !== 'background',
+          nowMs: Date.now(),
+          partnerName: partnerRef.current?.displayName,
+          detail,
+          dedupeKey,
+        })
+      );
+    },
+    [presentInterruption]
+  );
   const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Wired in PR #33 (was scaffolded-never-set, audit D3): every fresh
   // partner fix (re)arms this for fixAt + 120s; if it fires, no fix
@@ -865,11 +913,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     const delay = Math.max(0, fixAt + 120_000 - Date.now());
     partnerDisconnectTimerRef.current = setTimeout(() => {
       partnerDisconnectTimerRef.current = null;
+      // This timer firing IS the partner-quiet moment (fix + 120s):
+      // alert once if backgrounded (policy dedupes the episode).
+      presentInterruption(
+        interruptionPolicyRef.current.checkPartnerQuiet({
+          nowMs: Date.now(),
+          foreground: RNAppState.currentState !== 'background',
+          lastPartnerFixAtMs: fixAt,
+          partnerConnected: !!partnerRef.current,
+          partnerName: partnerRef.current?.displayName,
+        })
+      );
       if (partnerRef.current?.isConnected) {
         dispatch({ type: 'PARTNER_DISCONNECTED' });
       }
     }, delay);
-  }, []);
+  }, [presentInterruption]);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
   const destVersionRef = useRef(state.destinationVersion);
@@ -976,7 +1035,48 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // PR #42: weak/offline links broadcast location more sparsely.
       locationService.setLocationCadenceContext({ quality });
     }
-  }, []);
+    // Own-sync episode tracking for interruption alerts. Healthy =
+    // socket subscribed AND heartbeat succeeding; partner-fix age
+    // is excluded on purpose (that is partner_quiet's signal).
+    // Only inside a drive: pre-drive socket churn is not an alert.
+    if (activeSessionIdRef.current) {
+      presentInterruption(
+        interruptionPolicyRef.current.observeSync({
+          nowMs: Date.now(),
+          foreground: RNAppState.currentState !== 'background',
+          healthy: subscribed && failures === 0,
+        })
+      );
+    }
+  }, [presentInterruption]);
+
+  // Periodic episode check while a drive is live: partner-quiet and
+  // sync-lost are time-based, and the events that would notice them
+  // (fixes, heartbeats) are exactly what stops arriving. Local
+  // timer only — zero network. 15s bounds alert latency to ≤15s
+  // past each threshold; the location FGS keeps this process (and
+  // its timers) alive while minimised.
+  const checkInterruptionEpisodes = useCallback(() => {
+    if (!activeSessionIdRef.current) return;
+    const foreground = RNAppState.currentState !== 'background';
+    presentInterruption(
+      interruptionPolicyRef.current.checkPartnerQuiet({
+        nowMs: Date.now(),
+        foreground,
+        lastPartnerFixAtMs: lastPartnerFixAtRef.current || null,
+        partnerConnected: !!partnerRef.current,
+        partnerName: partnerRef.current?.displayName,
+      })
+    );
+    presentInterruption(
+      interruptionPolicyRef.current.observeSync({
+        nowMs: Date.now(),
+        foreground,
+        healthy:
+          channelSubscribedRef.current && heartbeatFailuresRef.current === 0,
+      })
+    );
+  }, [presentInterruption]);
 
   // GPS-weak tracking: when the current coarse streak began, and
   // whether the weak state has already been published to state.
@@ -1092,8 +1192,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // it can clear the fix-age flavour of 'weak' immediately
       // instead of waiting for the next heartbeat to notice.
       deriveConnectionQuality();
+      // Recovery notice if a quiet alert went out — only for a
+      // genuinely fresh fix, never for an old seed row.
+      const fixAt = typeof opts?.fixAt === 'number' ? opts.fixAt : Date.now();
+      if (Date.now() - fixAt < PARTNER_QUIET_MS) {
+        presentInterruption(
+          interruptionPolicyRef.current.observePartnerFix({
+            foreground: RNAppState.currentState !== 'background',
+            partnerName: partnerRef.current?.displayName,
+          })
+        );
+      }
     },
-    [deriveConnectionQuality]
+    [deriveConnectionQuality, presentInterruption]
   );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
@@ -1670,6 +1781,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${userName} set the destination to ${destination.name}`,
             duration: 4000,
           });
+          interruptionEvent(
+            'destination_changed',
+            destination.name,
+            payload.eventId || `dest:${destination.lat},${destination.lng}`
+          );
         }
       );
 
@@ -1695,6 +1811,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${userName} cleared the destination`,
             duration: 4000,
           });
+          interruptionEvent(
+            'destination_changed',
+            'destination cleared',
+            payload.eventId || `dest-clr:${Date.now()}`
+          );
         }
       );
 
@@ -3061,6 +3182,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           message: `${proposal.proposerName} suggested route via ${proposal.alternativeRouteSummary}`,
           duration: 12000,
         });
+        interruptionEvent(
+          'route_changed',
+          `suggested route via ${proposal.alternativeRouteSummary}`,
+          propId
+        );
       });
 
       channel.on('broadcast', { event: 'route_decision' }, ({ payload }: { payload: any }) => {
@@ -3112,6 +3238,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${decisionUserName || 'Partner'} accepted the route via ${alternativeRouteSummary || 'alternative route'}!`,
             duration: 5000,
           });
+          interruptionEvent(
+            'route_changed',
+            `accepted the route via ${alternativeRouteSummary || 'alternative route'}`,
+            `route-acc:${proposalId}`
+          );
         } else {
           dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
           notify({
@@ -3122,6 +3253,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${decisionUserName || 'Partner'} decided to stay on their current route.`,
             duration: 4000,
           });
+          interruptionEvent(
+            'route_changed',
+            'decided to stay on their current route',
+            `route-rej:${proposalId}`
+          );
         }
       });
 
@@ -3141,6 +3277,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           message: `${fromName} started navigation. Tap the prompt to start yours too.`,
           duration: 10000,
         });
+        interruptionEvent(
+          'route_changed',
+          'started navigation',
+          payload.eventId || `nav-start:${Date.now()}`
+        );
       });
 
       channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
@@ -3157,6 +3298,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           message: `${payload.userName || 'Partner'} stopped navigation.`,
           duration: 4000,
         });
+        interruptionEvent(
+          'route_changed',
+          'stopped navigation',
+          payload.eventId || `nav-stop:${Date.now()}`
+        );
       });
 
       // ── Partner joined (fast path) ──────────────────────────────
@@ -3221,6 +3367,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               : `${name} ended navigation`,
           duration: 6000,
         });
+        interruptionEvent(
+          'route_changed',
+          reason === 'arrived'
+            ? journeyKind === 'meet'
+              ? 'arrived at your location'
+              : destinationName
+                ? `arrived at ${destinationName}`
+                : 'arrived at the destination'
+            : 'ended navigation',
+          payload.eventId || `nav-ended:${Date.now()}`
+        );
       });
 
       // ── Vibe sent ─────────────────────────────────────────────
@@ -3241,6 +3398,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             fromName: vibe.userName,
           },
         });
+        interruptionEvent(
+          'vibe_message',
+          vibe.message || (vibe.emoji ? `${vibe.emoji} vibe` : null),
+          `vibe:${vibe.emoji ?? ''}:${vibe.message ?? ''}:${Math.floor(Date.now() / 15000)}`
+        );
       });
 
       // ── Quick message ─────────────────────────────────────────
@@ -3260,6 +3422,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             fromName: note.userName,
           },
         });
+        interruptionEvent(
+          'vibe_message',
+          note.message,
+          `msg:${note.message}:${Math.floor(Date.now() / 15000)}`
+        );
       });
 
       // ── Session Decision (continuation / termination broadcast) ──
@@ -3323,6 +3490,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${userName || 'Your partner'} ended the driving session.`,
             duration: 5000,
           });
+          interruptionEvent(
+            'partner_ended',
+            `${userName || 'Your partner'} ended the driving session.`,
+            `ended:${endingSessionId}`
+          );
           await locationService.stopLocationTracking();
           audioService.unloadAudio();
           if (channelRef.current) {
@@ -3424,6 +3596,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
+            interruptionEvent(
+              'partner_ended',
+              'Your partner ended the driving session.',
+              `ended:${sessionId}`
+            );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
@@ -3477,6 +3654,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 type: 'SET_MY_DESTINATION',
                 payload: { destination: serverDest, version: serverSession.destinationVersion },
               });
+              // Catch-up path: a destination changed while we were
+              // backgrounded/offline and the broadcast was missed.
+              // Foreground reconciles are suppressed by policy.
+              if (current) {
+                interruptionEvent(
+                  'destination_changed',
+                  serverDest.name,
+                  `dest-reconcile:${serverSession.destinationVersion ?? serverDest.name}`
+                );
+              }
             }
           } else if (
             serverSession.destinationName == null &&
@@ -3489,6 +3676,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // (Version 0 + no name means one was never saved; a just-set local
             // destination whose save is still in flight must not be wiped.)
             dispatch({ type: 'SET_MY_DESTINATION', payload: { destination: null } });
+            interruptionEvent(
+              'destination_changed',
+              'destination cleared',
+              `dest-clr-reconcile:${serverSession.destinationVersion ?? ''}`
+            );
           }
 
           if (partnerId && serverSession.status === 'active') {
@@ -3767,6 +3959,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Your partner ended the driving session.',
               duration: 5000,
             });
+            interruptionEvent(
+              'partner_ended',
+              'Your partner ended the driving session.',
+              `ended:${sessionId}`
+            );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
@@ -4039,6 +4236,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 : 'Driving session ended.',
               duration: 5000,
             });
+            interruptionEvent(
+              'partner_ended',
+              'Driving session ended.',
+              `ended:${sessionId}`
+            );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
             if (channelRef.current) {
@@ -4120,7 +4322,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       setActiveChannel(channel);
       return channel;
     },
-    [notify, openDestinationModal]
+    [notify, openDestinationModal, interruptionEvent]
   );
 
   useEffect(() => {
@@ -4284,7 +4486,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // partner fix via persisted poll — and probes the socket with a
   // timed broadcast; probe failure or a terminal channel state
   // rebuilds the channel. Deduped 5s against shade/dialog flaps.
-  // Cost per return: 1 heartbeat + 1 reconcile + 1 probe, bounded.
+  // Cost per return: 1 heartbeat + 1 reconcile + 1 probe + 1
+  // partner-row SELECT + 1 own-fix broadcast/upsert, bounded.
+  // The direct partner-row re-seed below is what bounds "viewer
+  // minimised for hours returns to a live partner" to one round
+  // trip (<5s on any working link) instead of the heartbeat ->
+  // poll chain; reconcile/heartbeat then converge everything else.
   useEffect(() => {
     const rebuild = (sessionId: string, userId: string) => {
       const channel = channelRef.current;
@@ -4318,6 +4525,39 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       if (action === 'skip') return;
       lastForegroundResyncAtRef.current = Date.now();
       backgroundedAtRef.current = null;
+      // Fast partner re-seed from the durable row (written ≤15s
+      // ago by a live partner, however long WE were minimised) +
+      // own-fix refresh / background-task re-ensure. Runs on both
+      // the resync and rebuild paths; never rewinds the watermark.
+      locationService.refreshLocationSharingOnForeground();
+      const seedPartnerId = partnerRef.current?.id;
+      if (seedPartnerId) {
+        supabase
+          .from('session_locations')
+          .select('latitude, longitude, updated_at')
+          .eq('session_id', sessionId)
+          .eq('user_id', seedPartnerId)
+          .maybeSingle()
+          .then(({ data }) => {
+            if (
+              activeSessionIdRef.current !== sessionId ||
+              !data ||
+              typeof data.latitude !== 'number' ||
+              typeof data.longitude !== 'number'
+            ) {
+              return;
+            }
+            const rowTs = data.updated_at ? Date.parse(data.updated_at) : NaN;
+            const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+            if (fixAt <= lastPartnerFixAtRef.current) return;
+            advancePartnerFixWatermark(fixAt);
+            applyPartnerFix(data.latitude, data.longitude, { fixAt });
+            schedulePartnerDisconnectCheck(fixAt);
+          })
+          .then(undefined, () => {
+            // Best-effort: heartbeat poll + reconcile remain.
+          });
+      }
       if (action === 'rebuild' || !channel) {
         rebuild(sessionId, userId);
         return;
@@ -4375,7 +4615,65 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
     });
     return () => subscription.remove();
-  }, [deriveConnectionQuality]);
+  }, [
+    deriveConnectionQuality,
+    advancePartnerFixWatermark,
+    applyPartnerFix,
+    schedulePartnerDisconnectCheck,
+  ]);
+
+  // Episode-check timer (partner-quiet / sync-lost) for the whole
+  // drive, foreground and background alike — policy suppresses
+  // foreground notices, and a foreground episode still alerts if
+  // the user backgrounds inside it. Local timer, zero network.
+  const interruptionSessionId = state.session?.id ?? null;
+  useEffect(() => {
+    if (!interruptionSessionId) return;
+    const timer = setInterval(checkInterruptionEpisodes, 15_000);
+    return () => clearInterval(timer);
+  }, [interruptionSessionId, checkInterruptionEpisodes]);
+
+  // Music-stopped alert: playing -> stopped while backgrounded,
+  // still stopped after an 8s grace (track-end / next-track and
+  // migration restarts resolve inside it), and not the user's own
+  // shade pause. Partner pauses count — that IS the interruption.
+  const prevMusicPlayingRef = useRef(false);
+  const musicStoppedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    const wasPlaying = prevMusicPlayingRef.current;
+    const isPlaying = state.music.isPlaying;
+    prevMusicPlayingRef.current = isPlaying;
+    if (isPlaying) {
+      if (musicStoppedTimerRef.current) {
+        clearTimeout(musicStoppedTimerRef.current);
+        musicStoppedTimerRef.current = null;
+      }
+      return;
+    }
+    if (!wasPlaying || !state.session || !state.music.currentSong) return;
+    if (RNAppState.currentState !== 'background') return;
+    if (Date.now() - lastDriveTransportActionAtMs() < 10_000) return;
+    const song = state.music.currentSong;
+    if (musicStoppedTimerRef.current) clearTimeout(musicStoppedTimerRef.current);
+    musicStoppedTimerRef.current = setTimeout(() => {
+      musicStoppedTimerRef.current = null;
+      const m = musicRef.current;
+      if (m.isPlaying || m.currentSong?.id !== song.id) return;
+      if (!activeSessionIdRef.current) return;
+      if (Date.now() - lastDriveTransportActionAtMs() < 10_000) return;
+      interruptionEvent(
+        'music_stopped',
+        song.title ? `"${song.title}"` : null,
+        `music-stopped:${song.id}:${Math.floor(Date.now() / 60000)}`
+      );
+    }, 8_000);
+  }, [state.music.isPlaying, state.music.currentSong, state.session, interruptionEvent]);
+  useEffect(
+    () => () => {
+      if (musicStoppedTimerRef.current) clearTimeout(musicStoppedTimerRef.current);
+    },
+    []
+  );
 
   // ── Background-safe music routing (PR #23) ───────────────────────
   // When the app backgrounds with a song playing through the YouTube
@@ -4953,6 +5251,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // registered.
   useEffect(() => {
     ensureDriveNotificationSetup().catch(() => {});
+    ensureInterruptionNotificationSetup().catch(() => {});
     const subscription = registerDriveNotificationResponseListener();
     return () => subscription.remove();
   }, []);
@@ -4973,6 +5272,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     if (inDrive && session && driveSurfaceSessionIdRef.current !== session.id) {
       staleNotificationDismissedRef.current = false;
       driveSurfaceSessionIdRef.current = session.id;
+      // Fresh interruption policy per drive + clear the previous
+      // drive's leftover notices (never cleared at drive end: the
+      // partner_ended notice must survive for the user to read).
+      interruptionPolicyRef.current.reset();
+      dismissInterruptionNotices();
+      void ensureInterruptionNotificationSetup();
       // Fire-and-forget, never blocking drive start: the battery
       // exemption ask (once per install) and the notification
       // permission ask both belong to this moment — the user just
