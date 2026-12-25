@@ -8,7 +8,7 @@
  * Previews are calculated exclusively from the recipient's own GPS to the shared destination.
  * Proposer's raw origin or coordinate geometry is never exchanged or displayed.
  */
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -46,8 +46,22 @@ export default function RouteProposalModal({
 }: Props): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  // PR-4: first decision tap wins; both buttons disable instantly
+  // so an accept+decline double-tap cannot fire twice before the
+  // parent unmounts the sheet. Reset for each new proposal.
+  const [decided, setDecided] = useState(false);
+  const proposalId = proposal?.id;
+  useEffect(() => {
+    setDecided(false);
+  }, [proposalId, visible]);
 
   if (!visible || !proposal) return null;
+
+  const decide = (fn: () => void) => () => {
+    if (decided) return;
+    setDecided(true);
+    fn();
+  };
 
   const { proposerName, destinationName, routeSummary } = proposal;
   const deltaMeters = routeSummary?.deltaDistanceMeters ?? proposal.deltaDistanceMeters ?? 0;
@@ -64,7 +78,7 @@ export default function RouteProposalModal({
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={onReject}
+      onRequestClose={decide(onReject)}
     >
       <View style={styles.backdrop}>
         <View
@@ -87,7 +101,8 @@ export default function RouteProposalModal({
               </Text>
             </View>
             <TouchableOpacity
-              onPress={onReject}
+              onPress={decide(onReject)}
+              disabled={decided}
               style={[
                 styles.closeBtn,
                 {
@@ -157,8 +172,9 @@ export default function RouteProposalModal({
           {/* Action Buttons */}
           <View style={styles.actions}>
             <TouchableOpacity
-              onPress={onAccept}
-              style={[styles.acceptBtn, { backgroundColor: colors.cobalt, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+              onPress={decide(onAccept)}
+              disabled={decided}
+              style={[styles.acceptBtn, { backgroundColor: colors.cobalt, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', opacity: decided ? 0.55 : 1 }]}
               activeOpacity={0.85}
               accessibilityRole="button"
               accessibilityLabel="Keep new route"
@@ -170,7 +186,8 @@ export default function RouteProposalModal({
             </TouchableOpacity>
 
             <TouchableOpacity
-              onPress={onReject}
+              onPress={decide(onReject)}
+              disabled={decided}
               style={[
                 styles.rejectBtn,
                 {

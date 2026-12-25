@@ -59,6 +59,8 @@ import {
 } from '../services/music/musicListUx';
 import ProPaywallModal from './ProPaywallModal';
 import { musicSliceEqual } from '../utils/selectorStore';
+import { useTapGuard } from '../hooks/useTapGuard';
+import { newEventId } from '../utils/eventId';
 import { useRenderCounter } from '../utils/renderCounter';
 import AppIcon from './AppIcon';
 import { hasProAccess, subscribeProChanges } from '../services/purchaseService';
@@ -431,6 +433,10 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
   const searchRequestIdRef = useRef(0);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
+  // PR-4: keyed in-flight guard — double-tapping a song (or double
+  // skip onto the same target) broadcasts ONE invite; picking a
+  // different song is never blocked. Transport gets its own key.
+  const tapGuard = useTapGuard();
   // Always-latest handleSelectSong for deferred callbacks (track-end
   // auto-advance) that live inside a selection-time closure.
   const handleSelectSongRef = useRef<((song: Song) => Promise<void>) | null>(null);
@@ -1115,7 +1121,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
   //   prepare and the sender's prepare overlap instead of adding);
   //   AppContext's music_ready handler waits for sender readiness
   //   before scheduling the start.
-  const handleSelectSong = useCallback(
+  const selectSongInner = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenerationRef.current;
       const statusGen = ++trackStatusGenerationRef.current;
@@ -1303,7 +1309,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
         if (partnerConnected) {
           // Invite first, prepare in parallel (see header note).
           const nextSeq = (eventSeq || 0) + 1;
-          const eventId = `music-sel-${Date.now()}`;
+          const eventId = newEventId('music-sel');
           dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
           dispatch({ type: 'SET_PLAYING', payload: false });
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
@@ -1519,10 +1525,21 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
     },
     [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, dispatch, notify, scrollCardIntoView]
   );
+  const handleSelectSong = useCallback(
+    async (song: Song) => {
+      if (!tapGuard.tryAcquire(`song:${song.id}`)) return;
+      try {
+        await selectSongInner(song);
+      } finally {
+        tapGuard.release(`song:${song.id}`);
+      }
+    },
+    [tapGuard, selectSongInner]
+  );
   handleSelectSongRef.current = handleSelectSong;
 
   // Play / Pause Toggle
-  const handlePlayPause = useCallback(async () => {
+  const playPauseInner = useCallback(async () => {
     if (!currentSong) return;
 
     try {
@@ -1577,7 +1594,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
           // on every resume.
           const resumeMarginMs =
             currentSong.source === 'youtube' || currentSong.youtubeVideoId ? 700 : 500;
-          const eventId = `music-res-${Date.now()}`;
+          const eventId = newEventId('music-res');
           const clockOffset = getClockOffsetMs();
           const startAtServerMs = Date.now() + clockOffset + resumeMarginMs;
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
@@ -1623,7 +1640,7 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
           if (channel && user) {
-            const eventId = `music-res-${Date.now()}`;
+            const eventId = newEventId('music-res');
             dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
             broadcastMusicResume(
@@ -1645,6 +1662,17 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
       console.warn('[music] toggle play/pause error:', err);
     }
   }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong, partner?.isConnected]);
+
+  const handlePlayPause = useCallback(async () => {
+    // PR-4: a transport double-tap must not pause+resume (two
+    // broadcasts, seq churn) while the first toggle settles.
+    if (!tapGuard.tryAcquire('transport')) return;
+    try {
+      await playPauseInner();
+    } finally {
+      tapGuard.release('transport');
+    }
+  }, [tapGuard, playPauseInner]);
 
   // Scrub / Seek
   const handleSeekComplete = useCallback(
@@ -1864,9 +1892,10 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
                   </View>
                   <TouchableOpacity
                     onPress={handlePlayPause}
+                    disabled={tapGuard.isBusy('transport')}
                     // 36dp visual, 44dp touch target.
                     hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
-                    style={styles.miniPlayBtnGlass}
+                    style={[styles.miniPlayBtnGlass, tapGuard.isBusy('transport') && { opacity: 0.55 }]}
                     activeOpacity={0.8}
                     accessibilityRole="button"
                     accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
@@ -2064,7 +2093,8 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
 
                       <TouchableOpacity
                         onPress={handlePlayPause}
-                        style={styles.heroPlayButton}
+                        disabled={tapGuard.isBusy('transport')}
+                        style={[styles.heroPlayButton, tapGuard.isBusy('transport') && { opacity: 0.55 }]}
                         activeOpacity={0.85}
                         accessibilityRole="button"
                         accessibilityLabel={isPlaying ? 'Pause' : 'Play'}

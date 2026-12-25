@@ -24,6 +24,7 @@ import MapActionBar, {
   attributionColorsForStyle,
 } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
+import { createTapGuard } from '../utils/tapGuard';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
 import { splitMeetRoute } from '../utils/routeSplit';
 import {
@@ -400,7 +401,12 @@ function DriveMapComponent({
   // Journey-aware (PR #33, audit D11): in meet mode the partner
   // rides as a rounded waypoint (or rounded destination); the
   // partner's exact coordinates never enter the URL.
+  // PR-4: pure guard (no busy state) so guarding these taps never
+  // re-renders the map. External maps gets a long window (app
+  // switch); recenter matches the camera flight.
+  const mapTapGuardRef = useRef(createTapGuard());
   const openExternalMaps = useCallback(() => {
+    if (!mapTapGuardRef.current.tryAcquire('external-maps', Date.now(), 1500)) return;
     const url = externalMapsUrl({
       platform: Platform.OS,
       mode: partnerMapMode ?? 'none',
@@ -416,7 +422,7 @@ function DriveMapComponent({
   // ── Recenter Camera ──────────────────────────────────────────
   // Restores the default view (overview: fit the whole journey; navigation:
   // follow the user) and hands the camera back to automatic framing.
-  const handleRecenter = useCallback(() => {
+  const recenterCamera = useCallback(() => {
     userCameraRef.current = false;
     const cam = cameraRef.current;
     if (!cam) return;
@@ -523,6 +529,14 @@ function DriveMapComponent({
     }
   }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry, partnerMapMode, meetRouteGeometry, partnerRouteGeometry]);
 
+  // Tap entry point: cooldown-guarded. Internal auto-fit effects
+  // call recenterCamera directly — a tap guard must never block a
+  // destination/mode refit that lands inside the tap window.
+  const handleRecenter = useCallback(() => {
+    if (!mapTapGuardRef.current.tryAcquire('map-recenter', Date.now(), 350)) return;
+    recenterCamera();
+  }, [recenterCamera]);
+
   const wasNavigatingRef = useRef(isNavigating);
 
   // Mode transitions only: entering navigation hands the camera to the follow
@@ -547,12 +561,12 @@ function DriveMapComponent({
       } else if (typeof cam.easeTo === 'function') {
         cam.easeTo({ pitch: 0, bearing: 0, duration: 250 });
       }
-      handleRecenter();
+      recenterCamera();
       const timer = setTimeout(() => {
         if (typeof cam.setCamera === 'function') {
           cam.setCamera({ pitch: 0, heading: 0, animationDuration: 200 });
         }
-        handleRecenter();
+        recenterCamera();
       }, 220);
       return () => clearTimeout(timer);
     }
@@ -607,19 +621,19 @@ function DriveMapComponent({
   useEffect(() => {
     if (mapLoaded && !hasFittedInitialRef.current && myLocation) {
       hasFittedInitialRef.current = true;
-      handleRecenter();
+      recenterCamera();
     }
-  }, [mapLoaded, myLocation, handleRecenter]);
+  }, [mapLoaded, myLocation, recenterCamera]);
 
   // Focus when focusedTarget changes (unless the user is inspecting the map)
   useEffect(() => {
     if (mapLoaded && lastTargetRef.current !== focusedTarget) {
       lastTargetRef.current = focusedTarget;
       if (!userCameraRef.current) {
-        handleRecenter();
+        recenterCamera();
       }
     }
-  }, [focusedTarget, mapLoaded, handleRecenter]);
+  }, [focusedTarget, mapLoaded, recenterCamera]);
 
   // Entering meet/theirs frames the whole partner journey (D10),
   // unless navigating (follow-cam owns it) or the user grabbed the
@@ -635,9 +649,9 @@ function DriveMapComponent({
       !isNavigating &&
       !userCameraRef.current
     ) {
-      handleRecenter();
+      recenterCamera();
     }
-  }, [partnerMapMode, mapLoaded, isNavigating, handleRecenter]);
+  }, [partnerMapMode, mapLoaded, isNavigating, recenterCamera]);
 
   // A new destination means a new journey: refit the overview framing even
   // if the user had been inspecting the map.
@@ -647,9 +661,9 @@ function DriveMapComponent({
     const changed = lastDestinationKeyRef.current !== key;
     lastDestinationKeyRef.current = key;
     if (changed && key && mapLoaded && !isNavigating && hasFittedInitialRef.current) {
-      handleRecenter();
+      recenterCamera();
     }
-  }, [destination, mapLoaded, isNavigating, handleRecenter]);
+  }, [destination, mapLoaded, isNavigating, recenterCamera]);
 
   // Prepare GeoJSON for the road-route line
   const routeGeoJSON = useMemo(() => {

@@ -29,6 +29,7 @@ import * as audioService from '../services/audioPlayerService';
 import { authFetch } from '../services/supabaseClient';
 import { formatDuration } from '../utils/proximity';
 import AppIcon from './AppIcon';
+import { newEventId } from '../utils/eventId';
 
 interface Props {
   navigation: NativeStackNavigationProp<RootStackParamList, 'ActiveDrive'>;
@@ -119,7 +120,7 @@ export default function MusicCard({ navigation }: Props): React.ReactElement {
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: user?.id ?? null });
         const pos = await audioService.getPosition();
         if (channel && user) {
-          const eventId = `music-res-${Date.now()}`;
+          const eventId = newEventId('music-res');
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
           dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
           broadcastMusicResume(

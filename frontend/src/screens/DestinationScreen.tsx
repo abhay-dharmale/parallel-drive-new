@@ -40,6 +40,7 @@ import {
 } from '../context/AppContext';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+import { useTapGuard } from '../hooks/useTapGuard';
 
 const START_ACTION_LABEL = 'Start driving';
 
@@ -66,7 +67,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isSubmittingRef = useRef(false);
+  // PR-4 shared in-flight guard: Start/Skip double-tap (or Start
+  // then Skip) creates exactly one session.
+  const createGuard = useTapGuard();
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchRequestRef = useRef(0);
 
@@ -196,8 +199,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         setError('This destination link does not match your current drive.');
         return;
       }
-      if (isSubmittingRef.current) return;
-      isSubmittingRef.current = true;
+      if (!createGuard.tryAcquire('start-drive')) return;
+      let succeeded = false;
       setLoading(true);
       setError(null);
 
@@ -303,6 +306,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
         }
 
+        succeeded = true;
         navigation.reset({
           index: 0,
           routes: [{ name: 'ActiveDrive' }],
@@ -313,7 +317,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
         setError(cleanMsg);
       } finally {
         setLoading(false);
-        isSubmittingRef.current = false;
+        // On success the guard stays latched: this screen is being
+        // replaced, and releasing would reopen a same-frame second
+        // create. On failure the user must be able to retry.
+        if (!succeeded) createGuard.release('start-drive');
       }
     },
     [
@@ -328,6 +335,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       appState.user?.id,
       navigation,
       previewRouteId,
+      createGuard,
     ]
   );
 
@@ -542,6 +550,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     alternativeRoutes={previewRoute.alternatives}
                     selectedRouteId={previewRouteId ?? undefined}
                     onSelectRoute={(route) => {
+                      if (route.id === previewRouteId) return;
+                      if (!createGuard.tryAcquire('preview-route', 300)) return;
                       setPreviewRouteId(route.id);
                       setPreferredRouteId(route.id);
                     }}
@@ -577,7 +587,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               size="md"
               variant="ghost"
               fullWidth
-              disabled={loading}
+              disabled={loading || createGuard.isBusy('start-drive')}
               onPress={() => proceedToDrive(null)}
               accessibilityLabel="Skip for now"
               style={{ marginBottom: Spacing.xs }}
@@ -589,7 +599,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               variant="primary"
               fullWidth
               loading={loading}
-              disabled={loading}
+              disabled={loading || createGuard.isBusy('start-drive')}
               onPress={() => proceedToDrive(selected)}
               accessibilityLabel="Start driving"
             />

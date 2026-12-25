@@ -6,7 +6,7 @@
  * device's own locally calculated route to the shared destination —
  * nothing about the partner's position or route geometry is exchanged.
  */
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -36,15 +36,26 @@ export default function NavInviteModal({
 }: Props): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  // PR-4: first tap wins (see RouteProposalModal).
+  const [decided, setDecided] = useState(false);
+  useEffect(() => {
+    if (visible) setDecided(false);
+  }, [visible]);
 
   if (!visible) return null;
+
+  const decide = (fn: () => void) => () => {
+    if (decided) return;
+    setDecided(true);
+    fn();
+  };
 
   return (
     <Modal
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={onDecline}
+      onRequestClose={decide(onDecline)}
     >
       <View style={styles.backdrop}>
         <View
@@ -66,7 +77,8 @@ export default function NavInviteModal({
               </Text>
             </View>
             <TouchableOpacity
-              onPress={onDecline}
+              onPress={decide(onDecline)}
+              disabled={decided}
               style={[
                 styles.closeBtn,
                 {
@@ -94,8 +106,8 @@ export default function NavInviteModal({
 
           <View style={styles.actions}>
             <TouchableOpacity
-              onPress={onAccept}
-              disabled={!canStart}
+              onPress={decide(onAccept)}
+              disabled={!canStart || decided}
               style={[
                 styles.acceptBtn,
                 {
@@ -103,7 +115,7 @@ export default function NavInviteModal({
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  opacity: canStart ? 1 : 0.45,
+                  opacity: canStart && !decided ? 1 : 0.45,
                 },
               ]}
               activeOpacity={0.85}
@@ -117,7 +129,8 @@ export default function NavInviteModal({
             </TouchableOpacity>
 
             <TouchableOpacity
-              onPress={onDecline}
+              onPress={decide(onDecline)}
+              disabled={decided}
               style={[
                 styles.rejectBtn,
                 {

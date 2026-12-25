@@ -35,8 +35,8 @@ const count = (haystack, needle) => haystack.split(needle).length - 1;
 
 describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
   test('1. Design A1: one vertical pill, exactly three 44dp buttons', () => {
-    assert.equal(count(bar, 'styles.barBtn}'), 2, 'layers + recenter buttons');
-    assert.ok(bar.includes('[styles.barBtn, !onOpenExternalMaps && styles.barBtnDisabled]'), 'external button');
+    assert.equal(count(bar, 'styles.barBtn,'), 3, 'layers + external + recenter buttons (PR-4 busy styles)');
+    assert.ok(bar.includes("[styles.barBtn, (!onOpenExternalMaps || tapGuard.isBusy('external-maps')) && styles.barBtnDisabled]"), 'external button');
     assert.ok(bar.includes('<AppIcon name="layers" size={20}'), 'layers cycle button');
     assert.ok(bar.includes('name="external-link"'), 'external maps button');
     assert.ok(bar.includes('<AppIcon name="recenter" size={20}'), 'recenter button');
@@ -120,8 +120,8 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
       bar.includes('accessibilityLabel="Open turn-by-turn navigation in external maps"'),
       'external button label'
     );
-    assert.ok(bar.includes('onPress={onOpenExternalMaps ?? undefined}'), 'external button wired');
-    assert.ok(bar.includes('disabled={!onOpenExternalMaps}'), 'dimmed+disabled with no target, bar shape fixed');
+    assert.ok(bar.includes("tapGuard.tryAcquire('external-maps', 1500)"), 'external button wired + double-tap guarded (PR-4)');
+    assert.ok(bar.includes("disabled={!onOpenExternalMaps || tapGuard.isBusy('external-maps')}"), 'dimmed+disabled with no target or while opening, bar shape fixed');
     assert.ok(
       map.includes('onOpenExternalMaps={destination || partnerLocation ? openExternalMaps : null}'),
       'external target only with destination/partner'
