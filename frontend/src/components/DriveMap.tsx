@@ -25,7 +25,7 @@ import MapActionBar, {
 } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
-import { splitRouteAtWaypoint } from '../utils/routeSplit';
+import { splitMeetRoute } from '../utils/routeSplit';
 import {
   deadReckonedPosition,
   easeTowardFix,
@@ -129,6 +129,7 @@ export interface DriveMapProps {
   // amber so it reads as "my journey, with a stop" against my blue
   // direct route and their dashed mint one.
   meetRouteGeometry?: RouteGeometry | null;
+  meetLegBoundaryIndex?: number | null;
   // True while meet mode routes VIA the partner to a destination:
   // the puck wears an amber stop badge. When the partner IS the
   // destination there is no stop badge (PR #33 badge nit).
@@ -249,6 +250,7 @@ function DriveMapComponent({
   style,
   partnerRouteGeometry,
   meetRouteGeometry,
+  meetLegBoundaryIndex,
   partnerIsMeetStop,
   partnerStale,
   onPartnerPress,
@@ -684,28 +686,34 @@ function DriveMapComponent({
   // no second leg — the partner is the destination. Split at the
   // projection of the partner onto the polyline so both legs
   // share the seam vertex (no gap/flicker as they move).
+  const lastMeetSeamIndexRef = useRef<number | null>(null);
   const meetLegs = useMemo(() => {
     if (
       !meetRouteGeometry ||
       !meetRouteGeometry.coordinates ||
       meetRouteGeometry.coordinates.length < 2
     ) {
-      return { toPartner: null, afterPartner: null };
+      return { toPartner: null, afterPartner: null, connector: null };
     }
     if (!partnerIsMeetStop || !partnerLocation) {
+      // Navigate-to-partner: whole amber leg + connector to puck if
+      // route end (rounded/snapped) sits away from exact puck.
+      const coords = meetRouteGeometry.coordinates as [number, number][];
+      const end = coords[coords.length - 1];
+      const gap = partnerLocation ? Math.hypot((partnerLocation.longitude-end[0])*111320*Math.cos(end[1]*Math.PI/180),(partnerLocation.latitude-end[1])*110540) : 0;
       return {
-        toPartner: {
-          type: 'Feature' as const,
-          geometry: meetRouteGeometry,
-          properties: {},
-        },
+        toPartner: { type: 'Feature' as const, geometry: meetRouteGeometry, properties: {} },
         afterPartner: null,
+        connector: partnerLocation && gap > 25 ? { type:'Feature' as const, geometry:{type:'LineString' as const, coordinates:[end,[partnerLocation.longitude,partnerLocation.latitude]] as [number,number][]}, properties:{} } : null,
       };
     }
-    const legs = splitRouteAtWaypoint(
+    const legs = splitMeetRoute(
       meetRouteGeometry.coordinates as [number, number][],
-      partnerLocation
+      partnerLocation,
+      meetLegBoundaryIndex ?? null,
+      lastMeetSeamIndexRef.current
     );
+    if (legs.seamIndex != null) lastMeetSeamIndexRef.current = legs.seamIndex;
     const feature = (coords: [number, number][] | null) =>
       coords
         ? {
@@ -721,8 +729,9 @@ function DriveMapComponent({
         properties: {},
       },
       afterPartner: feature(legs.afterWaypoint),
+      connector: feature(legs.connector),
     };
-  }, [meetRouteGeometry, partnerIsMeetStop, partnerLocation]);
+  }, [meetRouteGeometry, meetLegBoundaryIndex, partnerIsMeetStop, partnerLocation]);
   const meetRouteGeoJSON = meetLegs.toPartner;
 
   // Prepare GeoJSON for alternative road-route options.
@@ -1122,6 +1131,11 @@ function DriveMapComponent({
             </GeoJSONSource>
           )}
 
+          {meetLegs.connector && (
+            <GeoJSONSource id="meet-connector-source" data={meetLegs.connector}>
+              <Layer id="meet-connector-line" type="line" paint={{ 'line-color': '#F59E0B', 'line-width': 3, 'line-opacity': 0.9, 'line-dasharray': [1.2, 1.2], 'line-cap': 'round' }} />
+            </GeoJSONSource>
+          )}
           {/* Road-Following Route Line (Vibrant Blue, Selected Route) */}
           {routeGeoJSON && (
             <GeoJSONSource id="road-route-source" data={routeGeoJSON}>
