@@ -1025,6 +1025,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const heartbeatGenerationRef = useRef(0);
   const reconcileRef = useRef<{ sessionId: string; run: () => Promise<void> } | null>(null);
   const heartbeatFailuresRef = useRef(0);
+  // Last proven sync success (heartbeat OK / socket SUBSCRIBED /
+  // probe OK): anchors the sync-lost 30s clock so detection lag
+  // (heartbeat cadence + timeout) does not delay the alert.
+  const lastSyncSuccessAtRef = useRef(0);
   const connectionQualityRef = useRef<AppState['connectionQuality']>('live');
   const deriveConnectionQuality = useCallback(() => {
     const subscribed = channelSubscribedRef.current;
@@ -1057,6 +1061,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           nowMs: Date.now(),
           foreground: RNAppState.currentState !== 'background',
           healthy: subscribed && failures === 0,
+          lastSuccessAtMs: lastSyncSuccessAtRef.current || null,
         })
       );
     }
@@ -1065,8 +1070,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Periodic episode check while a drive is live: partner-quiet and
   // sync-lost are time-based, and the events that would notice them
   // (fixes, heartbeats) are exactly what stops arriving. Local
-  // timer only — zero network. 15s bounds alert latency to ≤15s
-  // past each threshold; the location FGS keeps this process (and
+  // timer only — zero network. 5s bounds alert latency to ≤5s
+  // past each threshold (15s pushed sync-lost to 70-85s total on
+  // the emulator); the location FGS keeps this process (and
   // its timers) alive while minimised.
   const checkInterruptionEpisodes = useCallback(() => {
     if (!activeSessionIdRef.current) return;
@@ -1086,6 +1092,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         foreground,
         healthy:
           channelSubscribedRef.current && heartbeatFailuresRef.current === 0,
+        lastSuccessAtMs: lastSyncSuccessAtRef.current || null,
       })
     );
   }, [presentInterruption]);
@@ -4174,6 +4181,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
           // Success clears the failure streak (PR #22).
           heartbeatFailuresRef.current = 0;
+          lastSyncSuccessAtRef.current = Date.now();
           deriveConnectionQuality();
           if (channelSubscribedRef.current && channelRef.current) {
             flushQueuedBroadcasts(channelRef.current);
@@ -4346,6 +4354,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // here (PR #22) — SUBSCRIBED is the only healthy state;
         // CHANNEL_ERROR / TIMED_OUT / CLOSED all read as not live.
         channelSubscribedRef.current = status === 'SUBSCRIBED';
+        if (status === 'SUBSCRIBED') {
+          lastSyncSuccessAtRef.current = Date.now();
+        }
         deriveConnectionQuality();
 
         if (status === 'SUBSCRIBED') {
@@ -4505,6 +4516,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       dispatch({ type: 'SET_PARTNER_LAST_FIX_AT', payload: null });
       channelSubscribedRef.current = false;
       heartbeatFailuresRef.current = 0;
+      lastSyncSuccessAtRef.current = 0;
       connectionQualityRef.current = 'live';
       gpsWeakSinceRef.current = null;
       gpsWeakRef.current = false;
@@ -4651,6 +4663,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (channelRef.current !== probeChannel) return;
           if (result === 'ok') {
             channelSubscribedRef.current = true;
+            lastSyncSuccessAtRef.current = Date.now();
             deriveConnectionQuality();
             flushQueuedBroadcasts(probeChannel);
           } else if (activeSessionIdRef.current === sessionId) {
@@ -4678,7 +4691,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const interruptionSessionId = state.session?.id ?? null;
   useEffect(() => {
     if (!interruptionSessionId) return;
-    const timer = setInterval(checkInterruptionEpisodes, 15_000);
+    const timer = setInterval(checkInterruptionEpisodes, 5_000);
     return () => clearInterval(timer);
   }, [interruptionSessionId, checkInterruptionEpisodes]);
 
