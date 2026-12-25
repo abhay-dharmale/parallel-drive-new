@@ -32,6 +32,8 @@ import { useNotification } from '../context/NotificationContext';
 import { clearActiveSession } from '../services/sessionStorage';
 import { refreshServerProEntitlement } from '../services/purchaseService';
 import * as locationService from '../services/locationService';
+import { registerOpenDriveHandler } from '../services/driveNotificationService';
+import * as Notifications from 'expo-notifications';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 
 export type RootStackParamList = {
@@ -149,6 +151,42 @@ export default function RootNavigator(): React.ReactElement {
       return () => clearInterval(interval);
     }
   }, [sessionRecoveryReady, session]);
+
+  // Tap-to-drive for system notifications (sticky drive surface +
+  // interruption alerts): land on ActiveDrive when a drive is
+  // live. Session truth is read through a ref so the registered
+  // handler never goes stale. Cold start: a tap that launched the
+  // app is replayed from getLastNotificationResponseAsync once
+  // session recovery has settled (the recovery reset above usually
+  // lands on ActiveDrive anyway; this covers the already-recovered
+  // stack-left-elsewhere case).
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  useEffect(() => {
+    const openDrive = () => {
+      const live = sessionRef.current;
+      if (!live || (live.status !== 'active' && live.status !== 'waiting')) return;
+      if (!navigationRef.isReady()) return;
+      if (navigationRef.getCurrentRoute()?.name !== 'ActiveDrive') {
+        navigationRef.navigate('ActiveDrive');
+      }
+    };
+    registerOpenDriveHandler(openDrive);
+    let cancelled = false;
+    Notifications.getLastNotificationResponseAsync()
+      .then((response) => {
+        if (cancelled || !response) return;
+        const data = response.notification.request.content.data as
+          | { screen?: unknown }
+          | undefined;
+        if (data?.screen === 'ActiveDrive') openDrive();
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      registerOpenDriveHandler(null);
+    };
+  }, []);
 
   // Handle incoming deep link URLs (cold start and warm/background state)
   useEffect(() => {

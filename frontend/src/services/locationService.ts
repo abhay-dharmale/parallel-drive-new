@@ -189,8 +189,29 @@ export async function persistSessionLocation(
 export const BACKGROUND_LOCATION_TASK = 'parallel-drive-background-location';
 const BG_SESSION_KEY = 'pd.bg.sessionId';
 const BG_USER_KEY = 'pd.bg.userId';
+// Persisted so the durable-write throttle survives headless JS
+// contexts (each may start with empty module state, which used to
+// mean a session_locations upsert on every 10s fix — 360/hr instead
+// of the intended ≤240/hr).
+const BG_LAST_PERSIST_KEY = 'pd.bg.lastPersistAtMs';
 let lastBackgroundPersistAt = 0;
 let bgTrackingGen = 0;
+// True once THIS process has started background updates with the
+// current options. A task left running by an older build keeps its
+// old options (e.g. distanceInterval 25, which silences a parked
+// partner for hours) until restarted — so the first ensure of a
+// process restarts an already-running task exactly once.
+let bgOptionsAppliedThisProcess = false;
+
+/** Durable-write cadence from the background task. Moving: 15s, so
+ *  the partner's puck age stays ≪1min even on the REST-poll path
+ *  (≤15s write age + ≤20s heartbeat poll). Parked (known speed
+ *  <1.5m/s): 30s heartbeat — position is not changing, and
+ *  ≤30s + ≤20s poll still beats the 1min acceptance bound at half
+ *  the writes (120/hr). Unknown speed counts as moving. */
+export function backgroundPersistIntervalMs(speedMps: number | null): number {
+  return speedMps !== null && speedMps < 1.5 ? 30_000 : 15_000;
+}
 
 // Background start/stop are serialised (post-PR #45). Interleaved,
 // a stop could pass its generation check, then a new drive's ensure
@@ -332,19 +353,36 @@ try {
       const userId = activeTrackingArgs?.userId ?? (await AsyncStorage.getItem(BG_USER_KEY));
       if (!sessionId || !userId) return;
 
-      // F3: never share from the background unless the session is
-      // verifiably still live (see verifySessionStillShareable).
-      if (!(await verifySessionStillShareable(sessionId, userId))) return;
-
       const liveChannel = resolveChannel();
       const bgSpeed =
         latest.coords.speed != null && latest.coords.speed >= 0
           ? latest.coords.speed
           : null;
-      if (
-        liveChannel &&
-        cadenceAllowsBroadcast(latitude, longitude, bgSpeed, false)
-      ) {
+      // Decide what this fix would actually send BEFORE paying the
+      // session-verification SELECT: a fix that cadence gates out
+      // and that is inside the persist throttle shares nothing, so
+      // there is nothing to fail closed about. Steady state this
+      // caps verification at max(broadcast, persist) rate instead
+      // of every 10s fix (360/hr).
+      const wantBroadcast =
+        !!liveChannel &&
+        cadenceAllowsBroadcast(latitude, longitude, bgSpeed, false);
+      const storedPersistAt = Number(
+        await AsyncStorage.getItem(BG_LAST_PERSIST_KEY).catch(() => null)
+      );
+      const lastPersistAt = Math.max(
+        lastBackgroundPersistAt,
+        isFinite(storedPersistAt) ? storedPersistAt : 0
+      );
+      const wantPersist =
+        Date.now() - lastPersistAt >= backgroundPersistIntervalMs(bgSpeed);
+      if (!wantBroadcast && !wantPersist) return;
+
+      // F3: never share from the background unless the session is
+      // verifiably still live (see verifySessionStillShareable).
+      if (!(await verifySessionStillShareable(sessionId, userId))) return;
+
+      if (wantBroadcast && liveChannel) {
         await Promise.resolve(
           liveChannel.send({
             type: 'broadcast',
@@ -368,8 +406,12 @@ try {
         ).catch(() => {});
       }
 
-      if (Date.now() - lastBackgroundPersistAt >= 15_000) {
+      if (wantPersist) {
         lastBackgroundPersistAt = Date.now();
+        await AsyncStorage.setItem(
+          BG_LAST_PERSIST_KEY,
+          String(lastBackgroundPersistAt)
+        ).catch(() => {});
         await persistSessionLocation(sessionId, userId, latitude, longitude);
       }
     } catch {
@@ -443,12 +485,31 @@ async function ensureBackgroundUpdatesLocked(
       await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
       return;
     }
-    if (alreadyStarted) return;
+    if (alreadyStarted && bgOptionsAppliedThisProcess) return;
+    if (alreadyStarted) {
+      // Task survived from an older build/process with ITS options
+      // (pre-amendment builds used distanceInterval 25 — a parked
+      // phone then sent nothing for hours and looked "quiet").
+      // Restart once per process so current options actually apply.
+      await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(
+        () => {}
+      );
+      if (isStale()) {
+        await AsyncStorage.multiRemove([BG_SESSION_KEY, BG_USER_KEY]).catch(() => {});
+        return;
+      }
+    }
 
     await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
       accuracy: Location.Accuracy.High,
       timeInterval: 10000,
-      distanceInterval: 25,
+      // 0, deliberately: any positive distanceInterval suppresses
+      // fixes from a stationary phone indefinitely (Android
+      // minUpdateDistanceMeters), so a parked/minimised partner
+      // went silent and tripped false "quiet"/offline. The 10s
+      // timeInterval is the heartbeat; broadcast cadence + persist
+      // throttle gate what actually leaves the device.
+      distanceInterval: 0,
       deferredUpdatesInterval: 10000,
       pausesUpdatesAutomatically: false,
       activityType: Location.ActivityType.AutomotiveNavigation,
@@ -459,6 +520,7 @@ async function ensureBackgroundUpdatesLocked(
         notificationColor: '#1B46F5',
       },
     });
+    bgOptionsAppliedThisProcess = true;
     if (isStale()) {
       // Already inside the exclusive section: call the locked body.
       await stopBackgroundUpdatesLocked(bgTrackingGen);
@@ -505,6 +567,7 @@ async function stopBackgroundUpdatesLocked(gen: number): Promise<void> {
       BG_SESSION_KEY,
       BG_USER_KEY,
       BG_MISSING_KEY,
+      BG_LAST_PERSIST_KEY,
     ]).catch(() => {});
   }
 }
@@ -578,7 +641,11 @@ export function startLocationTracking(
   Location.watchPositionAsync(
     navigationMode
       ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 }
-      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 10 },
+      : // distanceInterval 0: a stationary foreground phone must keep
+        // producing heartbeat fixes, or the partner sees it go
+        // "quiet" while it sits parked with the app open. Broadcast
+        // cadence (parked: 15s) gates what leaves the device.
+        { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 0 },
     async (location) => {
       if (!isTrackingActive) return;
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
@@ -768,6 +835,63 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
     locationSubscription.remove();
     locationSubscription = null;
   }
+}
+
+/**
+ * Foreground-return repair (background-hours): an OEM may have
+ * killed the background task while the app was minimised even
+ * though the process survived. Re-ensure it (idempotent; the
+ * serialised ensure restarts a dead task and no-ops a live one)
+ * and take one immediate own fix so my puck + the partner's view
+ * of me are current within a second instead of waiting for the
+ * watcher's next tick. Cost per return: 1 broadcast + 1 durable
+ * upsert, bounded.
+ */
+export function refreshLocationSharingOnForeground(): void {
+  if (!isTrackingActive || !activeTrackingArgs) return;
+  const { sessionId, userId } = activeTrackingArgs;
+  void ensureBackgroundUpdates(sessionId, userId);
+  Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
+    .then((loc) => {
+      if (!isTrackingActive || activeTrackingArgs?.sessionId !== sessionId) return;
+      const { latitude, longitude, heading, speed, accuracy } = loc.coords;
+      try {
+        currentLocationCallback?.({
+          latitude,
+          longitude,
+          heading: heading != null && heading >= 0 ? heading : null,
+          speed: speed != null && speed >= 0 ? speed : null,
+          accuracy: accuracy ?? null,
+          mocked: loc.mocked,
+        });
+      } catch {
+        // callback errors are logged in the watch path
+      }
+      const liveChannel = resolveChannel();
+      if (liveChannel) {
+        Promise.resolve(
+          liveChannel.send({
+            type: 'broadcast',
+            event: 'location_update',
+            payload: {
+              userId,
+              latitude,
+              longitude,
+              timestamp: Date.now(),
+              mocked: loc.mocked === true,
+              accuracy: accuracy ?? null,
+              speed: speed != null && speed >= 0 ? speed : null,
+              heading: heading != null && heading >= 0 ? heading : null,
+            },
+          })
+        ).catch(() => {});
+      }
+      lastPersistedAt = Date.now();
+      void persistSessionLocation(sessionId, userId, latitude, longitude);
+    })
+    .catch(() => {
+      // No one-shot fix; watcher + background task ticks follow.
+    });
 }
 
 /**

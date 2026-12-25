@@ -71,8 +71,12 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
   await t.test('A5. Returning to foreground rebuilds a dead realtime channel', () => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
     assert.ok(ctx.includes("RNAppState.addEventListener('change'"), 'AppState listener registered');
-    assert.ok(ctx.includes("channelState !== 'closed'"), 'closed channels are detected');
-    assert.ok(ctx.includes("channelState !== 'errored'"), 'errored channels are detected');
+    // PR-2: terminal-state detection moved to the pure decision
+    // table; 'joined' is no longer trusted (zombie socket).
+    const util = readSrc('frontend/src/services/syncRecovery.ts');
+    assert.ok(util.includes("input.channelState === 'closed'"), 'closed channels are detected');
+    assert.ok(util.includes("input.channelState === 'errored'"), 'errored channels are detected');
+    assert.ok(ctx.includes('foregroundResyncDecision({'), 'foreground resyncs always');
     assert.ok(
       ctx.includes('setupChannelRef.current?.(sessionId, userId)'),
       'recovery re-runs channel setup (whose SUBSCRIBED callback reconciles)'

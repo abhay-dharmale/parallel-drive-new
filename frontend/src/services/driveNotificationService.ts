@@ -20,6 +20,7 @@
 
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
+import { INTERRUPTION_OPEN_ACTION_ID } from './interruptionNotifications';
 
 // Fixed identifier: re-presenting under the same identifier replaces
 // the visible notification, which is how song/transport updates land
@@ -74,6 +75,26 @@ export function invokeDriveTransport(
   return true;
 }
 
+// When the user pauses from the notification shade, playback
+// stopping is their own doing — the music-stopped interruption
+// alert must not fire for it. The response listener stamps this;
+// AppContext's music-stopped watcher checks it.
+let lastTransportActionAtMs = 0;
+export function lastDriveTransportActionAtMs(): number {
+  return lastTransportActionAtMs;
+}
+
+// Tap-to-drive: RootNavigator registers how to land on ActiveDrive
+// (it owns navigationRef + session truth). Interruption notices
+// carry data.screen = 'ActiveDrive'; body taps and the Open Drive
+// action route here. The sticky drive notification's body tap does
+// too — opening the app should land on the drive, not wherever the
+// stack was left.
+let openDriveHandler: (() => void) | null = null;
+export function registerOpenDriveHandler(handler: (() => void) | null): void {
+  openDriveHandler = handler;
+}
+
 let setupDone = false;
 let lastPresentedSignature: string | null = null;
 
@@ -81,17 +102,33 @@ export async function ensureDriveNotificationSetup(): Promise<void> {
   if (setupDone) return;
   setupDone = true;
 
-  // This notification is a persistent control surface, not an alert:
-  // it must sit in the shade without ever banner-ing over the driver
-  // or making a sound. (It is also the app's only system notification,
-  // so a global handler is safe here.)
+  // The sticky drive notification is a persistent control surface,
+  // not an alert: it must sit in the shade without ever banner-ing
+  // over the driver or making a sound. Interruption notices
+  // (data.pdKind, see interruptionNotificationService) are the
+  // opposite — they exist to be noticed while backgrounded — so
+  // the handler branches on the payload instead of suppressing
+  // every notification the app presents.
   Notifications.setNotificationHandler({
-    handleNotification: async () => ({
-      shouldShowBanner: false,
-      shouldShowList: true,
-      shouldPlaySound: false,
-      shouldSetBadge: false,
-    }),
+    handleNotification: async (notification) => {
+      const data = notification.request.content.data as
+        | { pdKind?: unknown }
+        | undefined;
+      if (typeof data?.pdKind === 'string') {
+        return {
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        };
+      }
+      return {
+        shouldShowBanner: false,
+        shouldShowList: true,
+        shouldPlaySound: false,
+        shouldSetBadge: false,
+      };
+    },
   });
 
   if (Platform.OS === 'android') {
@@ -208,18 +245,34 @@ export function registerDriveNotificationResponseListener(): Notifications.Subsc
     try {
       switch (response.actionIdentifier) {
         case DRIVE_ACTION_TOGGLE:
+          lastTransportActionAtMs = Date.now();
           transportHandlers?.togglePlayPause();
           break;
         case DRIVE_ACTION_NEXT:
+          lastTransportActionAtMs = Date.now();
           transportHandlers?.next();
           break;
         case DRIVE_ACTION_PREVIOUS:
+          lastTransportActionAtMs = Date.now();
           transportHandlers?.previous();
           break;
-        default:
-          // Body tap (DEFAULT_ACTION_IDENTIFIER): the OS brings the
-          // app forward; no transport action implied.
+        case INTERRUPTION_OPEN_ACTION_ID:
+          openDriveHandler?.();
           break;
+        default: {
+          // Body tap (DEFAULT_ACTION_IDENTIFIER): the OS brings the
+          // app forward; land on the drive screen.
+          const data = response.notification.request.content.data as
+            | { screen?: unknown }
+            | undefined;
+          if (
+            data?.screen === 'ActiveDrive' ||
+            response.notification.request.identifier === DRIVE_NOTIFICATION_ID
+          ) {
+            openDriveHandler?.();
+          }
+          break;
+        }
       }
     } catch {
       // A stale handler (tab unmounted mid-tap) must never crash the

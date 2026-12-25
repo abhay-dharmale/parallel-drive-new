@@ -28,7 +28,7 @@
  * interrupted intent still counts against the 24h budget.
  */
 
-import { Linking, Platform } from 'react-native';
+import { AppState, Linking, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import * as Battery from 'expo-battery';
@@ -60,6 +60,16 @@ export async function maybeRequestBatteryExemption(): Promise<void> {
     // Let foreground location + notification permission prompts settle before
     // opening Android's System Settings over the app on first drive start.
     await new Promise<void>((resolve) => setTimeout(resolve, 3500));
+
+    // If the user minimised during the settle wait, do NOT pop
+    // system settings over whatever app they switched to. The
+    // timestamp is already written, so this attempt counts against
+    // the 24h budget and the ask retries at a later drive start.
+    if (AppState.currentState !== 'active') return;
+    // The user may have granted the exemption from settings during
+    // the wait (or a permission prompt flow) — re-check the real
+    // state before firing the intent.
+    if (!(await Battery.isBatteryOptimizationEnabledAsync())) return;
 
     const packageName = Constants.expoConfig?.android?.package;
     if (!packageName) return;
