@@ -11,6 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { useTheme } from '../utils/theme';
 import { BorderRadius, Shadows } from '../utils/tokens';
 import AppIcon from './AppIcon';
+import { useTapGuard } from '../hooks/useTapGuard';
 
 // ── Basemap styles ──────────────────────────────────────────────────
 // OpenFreeMap style options. The pick persists across drives under
@@ -142,7 +143,13 @@ function MapActionBar({
     []
   );
 
+  // PR-4: short cooldowns — an accidental double-tap must not skip
+  // a basemap style, open external maps twice, or restart the
+  // recenter camera flight; deliberate cycling (taps >220ms apart)
+  // still works.
+  const tapGuard = useTapGuard();
   const handleCycle = useCallback(() => {
+    if (!tapGuard.tryAcquire('map-layers', 220)) return;
     const nextId = onCycleMapStyle();
     setToastLabel(mapStyleLabel(nextId));
     toastAnim.stopAnimation();
@@ -161,7 +168,7 @@ function MapActionBar({
         if (finished) setToastLabel(null);
       });
     }, 1300);
-  }, [onCycleMapStyle, toastAnim]);
+  }, [onCycleMapStyle, toastAnim, tapGuard]);
 
   return (
     <>
@@ -192,7 +199,8 @@ function MapActionBar({
 
       <View style={[styles.bar, { backgroundColor: surface, borderColor: colors.line }]}>
         <TouchableOpacity
-          style={styles.barBtn}
+          style={[styles.barBtn, tapGuard.isBusy('map-layers') && styles.barBtnDisabled]}
+          disabled={tapGuard.isBusy('map-layers')}
           onPress={handleCycle}
           activeOpacity={0.8}
           accessibilityRole="button"
@@ -203,24 +211,33 @@ function MapActionBar({
         </TouchableOpacity>
         <View style={[styles.barDivider, { backgroundColor: colors.line }]} />
         <TouchableOpacity
-          style={[styles.barBtn, !onOpenExternalMaps && styles.barBtnDisabled]}
-          onPress={onOpenExternalMaps ?? undefined}
-          disabled={!onOpenExternalMaps}
+          style={[styles.barBtn, (!onOpenExternalMaps || tapGuard.isBusy('external-maps')) && styles.barBtnDisabled]}
+          onPress={
+            onOpenExternalMaps
+              ? () => {
+                  if (tapGuard.tryAcquire('external-maps', 1500)) onOpenExternalMaps();
+                }
+              : undefined
+          }
+          disabled={!onOpenExternalMaps || tapGuard.isBusy('external-maps')}
           activeOpacity={0.8}
           accessibilityRole="button"
-          accessibilityState={{ disabled: !onOpenExternalMaps }}
+          accessibilityState={{ disabled: !onOpenExternalMaps || tapGuard.isBusy('external-maps') }}
           accessibilityLabel="Open turn-by-turn navigation in external maps"
         >
           <AppIcon
             name="external-link"
             size={20}
-            color={onOpenExternalMaps ? colors.onSurface : colors.muted}
+            color={onOpenExternalMaps && !tapGuard.isBusy('external-maps') ? colors.onSurface : colors.muted}
           />
         </TouchableOpacity>
         <View style={[styles.barDivider, { backgroundColor: colors.line }]} />
         <TouchableOpacity
-          style={styles.barBtn}
-          onPress={onRecenter}
+          style={[styles.barBtn, tapGuard.isBusy('map-recenter') && styles.barBtnDisabled]}
+          disabled={tapGuard.isBusy('map-recenter')}
+          onPress={() => {
+            if (tapGuard.tryAcquire('map-recenter', 350)) onRecenter();
+          }}
           activeOpacity={0.8}
           accessibilityRole="button"
           accessibilityLabel="Recenter map bounds"

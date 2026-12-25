@@ -18,6 +18,7 @@ import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { useAppState } from '../context/AppContext';
 import { warmUpBackendAndAuth } from '../services/supabaseClient';
+import { useTapGuard } from '../hooks/useTapGuard';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Setup'>;
@@ -60,8 +61,12 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
   // Gracefully scale down font size for long names (never truncate)
   const nameFontSize = displayName.length > 18 ? 38 : displayName.length > 12 ? 48 : 60;
 
+  const continueGuard = useTapGuard();
   const handleContinue = useCallback(() => {
     if (!isValid) return;
+    // PR-4: double-tap (or tap + keyboard Done) must not push two
+    // Destination/Join screens.
+    if (!continueGuard.tryAcquire('setup-continue', 600)) return;
     const name = displayName.trim();
 
     if (mode === 'start') {
@@ -73,7 +78,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
     } else {
       navigation.navigate('Join', { displayName: name });
     }
-  }, [displayName, isValid, mode, navigation]);
+  }, [displayName, isValid, mode, navigation, continueGuard]);
 
   return (
     <SafeAreaView
@@ -166,7 +171,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
               size="lg"
               variant="primary"
               fullWidth
-              disabled={!isValid}
+              disabled={!isValid || continueGuard.isBusy('setup-continue')}
               onPress={handleContinue}
               accessibilityLabel={mode === 'start' ? 'Create drive' : 'Continue'}
             />

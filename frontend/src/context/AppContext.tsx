@@ -100,6 +100,12 @@ import {
   shouldPollPersistedPartnerLocation,
 } from '../services/networkResilience';
 import { createSelectorStore } from '../utils/selectorStore';
+import { newEventId } from '../utils/eventId';
+import {
+  advanceDestinationVersion,
+  isStaleDestinationVersion,
+  nextMonotonicVersion,
+} from '../utils/tapGuard';
 import {
   foregroundResyncDecision,
   heartbeatWatchdogDue,
@@ -933,6 +939,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   alwaysAllowRef.current = state.alwaysAllowMusic;
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
+  // PR-4: last destination-broadcast version accepted FROM THE
+  // PARTNER. Broadcast versions are the sender's monotonic clock,
+  // so they are only comparable within that sender's sequence —
+  // never against the server destination_version (small int) or a
+  // locally-set version. Reset per session in setupChannel.
+  const lastPartnerDestinationVersionRef = useRef(0);
   const routeProposalRef = useRef(state.routeProposal);
   routeProposalRef.current = state.routeProposal;
 
@@ -1598,6 +1610,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       pendingInviteRef.current = null;
       pendingAcceptRef.current = null;
+      lastPartnerDestinationVersionRef.current = 0;
       dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
       const channel = supabase.channel(`session:${sessionId}`, {
@@ -1750,10 +1763,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         'broadcast',
         { event: 'destination_set' },
         ({ payload }: { payload: any }) => {
-          if (!payload || isDuplicate(payload.eventId)) return;
+          if (!payload) return;
 
           const { destination, userName, sourceUserId } = payload;
           if (!isFromPartner(sourceUserId) || !destination) return;
+          if (isDuplicate(payload.eventId)) return;
+          // PR-4 monotonic receive: a queued/duplicate flush older
+          // than the last accepted partner change must not
+          // resurrect a superseded destination.
+          if (
+            isStaleDestinationVersion(
+              payload.version,
+              lastPartnerDestinationVersionRef.current
+            )
+          ) {
+            return;
+          }
+          lastPartnerDestinationVersionRef.current = advanceDestinationVersion(
+            lastPartnerDestinationVersionRef.current,
+            payload.version
+          );
 
           // Shared-drive semantics: a destination set by either driver applies to BOTH.
           // The old flow only prompted (KEEP/CHANGE) when the receiver already had a
@@ -1793,15 +1822,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         'broadcast',
         { event: 'destination_cleared' },
         ({ payload }: { payload: any }) => {
-          if (!payload || isDuplicate(payload.eventId)) return;
+          if (!payload) return;
           const { userName, sourceUserId } = payload;
           if (!isFromPartner(sourceUserId)) return;
+          if (isDuplicate(payload.eventId)) return;
+          // PR-4: same monotonic gate as destination_set. The
+          // watermark advances even when there is nothing to clear,
+          // so a stale set flushed after this clear stays dropped.
+          if (
+            isStaleDestinationVersion(
+              payload.version,
+              lastPartnerDestinationVersionRef.current
+            )
+          ) {
+            return;
+          }
+          lastPartnerDestinationVersionRef.current = advanceDestinationVersion(
+            lastPartnerDestinationVersionRef.current,
+            payload.version
+          );
           if (!myDestinationRef.current) return;
 
           // Auto-apply + notify, consistent with set/change above.
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: { destination: null },
+            payload: { destination: null, version: payload.version },
           });
           notify({
             id: payload.eventId || `dest-clr-${Date.now()}`,
@@ -3149,7 +3194,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        const propId = proposalId || `prop-${Date.now()}`;
+        const propId = proposalId || newEventId('prop');
         const proposal: RouteProposalItem = {
           id: propId,
           proposalId: propId,
@@ -3206,6 +3251,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // pass a partner check (audit F8). Reject when the decider
         // is the pending proposal's proposer.
         if (!isFromPartner(decisionUserId)) return;
+        if (isDuplicate(payload.eventId)) return;
         if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
         // F8 residual: the decision must name the pending proposal.
         // A decision for an unknown/stale proposalId is ignored —
@@ -3383,6 +3429,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ── Vibe sent ─────────────────────────────────────────────
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
         if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
         // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
         const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
         if (!vibe) return;
@@ -3408,6 +3455,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
         if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
         const note = sanitizePartnerVibe(payload, 'emoji');
         if (!note || !note.message) return;
         if (!vibeThrottleRef.current.allow(Date.now())) return;
@@ -3447,6 +3495,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // sourceUserId are ignored here; the heartbeat and
         // postgres_changes backstops still converge session end.
         if (!isFromPartner(sourceUserId)) return;
+        if (isDuplicate((payload as { eventId?: string }).eventId)) return;
 
         if (action === 'end_now') {
           // R2-8: do not clear the session on broadcast alone. The
@@ -4735,7 +4784,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       if (!chosen) return false;
 
-      const eventId = `music-mig-${Date.now()}`;
+      const eventId = newEventId('music-mig');
       const nextSeq = musicEventSeqRef.current + 1;
       // Stash the fragile player's position for the music_ready
       // handler (see migrationStartRef) before the state resets
@@ -5472,7 +5521,7 @@ export function broadcastVibe(
   return sendOrQueue(
     channel,
     'vibe_sent',
-    { vibeEmoji: emoji, userName, message, sourceUserId },
+    { eventId: newEventId('vibe'), vibeEmoji: emoji, userName, message, sourceUserId },
     `vibe:${emoji}:${message ?? ''}`
   );
 }
@@ -5487,9 +5536,21 @@ export function broadcastMessage(
   return sendOrQueue(
     channel,
     'quick_message',
-    { message, userName, emoji, sourceUserId },
+    { eventId: newEventId('msg'), message, userName, emoji, sourceUserId },
     `msg:${message}`
   );
+}
+
+// PR-4: this device's destination-broadcast sequence. Strictly
+// increasing even for same-millisecond set→clear, so the partner's
+// monotonic receive check can order every intent.
+let lastDestinationBroadcastVersion = 0;
+function nextDestinationBroadcastVersion(): number {
+  lastDestinationBroadcastVersion = nextMonotonicVersion(
+    lastDestinationBroadcastVersion,
+    Date.now()
+  );
+  return lastDestinationBroadcastVersion;
 }
 
 export function broadcastDestinationSet(
@@ -5507,11 +5568,11 @@ export function broadcastDestinationSet(
     channel,
     'destination_set',
     {
-      eventId: `dest-set-${Date.now()}`,
+      eventId: newEventId('dest-set'),
       destination,
       userName,
       sourceUserId: userId,
-      version: Date.now(),
+      version: nextDestinationBroadcastVersion(),
     },
     criticalQueueKey.destination
   );
@@ -5523,10 +5584,10 @@ export function broadcastDestinationClear(
   userId: string
 ): void {
   void sendCriticalOrQueue(channel, 'destination_cleared', {
-      eventId: `dest-clr-${Date.now()}`,
+      eventId: newEventId('dest-clr'),
       userName,
       sourceUserId: userId,
-      version: Date.now(),
+      version: nextDestinationBroadcastVersion(),
     }, criticalQueueKey.destination);
 }
 
@@ -5536,10 +5597,10 @@ export function broadcastNavigationStarted(
   userId: string
 ): void {
   void sendCriticalOrQueue(channel, 'navigation_started', {
-      eventId: `nav-start-${Date.now()}`,
+      eventId: newEventId('nav-start'),
       userName,
       sourceUserId: userId,
-      version: Date.now(),
+      
     }, criticalQueueKey.navigation);
 }
 
@@ -5549,7 +5610,7 @@ export function broadcastNavigationStopped(
   userId: string
 ): void {
   void sendCriticalOrQueue(channel, 'navigation_stopped', {
-      eventId: `nav-stop-${Date.now()}`,
+      eventId: newEventId('nav-stop'),
       userName,
       sourceUserId: userId,
       version: Date.now(),
@@ -5576,7 +5637,7 @@ export function broadcastNavigationEnded(
   journeyKind?: 'meet'
 ): void {
   void sendCriticalOrQueue(channel, 'navigation_ended', {
-      eventId: `nav-ended-${Date.now()}`,
+      eventId: newEventId('nav-ended'),
       reason,
       byUserId: userId,
       byName: userName,
@@ -5598,7 +5659,7 @@ export function broadcastMusicInvite(
   clockOffsetMs: number = 0,
   options?: { pathSwitch?: boolean; forcedSafePath?: boolean }
 ): void {
-  const actualEventId = eventId || `music-inv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const actualEventId = eventId || newEventId('music-inv');
   channel.send({
     type: 'broadcast',
     event: 'music_invite',
@@ -5632,6 +5693,7 @@ export function broadcastSessionDecision(
   sourceUserId?: string
 ): void {
   void sendCriticalOrQueue(channel, 'session_decision', {
+      eventId: newEventId('session-decision'),
       action,
       leaseExpiresAt,
       maxExpiresAt,
@@ -5664,6 +5726,10 @@ export async function broadcastSessionDecisionAcked(
   userName?: string,
   sourceUserId?: string
 ): Promise<boolean> {
+  // One idempotency key for the intent: the retry reuses it, so a
+  // first send that landed but lost its ack is deduped receiver-side
+  // instead of ending the drive twice.
+  const eventId = newEventId('session-decision');
   const sendOnce = async (): Promise<string> => {
     try {
       const result: unknown = await Promise.race([
@@ -5671,6 +5737,7 @@ export async function broadcastSessionDecisionAcked(
           type: 'broadcast',
           event: 'session_decision',
           payload: {
+            eventId,
             action,
             leaseExpiresAt,
             maxExpiresAt,
@@ -5804,7 +5871,7 @@ export function broadcastMusicPlay(
   revision?: number,
   clockOffsetMs: number = 0
 ): void {
-  const evId = eventId || `music-play-${Date.now()}`;
+  const evId = eventId || newEventId('music-play');
   broadcastMusicInvite(channel, song, positionMs, userName, userId || '', evId, revision, clockOffsetMs);
 }
 
@@ -5844,9 +5911,10 @@ export async function broadcastRouteProposal(
     destinationVersion: proposal.destinationVersion,
   };
 
+  const proposalId = proposal.proposalId || newEventId('prop');
   const broadcastPayload = {
-    id: proposal.proposalId || `prop-${Date.now()}`,
-    proposalId: proposal.proposalId || `prop-${Date.now()}`,
+    id: proposalId,
+    proposalId,
     proposerUserId: proposal.proposerUserId,
     proposerName: proposal.proposerName || 'Driver',
     destinationName: destName,
@@ -5915,6 +5983,7 @@ export async function broadcastRouteDecision(
     channel,
     'route_decision',
     {
+      eventId: newEventId('route-decision'),
       proposalId,
       decision,
       decisionUserName,

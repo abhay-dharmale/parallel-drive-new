@@ -19,6 +19,7 @@ import PrivacyDisclosureModal, {
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { warmUpBackendAndAuth } from '../services/supabaseClient';
+import { useTapGuard } from '../hooks/useTapGuard';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Home'>;
@@ -28,6 +29,13 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
   const isFocused = useIsFocused();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
+  // PR-4: one navigation per tap burst — a double-tap used to stack
+  // two Setup screens (and two create flows behind them).
+  const navGuard = useTapGuard();
+  const goSetup = (mode: 'start' | 'join') => {
+    if (!navGuard.tryAcquire('home-setup', 600)) return;
+    navigation.navigate('Setup', { mode });
+  };
 
   useEffect(() => {
     warmUpBackendAndAuth();
@@ -119,7 +127,8 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
             size="lg"
             variant="primary"
             fullWidth
-            onPress={() => navigation.navigate('Setup', { mode: 'start' })}
+            disabled={navGuard.isBusy('home-setup')}
+            onPress={() => goSetup('start')}
             style={styles.primaryActionButton}
             accessibilityLabel="Start a drive"
           />
@@ -129,7 +138,8 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
             size="md"
             variant="ghost"
             fullWidth
-            onPress={() => navigation.navigate('Setup', { mode: 'join' })}
+            disabled={navGuard.isBusy('home-setup')}
+            onPress={() => goSetup('join')}
             accessibilityLabel="Join with a code"
           />
 

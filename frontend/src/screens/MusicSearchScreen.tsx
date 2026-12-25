@@ -14,6 +14,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
+import { useTapGuard } from '../hooks/useTapGuard';
+import { newEventId } from '../utils/eventId';
 import { useTheme } from '../utils/theme';
 import {
   useAppState,
@@ -430,7 +432,9 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     [performSearch, selectedSource]
   );
 
-  const handleSelectSong = useCallback(
+  const tapGuard = useTapGuard();
+  const [selectingSongId, setSelectingSongId] = useState<string | null>(null);
+  const selectSongInner = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenRef.current;
       try {
@@ -541,7 +545,7 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
           return;
         }
 
-        const eventId = `music-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        const eventId = newEventId('music');
         dispatch({ type: 'SET_CURRENT_SONG', payload: songWithSource });
         dispatch({ type: 'SET_PLAYING', payload: true });
         dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
@@ -570,15 +574,31 @@ export default function MusicSearchScreen({ navigation }: Props): React.ReactEle
     [channel, appState.user, dispatch, navigation, selectedSource]
   );
 
+  const handleSelectSong = useCallback(
+    async (song: Song) => {
+      // PR-4: same-song double-tap plays/broadcasts once.
+      if (!tapGuard.tryAcquire(`song:${song.id}`)) return;
+      setSelectingSongId(song.id);
+      try {
+        await selectSongInner(song);
+      } finally {
+        setSelectingSongId((cur) => (cur === song.id ? null : cur));
+        tapGuard.release(`song:${song.id}`);
+      }
+    },
+    [tapGuard, selectSongInner]
+  );
+
   const renderSong = useCallback(
     ({ item }: { item: Song }) => (
       <SongRow
         song={item}
         isPlaying={appState.music.currentSong?.id === item.id}
+        isLoading={selectingSongId === item.id}
         onPress={handleSelectSong}
       />
     ),
-    [appState.music.currentSong?.id, handleSelectSong]
+    [appState.music.currentSong?.id, handleSelectSong, selectingSongId]
   );
 
   return (

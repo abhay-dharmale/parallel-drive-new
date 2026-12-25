@@ -19,6 +19,7 @@ import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import AppIcon from './AppIcon';
+import { useTapGuard } from '../hooks/useTapGuard';
 
 interface DestinationModalProps {
   isOpen: boolean;
@@ -43,6 +44,10 @@ export default function DestinationModal({
   const { height: windowHeight } = useWindowDimensions();
   const { keyboardHeight } = useKeyboardHeight();
 
+  // PR-4: one destination intent per open — a double-tapped row
+  // (or row + Clear) fires onSelect/onClear exactly once. Reset
+  // each time the sheet opens.
+  const intentGuard = useTapGuard();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GeocodingResult[]>([]);
   const [searching, setSearching] = useState(false);
@@ -64,9 +69,11 @@ export default function DestinationModal({
     };
   }, []);
 
+  const resetIntentGuard = intentGuard.reset;
   // Reset state on close & focus input cleanly when opened in-window
   useEffect(() => {
     if (!isOpen) {
+      resetIntentGuard('destination-intent');
       if (debounceRef.current) {
         clearTimeout(debounceRef.current);
         debounceRef.current = null;
@@ -94,7 +101,7 @@ export default function DestinationModal({
       sub.remove();
       if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, resetIntentGuard]);
 
   // ── Debounced Search with Race Condition Protection ───────────
   const handleQueryChange = useCallback((text: string) => {
@@ -135,22 +142,24 @@ export default function DestinationModal({
 
   const handleSelect = useCallback(
     (place: GeocodingResult) => {
+      if (!intentGuard.tryAcquire('destination-intent')) return;
       setQuery('');
       setResults([]);
       Keyboard.dismiss();
       onSelect({ name: place.name, lat: place.lat, lng: place.lng });
       onClose();
     },
-    [onSelect, onClose]
+    [onSelect, onClose, intentGuard]
   );
 
   const handleClear = useCallback(() => {
+    if (!intentGuard.tryAcquire('destination-intent')) return;
     setQuery('');
     setResults([]);
     Keyboard.dismiss();
     onClear();
     onClose();
-  }, [onClear, onClose]);
+  }, [onClear, onClose, intentGuard]);
 
   const handleClose = useCallback(() => {
     Keyboard.dismiss();
@@ -280,7 +289,8 @@ export default function DestinationModal({
               </View>
               <TouchableOpacity
                 onPress={handleClear}
-                style={styles.clearMiniBtn}
+                disabled={intentGuard.isBusy('destination-intent')}
+                style={[styles.clearMiniBtn, intentGuard.isBusy('destination-intent') && { opacity: 0.55 }]}
                 accessibilityRole="button"
                 accessibilityLabel="Clear current destination"
               >
@@ -303,7 +313,9 @@ export default function DestinationModal({
                   style={[
                     styles.resultItem,
                     { borderBottomColor: colors.divider },
+                    intentGuard.isBusy('destination-intent') && { opacity: 0.55 },
                   ]}
+                  disabled={intentGuard.isBusy('destination-intent')}
                   onPress={() => handleSelect(item)}
                   activeOpacity={0.7}
                   accessibilityRole="button"
