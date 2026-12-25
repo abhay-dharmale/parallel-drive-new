@@ -315,3 +315,33 @@ test('A1 deep-link ?code= gets the same [A-Z0-9]{6} check as the path form', () 
   assert.equal(parse('paralleldrive://join?code=AB%20CD1'), null);
   assert.equal(parse('paralleldrive://payment-return?status=success'), null);
 });
+
+test('Razorpay checkout exposes explicit Return CTA on success and updates fallback link on failure', () => {
+  const rz = readSrc('backend/src/routes/razorpay.ts');
+  assert.ok(rz.includes('id="doneBtn"'), 'manual Return CTA exists for Chrome Custom Tabs');
+  assert.ok(rz.includes("doneBtn.style.display = 'block'"));
+  assert.ok(rz.includes("returnLink.style.display = 'none'"), 'cancel link hidden after payment succeeds');
+  assert.ok(rz.includes('returnLink.href = returnUrl;'), 'fallback link updated to failed/success status');
+});
+
+test('ProPaywallModal keeps checkout statusMsg pinned in footer above purchaseBtn', () => {
+  const modal = readSrc('frontend/src/components/ProPaywallModal.tsx');
+  const footerStart = modal.indexOf('<View style={styles.footer}>');
+  const purchaseBtnAt = modal.indexOf('styles.purchaseBtn', footerStart);
+  const statusAt = modal.indexOf('{statusMsg &&', footerStart);
+  assert.ok(footerStart > -1 && purchaseBtnAt > footerStart);
+  assert.ok(statusAt > footerStart && statusAt < purchaseBtnAt,
+    'statusMsg must render inside sticky footer above the CTA button');
+});
+
+test('ActiveDriveScreen treats offline freshness cleanly and pads ScrollView above floating dock', () => {
+  const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  assert.ok(screen.includes("const partnerOffline = freshness === 'offline';"));
+  assert.ok(screen.includes("freshness !== 'live'"), 'stale styling must apply to offline/none too');
+  assert.ok(screen.includes('Has Gone Quiet'), 'offline Theirs tap explains stopped updates');
+  assert.ok(screen.includes('partnerLocation: partner?.location ?? previewPartnerLocation'),
+    'meetEntryBlock distinguishes offline partner from missing fix');
+  assert.ok(screen.includes('160 + Math.max(insets.bottom, 12)'),
+    'Drive ScrollView clears floating dock + navigation bar insets');
+});
+

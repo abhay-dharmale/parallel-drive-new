@@ -358,17 +358,6 @@ export default function ProPaywallModal({
               </Text>
             )}
 
-            {statusMsg && (
-              <Text
-                style={[
-                  styles.statusMsg,
-                  { color: statusOk ? colors.success : colors.error },
-                ]}
-              >
-                {statusMsg}
-              </Text>
-            )}
-
             <Text style={[styles.disclosure, { color: colors.onSurfaceVariant }]}>
               Every plan here is one payment with no auto-renew and no trial;
               access starts once payment is verified and top-ups add days on
@@ -392,6 +381,17 @@ export default function ProPaywallModal({
           </ScrollView>
 
           <View style={styles.footer}>
+            {statusMsg && (
+              <Text
+                style={[
+                  styles.statusMsg,
+                  { color: statusOk ? colors.success : colors.error },
+                ]}
+              >
+                {statusMsg}
+              </Text>
+            )}
+
             <TouchableOpacity
               style={[
                 styles.purchaseBtn,

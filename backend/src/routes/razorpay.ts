@@ -305,7 +305,7 @@ razorpayPublicRouter.get(
   body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:32px 20px;background:#f7f5f0;color:#1c2420;text-align:center}
   .card{max-width:420px;margin:0 auto;background:#fff;border:1px solid #e3ded2;border-radius:16px;padding:28px 22px}
   h1{font-size:20px;margin:0 0 8px} p{font-size:14px;line-height:1.5;color:#4a554e}
-  button{font-size:16px;font-weight:700;padding:14px 22px;border:0;border-radius:12px;background:#14532d;color:#fff;width:100%}
+  button,a.btn{display:block;box-sizing:border-box;text-decoration:none;font-size:16px;font-weight:700;padding:14px 22px;border:0;border-radius:12px;background:#14532d;color:#fff;width:100%}
   a{color:#14532d;font-weight:600}
 </style>
 </head>
@@ -315,16 +315,34 @@ razorpayPublicRouter.get(
   <p>${escapeHtml(plan.title)} · ₹${escapeHtml(amountInr)} · one payment, no auto-renew.<br>
   You pay, your partner rides free.</p>
   <button id="pay" type="button">Pay ₹${escapeHtml(amountInr)}</button>
+  <a id="doneBtn" class="btn" style="display:none" href="paralleldrive://payment-return?status=success&amp;order_id=${escapeHtml(orderId)}">Return to Parallel Drive</a>
   <p id="note">Secure checkout by Razorpay (UPI, cards, netbanking).<br>
   After paying you will return to the app, where Pro is verified on our server.</p>
-  <p><a href="paralleldrive://payment-return?status=cancelled&amp;order_id=${escapeHtml(orderId)}">Cancel and return to the app</a></p>
+  <p><a id="returnLink" href="paralleldrive://payment-return?status=cancelled&amp;order_id=${escapeHtml(orderId)}">Cancel and return to the app</a></p>
 </div>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
   var orderId = ${JSON.stringify(orderId)};
+  var payBtn = document.getElementById('pay');
+  var doneBtn = document.getElementById('doneBtn');
+  var noteEl = document.getElementById('note');
+  var returnLink = document.getElementById('returnLink');
   function back(status) {
-    window.location.href = 'paralleldrive://payment-return?status=' + status +
+    var returnUrl = 'paralleldrive://payment-return?status=' + status +
       '&order_id=' + encodeURIComponent(orderId);
+    returnLink.href = returnUrl;
+    if (status === 'success') {
+      payBtn.style.display = 'none';
+      doneBtn.href = returnUrl;
+      doneBtn.style.display = 'block';
+      noteEl.textContent = 'Payment received — tap above to return to Parallel Drive and unlock Pro.';
+      returnLink.style.display = 'none';
+    } else if (status === 'failed') {
+      noteEl.textContent = 'Payment did not go through. Nothing was charged.';
+      payBtn.textContent = 'Try again';
+      returnLink.textContent = 'Return to Parallel Drive';
+    }
+    window.location.href = returnUrl;
   }
   var rzp = new Razorpay({
     key: ${JSON.stringify(keyId)},
@@ -338,7 +356,7 @@ razorpayPublicRouter.get(
     modal: { ondismiss: function () { back('cancelled'); } }
   });
   rzp.on('payment.failed', function () { back('failed'); });
-  document.getElementById('pay').addEventListener('click', function () { rzp.open(); });
+  payBtn.addEventListener('click', function () { rzp.open(); });
   rzp.open();
 </script>
 </body>

@@ -964,7 +964,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     ? nowTick
     : appState.partnerLastFixAt;
   const freshness = partnerFreshness(partnerLastFixAt, nowTick);
-  const partnerStale = freshness === 'stale' || freshness === 'paused';
+  const partnerStale = freshness !== 'live';
+  const partnerOffline = freshness === 'offline';
   // Puck hides after 2 minutes without a fix — evaluated against the
   // ticking clock, not a memo keyed on values that stop changing
   // exactly when the partner dies (the old memo-dead hide, D3).
@@ -1407,6 +1408,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       });
       return;
     }
+    if (freshness === 'offline' && (partner?.location || previewPartnerLocation)) {
+      notify({
+        id: `partner-route-offline-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: `${activePartnerName} Has Gone Quiet`,
+        message: 'Their location stopped updating — waiting for a fresh fix.',
+        duration: 4000,
+      });
+      return;
+    }
     if (!partnerMapLocation || freshness === 'offline' || freshness === 'none') {
       notify({
         id: `partner-route-noloc-${Date.now()}`,
@@ -1429,7 +1441,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     const block = meetEntryBlock({
-      partnerLocation: partnerMapLocation,
+      partnerLocation: partner?.location ?? previewPartnerLocation,
       myLocation,
       partnerLastFixAt,
       now: Date.now(),
@@ -1749,11 +1761,29 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={`${activePartnerName} ${partnerStale ? 'last seen' : 'is live'}. Tap to open status and vibe menu.`}
+                accessibilityLabel={`${activePartnerName} ${partnerOffline ? 'is offline' : partnerStale ? 'last seen' : 'is live'}. Tap to open status and vibe menu.`}
               >
-                <View style={styles.mintDot} />
-                <Text style={[styles.partnerLiveText, { color: isDark ? '#5CE0A8' : '#0F4D38' }]}>
-                  {activePartnerName} · {partnerStale ? 'last seen' : 'live'}
+                <View
+                  style={[
+                    styles.mintDot,
+                    partnerStale && { backgroundColor: partnerOffline ? '#94A3B8' : '#F59E0B' },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.partnerLiveText,
+                    {
+                      color: partnerOffline
+                        ? colors.onSurfaceVariant
+                        : partnerStale
+                          ? '#F59E0B'
+                          : isDark
+                            ? '#5CE0A8'
+                            : '#0F4D38',
+                    },
+                  ]}
+                >
+                  {activePartnerName} · {partnerOffline ? 'offline' : partnerStale ? 'last seen' : 'live'}
                 </Text>
               </TouchableOpacity>
 
@@ -2262,7 +2292,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           {(!isNavigating || navMinimized) && (
             <ScrollView
               style={styles.driveScroll}
-              contentContainerStyle={[styles.driveScrollContent, { paddingBottom: 160 }]}
+              contentContainerStyle={[
+                styles.driveScrollContent,
+                { paddingBottom: 160 + Math.max(insets.bottom, 12) },
+              ]}
               showsVerticalScrollIndicator={false}
             >
               {/* If navigation is active but minimized, show Tap-to-Expand banner */}
@@ -2499,16 +2532,28 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       <View
                         style={[
                           styles.partnerLiveDot,
-                          { backgroundColor: partnerStale ? '#F59E0B' : '#22C55E' },
+                          {
+                            backgroundColor: partnerOffline
+                              ? '#94A3B8'
+                              : partnerStale
+                                ? '#F59E0B'
+                                : '#22C55E',
+                          },
                         ]}
                       />
                       <Text
                         style={[
                           styles.partnerLiveLabelText,
-                          { color: partnerStale ? '#F59E0B' : '#22C55E' },
+                          {
+                            color: partnerOffline
+                              ? colors.onSurfaceVariant
+                              : partnerStale
+                                ? '#F59E0B'
+                                : '#22C55E',
+                          },
                         ]}
                       >
-                        {partnerStale ? 'Last seen' : 'Live'}
+                        {partnerOffline ? 'Offline' : partnerStale ? 'Last seen' : 'Live'}
                       </Text>
                     </View>
                   </TouchableOpacity>
