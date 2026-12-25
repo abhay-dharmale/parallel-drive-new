@@ -225,7 +225,18 @@ function LiveMusicScrubber(props: {
   );
 }
 
-function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPreviewProps } = {}): React.ReactElement {
+function MusicTabInner({
+  previewOverrides,
+  // PR-6: content padding below the last row. ActiveDriveScreen
+  // sizes it for dock + pinned vibe bar (musicListBottomPadding);
+  // the 160 default preserves the pre-PR-6 dock-only clearance for
+  // previews. A plain number, so the memoised tab only re-renders
+  // if the safe-area inset itself changes.
+  bottomContentPadding = 160,
+}: {
+  previewOverrides?: MusicTabPreviewProps;
+  bottomContentPadding?: number;
+} = {}): React.ReactElement {
   const { colors, isDark } = useTheme();
   useRenderCounter('MusicTab');
   // PR #41 narrow subscriptions: GPS fixes, partner fixes and
@@ -2634,8 +2645,11 @@ function MusicTabInner({ previewOverrides }: { previewOverrides?: MusicTabPrevie
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
         ListHeaderComponent={listHeaderElement}
-        contentContainerStyle={[styles.resultsListContent, { paddingBottom: 160 }]}
-        scrollIndicatorInsets={{ bottom: 120 }}
+        contentContainerStyle={[
+          styles.resultsListContent,
+          { paddingBottom: bottomContentPadding },
+        ]}
+        scrollIndicatorInsets={{ bottom: Math.max(0, bottomContentPadding - 40) }}
         style={styles.resultsArea}
         initialNumToRender={VISIBLE_PAGE_SIZE}
         maxToRenderPerBatch={VISIBLE_PAGE_SIZE}

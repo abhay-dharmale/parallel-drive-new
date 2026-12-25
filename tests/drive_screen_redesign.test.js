@@ -133,7 +133,7 @@ describe('Drive screen layout (PR #39)', () => {
     const dest = screen.indexOf('Destination card + Start Navigation');
     const partner = screen.indexOf('Partner card (PR #39');
     const music = screen.indexOf('Music mini-player (PR #39)');
-    const vibes = screen.indexOf('Standard Quick Vibes Bar');
+    const vibes = screen.indexOf('Quick vibes bar (PR-6'); // extracted DriverVibeBar, same slot
     assert.ok(dest > 0 && dest < partner && partner < music && music < vibes);
   });
 

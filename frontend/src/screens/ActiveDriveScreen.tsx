@@ -63,6 +63,11 @@ import DriveMap from '../components/DriveMap';
 import { useMapStyle } from '../components/MapActionBar';
 import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
 import StatusSheet from '../components/StatusSheet';
+import DriverVibeBar, {
+  musicListBottomPadding,
+  musicVibeBarBottomOffset,
+  shouldShowMusicVibeBar,
+} from '../components/DriverVibeBar';
 import SessionContinuationModal from '../components/SessionContinuationModal';
 import RouteProposalModal from '../components/RouteProposalModal';
 import NavInviteModal from '../components/NavInviteModal';
@@ -82,7 +87,6 @@ import {
   invokeDriveTransport,
   dismissDriveNotification,
 } from '../services/driveNotificationService';
-import { VIBE_EMOJI } from '../utils/vibes';
 import {
   formatDistanceDisplay,
 } from '../utils/proximitySmoothing';
@@ -358,6 +362,28 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [activeTab]);
   const [destModalOpen, setDestModalOpen] = useState(false);
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
+  // One opener for both tabs' quick bars (PR-6). Setting the same
+  // boolean true twice is a no-op, so a double-tap on "More"
+  // cannot stack sheets; the sheet itself is screen-level below.
+  const openStatusSheet = useCallback(() => setStatusSheetOpen(true), []);
+  // Pinned-above-dock placement for the Music copy of the bar
+  // (PR-6). Memoised on the inset so the memoised bar does not
+  // re-render with this screen's GPS/freshness ticks.
+  const musicVibeBarStyle = useMemo(
+    () => ({
+      position: 'absolute' as const,
+      left: 0,
+      right: 0,
+      bottom: musicVibeBarBottomOffset(insets.bottom),
+      // Above the dock container (zIndex 100): its 120-high
+      // gradient scrim would otherwise paint over the bar's lower
+      // half. The bar never overlaps the dock pill itself (8 gap),
+      // and the StatusSheet overlay (zIndex 1000) still covers it.
+      zIndex: 110,
+      elevation: 7,
+    }),
+    [insets.bottom]
+  );
   const [isNavigating, setIsNavigating] = useState(false);
   const [navMinimized, setNavMinimized] = useState(false);
   // Partner map mode (PR #33): ONE journey state — 'meet' makes the
@@ -2713,69 +2739,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 />
               )}
 
-              {/* Standard Quick Vibes Bar (Bespoke Custom Vector Icon System) */}
-              <View style={[styles.driverVibeBar, { backgroundColor: isDark ? 'rgba(15, 22, 49, 0.95)' : 'rgba(255, 255, 255, 0.95)', borderColor: colors.line }]}>
-                <TouchableOpacity
-                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.jamming, 'Jamming')}
-                  style={styles.quickVibeBtn}
-                  accessibilityRole="button"
-                  accessibilityLabel="Send jamming vibe"
-                >
-                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(99, 102, 241, 0.18)' : 'rgba(27, 70, 245, 0.1)' }]}>
-                    <AppIcon name="jamming" size={18} color={colors.cobalt} />
-                  </View>
-                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Jam</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.lowFuel, 'Low fuel')}
-                  style={styles.quickVibeBtn}
-                  accessibilityRole="button"
-                  accessibilityLabel="Send fuel vibe"
-                >
-                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(245, 158, 11, 0.16)' : 'rgba(245, 158, 11, 0.12)' }]}>
-                    <AppIcon name="low-fuel" size={18} color="#F59E0B" />
-                  </View>
-                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Fuel</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.pitStop, 'Pit stop')}
-                  style={styles.quickVibeBtn}
-                  accessibilityRole="button"
-                  accessibilityLabel="Send pit stop vibe"
-                >
-                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.1)' }]}>
-                    <AppIcon name="pit-stop" size={18} color="#EF4444" />
-                  </View>
-                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Stop</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={() => handleSendDriverVibe(VIBE_EMOJI.coffee, 'Coffee')}
-                  style={styles.quickVibeBtn}
-                  accessibilityRole="button"
-                  accessibilityLabel="Send coffee vibe"
-                >
-                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(16, 185, 129, 0.16)' : 'rgba(15, 77, 56, 0.1)' }]}>
-                    <AppIcon name="coffee" size={18} color={isDark ? '#5CE0A8' : '#0F4D38'} />
-                  </View>
-                  <Text style={[styles.quickVibeLabel, { color: colors.textPrimary }]}>Coffee</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={() => setStatusSheetOpen(true)}
-                  style={[styles.quickVibeBtn, styles.quickVibeMoreBtn]}
-                  accessibilityRole="button"
-                  accessibilityLabel="More vibes"
-                  hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
-                >
-                  <View style={[styles.quickVibeIconPill, { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(10, 18, 48, 0.06)' }]}>
-                    <AppIcon name="more" size={18} color={colors.cobalt} />
-                  </View>
-                  <Text style={[styles.quickVibeLabel, { color: colors.cobalt }]}>More</Text>
-                </TouchableOpacity>
-              </View>
+              {/* Quick vibes bar (PR-6: extracted to DriverVibeBar,
+                  rendered identically on Drive here and pinned above
+                  the dock on Music; same handlers, no new send path) */}
+              <DriverVibeBar
+                testID="drive-vibe-bar"
+                isDark={isDark}
+                lineColor={colors.line}
+                cobaltColor={colors.cobalt}
+                textColor={colors.textPrimary}
+                onSendVibe={handleSendDriverVibe}
+                onMore={openStatusSheet}
+                style={styles.driveVibeBarSpacing}
+              />
             </ScrollView>
           )}
         </View>
@@ -2794,9 +2770,35 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             activeTab !== 'music' && styles.hiddenTabContent,
           ]}
         >
-          {hasVisitedMusicTab && <MusicTab />}
+          {hasVisitedMusicTab && (
+            <MusicTab bottomContentPadding={musicListBottomPadding(insets.bottom)} />
+          )}
         </View>
       </View>
+
+      {/* ── Quick vibes bar on Music (PR-6, plan §6 option 1): the
+          same DriverVibeBar as Drive, pinned above the dock, same
+          handleSendDriverVibe + screen-level StatusSheet below.
+          Hiding rules match the dock: keyboard open or navigating
+          full-screen hides both. MusicTab's bottom padding is
+          sized for bar+dock so the last row scrolls clear. ── */}
+      {shouldShowMusicVibeBar({
+        activeTab,
+        isKeyboardVisible,
+        isNavigating,
+        navMinimized,
+      }) && (
+        <DriverVibeBar
+          testID="music-vibe-bar"
+          isDark={isDark}
+          lineColor={colors.line}
+          cobaltColor={colors.cobalt}
+          textColor={colors.textPrimary}
+          onSendVibe={handleSendDriverVibe}
+          onMore={openStatusSheet}
+          style={musicVibeBarStyle}
+        />
+      )}
 
       {/* ── 2027 Floating Bottom Dock (hidden when keyboard is open or navigating full-screen) ── */}
       {!isKeyboardVisible && (!isNavigating || navMinimized) && (
@@ -3496,40 +3498,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 2,
   },
-  driverVibeBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    marginHorizontal: 20,
-    paddingVertical: 8,
-    paddingHorizontal: 6,
-    borderRadius: BorderRadius.full,
-    borderWidth: 1,
+  driveVibeBarSpacing: {
     marginTop: 4,
     marginBottom: 12,
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 10,
-    elevation: 3,
-  },
-  quickVibeBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  quickVibeEmoji: {
-    fontSize: 22,
-    lineHeight: 26,
-  },
-  quickVibeLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  quickVibeMoreBtn: {
-    paddingHorizontal: 8,
   },
   partnerRadar: {
     borderRadius: 999,
@@ -3981,14 +3952,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     marginTop: 1,
-  },
-  quickVibeIconPill: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 3,
   },
   // ── PR #39 approved redesign ──
   sageWashBtn: {
