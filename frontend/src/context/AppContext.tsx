@@ -87,6 +87,15 @@ import {
   shouldPollPersistedPartnerLocation,
 } from '../services/networkResilience';
 import { createSelectorStore } from '../utils/selectorStore';
+import {
+  foregroundResyncDecision,
+  heartbeatWatchdogDue,
+  CHANNEL_PROBE_TIMEOUT_MS,
+  CRITICAL_QUEUE_TTL_MS,
+  CRITICAL_QUEUE_MAX,
+  CRITICAL_SEND_TIMEOUT_MS,
+  criticalQueueKey,
+} from '../services/syncRecovery';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -931,6 +940,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Dispatched only when the derived value changes, so a healthy
   // drive pays nothing for this.
   const channelSubscribedRef = useRef(false);
+  // PR-2 sync recovery: foreground resync bookkeeping. The heartbeat
+  // and reconcile closures live inside setupChannel; these refs let
+  // the foreground handler kick the CURRENT session's instances
+  // without recreating the channel.
+  const lastForegroundResyncAtRef = useRef(0);
+  const backgroundedAtRef = useRef<number | null>(null);
+  const heartbeatControlRef = useRef<{
+    sessionId: string;
+    kick: () => void;
+    lastTickAt: () => number;
+  } | null>(null);
+  const heartbeatGenerationRef = useRef(0);
+  const reconcileRef = useRef<{ sessionId: string; run: () => Promise<void> } | null>(null);
   const heartbeatFailuresRef = useRef(0);
   const connectionQualityRef = useRef<AppState['connectionQuality']>('live');
   const deriveConnectionQuality = useCallback(() => {
@@ -3334,6 +3356,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
       });
 
+      // ── Sync probe (PR-2 zombie detection) ────────────────────
+      // Foreground return probes the socket with a broadcast; the
+      // partner acks. Send-resolution alone proves the socket took
+      // the frame; the ack also proves the partner path is alive.
+      channel.on('broadcast', { event: 'sync_probe' }, ({ payload }) => {
+        const senderId = (payload as { sourceUserId?: unknown })?.sourceUserId;
+        if (!isFromPartner(senderId)) return;
+        channel.send({
+          type: 'broadcast',
+          event: 'sync_probe_ack',
+          payload: { sourceUserId: userRef.current?.id },
+        }).catch(() => {});
+      });
+      channel.on('broadcast', { event: 'sync_probe_ack' }, ({ payload }) => {
+        const senderId = (payload as { sourceUserId?: unknown })?.sourceUserId;
+        if (!isFromPartner(senderId)) return;
+        partnerBroadcastRxAtRef.current = Date.now();
+      });
+
       // ── Authoritative Session Reconciliation ──────────────────
       const reconcileSession = async () => {
         if (channelRef.current !== channel) return;
@@ -3690,6 +3731,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // that throw as a network failure and block the app behind a
       // "Connection Error" screen).
       let channelPoisoned = false;
+      reconcileRef.current = { sessionId, run: reconcileSession };
+
       try {
       channel.on(
         'postgres_changes',
@@ -3825,6 +3868,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       let heartbeatStopped = false;
       let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
       let heartbeatInFlight = false;
+      let heartbeatLastTickAt = 0;
+      // Generation guard: a rebuilt channel's heartbeat supersedes
+      // the old closure (which stops), but the CURRENT generation
+      // never stops just because channelRef moved — heartbeat is
+      // session-scoped REST, independent of the socket (PR-2).
+      const heartbeatGeneration = ++heartbeatGenerationRef.current;
       const stopHeartbeat = () => {
         heartbeatStopped = true;
         if (heartbeatTimer) clearTimeout(heartbeatTimer);
@@ -3832,15 +3881,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       };
       const scheduleHeartbeat = (delayMs: number) => {
         if (heartbeatStopped) return;
+        if (heartbeatTimer) clearTimeout(heartbeatTimer);
         heartbeatTimer = setTimeout(() => {
+          heartbeatTimer = null;
           void runHeartbeat();
         }, delayMs);
       };
       const runHeartbeat = async () => {
-        if (heartbeatStopped || channelRef.current !== channel) {
+        if (
+          heartbeatStopped ||
+          heartbeatGeneration !== heartbeatGenerationRef.current ||
+          activeSessionIdRef.current !== sessionId
+        ) {
           stopHeartbeat();
           return;
         }
+        heartbeatLastTickAt = Date.now();
         if (heartbeatInFlight) {
           scheduleHeartbeat(heartbeatDelayMs(heartbeatFailuresRef.current));
           return;
@@ -4018,12 +4074,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         }
       };
+      heartbeatControlRef.current = {
+        sessionId,
+        kick: () => {
+          if (heartbeatTimer) clearTimeout(heartbeatTimer);
+          heartbeatTimer = null;
+          void runHeartbeat();
+        },
+        lastTickAt: () => heartbeatLastTickAt,
+      };
       scheduleHeartbeat(20_000);
 
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
         if (channelRef.current !== channel) {
-          stopHeartbeat();
           return;
         }
 
@@ -4211,17 +4275,32 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     handleMyLocationUpdate,
   ]);
 
-  // ── Foreground channel recovery ─────────────────────────────────
-  // A realtime socket that drops while the app is backgrounded
-  // (carrier switching, OEM process freezes) had no recovery path:
-  // the app returned to the foreground still holding a dead channel
-  // and silently stopped receiving the partner. On return to
-  // 'active', verify the channel; if it is closed/errored/gone,
-  // remove the corpse (setupChannel refuses to replace a channel it
-  // still holds) and rebuild — the fresh channel's SUBSCRIBED
-  // callback reconciles everything, including location state.
+  // ── Foreground sync recovery (PR-2) ───────────────────────────
+  // Minimising killed partner + all sync and never recovered: a
+  // half-open socket still reports 'joined', so the old recovery
+  // declared it healthy and did nothing. Now EVERY foreground
+  // return with a live session resyncs — reconcile server truth,
+  // kick heartbeat immediately, flush queued broadcasts, re-seed
+  // partner fix via persisted poll — and probes the socket with a
+  // timed broadcast; probe failure or a terminal channel state
+  // rebuilds the channel. Deduped 5s against shade/dialog flaps.
+  // Cost per return: 1 heartbeat + 1 reconcile + 1 probe, bounded.
   useEffect(() => {
+    const rebuild = (sessionId: string, userId: string) => {
+      const channel = channelRef.current;
+      if (channel) {
+        supabase.removeChannel(channel);
+        channelRef.current = null;
+        setActiveChannel(null);
+      }
+      channelSubscribedRef.current = false;
+      setupChannelRef.current?.(sessionId, userId);
+    };
     const subscription = RNAppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background') {
+        backgroundedAtRef.current = Date.now();
+        return;
+      }
       if (nextState !== 'active') return;
       const sessionId = activeSessionIdRef.current;
       const userId = userRef.current?.id;
@@ -4229,24 +4308,74 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const channel = channelRef.current as
         | (RealtimeChannel & { state?: string })
         | null;
-      const channelState = channel?.state;
-      if (
-        channel &&
-        channelState !== 'closed' &&
-        channelState !== 'errored' &&
-        channelState !== 'leaving'
-      ) {
-        return; // Socket healthy — nothing to recover.
+      const action = foregroundResyncDecision({
+        nowMs: Date.now(),
+        lastResyncAtMs: lastForegroundResyncAtRef.current,
+        hasSession: true,
+        channelState: channel?.state,
+        hasChannel: !!channel,
+      });
+      if (action === 'skip') return;
+      lastForegroundResyncAtRef.current = Date.now();
+      backgroundedAtRef.current = null;
+      if (action === 'rebuild' || !channel) {
+        rebuild(sessionId, userId);
+        return;
       }
-      if (channel) {
-        supabase.removeChannel(channel);
-        channelRef.current = null;
-        setActiveChannel(null);
+      // Honest UI while resyncing: never claim live on a socket we
+      // have not verified since backgrounding.
+      if (connectionQualityRef.current === 'live') {
+        connectionQualityRef.current = 'weak';
+        dispatch({ type: 'SET_CONNECTION_QUALITY', payload: 'weak' });
       }
-      setupChannelRef.current?.(sessionId, userId);
+      // Partner re-seed: force the heartbeat's persisted-location
+      // poll (S1 gate would skip it on a stale receipt stamp).
+      partnerBroadcastRxAtRef.current = 0;
+      const control = heartbeatControlRef.current;
+      if (control && control.sessionId === sessionId) {
+        // Immediate heartbeat on every return; the watchdog case
+        // (no tick >45s, timer frozen/killed in background) is
+        // exactly why this cannot wait for the next schedule.
+        void heartbeatWatchdogDue(Date.now(), control.lastTickAt());
+        control.kick();
+      }
+      if (reconcileRef.current?.sessionId === sessionId) {
+        reconcileRef.current.run().catch(console.warn);
+      }
+      flushQueuedBroadcasts(channel);
+      // Zombie probe: a send that does not resolve 'ok' inside the
+      // budget means the socket is half-open — rebuild once. An
+      // old-build partner simply never acks; send resolution is
+      // the rebuild criterion, ack only refreshes liveness.
+      const probeChannel = channel;
+      Promise.race([
+        probeChannel.send({
+          type: 'broadcast',
+          event: 'sync_probe',
+          payload: { sourceUserId: userId },
+        }),
+        new Promise<string>((resolve) =>
+          setTimeout(() => resolve('cap'), CHANNEL_PROBE_TIMEOUT_MS)
+        ),
+      ])
+        .then((result) => {
+          if (channelRef.current !== probeChannel) return;
+          if (result === 'ok') {
+            channelSubscribedRef.current = true;
+            deriveConnectionQuality();
+            flushQueuedBroadcasts(probeChannel);
+          } else if (activeSessionIdRef.current === sessionId) {
+            rebuild(sessionId, userId);
+          }
+        })
+        .catch(() => {
+          if (channelRef.current === probeChannel && activeSessionIdRef.current === sessionId) {
+            rebuild(sessionId, userId);
+          }
+        });
     });
     return () => subscription.remove();
-  }, []);
+  }, [deriveConnectionQuality]);
 
   // ── Background-safe music routing (PR #23) ───────────────────────
   // When the app backgrounds with a song playing through the YouTube
@@ -4928,6 +5057,14 @@ const queuedBroadcasts = new OfflineQueue<{
   payload: Record<string, unknown>;
 }>(8, 60_000);
 
+// PR-2 critical queue: destination/route/nav/session decisions must
+// not vanish into a zombie socket or a backgrounded partner. Same
+// bounded/deduped queue, longer TTL; latest intent wins per surface.
+const criticalQueuedBroadcasts = new OfflineQueue<{
+  event: string;
+  payload: Record<string, unknown>;
+}>(CRITICAL_QUEUE_MAX, CRITICAL_QUEUE_TTL_MS);
+
 export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
   // A flush usually runs mid-reconnect, exactly when a send is most
   // likely to fail; a failed send used to be dropped (drain had
@@ -4940,6 +5077,21 @@ export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
   const requeue = (item: Parameters<typeof queuedBroadcasts.requeue>[0]) => {
     if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());
   };
+  const requeueCritical = (item: Parameters<typeof criticalQueuedBroadcasts.requeue>[0]) => {
+    if (generation === queuedBroadcastsGeneration) {
+      criticalQueuedBroadcasts.requeue(item, Date.now());
+    }
+  };
+  for (const item of criticalQueuedBroadcasts.drain(Date.now())) {
+    channel
+      .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
+      .then(
+        (result) => {
+          if (result !== 'ok') requeueCritical(item);
+        },
+        () => requeueCritical(item)
+      );
+  }
   for (const item of queuedBroadcasts.drain(Date.now())) {
     channel
       .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
@@ -4957,6 +5109,36 @@ let queuedBroadcastsGeneration = 0;
 export function clearQueuedBroadcasts(): void {
   queuedBroadcastsGeneration += 1;
   queuedBroadcasts.clear();
+  criticalQueuedBroadcasts.clear();
+}
+
+/**
+ * Critical broadcast with zombie protection: race the send against
+ * a hard cap — a half-open socket can leave channel.send pending
+ * forever, which read as "accepted just like that" on device.
+ * Failure/timeout queues for flush on resubscribe/foreground.
+ * Returns true when delivered OR queued (delivery is the queue's
+ * job); callers must not claim partner receipt from this alone.
+ */
+async function sendCriticalOrQueue(
+  channel: RealtimeChannel,
+  event: string,
+  payload: Record<string, unknown>,
+  queueKey: string
+): Promise<boolean> {
+  try {
+    const result: unknown = await Promise.race([
+      channel.send({ type: 'broadcast', event, payload }),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve('cap'), CRITICAL_SEND_TIMEOUT_MS)
+      ),
+    ]);
+    if (result === 'ok') return true;
+  } catch {
+    // fall through to queue
+  }
+  criticalQueuedBroadcasts.enqueue(queueKey, { event, payload }, Date.now());
+  return true;
 }
 
 async function sendOrQueue(
@@ -5016,24 +5198,18 @@ export function broadcastDestinationSet(
   if (__DEV__) {
     console.log('[destination_set] broadcasting destination:', destination.name);
   }
-  channel
-    .send({
-      type: 'broadcast',
-      event: 'destination_set',
-      payload: {
-        eventId: `dest-set-${Date.now()}`,
-        destination,
-        userName,
-        sourceUserId: userId,
-        version: Date.now(),
-      },
-    })
-    .then((res) => {
-      if (__DEV__) console.log('[destination_set] broadcast sent result:', res);
-    })
-    .catch((err) => {
-      console.error('[destination_set] broadcast sent error:', err);
-    });
+  void sendCriticalOrQueue(
+    channel,
+    'destination_set',
+    {
+      eventId: `dest-set-${Date.now()}`,
+      destination,
+      userName,
+      sourceUserId: userId,
+      version: Date.now(),
+    },
+    criticalQueueKey.destination
+  );
 }
 
 export function broadcastDestinationClear(
@@ -5041,16 +5217,12 @@ export function broadcastDestinationClear(
   userName: string,
   userId: string
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'destination_cleared',
-    payload: {
+  void sendCriticalOrQueue(channel, 'destination_cleared', {
       eventId: `dest-clr-${Date.now()}`,
       userName,
       sourceUserId: userId,
       version: Date.now(),
-    },
-  });
+    }, criticalQueueKey.destination);
 }
 
 export function broadcastNavigationStarted(
@@ -5058,16 +5230,12 @@ export function broadcastNavigationStarted(
   userName: string,
   userId: string
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'navigation_started',
-    payload: {
+  void sendCriticalOrQueue(channel, 'navigation_started', {
       eventId: `nav-start-${Date.now()}`,
       userName,
       sourceUserId: userId,
       version: Date.now(),
-    },
-  });
+    }, criticalQueueKey.navigation);
 }
 
 export function broadcastNavigationStopped(
@@ -5075,16 +5243,12 @@ export function broadcastNavigationStopped(
   userName: string,
   userId: string
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'navigation_stopped',
-    payload: {
+  void sendCriticalOrQueue(channel, 'navigation_stopped', {
       eventId: `nav-stop-${Date.now()}`,
       userName,
       sourceUserId: userId,
       version: Date.now(),
-    },
-  });
+    }, criticalQueueKey.navigation);
 }
 
 /**
@@ -5106,10 +5270,7 @@ export function broadcastNavigationEnded(
   // destination that never existed.
   journeyKind?: 'meet'
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'navigation_ended',
-    payload: {
+  void sendCriticalOrQueue(channel, 'navigation_ended', {
       eventId: `nav-ended-${Date.now()}`,
       reason,
       byUserId: userId,
@@ -5118,8 +5279,7 @@ export function broadcastNavigationEnded(
       journeyKind,
       sourceUserId: userId,
       version: Date.now(),
-    },
-  });
+    }, criticalQueueKey.navigation);
 }
 
 export function broadcastMusicInvite(
@@ -5166,10 +5326,7 @@ export function broadcastSessionDecision(
   userName?: string,
   sourceUserId?: string
 ): void {
-  channel.send({
-    type: 'broadcast',
-    event: 'session_decision',
-    payload: {
+  void sendCriticalOrQueue(channel, 'session_decision', {
       action,
       leaseExpiresAt,
       maxExpiresAt,
@@ -5177,8 +5334,7 @@ export function broadcastSessionDecision(
       checkinId,
       userName,
       sourceUserId,
-    },
-  }).catch(() => {});
+    }, criticalQueueKey.sessionDecision);
 }
 
 /**
@@ -5411,17 +5567,12 @@ export async function broadcastRouteProposal(
   // round-trip — authFetch awaits a token fetch and the backend may be
   // cold-starting, which made route changes feel frozen for seconds. The
   // local payload already carries the full route identity.
-  let sent = false;
-  try {
-    const res = await channel.send({
-      type: 'broadcast',
-      event: 'route_proposal',
-      payload: broadcastPayload,
-    });
-    sent = res === 'ok';
-  } catch (bErr) {
-    console.warn('[broadcastRouteProposal] Realtime broadcast error:', bErr);
-  }
+  const sent = await sendCriticalOrQueue(
+    channel,
+    'route_proposal',
+    broadcastPayload,
+    criticalQueueKey.routeProposal(broadcastPayload.proposalId)
+  );
 
   // 2. Persist to the backend fire-and-forget (audit trail + the reconnect
   // catch-up path reads it back). Never blocks the live flow.
@@ -5455,24 +5606,19 @@ export async function broadcastRouteDecision(
 ): Promise<boolean> {
   // 1. Broadcast FIRST (same reasoning as broadcastRouteProposal: the
   // partner should see the decision immediately, not after a REST call).
-  let sent = false;
-  try {
-    const res = await channel.send({
-      type: 'broadcast',
-      event: 'route_decision',
-      payload: {
-        proposalId,
-        decision,
-        decisionUserName,
-        decisionUserId,
-        alternativeRouteSummary,
-        timestamp: Date.now(),
-      },
-    });
-    sent = res === 'ok';
-  } catch (bErr) {
-    console.warn('[broadcastRouteDecision] Realtime broadcast error:', bErr);
-  }
+  const sent = await sendCriticalOrQueue(
+    channel,
+    'route_decision',
+    {
+      proposalId,
+      decision,
+      decisionUserName,
+      decisionUserId,
+      alternativeRouteSummary,
+      timestamp: Date.now(),
+    },
+    criticalQueueKey.routeDecision(proposalId)
+  );
 
   // 2. Persist fire-and-forget.
   if (sessionId) {
