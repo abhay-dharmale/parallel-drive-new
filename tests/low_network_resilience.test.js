@@ -209,7 +209,7 @@ test('wiring: scroll fight, clipped subviews, prefetch gating, waiting card', ()
   );
   const map = readSrc('frontend/src/components/DriveMap.tsx');
   assert.ok(map.includes('meet-route-after-source'), 'after-partner leg rendered');
-  assert.ok(map.includes('splitRouteAtWaypoint'), 'split geometry wired');
+  assert.ok(map.includes('splitMeetRoute'), 'split geometry wired');
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
   assert.ok(ctx.includes('flushQueuedBroadcasts(channel)'), 'vibe queue flushes on resubscribe');
   assert.ok(ctx.includes('positionUpdateIsNoop('), 'position coalescing wired');

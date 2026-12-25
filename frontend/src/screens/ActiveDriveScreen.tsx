@@ -1993,6 +1993,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   ? meet.route?.geometry ?? null
                   : null
               }
+              meetLegBoundaryIndex={partnerMapMode === 'meet' && meet.tagCurrent ? meet.route?.legBoundaryIndex ?? null : null}
               partnerIsMeetStop={partnerMapMode === 'meet' && !!myDestination}
               partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
