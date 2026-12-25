@@ -445,23 +445,104 @@ export function theirsChipText(args: {
   const name = args.partnerName;
   if (args.status === 'stale') {
     return args.lastSeenLabel
-      ? `${name} ${args.lastSeenLabel} — route paused`
-      : `Waiting for ${name}'s location — route paused`;
+      ? `Viewing ${name}'s route · ${args.lastSeenLabel} — paused`
+      : `Viewing ${name}'s route · waiting for location — paused`;
   }
   if (args.status === 'error') {
-    return `${name}'s route unavailable — tap to retry`;
+    return `Viewing ${name}'s route unavailable — tap to retry`;
   }
   if (!args.tagCurrent || args.durationSeconds == null) {
     return args.status === 'loading'
-      ? `Loading ${name}'s route…`
-      : `Updating ${name}'s route…`;
+      ? `Viewing ${name}'s route · loading…`
+      : `Viewing ${name}'s route · updating…`;
   }
   const mins = Math.max(1, Math.round(args.durationSeconds / 60));
   const km =
     args.distanceMeters != null
       ? ` · ${(args.distanceMeters / 1000).toFixed(1)} km`
       : '';
-  return `${name}'s route · ${mins} min${km}`;
+  return `Viewing ${name}'s route · ${mins} min${km}`;
+}
+
+// ── View-only theirs (hardening plan §5, PR-5) ──────────────────────
+//
+// Their-route is a VIEW, never a switch: looking at the partner's
+// route must not let one tap start/adopt it. The screen derives
+// every mode-dependent control from this one policy so the matrix
+// is testable without rendering:
+//   none   — my direct journey: alternatives + Start live.
+//   theirs — view-only: alternatives hidden, route taps toast,
+//            Start relabels to exit-the-view-first (one tap exits,
+//            a second, deliberate tap starts mine). Meet stays
+//            actionable — it is the way to act on what you see.
+//            Already navigating my own route? Expand stays live;
+//            viewing theirs never interrupts guidance.
+//   meet   — my actionable journey via/to the partner: Start live,
+//            alternatives hidden (meet IS the journey).
+
+export type StartButtonAction = 'start' | 'expand' | 'exit-view-to-start';
+export type RouteTapAction = 'select' | 'view-only-toast' | 'ignore';
+
+export interface PartnerModeControls {
+  viewOnly: boolean;
+  alternativesVisible: boolean;
+  startButton: StartButtonAction;
+  routeTap: RouteTapAction;
+  /** Meet entry stays reachable from every mode (incl. theirs). */
+  meetActionable: boolean;
+  /** Exiting the mode restores the direct journey controls. */
+  exitRestoresDirect: boolean;
+}
+
+export function partnerModeControls(
+  mode: PartnerMapMode,
+  isNavigating: boolean = false
+): PartnerModeControls {
+  switch (mode) {
+    case 'theirs':
+      return {
+        viewOnly: true,
+        alternativesVisible: false,
+        startButton: isNavigating ? 'expand' : 'exit-view-to-start',
+        routeTap: 'view-only-toast',
+        meetActionable: true,
+        exitRestoresDirect: true,
+      };
+    case 'meet':
+      return {
+        viewOnly: false,
+        alternativesVisible: false,
+        startButton: isNavigating ? 'expand' : 'start',
+        routeTap: 'ignore',
+        meetActionable: true,
+        exitRestoresDirect: true,
+      };
+    default:
+      return {
+        viewOnly: false,
+        alternativesVisible: true,
+        startButton: isNavigating ? 'expand' : 'start',
+        routeTap: 'select',
+        meetActionable: true,
+        exitRestoresDirect: false,
+      };
+  }
+}
+
+/** Banner copy shown while viewing the partner's route. */
+export function theirsViewBannerText(partnerName: string): string {
+  return `Viewing ${partnerName}'s route — view only. Your route hasn't changed.`;
+}
+
+/** Toast for an inert route tap / blocked start in theirs view. */
+export function theirsViewOnlyToast(partnerName: string): {
+  title: string;
+  message: string;
+} {
+  return {
+    title: `Viewing ${partnerName}'s route`,
+    message: 'View only — exit the view to choose or start your own route.',
+  };
 }
 
 // ── Persisted journey intent (audit D14) ────────────────────────────
