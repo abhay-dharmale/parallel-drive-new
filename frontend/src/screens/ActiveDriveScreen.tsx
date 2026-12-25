@@ -102,6 +102,8 @@ import {
   theirsViewOnlyToast,
 } from '../utils/partnerRoute';
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
+import { useTapGuard } from '../hooks/useTapGuard';
+import { newEventId } from '../utils/eventId';
 
 function formatNavDistance(meters: number): string {
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
@@ -651,6 +653,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   // Quick Play/Pause control from the Drive Tab Live Audio Capsule
   const driveResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // PR-4: transport double-tap must not pause+resume (or resume
+  // twice) while the first toggle is still settling.
+  const transportGuard = useTapGuard();
   useEffect(() => {
     return () => {
       if (driveResumeTimerRef.current) {
@@ -659,7 +664,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       }
     };
   }, []);
-  const handleToggleDriveMusicPlayPause = useCallback(async () => {
+  const toggleDriveMusicPlayPauseInner = useCallback(async () => {
     const song = appState.music.currentSong;
     if (!song) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -696,7 +701,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         }
         const nextSeq = (appState.music.eventSeq || 0) + 1;
         const pos = await audioService.getPosition();
-        const eventId = `music-res-${Date.now()}`;
+        const eventId = newEventId('music-res');
         const clockOffset = getClockOffsetMs();
 
         if (channel && appState.user && appState.partner?.isConnected) {
@@ -760,6 +765,16 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       setActiveTab('music');
     }
   }, [appState.music, appState.user, appState.session?.id, appState.partner?.isConnected, channel, dispatch]);
+
+  const handleToggleDriveMusicPlayPause = useCallback(async () => {
+    if (!appState.music.currentSong) return;
+    if (!transportGuard.tryAcquire('drive-transport')) return;
+    try {
+      await toggleDriveMusicPlayPauseInner();
+    } finally {
+      transportGuard.release('drive-transport');
+    }
+  }, [appState.music.currentSong, transportGuard, toggleDriveMusicPlayPauseInner]);
 
   // Copy drive code handler
   const handleCopyCode = useCallback(async () => {
@@ -1140,6 +1155,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [isNavigating, navMinimized]);
 
   // ── Turn-by-turn controls (consume the journey, D1) ───────────────
+  // PR-4 shared tap guard for this screen's primary controls:
+  // start-nav, meet/theirs flip, route proposal, proposal/nav-invite
+  // decisions, destination change, drive transport.
+  const tapGuard = useTapGuard();
   const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
     // View-only theirs: never start (mine or theirs) straight out
@@ -1159,6 +1178,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
     if (navStartGuardRef.current || isNavigating) return; // double-tap (L1)
     if (activeSteps.length === 0) return;
+    if (!tapGuard.tryAcquire('start-navigation', 800)) return;
     navStartGuardRef.current = true;
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     navSpokenStepRef.current = -1;
@@ -1180,7 +1200,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (channel && partner?.isConnected && appState.user) {
       broadcastNavigationStarted(channel, appState.user.displayName || 'Driver', appState.user.id);
     }
-  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user, partnerMapMode, activePartnerName, notify]);
+  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user, partnerMapMode, activePartnerName, notify, tapGuard]);
 
   const stopNavigation = useCallback(
     (reason: 'stopped' | 'arrived' = 'stopped') => {
@@ -1207,15 +1227,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   );
 
   const handleAcceptNavInvite = useCallback(() => {
+    const invite = appState.navInvite;
+    if (!invite) return;
+    // PR-4 latch: accept+decline double-tap (or a stale second tap
+    // before the modal unmounts) decides exactly once.
+    if (!tapGuard.tryAcquire(`nav-invite:${invite.at}`)) return;
     dispatch({ type: 'SET_NAV_INVITE', payload: null });
     if (!isNavigating && activeSteps.length > 0) {
       startNavigation();
     }
-  }, [dispatch, isNavigating, activeSteps.length, startNavigation]);
+  }, [appState.navInvite, tapGuard, dispatch, isNavigating, activeSteps.length, startNavigation]);
 
   const handleDeclineNavInvite = useCallback(() => {
+    const invite = appState.navInvite;
+    if (invite && !tapGuard.tryAcquire(`nav-invite:${invite.at}`)) return;
     dispatch({ type: 'SET_NAV_INVITE', payload: null });
-  }, [dispatch]);
+  }, [appState.navInvite, tapGuard, dispatch]);
 
   // Destination set/change/clear from ANY source (me, partner,
   // reconcile) flows through this one consequence handler (D4):
@@ -1415,6 +1442,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [partnerMapLocation, activePartnerName, notify]);
 
   const handleShowPartnerRoute = useCallback(() => {
+    if (!tapGuard.tryAcquire('partner-mode', 700)) return;
     if (partnerMapMode === 'theirs') {
       exitPartnerMode();
       return;
@@ -1455,9 +1483,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setPartnerSheetOpen(false);
     setPartnerMapMode('theirs');
-  }, [partnerMapMode, exitPartnerMode, myDestination, partnerMapLocation, freshness, activePartnerName, notify]);
+  }, [tapGuard, partnerMapMode, exitPartnerMode, myDestination, partnerMapLocation, freshness, activePartnerName, notify]);
 
   const handleShowMeetRoute = useCallback(() => {
+    if (!tapGuard.tryAcquire('partner-mode', 700)) return;
     if (partnerMapMode === 'meet') {
       exitPartnerMode();
       return;
@@ -1500,7 +1529,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setPartnerSheetOpen(false);
     setPartnerMapMode('meet');
   }, [
-    partnerMapMode, exitPartnerMode, partnerMapLocation, myLocation,
+    tapGuard, partnerMapMode, exitPartnerMode, partnerMapLocation, myLocation,
     partnerLastFixAt, locationDenied, activePartnerName, notify,
   ]);
 
@@ -1616,6 +1645,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       return;
     }
     if (partnerMapMode !== 'none') return;
+    // PR-4: re-tapping the selected route (badge or line) is a
+    // no-op, and a burst of alternative taps broadcasts ONE
+    // proposal — the first — instead of a proposal per tap.
+    if (route.id === selectedRouteOption?.id) return;
+    if (!tapGuard.tryAcquire('route-proposal', 800)) return;
     setSelectedRouteId(route.id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
@@ -1625,10 +1659,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       const deltaSec = primaryRoute ? route.durationSeconds - primaryRoute.durationSeconds : 0;
       const deltaMeters = primaryRoute ? route.distanceMeters - primaryRoute.distanceMeters : 0;
 
+      const proposalId = newEventId('prop');
       broadcastRouteProposal(
         channel,
         {
-          proposalId: `prop-${Date.now()}`,
+          proposalId,
           proposerUserId: appState.user?.id,
           proposerName: appState.user?.displayName || 'Driver',
           destinationName: myDestination?.name || 'Destination',
@@ -1644,7 +1679,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       );
 
       notify({
-        id: `prop-sent-${Date.now()}`,
+        id: `prop-sent-${proposalId}`,
         type: 'route',
         priority: 'low',
         title: 'Route Selected',
@@ -1652,7 +1687,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 3000,
       });
     }
-  }, [partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+  }, [tapGuard, selectedRouteOption?.id, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
 
   // Tapping the partner's dashed line in theirs view: inert, with
   // the view-only explanation — never a switch onto their route.
@@ -1672,6 +1707,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const handleAcceptRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
     if (!proposal) return;
+    // PR-4 latch: accept+decline race decides once, one decision
+    // broadcast, even if both taps land before the modal unmounts.
+    if (!tapGuard.tryAcquire(`route-decision:${proposal.id}`)) return;
 
     // Dismiss the popup IMMEDIATELY. It previously stayed on screen until
     // the backend answered the decision POST — on a cold backend that read
@@ -1729,11 +1767,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 5000,
       });
     }
-  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, notify]);
+  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, notify]);
 
   const handleRejectRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
     if (!proposal) return;
+    if (!tapGuard.tryAcquire(`route-decision:${proposal.id}`)) return;
 
     // Dismiss first (see handleAcceptRouteProposal) — never wait on network.
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
@@ -1751,7 +1790,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-  }, [appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
+  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
 
   // Format elapsed time: mm:ss
   // Mini-player transport: stable identities so the memoised card
@@ -2043,6 +2082,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   ? meet.route?.geometry ?? null
                   : null
               }
+              meetLegBoundaryIndex={partnerMapMode === 'meet' && meet.tagCurrent ? meet.route?.legBoundaryIndex ?? null : null}
               partnerIsMeetStop={partnerMapMode === 'meet' && !!myDestination}
               partnerStale={partnerStale}
               onPartnerPress={handlePartnerPress}
@@ -2405,7 +2445,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
                     <TouchableOpacity
                       onPress={() => setDestModalOpen(true)}
-                      style={[styles.changeDestBtn, { borderColor: colors.line }]}
+                      disabled={tapGuard.isBusy('destination-change')}
+                      style={[styles.changeDestBtn, { borderColor: colors.line, opacity: tapGuard.isBusy('destination-change') ? 0.55 : 1 }]}
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                       accessibilityRole="button"
                       accessibilityLabel="Change destination"
@@ -2440,9 +2481,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                               : 'Start Navigation'
                       }
                       disabled={
-                        modeControls.startButton !== 'exit-view-to-start' &&
-                        !isNavigating &&
-                        activeSteps.length === 0
+                        (modeControls.startButton !== 'exit-view-to-start' &&
+                          !isNavigating &&
+                          activeSteps.length === 0) ||
+                        tapGuard.isBusy('start-navigation')
                       }
                       size="md"
                       variant="primary"
@@ -2502,7 +2544,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </View>
                     <TouchableOpacity
                       onPress={() => setDestModalOpen(true)}
-                      style={[styles.changeDestBtn, { borderColor: colors.line }]}
+                      disabled={tapGuard.isBusy('destination-change')}
+                      style={[styles.changeDestBtn, { borderColor: colors.line, opacity: tapGuard.isBusy('destination-change') ? 0.55 : 1 }]}
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
                       <Text style={[styles.changeDestBtnText, { color: colors.cobalt }]}>Add destination</Text>
@@ -2515,7 +2558,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           ? 'Expand Navigation'
                           : `Start Navigation to ${activePartnerName}`
                       }
-                      disabled={!isNavigating && activeSteps.length === 0}
+                      disabled={(!isNavigating && activeSteps.length === 0) || tapGuard.isBusy('start-navigation')}
                       size="md"
                       variant="primary"
                       icon="navigate"
@@ -2545,7 +2588,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               ) : (
                 <TouchableOpacity
                   onPress={() => setDestModalOpen(true)}
-                  style={[styles.addDestPrompt, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line }]}
+                  disabled={tapGuard.isBusy('destination-change')}
+                  style={[styles.addDestPrompt, { backgroundColor: isDark ? colors.surface : colors.surface, borderColor: colors.line, opacity: tapGuard.isBusy('destination-change') ? 0.55 : 1 }]}
                   activeOpacity={0.88}
                   accessibilityRole="button"
                   accessibilityLabel="Set destination"
@@ -2657,8 +2701,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <View style={styles.partnerCardBtnRow}>
                     <TouchableOpacity
                       onPress={handleShowMeetRoute}
+                      disabled={tapGuard.isBusy('partner-mode')}
                       activeOpacity={0.85}
-                      style={[styles.partnerCardBtn, { backgroundColor: sageBtn.backgroundColor, borderColor: sageBtn.borderColor, borderWidth: 1 }]}
+                      style={[styles.partnerCardBtn, { backgroundColor: sageBtn.backgroundColor, borderColor: sageBtn.borderColor, borderWidth: 1, opacity: tapGuard.isBusy('partner-mode') ? 0.55 : 1 }]}
                       accessibilityRole="button"
                       accessibilityState={{ selected: partnerMapMode === 'meet' }}
                       accessibilityLabel={
@@ -2675,8 +2720,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </TouchableOpacity>
                     <TouchableOpacity
                       onPress={handleShowPartnerRoute}
+                      disabled={tapGuard.isBusy('partner-mode')}
                       activeOpacity={0.85}
-                      style={[styles.partnerCardBtn, { backgroundColor: ghostBtn.backgroundColor, borderColor: ghostBtn.borderColor, borderWidth: 1 }]}
+                      style={[styles.partnerCardBtn, { backgroundColor: ghostBtn.backgroundColor, borderColor: ghostBtn.borderColor, borderWidth: 1, opacity: tapGuard.isBusy('partner-mode') ? 0.55 : 1 }]}
                       accessibilityRole="button"
                       accessibilityState={{ selected: partnerMapMode === 'theirs' }}
                       accessibilityLabel={
@@ -2990,6 +3036,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         currentDestination={myDestination}
         userLocation={myLocation}
         onClear={async () => {
+          if (!tapGuard.tryAcquire('destination-change')) return;
+          try {
           // Navigation consequence (stop direct / retarget meet)
           // runs in the one destination-change handler, identical
           // for local and partner clears (D4).
@@ -3011,8 +3059,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           } catch (err) {
             console.warn('[ActiveDrive] destination clear warning:', err);
           }
+          } finally {
+            tapGuard.release('destination-change');
+          }
         }}
         onSelect={async (dest: any) => {
+          if (!tapGuard.tryAcquire('destination-change')) return;
+          try {
           dispatch({ type: 'SET_MY_DESTINATION', payload: dest });
           setDestModalOpen(false);
           try {
@@ -3035,6 +3088,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             }
           } catch (err) {
             console.warn('[ActiveDrive] destination update warning:', err);
+          }
+          } finally {
+            tapGuard.release('destination-change');
           }
         }}
       />

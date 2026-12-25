@@ -47,6 +47,8 @@ export interface RouteOption {
   deltaDurationSeconds: number;
   isPrimary: boolean;
   steps?: RouteStep[];
+  /** Via journeys: coordinate index of router leg boundary (seam). */
+  legBoundaryIndex?: number | null;
 }
 
 export interface RouteResult {
@@ -57,6 +59,7 @@ export interface RouteResult {
   alternatives?: RouteOption[];
   selectedRouteId?: string;
   steps?: RouteStep[];
+  legBoundaryIndex?: number | null;
 }
 
 /**
@@ -355,6 +358,7 @@ function parseValhallaTrip(
 
   const coords: [number, number][] = [];
   const rawManeuvers: any[] = [];
+  let legBoundaryIndex: number | null = null;
   for (const leg of legs) {
     if (!leg?.shape) return null;
     const legCoords = decodePolyline6(leg.shape);
@@ -368,6 +372,7 @@ function parseValhallaTrip(
       rawManeuvers.push({ ...m, begin_shape_index: base + (m.begin_shape_index ?? 0) });
     }
     coords.push(...(coords.length === 0 ? legCoords : legCoords.slice(1)));
+    if (legBoundaryIndex === null && legs.length > 1) legBoundaryIndex = coords.length - 1;
   }
   if (coords.length < 2) return null;
 
@@ -424,6 +429,7 @@ function parseValhallaTrip(
     deltaDurationSeconds: 0,
     isPrimary,
     steps,
+    legBoundaryIndex,
   };
 }
 const MAX_CACHE_ENTRIES = 40;
@@ -885,7 +891,21 @@ export async function fetchDrivingRoute(
               maneuver: { type: mType, modifier: mModifier, location: mLoc, instruction, icon },
             };
           });
+          let osrmLegBoundary: number | null = null;
+          if (Array.isArray(r.legs) && r.legs.length > 1 && geo.coordinates.length > 2) {
+            const target = r.legs[0]?.distance ?? 0;
+            let acc = 0; let bestErr = Math.abs(target);
+            for (let ci = 1; ci < geo.coordinates.length; ci++) {
+              const a = geo.coordinates[ci-1]; const b = geo.coordinates[ci];
+              const dLat=(b[1]-a[1])*Math.PI/180; const dLng=(b[0]-a[0])*Math.PI/180*Math.cos((a[1]+b[1])/2*Math.PI/180);
+              acc += Math.sqrt(dLat*dLat+dLng*dLng)*6371000;
+              const err=Math.abs(acc-target);
+              if (err<bestErr){bestErr=err;osrmLegBoundary=ci;}
+            }
+            if (osrmLegBoundary!==null && (osrmLegBoundary<=0||osrmLegBoundary>=geo.coordinates.length-1)) osrmLegBoundary=null;
+          }
           return {
+            legBoundaryIndex: osrmLegBoundary,
             id: `osrm-${index}`,
             distanceMeters: dist,
             durationSeconds: dur,
@@ -1083,6 +1103,7 @@ export async function fetchDrivingRoute(
       alternatives,
       selectedRouteId: primaryOption?.id,
       steps: primaryOption?.steps,
+      legBoundaryIndex: primaryOption?.legBoundaryIndex ?? null,
     };
 
     // Cache result
