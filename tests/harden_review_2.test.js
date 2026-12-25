@@ -345,3 +345,11 @@ test('ActiveDriveScreen treats offline freshness cleanly and pads ScrollView abo
     'Drive ScrollView clears floating dock + navigation bar insets');
 });
 
+
+test('checkout failed state stays on page for Try again; no-fix partner is Waiting', () => {
+  const rz = readSrc('backend/src/routes/razorpay.ts');
+  assert.ok(rz.includes("if (status !== 'failed') window.location.href = returnUrl;"));
+  const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  assert.ok(drive.includes("partnerNoFix ? 'waiting'"));
+  assert.ok(drive.includes("partnerNoFix ? 'Waiting'"));
+});

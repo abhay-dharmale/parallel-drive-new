@@ -966,6 +966,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const freshness = partnerFreshness(partnerLastFixAt, nowTick);
   const partnerStale = freshness !== 'live';
   const partnerOffline = freshness === 'offline';
+  const partnerNoFix = freshness === 'none';
   // Puck hides after 2 minutes without a fix — evaluated against the
   // ticking clock, not a memo keyed on values that stop changing
   // exactly when the partner dies (the old memo-dead hide, D3).
@@ -1783,7 +1784,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     },
                   ]}
                 >
-                  {activePartnerName} · {partnerOffline ? 'offline' : partnerStale ? 'last seen' : 'live'}
+                  {activePartnerName} · {partnerOffline ? 'offline' : partnerNoFix ? 'waiting' : partnerStale ? 'last seen' : 'live'}
                 </Text>
               </TouchableOpacity>
 
@@ -2553,7 +2554,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           },
                         ]}
                       >
-                        {partnerOffline ? 'Offline' : partnerStale ? 'Last seen' : 'Live'}
+                        {partnerOffline ? 'Offline' : partnerNoFix ? 'Waiting' : partnerStale ? 'Last seen' : 'Live'}
                       </Text>
                     </View>
                   </TouchableOpacity>

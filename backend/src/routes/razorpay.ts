@@ -342,7 +342,9 @@ razorpayPublicRouter.get(
       payBtn.textContent = 'Try again';
       returnLink.textContent = 'Return to Parallel Drive';
     }
-    window.location.href = returnUrl;
+    // Failed: stay on page so Try again / Return are real choices;
+    // auto-redirect would defeat both. Success/cancelled redirect.
+    if (status !== 'failed') window.location.href = returnUrl;
   }
   var rzp = new Razorpay({
     key: ${JSON.stringify(keyId)},
