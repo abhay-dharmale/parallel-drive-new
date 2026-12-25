@@ -46,11 +46,14 @@ test('vibes: every emoji any surface sends resolves to a real label', () => {
 });
 
 test('vibes: sheet, bar, overlay and drive screen share the one map', () => {
+  // PR-6: the drive screen's quick bar moved into DriverVibeBar
+  // (rendered on Drive + Music), so it is the surface that imports
+  // the map now; the screen itself must not rebuild vibes inline.
   for (const rel of [
     'frontend/src/components/StatusSheet.tsx',
     'frontend/src/components/VibeBar.tsx',
     'frontend/src/components/VibeOverlay.tsx',
-    'frontend/src/screens/ActiveDriveScreen.tsx',
+    'frontend/src/components/DriverVibeBar.tsx',
   ]) {
     assert.match(readSrc(rel), /from '\.\.\/utils\/vibes'/, rel);
   }
@@ -58,6 +61,7 @@ test('vibes: sheet, bar, overlay and drive screen share the one map', () => {
   for (const rel of [
     'frontend/src/components/StatusSheet.tsx',
     'frontend/src/components/VibeBar.tsx',
+    'frontend/src/components/DriverVibeBar.tsx',
   ]) {
     assert.doesNotMatch(readSrc(rel), /emoji: '/, rel);
   }
