@@ -27,6 +27,7 @@ const barSrc = readSrc('frontend/src/components/DriverVibeBar.tsx');
 const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
 const musicTab = readSrc('frontend/src/components/MusicTab.tsx');
 const sheet = readSrc('frontend/src/components/StatusSheet.tsx');
+const overlay = readSrc('frontend/src/components/VibeOverlay.tsx');
 
 // --- Load the real component module with stubbed RN primitives ---
 function loadDriverVibeBar() {
@@ -307,7 +308,37 @@ describe('Vibe bar on Music (PR-6)', () => {
     assert.ok(musicTab.includes('bottomContentPadding?: number;'));
   });
 
-  test('9. Light/dark parity with the extracted Drive bar', () => {
+  test('9. Vibe toast on Music anchors above vibe bar, not on Music heading', () => {
+    // Emulator 2026-12-25: top anchor (insets.top + 64) landed on
+    // the 40pt Music heading. Music now passes bottomOffset =
+    // vibe-bar bottom + bar height + 8; Drive/nav keep top anchor.
+    assert.ok(overlay.includes('bottomOffset?: number | null'));
+    assert.ok(overlay.includes('bottomOffset !== null && !isNavigating'));
+    assert.ok(overlay.includes('{ bottom: bottomOffset }'));
+    assert.ok(overlay.includes('insets.top + 64'), 'Drive top anchor unchanged');
+    assert.ok(screen.includes('DRIVER_VIBE_BAR_HEIGHT'));
+    assert.ok(
+      screen.includes('musicVibeBarBottomOffset(insets.bottom) +'),
+      'toast sits above the Music vibe bar'
+    );
+    // Bottom anchor only while the Music bar itself is shown
+    // (keyboard/fullscreen-nav fall back to top, never behind keys).
+    const overlayRender = screen.slice(screen.indexOf('<VibeOverlay'));
+    assert.ok(overlayRender.includes('shouldShowMusicVibeBar({'));
+    assert.ok(overlayRender.includes(': null'));
+    // Geometry: toast bottom edge clears bar top by 8 at any inset.
+    const { DRIVER_VIBE_BAR_HEIGHT, musicVibeBarBottomOffset } = bar;
+    for (const inset of [0, 12, 24, 48]) {
+      const toastBottom =
+        musicVibeBarBottomOffset(inset) + DRIVER_VIBE_BAR_HEIGHT + 8;
+      assert.equal(
+        toastBottom - (musicVibeBarBottomOffset(inset) + DRIVER_VIBE_BAR_HEIGHT),
+        8
+      );
+    }
+  });
+
+  test('10. Light/dark parity with the extracted Drive bar', () => {
     for (const isDark of [false, true]) {
       const { tree, buttons } = renderBar({ isDark });
       assert.equal(

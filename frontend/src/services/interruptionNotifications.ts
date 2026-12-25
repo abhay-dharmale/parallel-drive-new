@@ -35,6 +35,14 @@ export const PARTNER_QUIET_MS = 120_000;
 /** Own sync unhealthy for longer than this = lost. Long enough to
  *  ride out a tunnel / cell handover blip, short enough to matter. */
 export const SYNC_LOST_MS = 30_000;
+/** Confirm window: unhealth must also be observed continuously for
+ *  this long before alerting. The 30s clock anchors at the last
+ *  SUCCESSFUL sync (heartbeat/socket), so a failure first noticed
+ *  late (heartbeat timeout) can cross 30s on its first observation;
+ *  requiring 5s of observed unhealth keeps a brief blip that heals
+ *  inside that window from alerting, while still firing ~35s after
+ *  the last success instead of 70-85s (emulator, 2026-12-25). */
+export const SYNC_LOST_CONFIRM_MS = 5_000;
 
 /** Android channel per kind: alerts interrupt, updates inform. */
 export const INTERRUPTION_CHANNELS = {
@@ -179,14 +187,16 @@ export function interruptionNoticeContent(
  */
 export class InterruptionNotificationPolicy {
   private partnerQuietNotified = false;
-  private syncLostSinceMs: number | null = null;
+  private lastSyncSuccessAtMs: number | null = null;
+  private syncUnhealthySinceMs: number | null = null;
   private syncLostNotified = false;
   private lastNotifiedAtMs = new Map<InterruptionKind, number>();
   private seenDedupeKeys = new Set<string>();
 
   reset(): void {
     this.partnerQuietNotified = false;
-    this.syncLostSinceMs = null;
+    this.lastSyncSuccessAtMs = null;
+    this.syncUnhealthySinceMs = null;
     this.syncLostNotified = false;
     this.lastNotifiedAtMs.clear();
     this.seenDedupeKeys.clear();
@@ -234,27 +244,54 @@ export class InterruptionNotificationPolicy {
    * Own-sync health observation. `healthy` = realtime subscribed
    * AND heartbeat succeeding (partner-fix age is deliberately NOT
    * part of this — that is partner_quiet's signal, and conflating
-   * them double-alerts one root cause). Lost fires once after
-   * SYNC_LOST_MS of continuous unhealth while backgrounded;
+   * them double-alerts one root cause). Lost fires once when the last successful sync is
+   * >SYNC_LOST_MS old and unhealth has been observed for
+   * SYNC_LOST_CONFIRM_MS, while backgrounded;
    * recovery fires once when health returns after a sent alert.
    */
   observeSync(input: {
     nowMs: number;
     foreground: boolean;
     healthy: boolean;
+    /** Time of the last proven sync success (heartbeat OK / socket
+     *  SUBSCRIBED / probe OK). The 30s clock anchors here, NOT at
+     *  the first failed observation — failure detection itself can
+     *  lag 20-35s (heartbeat cadence + timeout), which used to push
+     *  the alert to 70-85s after going offline. */
+    lastSuccessAtMs?: number | null;
   }): InterruptionNotice | null {
+    if (
+      typeof input.lastSuccessAtMs === 'number' &&
+      input.lastSuccessAtMs >= 0 &&
+      (this.lastSyncSuccessAtMs === null ||
+        input.lastSuccessAtMs > this.lastSyncSuccessAtMs)
+    ) {
+      this.lastSyncSuccessAtMs = input.lastSuccessAtMs;
+    }
     if (input.healthy) {
       const wasNotified = this.syncLostNotified;
-      this.syncLostSinceMs = null;
+      // A healthy observation with no explicit success stamp is
+      // itself the success evidence (unit tests / simple callers).
+      if (input.lastSuccessAtMs === undefined) {
+        this.lastSyncSuccessAtMs = input.nowMs;
+      }
+      this.syncUnhealthySinceMs = null;
       this.syncLostNotified = false;
       if (!wasNotified || input.foreground) return null;
       return interruptionNoticeContent('sync_recovered');
     }
-    if (this.syncLostSinceMs === null) {
-      this.syncLostSinceMs = input.nowMs;
+    if (this.syncUnhealthySinceMs === null) {
+      this.syncUnhealthySinceMs = input.nowMs;
+    }
+    // Anchor at last success; before any success this drive, the
+    // first unhealthy observation is the only clock available.
+    const anchorMs = this.lastSyncSuccessAtMs ?? this.syncUnhealthySinceMs;
+    if (input.nowMs - anchorMs <= SYNC_LOST_MS) return null;
+    // Brief-blip guard: a failure first noticed after the 30s mark
+    // must still be unhealthy SYNC_LOST_CONFIRM_MS later.
+    if (input.nowMs - this.syncUnhealthySinceMs < SYNC_LOST_CONFIRM_MS) {
       return null;
     }
-    if (input.nowMs - this.syncLostSinceMs <= SYNC_LOST_MS) return null;
     if (this.syncLostNotified || input.foreground) return null;
     this.syncLostNotified = true;
     return interruptionNoticeContent('sync_lost');

@@ -27,12 +27,19 @@ interface VibeOverlayProps {
   vibe: VibeItem | null;
   onFinished?: () => void;
   isNavigating?: boolean;
+  /** Music tab: anchor above the vibe bar/dock instead of the top.
+   *  The top anchor (insets.top + 64) lands exactly on MusicTab's
+   *  40pt "Music" heading (top bar 56 + padding 8), covering it —
+   *  emulator find 2026-12-25. Null/undefined keeps top anchoring
+   *  (Drive / navigation unchanged). */
+  bottomOffset?: number | null;
 }
 
 export default function VibeOverlay({
   vibe,
   onFinished,
   isNavigating = false,
+  bottomOffset = null,
 }: VibeOverlayProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -133,9 +140,13 @@ export default function VibeOverlay({
   const topOffset = isNavigating
     ? insets.top + 130
     : insets.top + 64;
+  const placement =
+    bottomOffset !== null && !isNavigating
+      ? { bottom: bottomOffset }
+      : { top: topOffset };
 
   return (
-    <View style={[styles.container, { top: topOffset }]} pointerEvents="box-none">
+    <View style={[styles.container, placement]} pointerEvents="box-none">
       <TouchableOpacity
         activeOpacity={0.92}
         onPress={handleDismiss}

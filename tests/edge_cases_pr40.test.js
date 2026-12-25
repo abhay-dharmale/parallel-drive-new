@@ -69,7 +69,7 @@ test('AppContext flushes queued broadcasts on heartbeat recovery and adapts musi
 
   assert.match(
     ctx,
-    /heartbeatFailuresRef\.current = 0;\s*deriveConnectionQuality\(\);\s*if \(channelSubscribedRef\.current && channelRef\.current\) \{\s*flushQueuedBroadcasts\(channelRef\.current\);\s*\}/
+    /heartbeatFailuresRef\.current = 0;\s*lastSyncSuccessAtRef\.current = Date\.now\(\);\s*deriveConnectionQuality\(\);\s*if \(channelSubscribedRef\.current && channelRef\.current\) \{\s*flushQueuedBroadcasts\(channelRef\.current\);\s*\}/
   );
 
   // Ensure music_tick uses dynamic setTimeout rescheduling rather than static setInterval

@@ -64,6 +64,7 @@ import { useMapStyle } from '../components/MapActionBar';
 import VibeOverlay, { VibeItem } from '../components/VibeOverlay';
 import StatusSheet from '../components/StatusSheet';
 import DriverVibeBar, {
+  DRIVER_VIBE_BAR_HEIGHT,
   musicListBottomPadding,
   musicVibeBarBottomOffset,
   shouldShowMusicVibeBar,
@@ -3176,6 +3177,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         vibe={activeVibe}
         onFinished={() => setActiveVibe(null)}
         isNavigating={isNavigating && !navMinimized}
+        bottomOffset={
+          shouldShowMusicVibeBar({
+            activeTab,
+            isKeyboardVisible,
+            isNavigating,
+            navMinimized,
+          })
+            ? musicVibeBarBottomOffset(insets.bottom) +
+              DRIVER_VIBE_BAR_HEIGHT +
+              8
+            : null
+        }
       />
     </SafeAreaView>
   );

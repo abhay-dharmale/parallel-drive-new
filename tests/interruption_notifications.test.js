@@ -26,7 +26,7 @@ function loadTsModule(relPath) {
 const policy = loadTsModule(
   'frontend/src/services/interruptionNotifications.ts'
 );
-const { InterruptionNotificationPolicy, PARTNER_QUIET_MS, SYNC_LOST_MS } =
+const { InterruptionNotificationPolicy, PARTNER_QUIET_MS, SYNC_LOST_MS, SYNC_LOST_CONFIRM_MS } =
   policy;
 
 test('Interruption notification policy (background-hours)', async (t) => {
@@ -128,16 +128,20 @@ test('Interruption notification policy (background-hours)', async (t) => {
       p.observeSync({ nowMs, healthy, foreground });
     assert.equal(at(0, true), null);
     assert.equal(at(1_000, false), null, 'episode starts');
-    assert.equal(at(1_000 + SYNC_LOST_MS, false), null, 'not yet >30s');
-    assert.equal(at(1_000 + SYNC_LOST_MS + 1, false).kind, 'sync_lost');
+    assert.equal(at(SYNC_LOST_MS, false), null, 'not yet >30s since last success');
+    assert.equal(at(SYNC_LOST_MS + 1, false).kind, 'sync_lost');
     assert.equal(at(1_000 + SYNC_LOST_MS + 60_000, false), null, 'once');
     assert.equal(at(200_000, true).kind, 'sync_recovered');
     assert.equal(at(201_000, true), null, 'recovery once');
     // A blip that heals inside 30s never alerts.
     assert.equal(at(300_000, false), null);
     assert.equal(at(310_000, true), null);
-    assert.equal(at(400_000, false), null, 'new episode restarts the clock');
-    assert.equal(at(400_000 + SYNC_LOST_MS + 1, false).kind, 'sync_lost');
+    assert.equal(at(400_000, false), null, 'new episode: confirm window first');
+    assert.equal(
+      at(400_000 + SYNC_LOST_CONFIRM_MS, false).kind,
+      'sync_lost',
+      'last success is old, so confirm window is the only wait'
+    );
   });
 
   await t.test('sync lost in foreground does not consume the alert', () => {
@@ -152,6 +156,52 @@ test('Interruption notification policy (background-hours)', async (t) => {
         .kind,
       'sync_lost'
     );
+  });
+
+  await t.test('sync lost anchors at last success, not first failure (emulator 65s case)', () => {
+    // Airplane at t=0 just after a heartbeat success. Failure is
+    // first OBSERVED at +28s (20s cadence + 8s timeout). Old clock
+    // started there -> alert at 58s + 15s check cadence = 70-85s.
+    const p = new InterruptionNotificationPolicy();
+    const obs = (nowMs, healthy, foreground = false) =>
+      p.observeSync({ nowMs, healthy, foreground, lastSuccessAtMs: 0 });
+    assert.equal(obs(0, true), null);
+    assert.equal(obs(28_000, false), null, 'first failure observed');
+    assert.equal(obs(30_000, false), null, 'not yet >30s since success');
+    assert.equal(obs(32_999, false), null, 'confirm window not yet met');
+    assert.equal(obs(33_000, false).kind, 'sync_lost', 'fires ~33s after last success');
+    assert.equal(obs(90_000, false), null, 'once');
+    assert.equal(
+      p.observeSync({ nowMs: 95_000, healthy: true, foreground: false, lastSuccessAtMs: 95_000 }).kind,
+      'sync_recovered'
+    );
+  });
+
+  await t.test('brief blip first noticed late never alerts', () => {
+    const p = new InterruptionNotificationPolicy();
+    const obs = (nowMs, healthy) =>
+      p.observeSync({ nowMs, healthy, foreground: false, lastSuccessAtMs: 0 });
+    assert.equal(obs(0, true), null);
+    // Socket drops at +31s (past 30s since success) but heals 3s
+    // later, inside the confirm window: no alert, no recovery.
+    assert.equal(obs(31_000, false), null);
+    assert.equal(obs(34_000, true), null, 'healed inside confirm window');
+    // Still unhealthy at confirm boundary does alert.
+    const p2 = new InterruptionNotificationPolicy();
+    const obs2 = (nowMs, healthy) =>
+      p2.observeSync({ nowMs, healthy, foreground: false, lastSuccessAtMs: 0 });
+    assert.equal(obs2(31_000, false), null);
+    assert.equal(obs2(31_000 + SYNC_LOST_CONFIRM_MS - 1, false), null);
+    assert.equal(obs2(31_000 + SYNC_LOST_CONFIRM_MS, false).kind, 'sync_lost');
+  });
+
+  await t.test('sync lost foreground past threshold does not consume, background fires', () => {
+    const p = new InterruptionNotificationPolicy();
+    const obs = (nowMs, foreground) =>
+      p.observeSync({ nowMs, healthy: false, foreground, lastSuccessAtMs: 0 });
+    assert.equal(obs(28_000, true), null);
+    assert.equal(obs(40_000, true), null, 'foreground: in-app pill owns it');
+    assert.equal(obs(41_000, false).kind, 'sync_lost', 'backgrounding earns the alert');
   });
 
   await t.test('event dedupe + cooldowns per kind', () => {
@@ -282,7 +332,8 @@ test('Background-hours wiring contracts', async (t) => {
       assert.ok(ctx.includes(`'${kind}'`), `${kind} wired`);
     }
     assert.ok(ctx.includes('checkInterruptionEpisodes'), 'episode timer');
-    assert.ok(ctx.includes('setInterval(checkInterruptionEpisodes, 15_000)'), '15s local check, no network');
+    assert.ok(ctx.includes('setInterval(checkInterruptionEpisodes, 5_000)'), '5s local check, no network');
+    assert.ok(ctx.includes('lastSyncSuccessAtRef'), 'sync-lost clock anchors at last success');
     assert.ok(ctx.includes('checkPartnerQuiet'), 'partner quiet wired');
     assert.ok(ctx.includes('observeSync'), 'sync lost wired');
     assert.ok(ctx.includes('observePartnerFix'), 'partner recovery wired');
