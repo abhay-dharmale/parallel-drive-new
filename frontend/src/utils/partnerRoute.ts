@@ -224,6 +224,42 @@ export function meetEntryBlock(args: {
   return null;
 }
 
+// ── Journey target (meet / their route) ─────────────────────────────
+
+/** How long a restored journey waits for its driver to load. */
+const JOURNEY_TARGET_GRACE_MS = 30_000;
+
+export type JourneyTargetState = 'ok' | 'waiting' | 'reselect' | 'left' | 'offline';
+
+/**
+ * A journey belongs to one driver. When they leave, the selection
+ * falls back to somebody else; the journey must end then, never
+ * quietly lead to a different person.
+ *   waiting  — restored after a restart, roster not loaded yet
+ *   reselect — still in the drive, but not the one selected
+ */
+export function journeyTargetState(args: {
+  targetId: string | null;
+  /** The target was the selected driver at some point in this journey. */
+  targetSeen: boolean;
+  currentId: string | null;
+  rosterIds: readonly string[];
+  freshness: PartnerFreshness;
+  msInMode: number;
+}): JourneyTargetState {
+  const { targetId, currentId } = args;
+  const inGrace = args.msInMode <= JOURNEY_TARGET_GRACE_MS;
+  if (currentId === null) {
+    if (args.freshness === 'offline') return 'offline';
+    return inGrace ? 'waiting' : 'offline';
+  }
+  if (targetId !== null && targetId !== currentId) {
+    if (args.rosterIds.includes(targetId)) return 'reselect';
+    return args.targetSeen || !inGrace ? 'left' : 'waiting';
+  }
+  return args.freshness === 'offline' ? 'offline' : 'ok';
+}
+
 // ── Arrival / met latch (audit D8) ──────────────────────────────────
 
 export interface ArrivalLatch {

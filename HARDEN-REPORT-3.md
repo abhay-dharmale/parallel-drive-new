@@ -46,3 +46,37 @@ Decisions for Abhay:
 - S28: any member can extend or schedule the end of a group drive. The code says this is intended, so it is unchanged.
 - T-014: the limit of 3 waiting drives per host is a soft cap (two creates at once can pass it). Unchanged.
 
+## Phase 2 — destination, routes, navigation, map
+
+Tests: before 695/695 → after 747/747 with the local database (new: 52) · tsc FE/BE clean
+
+Confirmed breaks fixed:
+- T-101 (S4): a destination from another phone was accepted unchecked. It is now validated, ordered by the server's version, held to the 8 s cooldown when it has none, and limited to 5 changes per 10 s per phone.
+- T-103 (S6): a refused or failed destination change was still shown and announced to the others. It is now saved first and announced after; anything not saved is undone, including open suggestions and their tally.
+- T-104: setting the same destination again created a new version, which closed open route suggestions.
+- T-106: a slow server reply could put an older destination back.
+- T-112 (S5): suggestions were tied to the destination's name only, so two places called "Home" were mixed up.
+- T-113 (S23): a suggestion could be accepted long after its 2 minutes; the banner now closes itself and late votes do not count.
+- T-117 (found here): a destination name of 101–200 characters could be set but never suggested a route for.
+- T-120: on a loop or an out-and-back road the remaining distance could jump to 0 at the start.
+- T-123: "Arrived" could fire far beside the route or across a river, or on a coarse fix. "Rerouting" is spoken once per detour, not every 10 s.
+- T-098 (found here): accepting a "start navigation" prompt while viewing someone's route used the prompt up and did nothing. It now waits until that view is closed.
+- T-110 (found here): when the driver you were meeting left, the route silently switched to another driver. The journey now ends with a notice. Going offline also ends guidance properly.
+- T-119 (found here): a double tap on Stop told the others twice.
+- T-121 (S22): place results from one city were reused in another; fallback requests started together were sent together; failed searches wrote the query and area to the log.
+- T-092 (S21): the map credit was hidden in fullscreen guidance, and a failed map load never recovered.
+
+Suspects disproven (tests kept):
+- T-100, T-108, T-109, T-111: destination change during meet/their route, fetch thresholds, retry and "met" behave correctly.
+- T-102, T-114: destination rights, cooldown, concurrent changes, and vote rules hold on the real route and database.
+- T-128: a partner's position is always rounded to 3 decimals for both routing providers.
+
+Needs a phone: T-098, T-105, T-110, T-118, T-119, T-122, T-092 (see the device script).
+
+Migrations written: none.
+
+Risks / behaviour changes:
+- Changing the destination with no connection is now undone with a message. A driver starting a new drive alone keeps it.
+- **Migration order.** `20261227_group_semantics_phase3.sql` must run after both `session_participants` files, but its name sorts before them. In filename order, or if Phase 1 is re-run later, the database goes back to "the first answer to a route suggestion decides for everyone". Read-only check for the live database; it should return `true`:
+  `select pg_get_functiondef(oid) ilike '%session_route_proposal_votes%' from pg_proc where proname = 'decide_route_proposal';`
+  If it returns `false`, run `20261227_group_semantics_phase3.sql` again.

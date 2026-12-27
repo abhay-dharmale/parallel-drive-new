@@ -419,7 +419,7 @@ test('active drive: roster UI, meet-one target, leave/end, host controls', () =>
   assert.match(activeDrive, /tryAcquire\('code-rotate', 700\)/);
   // Journey intent v2 carries the meet target.
   assert.match(activeDrive, /version: 2,/);
-  assert.match(activeDrive, /targetParticipantId: selectedRecord\?\.userId/);
+  assert.match(activeDrive, /targetParticipantId:\s+journeyTargetRef\.current\?\.id \?\? selectedRecord\?\.userId/);
 });
 
 test('consent copy: exact coords shared with the group, everywhere', () => {

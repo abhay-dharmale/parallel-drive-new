@@ -125,6 +125,7 @@ import {
   navAfterModeExit,
   partnerFreshness,
   partnerPuckVisible,
+  journeyTargetState,
   partnerModeControls,
   resolveBackAction,
   theirsChipText,
@@ -1283,9 +1284,52 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       !destModalOpen &&
       appState.session?.status === 'active' &&
       (activeTab === 'drive' || isNavigating));
+  // Whose journey this is, fixed when the mode starts (or restored).
+  const restoredTargetRef = useRef<string | null>(null);
+  const journeyTargetRef = useRef<{
+    id: string | null;
+    name: string;
+    seen: boolean;
+    since: number;
+  } | null>(null);
+  const currentTargetId = partner?.id ?? null;
+  if (partnerMapMode === 'none') {
+    journeyTargetRef.current = null;
+  } else {
+    if (!journeyTargetRef.current) {
+      journeyTargetRef.current = {
+        id: restoredTargetRef.current,
+        name: 'Your partner',
+        seen: false,
+        since: Date.now(),
+      };
+      restoredTargetRef.current = null;
+    }
+    const target = journeyTargetRef.current;
+    target.id = target.id ?? currentTargetId;
+    if (target.id !== null && target.id === currentTargetId) {
+      target.seen = true;
+      target.name = activePartnerName;
+    }
+  }
+  const journeyTarget = journeyTargetRef.current;
+  const journeyTargetStatus =
+    journeyTarget && !previewOverrides
+      ? journeyTargetState({
+          targetId: journeyTarget.id,
+          targetSeen: journeyTarget.seen,
+          currentId: currentTargetId,
+          rosterIds: rosterOthers.map((r) => r.userId),
+          freshness,
+          msInMode: Date.now() - journeyTarget.since,
+        })
+      : 'ok';
+  // Never fetch a route to whoever the selection fell back to.
+  const journeyOnTarget =
+    journeyTargetStatus === 'ok' || journeyTargetStatus === 'offline';
   const meet = usePartnerRoute({
     mode: 'meet',
-    active: partnerMapMode === 'meet',
+    active: partnerMapMode === 'meet' && journeyOnTarget,
     enabled: partnerFetchEnabled,
     myLocation,
     partnerLocation: partnerMapLocation,
@@ -1296,7 +1340,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   });
   const theirs = usePartnerRoute({
     mode: 'theirs',
-    active: partnerMapMode === 'theirs',
+    active: partnerMapMode === 'theirs' && journeyOnTarget,
     enabled: partnerFetchEnabled,
     myLocation,
     partnerLocation: partnerMapLocation,
@@ -1323,12 +1367,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setMetPartner(arrivalLatchRef.current.push(effectiveDistance, nowTick));
   }, [partnerMapMode, effectiveDistance, nowTick]);
 
-  // Partner offline mid-meet/theirs (>2 min, or session partner gone):
-  // exit the mode honestly instead of routing to a ghost (D3).
-  const partnerOfflineNotifiedRef = useRef(false);
-  const partnerModeEnteredAtRef = useRef(0);
   useEffect(() => {
-    if (partnerMapMode !== 'none') partnerModeEnteredAtRef.current = Date.now();
     // PR #42: meet mode gets the tightest broadcast cadence.
     locationService.setLocationCadenceContext({
       meeting: partnerMapMode === 'meet',
@@ -1338,33 +1377,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   useEffect(() => {
     locationService.setLocationCadenceContext({ screenOn: appActive });
   }, [appActive]);
-  useEffect(() => {
-    if (partnerMapMode === 'none') {
-      partnerOfflineNotifiedRef.current = false;
-      return;
-    }
-    // Grace after entry/restore: on process-death resume the partner
-    // record may converge seconds after the mode is restored — that
-    // must not instantly exit the restored journey (D14). A fix that
-    // has genuinely aged past offline exits immediately.
-    const partnerGone =
-      freshness === 'offline' ||
-      (!partner && Date.now() - partnerModeEnteredAtRef.current > 30_000);
-    if (!previewOverrides && partnerGone) {
-      if (!partnerOfflineNotifiedRef.current) {
-        partnerOfflineNotifiedRef.current = true;
-        notify({
-          id: `partner-offline-${Date.now()}`,
-          type: 'route',
-          priority: 'normal',
-          title: `${activePartnerName} went offline`,
-          message: 'Meet mode ended — their location stopped updating.',
-          duration: 5000,
-        });
-      }
-      setPartnerMapMode('none');
-    }
-  }, [partnerMapMode, freshness, partner, previewOverrides, activePartnerName, notify, nowTick]);
 
   // ── The journey value ─────────────────────────────────────────────
   const journeyKind: 'direct' | 'meet' =
@@ -1571,6 +1583,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   const stopNavigation = useCallback(
     (reason: 'stopped' | 'arrived' = 'stopped') => {
+      // Second tap before the button is gone: already announced.
+      if (!navStartGuardRef.current) return;
       LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
       Speech.stop();
       locationService.setNavigationMode(false);
@@ -1811,6 +1825,30 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       forceRouteRefetchRef.current = true;
     }
   }, [isNavigating, partnerMapMode, myDestination, stopNavigation]);
+
+  // Driver offline (>2 min) or gone from the drive: end the journey
+  // honestly instead of routing to a ghost (D3) or to someone else.
+  // Through exitPartnerMode, so guidance retargets or stops with it.
+  useEffect(() => {
+    const target = journeyTargetRef.current;
+    if (!target || partnerMapMode === 'none') return;
+    if (journeyTargetStatus === 'reselect') {
+      dispatch({ type: 'SELECT_PARTICIPANT', payload: target.id });
+      return;
+    }
+    if (journeyTargetStatus !== 'left' && journeyTargetStatus !== 'offline') return;
+    const left = journeyTargetStatus === 'left';
+    const ended = partnerMapMode === 'meet' ? 'Meet mode ended' : 'Their route is closed';
+    notify({
+      id: `partner-offline-${Date.now()}`,
+      type: 'route',
+      priority: 'normal',
+      title: left ? `${target.name} left the drive` : `${target.name} went offline`,
+      message: left ? `${ended}.` : `${ended} — their location stopped updating.`,
+      duration: 5000,
+    });
+    exitPartnerMode();
+  }, [partnerMapMode, journeyTargetStatus, exitPartnerMode, notify, dispatch]);
 
   const handlePartnerPress = useCallback(() => {
     if (!partnerMapLocation) {
@@ -2069,7 +2107,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           payload: intent.targetParticipantId,
         });
       }
-      if (mode !== 'none') setPartnerMapMode(mode);
+      if (mode !== 'none') {
+        restoredTargetRef.current = intent.targetParticipantId ?? null;
+        setPartnerMapMode(mode);
+      }
       if (intent.isNavigating) {
         navStartGuardRef.current = true;
         setIsNavigating(true);
@@ -2087,7 +2128,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       isNavigating,
       navMinimized,
       savedAt: Date.now(),
-      targetParticipantId: selectedRecord?.userId ?? null,
+      // The journey's own driver, not who the selection fell back to.
+      targetParticipantId:
+        journeyTargetRef.current?.id ?? selectedRecord?.userId ?? null,
     });
   }, [
     sessionId,
@@ -4118,7 +4161,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
       {/* Navigation Invite Modal (Partner started navigation on their device) */}
       <NavInviteModal
-        visible={!!appState.navInvite && !isNavigating}
+        // Starting is refused while viewing their route, and accepting
+        // used the invite up: it waits until the view is closed.
+        visible={!!appState.navInvite && !isNavigating && partnerMapMode !== 'theirs'}
         fromName={appState.navInvite?.fromName ?? null}
         canStart={activeSteps.length > 0}
         onAccept={handleAcceptNavInvite}
