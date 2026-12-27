@@ -949,6 +949,7 @@ export interface RouteProposalSummary {
   deltaDurationSeconds: number;
   routeId?: string;
   routeTitle?: string;
+  corridorRoads?: string[];
 }
 
 export interface RouteProposal {
@@ -963,6 +964,7 @@ export interface RouteProposal {
   alternativeRouteSummary: string;
   routeId?: string;
   routeTitle?: string;
+  corridorRoads?: string[];
   routeSummary: RouteProposalSummary;
   deltaDistanceMeters: number;
   deltaDurationSeconds: number;
@@ -1114,6 +1116,9 @@ export function mapDbRowToRouteProposal(row: any, fallbackProposerName = 'Driver
     alternativeRouteSummary: summaryText,
     routeId: typeof summary.routeId === 'string' ? summary.routeId : undefined,
     routeTitle: typeof summary.routeTitle === 'string' ? summary.routeTitle : undefined,
+    corridorRoads: Array.isArray(summary.corridorRoads)
+      ? summary.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+      : undefined,
     routeSummary: {
       summary: summaryText,
       distanceMeters: distMeters,
@@ -1122,6 +1127,9 @@ export function mapDbRowToRouteProposal(row: any, fallbackProposerName = 'Driver
       deltaDurationSeconds: deltaDur,
       routeId: typeof summary.routeId === 'string' ? summary.routeId : undefined,
       routeTitle: typeof summary.routeTitle === 'string' ? summary.routeTitle : undefined,
+      corridorRoads: Array.isArray(summary.corridorRoads)
+        ? summary.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+        : undefined,
     },
     deltaDistanceMeters: deltaDist,
     deltaDurationSeconds: deltaDur,
@@ -1153,6 +1161,11 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
     alternativeRouteSummary: summaryText,
     routeId: cached.routeId || summary.routeId || undefined,
     routeTitle: cached.routeTitle || summary.routeTitle || undefined,
+    corridorRoads: Array.isArray(cached.corridorRoads)
+      ? cached.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+      : Array.isArray(summary.corridorRoads)
+        ? summary.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+        : undefined,
     routeSummary: {
       summary: summaryText,
       distanceMeters: Number(summary.distanceMeters ?? 0),
@@ -1161,6 +1174,11 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
       deltaDurationSeconds: deltaDur,
       routeId: cached.routeId || summary.routeId || undefined,
       routeTitle: cached.routeTitle || summary.routeTitle || undefined,
+      corridorRoads: Array.isArray(cached.corridorRoads)
+        ? cached.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+        : Array.isArray(summary.corridorRoads)
+          ? summary.corridorRoads.filter((r: unknown) => typeof r === 'string').slice(0, 6)
+          : undefined,
     },
     deltaDistanceMeters: deltaDist,
     deltaDurationSeconds: deltaDur,
@@ -1174,10 +1192,12 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
 
 // ─── Route Proposal Allowlist & Privacy Validator ───────────────────────────
 const ALLOWED_PROPOSAL_KEYS = new Set([
+  'proposalId',
   'destinationName',
   'alternativeRouteSummary',
   'routeId',
   'routeTitle',
+  'corridorRoads',
   'distanceMeters',
   'durationSeconds',
   'deltaDistanceMeters',
@@ -1208,10 +1228,12 @@ export function validateRouteProposalBody(body: unknown): {
   error?: string;
   isPrivacyViolation?: boolean;
   data?: {
+    proposalId?: string;
     destinationName: string;
     alternativeRouteSummary: string;
     routeId?: string;
     routeTitle?: string;
+    corridorRoads?: string[];
     distanceMeters: number;
     durationSeconds: number;
     deltaDistanceMeters: number;
@@ -1241,6 +1263,7 @@ export function validateRouteProposalBody(body: unknown): {
 
   // Scan string values for embedded coordinate keywords or structured geometry JSON
   for (const [key, val] of Object.entries(raw)) {
+    if (key === 'corridorRoads') continue; // validated as string[] below
     if (typeof val === 'object' && val !== null) {
       return {
         isValid: false,
@@ -1296,6 +1319,52 @@ export function validateRouteProposalBody(body: unknown): {
     routeTitle = raw.routeTitle.trim();
   }
 
+  // Client-minted proposal id: the partner was broadcast THIS id and
+  // will decide against it, so the persisted record must use it.
+  // Strict shape only (prop-<uuid-ish>); anything else is rejected
+  // rather than silently re-minted into a second, undecidable id.
+  let proposalId: string | undefined = undefined;
+  if (raw.proposalId !== undefined) {
+    if (
+      typeof raw.proposalId !== 'string' ||
+      !/^prop-[A-Za-z0-9-]{8,64}$/.test(raw.proposalId.trim())
+    ) {
+      return { isValid: false, error: 'proposalId must match prop-<id> (8-64 chars)' };
+    }
+    proposalId = raw.proposalId.trim();
+  }
+
+  // Corridor identity: major road NAMES only (no coordinates).
+  // Bounded count/length; coordinate-keyword scan applies per name.
+  let corridorRoads: string[] | undefined = undefined;
+  if (raw.corridorRoads !== undefined) {
+    if (
+      !Array.isArray(raw.corridorRoads) ||
+      raw.corridorRoads.length > 6 ||
+      raw.corridorRoads.some(
+        (r) => typeof r !== 'string' || r.trim().length === 0 || r.trim().length > 100
+      )
+    ) {
+      return {
+        isValid: false,
+        error: 'corridorRoads must be an array of at most 6 road names (<=100 chars each)',
+      };
+    }
+    for (const road of raw.corridorRoads as string[]) {
+      const lower = road.toLowerCase();
+      for (const banned of BANNED_COORDINATE_KEYWORDS) {
+        if (lower.includes(`"${banned}"`) || lower.includes(`${banned}:`)) {
+          return {
+            isValid: false,
+            isPrivacyViolation: true,
+            error: `Privacy violation: embedded coordinate payload detected in 'corridorRoads'`,
+          };
+        }
+      }
+    }
+    corridorRoads = (raw.corridorRoads as string[]).map((r) => r.trim());
+  }
+
   // Validate absolute route figures
   const distanceMeters = raw.distanceMeters !== undefined ? Number(raw.distanceMeters) : 0;
   if (!Number.isFinite(distanceMeters) || distanceMeters < 0) {
@@ -1328,10 +1397,12 @@ export function validateRouteProposalBody(body: unknown): {
   return {
     isValid: true,
     data: {
+      proposalId,
       destinationName: raw.destinationName.trim(),
       alternativeRouteSummary: raw.alternativeRouteSummary.trim(),
       routeId,
       routeTitle,
+      corridorRoads,
       distanceMeters: Math.round(distanceMeters),
       durationSeconds: Math.round(durationSeconds),
       deltaDistanceMeters: Math.round(deltaDistanceMeters),
@@ -1671,7 +1742,11 @@ router.post(
         return;
       }
 
-      const proposalId = `prop-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      // Persist under the id already broadcast to the partner (see
+      // validator). Legacy clients without one get a server id.
+      const proposalId =
+        validation.data.proposalId ??
+        `prop-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
       const now = Date.now();
       const expiresAtMs = now + 120_000; // 2-minute decision window
 
@@ -1693,6 +1768,7 @@ router.post(
         alternativeRouteSummary: validation.data.alternativeRouteSummary,
         routeId: validation.data.routeId,
         routeTitle: validation.data.routeTitle,
+        corridorRoads: validation.data.corridorRoads,
         routeSummary: {
           summary: validation.data.alternativeRouteSummary,
           distanceMeters: validation.data.distanceMeters,
@@ -1701,6 +1777,7 @@ router.post(
           deltaDurationSeconds: validation.data.deltaDurationSeconds,
           routeId: validation.data.routeId,
           routeTitle: validation.data.routeTitle,
+          corridorRoads: validation.data.corridorRoads,
         },
         deltaDistanceMeters: validation.data.deltaDistanceMeters,
         deltaDurationSeconds: validation.data.deltaDurationSeconds,
@@ -1710,17 +1787,22 @@ router.post(
       };
 
       // 1. Persistent DB write first — MUST succeed before publishing or reporting success
-      const { error: dbErr } = await supabase.from('session_route_proposals').upsert({
-        id: proposal.id,
-        session_id: id,
-        created_by: userId,
-        destination_version: proposal.destinationVersion,
-        destination_name: proposal.destinationName,
-        route_summary: proposal.routeSummary,
-        status: proposal.status,
-        expires_at: proposal.expiresAt,
-        created_at: proposal.createdAt,
-      });
+      // ignoreDuplicates: a retried create for the same broadcast id
+      // must not resurrect a proposal already decided/expired.
+      const { error: dbErr } = await supabase.from('session_route_proposals').upsert(
+        {
+          id: proposal.id,
+          session_id: id,
+          created_by: userId,
+          destination_version: proposal.destinationVersion,
+          destination_name: proposal.destinationName,
+          route_summary: proposal.routeSummary,
+          status: proposal.status,
+          expires_at: proposal.expiresAt,
+          created_at: proposal.createdAt,
+        },
+        { ignoreDuplicates: true }
+      );
 
       if (dbErr) {
         console.error('[sessions/route-proposal] DB write failed:', dbErr.message);

@@ -109,6 +109,13 @@ import {
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
 import { useTapGuard } from '../hooks/useTapGuard';
 import { newEventId } from '../utils/eventId';
+import {
+  isProposalStaleForDestination,
+  matchProposedRoute,
+  resolveSelectedRoute,
+  routeIdentityForOption,
+  type RouteIdentity,
+} from '../utils/routeProposalMatch';
 
 function formatNavDistance(meters: number): string {
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
@@ -316,6 +323,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const acceptedRouteSlice = useAppSelector(
     (state) => state.acceptedAlternativeRoute
   );
+  const routeDecisionOutcomeSlice = useAppSelector(
+    (state) => state.routeDecisionOutcome
+  );
   const appState = {
     music: musicSlice,
     session: sessionSlice,
@@ -331,6 +341,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     navInvite: navInviteSlice,
     user: userSlice,
     acceptedAlternativeRoute: acceptedRouteSlice,
+    routeDecisionOutcome: routeDecisionOutcomeSlice,
   };
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -913,18 +924,26 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     !!myDestination && !!myRouteDest &&
     myRouteDest.lat === myDestination.lat && myRouteDest.lng === myDestination.lng;
 
-  const selectedRouteOption = useMemo(() => {
-    if (!myRoute?.alternatives || myRoute.alternatives.length === 0) return null;
-    return (
-      myRoute.alternatives.find((r) => r.id === selectedRouteId) ||
-      myRoute.alternatives.find((r) => r.isPrimary) ||
-      myRoute.alternatives[0]
-    );
-  }, [myRoute?.alternatives, selectedRouteId]);
+  // Corridor identity of the last deliberately selected route.
+  // Fingerprint ids change when the origin moves, so after a refetch
+  // the selection is re-matched by corridor (major roads) instead of
+  // silently falling back to the primary — the accepted/proposed
+  // route reverting to "old" on the next 50 m refetch.
+  const lastSelectedIdentityRef = useRef<RouteIdentity | null>(null);
+  const selectedRouteOption = useMemo(
+    () =>
+      resolveSelectedRoute(
+        myRoute?.alternatives,
+        selectedRouteId,
+        lastSelectedIdentityRef.current
+      ),
+    [myRoute?.alternatives, selectedRouteId]
+  );
 
   // Reset route selection whenever destination changes
   useEffect(() => {
     setSelectedRouteId(null);
+    lastSelectedIdentityRef.current = null;
   }, [myDestination?.lat, myDestination?.lng]);
 
   const lastRouteFetchRef = useRef<{ lat: number; lng: number; destLat: number; destLng: number } | null>(null);
@@ -935,10 +954,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     routeFetchInputsRef.current = { myLocation, myDestination };
   }, [myLocation, myDestination]);
 
-  const fetchRouteNow = useCallback(() => {
+  // Returns the fetch promise so "Keep New Route" can await one
+  // fresh alternatives fetch and retry matching before giving up.
+  const fetchRouteNow = useCallback((): Promise<RouteResult | null> => {
     const loc = routeFetchInputsRef.current.myLocation;
     const dest = routeFetchInputsRef.current.myDestination;
-    if (!loc || !dest) return;
+    if (!loc || !dest) return Promise.resolve(null);
     lastRouteFetchRef.current = {
       lat: loc.latitude,
       lng: loc.longitude,
@@ -947,23 +968,31 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     };
     forceRouteRefetchRef.current = false;
     const generation = ++myRouteGenerationRef.current;
-    fetchDrivingRoute(
+    return fetchDrivingRoute(
       loc,
       { latitude: dest.lat, longitude: dest.lng },
       { purpose: 'destination' }
     )
       .then((res) => {
-        if (generation !== myRouteGenerationRef.current) return;
+        if (generation !== myRouteGenerationRef.current) return null;
         if (res) {
           setMyRoute(res);
           setMyRouteDest({ lat: dest.lat, lng: dest.lng });
           const preferredId = consumePreferredRouteId();
-          if (preferredId && res.alternatives?.some((r) => r.id === preferredId)) {
-            setSelectedRouteId(preferredId);
+          const preferred = preferredId
+            ? res.alternatives?.find((r) => r.id === preferredId)
+            : undefined;
+          if (preferred) {
+            setSelectedRouteId(preferred.id);
+            lastSelectedIdentityRef.current = routeIdentityForOption(
+              preferred,
+              dest.name
+            );
           }
         }
+        return res;
       })
-      .catch(() => {});
+      .catch(() => null);
   }, []);
 
   useEffect(() => {
@@ -1677,7 +1706,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     // proposal — the first — instead of a proposal per tap.
     if (route.id === selectedRouteOption?.id) return;
     if (!tapGuard.tryAcquire('route-proposal', 800)) return;
+    const previousIdentity = selectedRouteOption
+      ? routeIdentityForOption(selectedRouteOption, myDestination?.name)
+      : lastSelectedIdentityRef.current;
+    const identity = routeIdentityForOption(route, myDestination?.name);
     setSelectedRouteId(route.id);
+    lastSelectedIdentityRef.current = identity;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
     // If connected to a partner, broadcast this route change proposal so partner gets the prompt
@@ -1687,6 +1721,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       const deltaMeters = primaryRoute ? route.distanceMeters - primaryRoute.distanceMeters : 0;
 
       const proposalId = newEventId('prop');
+      // Record the outgoing proposal BEFORE broadcasting: we have
+      // already switched optimistically, so the partner's decision
+      // must find this record — accepted keeps the new corridor,
+      // rejected reverts to previousIdentity. Without it the
+      // decision broadcast was dropped on this device.
+      dispatch({
+        type: 'SET_OUTGOING_ROUTE_PROPOSAL',
+        payload: { proposalId, identity, previousIdentity },
+      });
       broadcastRouteProposal(
         channel,
         {
@@ -1695,8 +1738,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           proposerName: appState.user?.displayName || 'Driver',
           destinationName: myDestination?.name || 'Destination',
           routeId: route.id,
-          routeTitle: route.title || route.summary,
-          alternativeRouteSummary: route.title || route.summary,
+          routeTitle: route.title,
+          // Summary + corridor roads identify the corridor on the
+          // partner's phone; the rank title ("Alt 1") does not —
+          // sending it AS the summary was why "Keep New Route"
+          // matched nothing (or the route already selected).
+          alternativeRouteSummary: route.summary || route.title || 'Alternative Route',
+          corridorRoads: identity.corridorRoads,
           distanceMeters: route.distanceMeters,
           durationSeconds: route.durationSeconds,
           deltaDistanceMeters: deltaMeters,
@@ -1710,11 +1758,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         type: 'route',
         priority: 'low',
         title: 'Route Selected',
-        message: `Switched to ${route.title || route.summary}. Proposed to ${partner.displayName || 'partner'}.`,
+        message: `Switched to ${route.summary || route.title}. Proposed to ${partner.displayName || 'partner'}.`,
         duration: 3000,
       });
     }
-  }, [tapGuard, selectedRouteOption?.id, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify]);
+  }, [tapGuard, selectedRouteOption, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify, dispatch]);
 
   // Tapping the partner's dashed line in theirs view: inert, with
   // the view-only explanation — never a switch onto their route.
@@ -1743,48 +1791,83 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     // as a frozen app. The decision broadcast is fire-and-forget now.
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
 
-    // Match the proposed route against OUR alternatives. Route ids are
-    // corridor fingerprints computed from each device's own origin, so the
-    // proposer's id often won't exist here — title/summary matching is the
-    // reliable path, with the id as a fast path when it does match.
-    const matchingRoute = myRoute?.alternatives?.find(
-      (r) =>
-        (proposal.routeId && r.id === proposal.routeId) ||
-        (proposal.routeTitle && (r.title === proposal.routeTitle || r.summary === proposal.routeTitle)) ||
-        r.title === proposal.alternativeRouteSummary ||
-        r.summary === proposal.alternativeRouteSummary
-    );
+    const decide = (decision: 'accepted' | 'rejected') => {
+      if (channel) {
+        void broadcastRouteDecision(
+          channel,
+          proposal.id,
+          decision,
+          appState.user?.displayName || 'Partner',
+          appState.user?.id || '',
+          appState.session?.id,
+          proposal.alternativeRouteSummary
+        );
+      }
+    };
+
+    // Stale proposal: destination changed since it was made.
+    // Applying it would switch corridors for the wrong trip.
+    if (isProposalStaleForDestination(proposal.destinationName, myDestination?.name)) {
+      decide('rejected');
+      notify({
+        id: `route-stale-${Date.now()}`,
+        type: 'route',
+        priority: 'normal',
+        title: 'Route Proposal Expired',
+        message: 'The destination changed since that route was proposed, so nothing was switched.',
+        duration: 5000,
+      });
+      return;
+    }
+
+    // Match the proposed CORRIDOR against our alternatives by major
+    // road names (routeProposalMatch). The proposer's fingerprint
+    // id and rank title ("Alt 1") do not identify a corridor on
+    // this device — matching on them was the "Keep New, stayed
+    // old" bug.
+    const identity: RouteIdentity = {
+      routeId: proposal.routeId,
+      routeTitle: proposal.routeTitle,
+      summary: proposal.alternativeRouteSummary,
+      corridorRoads: proposal.corridorRoads,
+      deltaDistanceMeters:
+        proposal.deltaDistanceMeters ?? proposal.routeSummary?.deltaDistanceMeters,
+      deltaDurationSeconds:
+        proposal.deltaDurationSeconds ?? proposal.routeSummary?.deltaDurationSeconds,
+      destinationName: proposal.destinationName,
+    };
+    let matchingRoute = matchProposedRoute(myRoute?.alternatives, identity);
+    if (!matchingRoute) {
+      // Alternatives may be missing/stale on this device (not yet
+      // fetched, filtered candidate set). One fresh fetch on this
+      // tap — never steady-state — then match again before
+      // honestly declining.
+      const fresh = await fetchRouteNow();
+      matchingRoute = matchProposedRoute(fresh?.alternatives, identity);
+    }
 
     if (matchingRoute) {
+      // The one selection every surface derives from: map line,
+      // ETA/distance, navigation steps and meet detour.
       setSelectedRouteId(matchingRoute.id);
-      if (channel) {
-        void broadcastRouteDecision(
-          channel,
-          proposal.id,
-          'accepted',
-          appState.user?.displayName || 'Partner',
-          appState.user?.id || '',
-          appState.session?.id,
-          proposal.alternativeRouteSummary
-        );
-      }
+      lastSelectedIdentityRef.current = routeIdentityForOption(
+        matchingRoute,
+        myDestination?.name
+      );
+      dispatch({
+        type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
+        payload: {
+          proposalId: proposal.id,
+          summary: matchingRoute.summary || proposal.alternativeRouteSummary || 'Alternative Route',
+        },
+      });
+      decide('accepted');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } else {
-      // Could not identify that route on this device (routes are computed
-      // per origin). Keep our own route and tell the proposer honestly —
-      // previously this path silently pretended to accept while the
-      // selection fell back to the primary route.
-      if (channel) {
-        void broadcastRouteDecision(
-          channel,
-          proposal.id,
-          'rejected',
-          appState.user?.displayName || 'Partner',
-          appState.user?.id || '',
-          appState.session?.id,
-          proposal.alternativeRouteSummary
-        );
-      }
+      // Could not identify that corridor on this device. Keep our
+      // own route and tell the proposer honestly (their device
+      // reverts its optimistic switch on this rejection).
+      decide('rejected');
       notify({
         id: `route-match-fail-${Date.now()}`,
         type: 'route',
@@ -1794,7 +1877,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 5000,
       });
     }
-  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, notify]);
+  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, myDestination?.name, fetchRouteNow, notify]);
 
   const handleRejectRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
@@ -1802,6 +1885,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (!tapGuard.tryAcquire(`route-decision:${proposal.id}`)) return;
 
     // Dismiss first (see handleAcceptRouteProposal) — never wait on network.
+    // Selection is untouched: Reject keeps the old route here, and
+    // the decision broadcast reverts the proposer's optimistic switch.
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
 
     if (channel) {
@@ -1818,6 +1903,53 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
+
+  // Partner decided on OUR proposal (AppContext matched it against
+  // the outgoing record; duplicates/stale ids never reach here).
+  // Accepted: keep/re-apply the proposed corridor. Rejected: revert
+  // the optimistic switch to the route held before proposing —
+  // unless the user has since deliberately picked another route.
+  const routeDecisionOutcome = appState.routeDecisionOutcome;
+  useEffect(() => {
+    if (!routeDecisionOutcome) return;
+    dispatch({ type: 'SET_ROUTE_DECISION_OUTCOME', payload: null });
+    const alternatives = myRoute?.alternatives;
+    if (routeDecisionOutcome.decision === 'accepted') {
+      const match = matchProposedRoute(alternatives, routeDecisionOutcome.identity);
+      if (match) {
+        setSelectedRouteId(match.id);
+        lastSelectedIdentityRef.current = routeIdentityForOption(
+          match,
+          myDestination?.name
+        );
+      }
+      return;
+    }
+    const current = selectedRouteOption;
+    const stillOnProposed =
+      !!current &&
+      (current.id === routeDecisionOutcome.identity.routeId ||
+        matchProposedRoute([current], routeDecisionOutcome.identity) === current);
+    if (!stillOnProposed) return;
+    const revertTo =
+      matchProposedRoute(alternatives, routeDecisionOutcome.previousIdentity) ??
+      alternatives?.find((r) => r.isPrimary) ??
+      alternatives?.[0] ??
+      null;
+    if (revertTo) {
+      setSelectedRouteId(revertTo.id);
+      lastSelectedIdentityRef.current = routeIdentityForOption(
+        revertTo,
+        myDestination?.name
+      );
+    } else {
+      setSelectedRouteId(null);
+      lastSelectedIdentityRef.current = routeDecisionOutcome.previousIdentity;
+    }
+    // selectedRouteOption/myRoute are read at outcome time only;
+    // re-running on their changes would re-apply a consumed outcome.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeDecisionOutcome, dispatch]);
 
   // Format elapsed time: mm:ss
   // Mini-player transport: stable identities so the memoised card
