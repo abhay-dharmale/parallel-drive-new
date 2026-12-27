@@ -79,6 +79,12 @@ test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
       'vibe payload carries sender id');
     assert.ok(ctx.includes("eventId: newEventId('msg')") && ctx.includes('sourceUserId,'),
       'quick_message payload carries sender id');
+    assert.ok(ctx.includes("eventId: newEventId('vibe')") && ctx.includes('vibeEmoji: emoji'),
+      'vibe payload carries sender id');
+    assert.ok(ctx.includes("eventId: newEventId('msg')"),
+      'quick_message payload carries sender id');
+    assert.ok((ctx.match(/sourceUserId,/g) || []).length >= 2,
+      'vibe/message payloads stamp sourceUserId');
     const decisionPayloads = ctx.match(/sourceUserId,\n    \},/g) || [];
     assert.ok(decisionPayloads.length >= 1, 'session_decision payload carries sender id');
     for (const f of [

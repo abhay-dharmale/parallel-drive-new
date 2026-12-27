@@ -92,7 +92,7 @@ import {
 import {
   ensureInterruptionNotificationSetup,
   presentInterruptionNotice,
-  dismissInterruptionNotice,
+  dismissInterruptionIdentifier,
   dismissInterruptionNotices,
 } from '../services/interruptionNotificationService';
 import {
@@ -141,6 +141,7 @@ import {
   normalizeRosterEntries,
   otherParticipants,
   rosterSenderSet,
+  rosterSummary,
   type ParticipantRecord,
   type RosterEntry,
 } from '../utils/participants';
@@ -1203,13 +1204,36 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // notices only ever fire while minimised/screen-off. Local only,
   // zero network. Reset per drive in the drive-surface effect.
   const interruptionPolicyRef = useRef(new InterruptionNotificationPolicy());
+  // Group summary body for notices in a >2 drive ("4 drivers ·
+  // nearest Ana 1.2 km · 2 live · 1 stale"); undefined for the
+  // classic pair so 2-driver copy stays byte-identical. Computed
+  // from refs at notice time only — never on a render path.
+  const groupSummaryForNotice = useCallback((): string | null => {
+    const participants = participantsRef.current;
+    if (participants.length <= 2) return null;
+    return rosterSummary(
+      participants,
+      userRef.current?.id,
+      Date.now(),
+      myLocationRef.current
+    );
+  }, []);
   const presentInterruption = useCallback((notice: InterruptionNotice | null) => {
     if (!notice) return;
-    // A recovery supersedes its alert in the shade.
-    if (notice.kind === 'partner_recovered') dismissInterruptionNotice('partner_quiet');
-    if (notice.kind === 'sync_recovered') dismissInterruptionNotice('sync_lost');
+    // A notice supersedes what it collapses/replaces in the shade
+    // (recovery over its quiet alert, quiet aggregate over the
+    // individual alerts, sync recovery over sync-lost).
+    for (const identifier of notice.dismissIdentifiers ?? []) {
+      dismissInterruptionIdentifier(identifier);
+    }
     void presentInterruptionNotice(notice);
   }, []);
+  const presentInterruptions = useCallback(
+    (notices: InterruptionNotice[]) => {
+      for (const notice of notices) presentInterruption(notice);
+    },
+    [presentInterruption]
+  );
   const interruptionEvent = useCallback(
     (
       kind: Exclude<
@@ -1217,20 +1241,128 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         'partner_quiet' | 'partner_recovered' | 'sync_lost' | 'sync_recovered'
       >,
       detail?: string | null,
-      dedupeKey?: string | null
+      dedupeKey?: string | null,
+      opts?: {
+        /** Who actually did it — attribution, per-participant
+         *  identifier and cooldown. Defaults to the legacy partner
+         *  (2-driver callers that cannot name an actor). */
+        actorId?: string | null;
+        actorName?: string | null;
+        audience?: 'targeted' | 'everyone';
+      }
     ) => {
       presentInterruption(
         interruptionPolicyRef.current.event({
           kind,
           foreground: RNAppState.currentState !== 'background',
           nowMs: Date.now(),
-          partnerName: partnerRef.current?.displayName,
+          actorId: opts?.actorId ?? partnerRef.current?.id,
+          actorName:
+            opts?.actorName ??
+            (opts?.actorId
+              ? participantsRef.current.find((r) => r.userId === opts.actorId)
+                  ?.displayName
+              : partnerRef.current?.displayName),
           detail,
           dedupeKey,
+          groupSummary: groupSummaryForNotice,
+          audience: opts?.audience,
         })
       );
     },
-    [presentInterruption]
+    [presentInterruption, groupSummaryForNotice]
+  );
+  // Attribution for catch-up paths where the actor is not in the
+  // payload: a destination changed while we were offline has no
+  // persisted author, so in a group it is honestly "A driver" —
+  // never the legacy partner's name pinned on someone else's
+  // change. In a pair the actor can only be the partner.
+  const unknownActorOpts = useCallback((): {
+    actorId: string | null;
+    actorName: string | null;
+  } => {
+    if (participantsRef.current.length > 2) {
+      return { actorId: '', actorName: 'A driver' };
+    }
+    return {
+      actorId: partnerRef.current?.id ?? null,
+      actorName: partnerRef.current?.displayName ?? null,
+    };
+  }, []);
+  // Drive-ended catch-up (reconcile/postgres/heartbeat): end-for-all
+  // is host-only in a group, so the host is the actor when it is
+  // not me; expiry reasons pass their own detail instead.
+  const driveEndedActorOpts = useCallback((): {
+    actorId: string | null;
+    actorName: string | null;
+  } => {
+    const host = participantsRef.current.find((r) => r.role === 'host');
+    if (host && host.userId !== userRef.current?.id) {
+      return { actorId: host.userId, actorName: host.displayName };
+    }
+    return unknownActorOpts();
+  }, [unknownActorOpts]);
+  // Quiet observations for every other member. The legacy partner's
+  // fix time is the max of their roster record and the scalar
+  // watermark (pre-roster fixes land only on the scalar); a partner
+  // missing from the roster entirely (join not yet converged) is
+  // synthesised so their quiet episode still alerts.
+  const memberQuietObservations = useCallback(() => {
+    const me = userRef.current?.id;
+    const partner = partnerRef.current;
+    const members = participantsRef.current
+      .filter((r) => r.userId !== me)
+      .map((r) => ({
+        userId: r.userId,
+        displayName: r.displayName,
+        lastFixAtMs:
+          r.userId === partner?.id
+            ? Math.max(r.lastFixAt ?? 0, lastPartnerFixAtRef.current) || null
+            : r.lastFixAt,
+      }));
+    if (partner && !members.some((m) => m.userId === partner.id)) {
+      members.push({
+        userId: partner.id,
+        displayName: partner.displayName,
+        lastFixAtMs: lastPartnerFixAtRef.current || null,
+      });
+    }
+    return members;
+  }, []);
+  const checkMembersQuietNow = useCallback(() => {
+    presentInterruptions(
+      interruptionPolicyRef.current.checkMembersQuiet({
+        nowMs: Date.now(),
+        foreground: RNAppState.currentState !== 'background',
+        members: memberQuietObservations(),
+        groupSummary: groupSummaryForNotice,
+      })
+    );
+  }, [presentInterruptions, memberQuietObservations, groupSummaryForNotice]);
+  // A fresh fix from one member ends only their quiet episode;
+  // other members still quiet are named / keep their aggregate.
+  const observeMemberFixRecovery = useCallback(
+    (userId: string, displayName?: string | null) => {
+      // Hot path (every member fix): no notified episode, no work.
+      if (!interruptionPolicyRef.current.hasQuietEpisode(userId)) return;
+      const nowMs = Date.now();
+      const stillQuiet = memberQuietObservations().filter(
+        (m) =>
+          m.userId !== userId &&
+          m.lastFixAtMs != null &&
+          nowMs - m.lastFixAtMs >= PARTNER_QUIET_MS
+      );
+      presentInterruptions(
+        interruptionPolicyRef.current.observeMemberFix({
+          userId,
+          foreground: RNAppState.currentState !== 'background',
+          displayName,
+          stillQuiet,
+          groupSummary: groupSummaryForNotice,
+        })
+      );
+    },
+    [presentInterruptions, memberQuietObservations, groupSummaryForNotice]
   );
   const partnerDisconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Wired in PR #33 (was scaffolded-never-set, audit D3): every fresh
@@ -1245,21 +1377,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     partnerDisconnectTimerRef.current = setTimeout(() => {
       partnerDisconnectTimerRef.current = null;
       // This timer firing IS the partner-quiet moment (fix + 120s):
-      // alert once if backgrounded (policy dedupes the episode).
-      presentInterruption(
-        interruptionPolicyRef.current.checkPartnerQuiet({
-          nowMs: Date.now(),
-          foreground: RNAppState.currentState !== 'background',
-          lastPartnerFixAtMs: fixAt,
-          partnerConnected: !!partnerRef.current,
-          partnerName: partnerRef.current?.displayName,
-        })
-      );
+      // alert once if backgrounded (policy dedupes per member and
+      // aggregates ≥2 quiet into one notice).
+      checkMembersQuietNow();
       if (partnerRef.current?.isConnected) {
         dispatch({ type: 'PARTNER_DISCONNECTED' });
       }
     }, delay);
-  }, [presentInterruption]);
+  }, [checkMembersQuietNow]);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
   const mutedMusicSendersRef = useRef(state.mutedMusicSenderIds);
@@ -1424,12 +1549,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           foreground: RNAppState.currentState !== 'background',
           healthy: subscribed && failures === 0,
           lastSuccessAtMs: lastSyncSuccessAtRef.current || null,
+          groupSummary: groupSummaryForNotice,
         })
       );
     }
-  }, [presentInterruption]);
+  }, [presentInterruption, groupSummaryForNotice]);
 
-  // Periodic episode check while a drive is live: partner-quiet and
+  // Periodic episode check while a drive is live: member-quiet and
   // sync-lost are time-based, and the events that would notice them
   // (fixes, heartbeats) are exactly what stops arriving. Local
   // timer only — zero network. 5s bounds alert latency to ≤5s
@@ -1439,15 +1565,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const checkInterruptionEpisodes = useCallback(() => {
     if (!activeSessionIdRef.current) return;
     const foreground = RNAppState.currentState !== 'background';
-    presentInterruption(
-      interruptionPolicyRef.current.checkPartnerQuiet({
-        nowMs: Date.now(),
-        foreground,
-        lastPartnerFixAtMs: lastPartnerFixAtRef.current || null,
-        partnerConnected: !!partnerRef.current,
-        partnerName: partnerRef.current?.displayName,
-      })
-    );
+    // Every member's quiet episode, aggregated at ≥2 — not just
+    // the legacy partner's.
+    checkMembersQuietNow();
     presentInterruption(
       interruptionPolicyRef.current.observeSync({
         nowMs: Date.now(),
@@ -1455,9 +1575,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         healthy:
           channelSubscribedRef.current && heartbeatFailuresRef.current === 0,
         lastSuccessAtMs: lastSyncSuccessAtRef.current || null,
+        groupSummary: groupSummaryForNotice,
       })
     );
-  }, [presentInterruption]);
+  }, [presentInterruption, checkMembersQuietNow, groupSummaryForNotice]);
 
   // GPS-weak tracking: when the current coarse streak began, and
   // whether the weak state has already been published to state.
@@ -1643,18 +1764,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // instead of waiting for the next heartbeat to notice.
       deriveConnectionQuality();
       // Recovery notice if a quiet alert went out — only for a
-      // genuinely fresh fix, never for an old seed row.
+      // genuinely fresh fix, never for an old seed row. Ends only
+      // this member's episode; others still quiet keep theirs.
       const fixAt = typeof opts?.fixAt === 'number' ? opts.fixAt : Date.now();
       if (Date.now() - fixAt < PARTNER_QUIET_MS) {
-        presentInterruption(
-          interruptionPolicyRef.current.observePartnerFix({
-            foreground: RNAppState.currentState !== 'background',
-            partnerName: partnerRef.current?.displayName,
-          })
+        observeMemberFixRecovery(
+          partnerRef.current?.id ?? '__legacy_partner__',
+          partnerRef.current?.displayName
         );
       }
     },
-    [deriveConnectionQuality, presentInterruption]
+    [deriveConnectionQuality, observeMemberFixRecovery]
   );
 
   // Group drives: a fix from a non-legacy member lands on their own
@@ -1712,9 +1832,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           partnerGapM: proximity.distanceMeters,
         });
       }
+      // Recovery notice if this member's quiet alert went out —
+      // fresh fixes only, never an old catch-up row.
+      if (Date.now() - fixAt < PARTNER_QUIET_MS) {
+        observeMemberFixRecovery(
+          userId,
+          participantsRef.current.find((r) => r.userId === userId)
+            ?.displayName
+        );
+      }
       deriveConnectionQuality();
     },
-    [deriveConnectionQuality]
+    [deriveConnectionQuality, observeMemberFixRecovery]
   );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
@@ -2380,7 +2509,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           interruptionEvent(
             'destination_changed',
             destination.name,
-            payload.eventId || `dest:${destination.lat},${destination.lng}`
+            payload.eventId || `dest:${destination.lat},${destination.lng}`,
+            { actorId: sourceUserId, actorName: userName }
           );
         }
       );
@@ -2439,7 +2569,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           interruptionEvent(
             'destination_changed',
             'destination cleared',
-            payload.eventId || `dest-clr:${Date.now()}`
+            payload.eventId || `dest-clr:${Date.now()}`,
+            { actorId: sourceUserId, actorName: userName }
           );
         }
       );
@@ -4180,8 +4311,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
         interruptionEvent(
           'route_changed',
-          `suggested a new route`,
-          propId
+          `suggested ${proposal.alternativeRouteSummary}`,
+          propId,
+          { actorId: proposerUserId, actorName: proposal.proposerName }
         );
       });
 
@@ -4233,6 +4365,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               : `${voterName} kept their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`,
           duration: 4000,
         });
+        interruptionEvent(
+          'route_changed',
+          decision === 'accepted'
+            ? `switched their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`
+            : `kept their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`,
+          `route-vote:${proposalId}:${decisionUserId}`,
+          { actorId: decisionUserId, actorName: voterName }
+        );
       });
 
       // ── Navigation start/stop sync ────────────────────────────
@@ -4254,7 +4394,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         interruptionEvent(
           'route_changed',
           'started navigation',
-          payload.eventId || `nav-start:${Date.now()}`
+          payload.eventId || `nav-start:${Date.now()}`,
+          { actorId: payload.sourceUserId, actorName: fromName }
         );
       });
 
@@ -4275,7 +4416,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         interruptionEvent(
           'route_changed',
           'stopped navigation',
-          payload.eventId || `nav-stop:${Date.now()}`
+          payload.eventId || `nav-stop:${Date.now()}`,
+          { actorId: payload.sourceUserId, actorName: payload.userName }
         );
       });
 
@@ -4425,7 +4567,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 ? `arrived at ${destinationName}`
                 : 'arrived at the destination'
             : 'ended navigation',
-          payload.eventId || `nav-ended:${Date.now()}`
+          payload.eventId || `nav-ended:${Date.now()}`,
+          { actorId: byUserId, actorName: name }
         );
       });
 
@@ -4464,7 +4607,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         interruptionEvent(
           'vibe_message',
           vibe.message || (vibe.emoji ? `${vibe.emoji} vibe` : null),
-          `vibe:${vibe.emoji ?? ''}:${vibe.message ?? ''}:${Math.floor(Date.now() / 15000)}`
+          (payload as { eventId?: string } | null)?.eventId ||
+            `vibe:${typeof sourceUserId === 'string' ? sourceUserId : ''}:${vibe.emoji ?? ''}:${vibe.message ?? ''}:${Math.floor(Date.now() / 15000)}`,
+          {
+            actorId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            actorName: vibe.userName,
+            audience: targetUserId
+              ? 'targeted'
+              : participantsRef.current.length > 2
+                ? 'everyone'
+                : undefined,
+          }
         );
       });
 
@@ -4499,7 +4652,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         interruptionEvent(
           'vibe_message',
           note.message,
-          `msg:${note.message}:${Math.floor(Date.now() / 15000)}`
+          (payload as { eventId?: string } | null)?.eventId ||
+            `msg:${typeof sourceUserId === 'string' ? sourceUserId : ''}:${note.message}:${Math.floor(Date.now() / 15000)}`,
+          {
+            actorId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            actorName: note.userName,
+            audience: targetUserId
+              ? 'targeted'
+              : participantsRef.current.length > 2
+                ? 'everyone'
+                : undefined,
+          }
         );
       });
 
@@ -4565,11 +4728,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             message: `${userName || 'Your partner'} ended the driving session.`,
             duration: 5000,
           });
-          interruptionEvent(
-            'partner_ended',
-            `${userName || 'Your partner'} ended the driving session.`,
-            `ended:${endingSessionId}`
-          );
+          interruptionEvent('partner_ended', null, `ended:${endingSessionId}`, {
+            actorId: sourceUserId,
+            actorName: userName,
+          });
           await locationService.stopLocationTracking();
           audioService.unloadAudio();
           if (channelRef.current) {
@@ -4680,8 +4842,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
             interruptionEvent(
               'partner_ended',
-              'Your partner ended the driving session.',
-              `ended:${sessionId}`
+              serverSession.terminationReason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : serverSession.terminationReason === 'waiting_timeout'
+                  ? 'Session expired — 2 hour waiting limit.'
+                  : null,
+              `ended:${sessionId}`,
+              driveEndedActorOpts()
             );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
@@ -4823,7 +4990,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 interruptionEvent(
                   'destination_changed',
                   serverDest.name,
-                  `dest-reconcile:${serverSession.destinationVersion ?? serverDest.name}`
+                  `dest-reconcile:${serverSession.destinationVersion ?? serverDest.name}`,
+                  unknownActorOpts()
                 );
               }
             }
@@ -4859,7 +5027,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             interruptionEvent(
               'destination_changed',
               'destination cleared',
-              `dest-clr-reconcile:${serverSession.destinationVersion ?? ''}`
+              `dest-clr-reconcile:${serverSession.destinationVersion ?? ''}`,
+              unknownActorOpts()
             );
           }
 
@@ -5159,8 +5328,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
             interruptionEvent(
               'partner_ended',
-              'Your partner ended the driving session.',
-              `ended:${sessionId}`
+              newRec.termination_reason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : newRec.termination_reason === 'waiting_timeout'
+                  ? 'Session expired — 2 hour waiting limit.'
+                  : null,
+              `ended:${sessionId}`,
+              driveEndedActorOpts()
             );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
@@ -5534,8 +5708,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
             interruptionEvent(
               'partner_ended',
-              'Driving session ended.',
-              `ended:${sessionId}`
+              data.terminationReason === 'max_duration_reached'
+                ? 'Maximum 24-hour drive limit reached.'
+                : data.terminationReason === 'waiting_timeout'
+                  ? 'Session expired — 2 hour waiting limit.'
+                  : null,
+              `ended:${sessionId}`,
+              driveEndedActorOpts()
             );
             await locationService.stopLocationTracking();
             audioService.unloadAudio();
@@ -5621,7 +5800,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       setActiveChannel(channel);
       return channel;
     },
-    [notify, openDestinationModal, interruptionEvent]
+    [notify, openDestinationModal, interruptionEvent, unknownActorOpts, driveEndedActorOpts]
   );
 
   useEffect(() => {
@@ -5980,6 +6159,85 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     const timer = setInterval(checkInterruptionEpisodes, 5_000);
     return () => clearInterval(timer);
   }, [interruptionSessionId, checkInterruptionEpisodes]);
+
+  // Joined/left notices from roster diffs (Phase 3C). Membership
+  // truth converges through reconcile/heartbeat/postgres_changes/
+  // broadcasts into state.participants; diffing that one roster
+  // covers every path (a missed partner_joined broadcast still
+  // notifies when the heartbeat lands the member) with no extra
+  // network. The first roster seen for a session is the baseline —
+  // recovery into a full group never spams "joined" for people who
+  // were already there — and foreground diffs update the baseline
+  // silently (policy suppresses; in-app roster UI owns foreground).
+  // Occurrence counts in the dedupe key let a leave→rejoin notify
+  // again while multi-path convergence of one change cannot.
+  const rosterNoticeBaselineRef = useRef<{
+    sessionId: string;
+    signature: string;
+    others: Map<string, string>;
+  } | null>(null);
+  const rosterNoticeOccurrencesRef = useRef(new Map<string, number>());
+  const rosterSessionId = state.session?.id ?? null;
+  const rosterParticipants = state.participants;
+  const rosterMyId = state.user?.id ?? null;
+  useEffect(() => {
+    if (!rosterSessionId) {
+      rosterNoticeBaselineRef.current = null;
+      return;
+    }
+    // Without my id I cannot tell myself from a member; wait —
+    // baselining now would read my own id arriving as a "left".
+    if (!rosterMyId) return;
+    const others = new Map<string, string>();
+    for (const r of rosterParticipants) {
+      if (r.userId !== rosterMyId) others.set(r.userId, r.displayName);
+    }
+    const signature = Array.from(others.keys()).join(',');
+    const baseline = rosterNoticeBaselineRef.current;
+    if (!baseline || baseline.sessionId !== rosterSessionId) {
+      rosterNoticeBaselineRef.current = {
+        sessionId: rosterSessionId,
+        signature,
+        others,
+      };
+      return;
+    }
+    if (baseline.signature === signature) {
+      // Membership unchanged (fix streams land here constantly):
+      // keep names fresh for a later left notice, notify nothing.
+      baseline.others = others;
+      return;
+    }
+    const nextOccurrence = (kind: string, userId: string): number => {
+      const key = `${kind}:${rosterSessionId}:${userId}`;
+      const next = (rosterNoticeOccurrencesRef.current.get(key) ?? 0) + 1;
+      rosterNoticeOccurrencesRef.current.set(key, next);
+      return next;
+    };
+    for (const [userId, displayName] of others) {
+      if (baseline.others.has(userId)) continue;
+      interruptionEvent(
+        'participant_joined',
+        null,
+        `joined:${rosterSessionId}:${userId}:${nextOccurrence('joined', userId)}`,
+        { actorId: userId, actorName: displayName }
+      );
+    }
+    for (const [userId, displayName] of baseline.others) {
+      if (others.has(userId)) continue;
+      interruptionEvent(
+        'participant_left',
+        null,
+        `left:${rosterSessionId}:${userId}:${nextOccurrence('left', userId)}`,
+        { actorId: userId, actorName: displayName }
+      );
+    }
+    rosterNoticeBaselineRef.current = {
+      sessionId: rosterSessionId,
+      signature,
+      others,
+    };
+  }, [rosterSessionId, rosterParticipants, rosterMyId, interruptionEvent]);
 
   // Music-stopped alert: playing -> stopped while backgrounded,
   // still stopped after an 8s grace (track-end / next-track and
