@@ -2306,7 +2306,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       </View>
                     ) : (
                       <Text style={styles.navNextStepSubText}>
-                        {activeDistanceKm} km remaining
+                        {navProgress
+                          ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km remaining`
+                          : `${activeDistanceKm} km remaining`}
                       </Text>
                     )}
                   </View>

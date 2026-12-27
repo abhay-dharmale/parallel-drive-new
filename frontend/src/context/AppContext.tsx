@@ -332,6 +332,10 @@ export type AppAction =
       };
     }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
+  // Proximity recomputed from MY movement against the partner's
+  // last known point. Freshness fields are deliberately untouched:
+  // my moving must never make a quiet partner look live.
+  | { type: 'SET_PARTNER_PROXIMITY'; payload: ProximityData }
   | { type: 'SET_CONNECTION_QUALITY'; payload: AppState['connectionQuality'] }
   | { type: 'SET_GPS_WEAK'; payload: boolean }
   | {
@@ -589,6 +593,19 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_PARTNER_LAST_FIX_AT':
       return { ...state, partnerLastFixAt: action.payload };
+
+    case 'SET_PARTNER_PROXIMITY': {
+      if (!state.partner && !state.partnerLocation) return state;
+      return {
+        ...state,
+        partner: state.partner
+          ? { ...state.partner, proximity: action.payload }
+          : null,
+        partnerLocation: state.partnerLocation
+          ? { ...state.partnerLocation, proximity: action.payload }
+          : null,
+      };
+    }
 
     case 'SET_CONNECTION_QUALITY':
       return { ...state, connectionQuality: action.payload };
@@ -1118,6 +1135,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // churn (partner rename convergence, lifecycle updates) never
   // re-starts the watcher.
   const trackingSessionRef = useRef<string | null>(null);
+  // Whether the running watcher is SHARING (partner present) or
+  // local-only (waiting solo). The lifecycle effect upgrades
+  // local → sharing the moment a partner lands in state.
+  const trackingSharingRef = useRef(false);
+  // Last proximity dispatched from either fix path, so my-fix
+  // recomputation only dispatches on a material change.
+  const lastProximityRef = useRef<ProximityData | null>(null);
 
   // Own fixes feed the proximity smoother on their way into state.
   // The map/navigation keep consuming the raw state value; only the
@@ -1149,12 +1173,42 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       }
     }
-    myProximitySmootherRef.current?.push({
+    const smoothedMine = myProximitySmootherRef.current?.push({
       latitude: coords.latitude,
       longitude: coords.longitude,
       accuracy: coords.accuracy,
     });
     dispatch({ type: 'SET_MY_LOCATION', payload: coords });
+    // Distance-to-partner must move when I move, not only when the
+    // partner's next fix lands: a parked partner broadcasts every
+    // 15s (far: 8s), so driving toward them used to leave the
+    // quoted distance, the meet arrival latch and the broadcast
+    // cadence gap frozen between their fixes. Recompute from the
+    // smoothed points; dispatch only on a material change (≥5m,
+    // direction/nearby flip) so the 1Hz navigation fix rate does
+    // not double the dispatch rate. Zero network — local math.
+    const smoothedPartner = partnerProximitySmootherRef.current?.current();
+    if (smoothedMine && smoothedPartner && partnerRef.current?.location) {
+      const proximity = calculateProximity(
+        smoothedMine.latitude,
+        smoothedMine.longitude,
+        smoothedPartner.latitude,
+        smoothedPartner.longitude
+      );
+      const last = lastProximityRef.current;
+      if (
+        !last ||
+        Math.abs(proximity.distanceMeters - last.distanceMeters) >= 5 ||
+        proximity.direction !== last.direction ||
+        proximity.isNearby !== last.isNearby
+      ) {
+        lastProximityRef.current = proximity;
+        dispatch({ type: 'SET_PARTNER_PROXIMITY', payload: proximity });
+        locationService.setLocationCadenceContext({
+          partnerGapM: proximity.distanceMeters,
+        });
+      }
+    }
   }, []);
 
   // Single entry point for an incoming partner fix (live broadcast or
@@ -1203,6 +1257,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       });
       // PR #42: partner gap drives my broadcast cadence.
       if (proximity) {
+        lastProximityRef.current = proximity;
         locationService.setLocationCadenceContext({
           partnerGapM: proximity.distanceMeters,
         });
@@ -4481,6 +4536,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // idempotent per session+user and trackingSessionRef marks the
   // session already started, so this and reconcile's call can never
   // double-start the watcher.
+  //
+  // Own location is NOT partner-gated (device test 2026-12-27): a
+  // creator waiting solo can set a destination and start
+  // navigation, and the puck/camera/remaining/off-route all froze
+  // on the one-shot mount fix because the watcher only started
+  // once a partner existed. The watcher now starts with the
+  // session in LOCAL-ONLY mode (callback only — no broadcast, no
+  // durable write, no background service, zero network) and
+  // upgrades to sharing the moment a partner lands in state.
   useEffect(() => {
     const session = state.session;
     const userId = state.user?.id;
@@ -4488,23 +4552,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     const inDrive =
       !!session &&
       !!userId &&
-      !!partnerId &&
       (session.status === 'active' || session.status === 'waiting');
+    const sharing = !!partnerId;
 
     if (inDrive && session && userId) {
-      if (trackingSessionRef.current !== session.id && channelRef.current) {
+      const needsStart =
+        trackingSessionRef.current !== session.id ||
+        trackingSharingRef.current !== sharing;
+      // Sharing needs the channel; local-only does not. If the
+      // channel is not up yet, stay local and let the activeChannel
+      // dependency re-run this effect to upgrade.
+      if (needsStart && (!sharing || channelRef.current)) {
         trackingSessionRef.current = session.id;
+        trackingSharingRef.current = sharing;
         locationService.startLocationTracking(
           session.id,
           userId,
           channelRef.current,
-          handleMyLocationUpdate
+          handleMyLocationUpdate,
+          false,
+          sharing
         );
       }
     }
 
     if (!session && trackingSessionRef.current) {
       trackingSessionRef.current = null;
+      trackingSharingRef.current = false;
+      lastProximityRef.current = null;
       myProximitySmootherRef.current?.reset();
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
