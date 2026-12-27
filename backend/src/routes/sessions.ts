@@ -1635,8 +1635,9 @@ export function validateRouteProposalBody(body: unknown): {
   if (typeof raw.destinationName !== 'string' || raw.destinationName.trim().length === 0) {
     return { isValid: false, error: 'destinationName is required and must be a non-empty string' };
   }
-  if (raw.destinationName.trim().length > 100) {
-    return { isValid: false, error: 'destinationName must be 100 characters or less' };
+  // Same limit as POST /destination: any destination can be suggested for.
+  if (raw.destinationName.trim().length > 200) {
+    return { isValid: false, error: 'destinationName must be 200 characters or less' };
   }
 
   // Validate alternativeRouteSummary
@@ -2015,8 +2016,8 @@ router.post(
           .from('sessions')
           .select(
             (withAttribution
-              ? 'id, creator_id, partner_id, status, destination_version, destination_set_by, destination_set_at'
-              : 'id, creator_id, partner_id, status, destination_version') as any
+              ? 'id, creator_id, partner_id, status, destination_version, destination_name, destination_lat, destination_lng, destination_set_by, destination_set_at'
+              : 'id, creator_id, partner_id, status, destination_version, destination_name, destination_lat, destination_lng') as any
           )
           .eq('id', id)
           .maybeSingle();
@@ -2038,6 +2039,26 @@ router.post(
       }
       if (session.status === 'ended') {
         res.status(410).json({ error: 'Session has ended' });
+        return;
+      }
+
+      // Already exactly this: nothing to change, so no new version
+      // (it would close open route suggestions) and no cooldown.
+      const unchanged = clearing
+        ? session.destination_name === null
+        : session.destination_name === destinationName &&
+          session.destination_lat === destinationLat &&
+          session.destination_lng === destinationLng;
+      if (unchanged) {
+        res.json({
+          success: true,
+          destinationName: clearing ? null : destinationName,
+          destinationLat: clearing ? null : destinationLat,
+          destinationLng: clearing ? null : destinationLng,
+          destinationVersion: Number(session.destination_version ?? 0),
+          destinationSetBy: (session as any).destination_set_by ?? null,
+          destinationSetAt: (session as any).destination_set_at ?? null,
+        });
         return;
       }
 

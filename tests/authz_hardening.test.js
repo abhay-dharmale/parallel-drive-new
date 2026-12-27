@@ -40,8 +40,7 @@ test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
   await t.test('3. F7: every broadcast handler is partner-bound', () => {
     const bindings = [
       'if (!isFromPartner(senderUserId))', // location_update
-      'if (!isFromPartner(sourceUserId) || !destination) return;', // destination set/change
-      'if (!isFromPartner(sourceUserId)) return;', // destination cleared / nav / vibe / quick / session
+      'if (!isFromPartner(sourceUserId)) return;', // destination set / cleared / nav / vibe / quick / session
       'if (!isFromPartner(receiverUserId)) return;', // music_ready
       'if (!isFromPartner(authorityUserId)) return;', // music_start_at
       '!isFromPartner(p.authorityUserId)', // music_tick

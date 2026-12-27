@@ -22,6 +22,9 @@ import { searchPlaces, GeocodingResult } from '../services/geocodingService';
 import { authFetch, warmUpBackendAndAuth } from '../services/supabaseClient';
 import { transientFailureCopy } from '../services/requestRetry';
 import { saveActiveSession } from '../services/sessionStorage';
+import { changeDestination } from '../services/destinationSave';
+import { newEventId } from '../utils/eventId';
+import { useNotification } from '../context/NotificationContext';
 import {
   getDistanceMeters,
   fetchDrivingRoute,
@@ -57,6 +60,7 @@ type Props = {
 
 export default function DestinationScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
+  const { notify } = useNotification();
   const { displayName, sessionId: routeSessionId, mode } = route.params;
   const initialQuery = (route.params as any)?.initialQuery ?? '';
   const initialResults = (route.params as any)?.initialResults ?? [];
@@ -301,43 +305,54 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             lng: destinationResult.lng,
           };
 
-          dispatch({
-            type: 'SET_MY_DESTINATION',
-            payload: {
-              destination: destPayload,
-              lastChange: appState.user
-                ? {
-                    userId: appState.user.id,
-                    displayName: trustedDisplayName,
-                    atMs: Date.now(),
-                    kind: 'set' as const,
-                  }
-                : null,
-            },
-          });
-
+          const changeId = newEventId('dest-change');
+          const myId = appState.user?.id || '';
+          const lastChange = appState.user
+            ? {
+                userId: appState.user.id,
+                displayName: trustedDisplayName,
+                atMs: Date.now(),
+                kind: 'set' as const,
+              }
+            : null;
           // setupChannel is idempotent per session now (returns the live
           // channel), so this can no longer create a second channel
           // generation the way it used to when existingChannel was stale.
-          const channel = existingChannel || (activeSessionId ? setupChannel(activeSessionId, appState.user?.id || '') : null);
-          if (channel) {
-            broadcastDestinationSet(channel, destPayload, trustedDisplayName, appState.user?.id || '');
-          }
-
-          if (activeSessionId) {
-            // Persist through the authoritative backend endpoint: it verifies
-            // membership, stores name + coordinates together, and increments the
-            // server destination_version. The old direct client-side table update
-            // was fire-and-forget and its failures were invisible.
-            void authFetch(`/api/sessions/${activeSessionId}/destination`, {
-              method: 'POST',
-              body: JSON.stringify({
-                destinationName: destinationResult.name,
-                destinationLat: destinationResult.lat,
-                destinationLng: destinationResult.lng,
+          const channel = existingChannel || (activeSessionId ? setupChannel(activeSessionId, myId) : null);
+          // Not awaited: the drive opens at once. Saved first, then
+          // announced (services/destinationSave.ts).
+          void changeDestination({
+            fetcher: authFetch,
+            sessionId: activeSessionId,
+            destination: destPayload,
+            changeId,
+            alone: mode === 'start',
+            apply: () =>
+              dispatch({
+                type: 'SET_MY_DESTINATION',
+                payload: { destination: destPayload, lastChange, changeId },
               }),
-            }).catch(() => {});
-          }
+            confirm: (serverVersion) =>
+              dispatch({
+                type: 'CONFIRM_DESTINATION',
+                payload: { changeId, destination: destPayload, serverVersion, lastChange },
+              }),
+            rollback: () => dispatch({ type: 'ROLLBACK_DESTINATION', payload: { changeId } }),
+            broadcast: (serverVersion) => {
+              if (channel) {
+                broadcastDestinationSet(channel, destPayload, trustedDisplayName, myId, serverVersion);
+              }
+            },
+            refused: (message) =>
+              notify({
+                id: `dest-refused-${Date.now()}`,
+                type: 'destination',
+                priority: 'normal',
+                title: 'Destination not changed',
+                message,
+                duration: 4500,
+              }),
+          });
 
           // Carry the route the user picked in the preview into the drive screen.
           if (previewRouteId) {
@@ -376,6 +391,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       previewRouteId,
       createGuard,
       maxParticipants,
+      notify,
     ]
   );
 

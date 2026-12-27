@@ -264,16 +264,13 @@ test('confirm clear is inline in modal and card, no stacked modal', () => {
   assert.ok(!destModal.includes('<Modal'));
 });
 
-test('client destination change: cooldown mirror, refusal reverts, no broadcast on refusal', () => {
+test('client destination change: cooldown mirror; saving goes through destinationSave', () => {
   const start = screen.indexOf('const handleDestinationChange');
   const body = screen.slice(start, start + 5200);
   assert.ok(body.includes('destinationCooldownRemainingMs({'));
-  assert.ok(body.includes("res.status === 429 || res.status === 409"));
-  assert.ok(
-    body.indexOf('if (refused)') < body.indexOf('broadcastDestinationSet('),
-    'refusal returns before any broadcast'
-  );
-  assert.ok(body.includes('destination: previous'));
+  // Refusal, undo and broadcast order: hardening_phase2_destination.
+  assert.ok(body.includes('await changeDestination({'));
+  assert.ok(!body.includes('authFetch('), 'no second save path');
 });
 
 // ── Backend pure rules ────────────────────────────────────────

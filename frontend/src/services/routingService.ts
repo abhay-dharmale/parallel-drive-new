@@ -548,6 +548,8 @@ export interface RouteProgress {
   currentStepIndex: number;
   /** Along-route distance to that next maneuver, in meters (not straight-line). */
   distanceToNextManeuverMeters: number | null;
+  /** Position along the geometry; feed back as previousAlongMeters. */
+  alongMeters: number;
 }
 
 /**
@@ -574,12 +576,19 @@ function getCumulativeDistances(
   return cumulative;
 }
 
+/** Two passes this close together count as the same road. */
+const SAME_ROAD_M = 25;
+/** A jump along the route larger than this starts another pass. */
+const SAME_PASS_GAP_M = 60;
+
 export function getRouteProgress(
   location: Coordinate,
   geometry: RouteGeometry,
   totalDistanceMeters: number,
   totalDurationSeconds: number,
-  steps?: RouteStep[]
+  steps?: RouteStep[],
+  /** alongMeters of the previous fix on this same route (0 at start). */
+  previousAlongMeters?: number | null
 ): RouteProgress {
   const coords = geometry?.coordinates ?? [];
   const fallback: RouteProgress = {
@@ -588,6 +597,7 @@ export function getRouteProgress(
     remainingDurationSeconds: totalDurationSeconds,
     currentStepIndex: 0,
     distanceToNextManeuverMeters: null,
+    alongMeters: 0,
   };
   if (coords.length < 2) return fallback;
 
@@ -601,9 +611,11 @@ export function getRouteProgress(
   const cumulative = getCumulativeDistances(coords);
   const totalAlong = cumulative[cumulative.length - 1] || totalDistanceMeters;
 
-  // Project the user onto every segment; keep the closest projection
+  // Project the user onto every segment. A road driven twice (loop,
+  // out-and-back, U-turn) gives several equally close projections, one
+  // per pass; each pass keeps its closest one.
   let bestCross = Infinity;
-  let bestAlong = 0;
+  const passes: { cross: number; along: number; lastAlong: number }[] = [];
   for (let i = 0; i < coords.length - 1; i++) {
     const [aLng, aLat] = coords[i];
     const [bLng, bLat] = coords[i + 1];
@@ -618,9 +630,33 @@ export function getRouteProgress(
     const dx = apX - t * abX;
     const dy = apY - t * abY;
     const cross = Math.sqrt(dx * dx + dy * dy);
-    if (cross < bestCross) {
-      bestCross = cross;
-      bestAlong = cumulative[i] + t * (cumulative[i + 1] - cumulative[i]);
+    const along = cumulative[i] + t * (cumulative[i + 1] - cumulative[i]);
+    if (cross < bestCross) bestCross = cross;
+    // Only near-ties can win, so far-away segments are never stored.
+    if (cross > bestCross + SAME_ROAD_M) continue;
+    const pass = passes[passes.length - 1];
+    if (pass && along - pass.lastAlong <= SAME_PASS_GAP_M) {
+      pass.lastAlong = along;
+      if (cross < pass.cross) {
+        pass.cross = cross;
+        pass.along = along;
+      }
+    } else {
+      passes.push({ cross, along, lastAlong: along });
+    }
+  }
+
+  // Of the passes on this road, take the one that continues from where
+  // the driver was; without a previous position, the closest.
+  let bestAlong = 0;
+  let bestScore = Infinity;
+  for (const pass of passes) {
+    if (pass.cross > bestCross + SAME_ROAD_M) continue;
+    const score =
+      previousAlongMeters == null ? pass.cross : Math.abs(pass.along - previousAlongMeters);
+    if (score < bestScore) {
+      bestScore = score;
+      bestAlong = pass.along;
     }
   }
 
@@ -664,6 +700,7 @@ export function getRouteProgress(
     remainingDurationSeconds,
     currentStepIndex,
     distanceToNextManeuverMeters,
+    alongMeters: bestAlong,
   };
 }
 

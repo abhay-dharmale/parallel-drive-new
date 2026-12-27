@@ -260,6 +260,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
               lng: data.destinationLng,
             },
             version: data.destinationVersion,
+            serverVersion: data.destinationVersion,
           },
         });
         navigation.reset({

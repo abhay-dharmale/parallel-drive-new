@@ -136,7 +136,7 @@ test('wiring: proposer records outgoing + eligible voters, accept matches corrid
     'accept matches by corridor');
   assert.ok(screen.includes('await fetchRouteNow()'),
     'accept retries once with fresh alternatives before declining');
-  assert.ok(screen.includes('isProposalStaleForDestination(proposal.destinationName'),
+  assert.ok(screen.includes('isProposalObsolete('),
     'accept refuses stale-destination proposals');
   assert.ok(screen.includes('resolveSelectedRoute('),
     'selection re-matches corridor after refetch');

@@ -142,12 +142,16 @@ import {
   proposalTally,
 } from '../utils/groupSemantics';
 import {
-  isProposalStaleForDestination,
+  isProposalExpired,
+  isProposalObsolete,
+  PROPOSAL_WINDOW_MS,
   matchProposedRoute,
   resolveSelectedRoute,
   routeIdentityForOption,
   type RouteIdentity,
 } from '../utils/routeProposalMatch';
+import { changeDestination } from '../services/destinationSave';
+import { hasArrived, nextOffRouteSamples, OFF_ROUTE_M } from '../utils/navProgress';
 
 function formatNavDistance(meters: number): string {
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
@@ -360,6 +364,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const outgoingRouteProposalSlice = useAppSelector(
     (state) => state.outgoingRouteProposal
   );
+  const destinationServerVersion = useAppSelector(
+    (state) => state.destinationServerVersion
+  );
   const destinationLastChangeSlice = useAppSelector(
     (state) => state.destinationLastChange
   );
@@ -514,6 +521,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const navSpokenStepRef = useRef<number>(-1);
   const navAnnouncedStepRef = useRef<number>(-1);
   const offRouteSamplesRef = useRef(0);
+  const rerouteSpokenRef = useRef(false);
+  const navAlongRef = useRef(0);
   const navArrivedRef = useRef(false);
   const rerouteCooldownRef = useRef(0);
 
@@ -1655,8 +1664,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     navSpokenStepRef.current = -1;
     navAnnouncedStepRef.current = -1;
     offRouteSamplesRef.current = 0;
+    rerouteSpokenRef.current = false;
     setNavProgress(null);
   }, [selectedRouteId, journeyKind, myDestination?.lat, myDestination?.lng]);
+
+  // Progress along the route is only comparable on the same geometry:
+  // a new or refetched line starts from its beginning (my position).
+  const navGeometry = activeRouteGeometry ?? journeyRoute?.geometry;
+  const navAlongGeometryRef = useRef(navGeometry);
+  if (navAlongGeometryRef.current !== navGeometry) {
+    navAlongGeometryRef.current = navGeometry;
+    navAlongRef.current = 0;
+  }
 
   // Live navigation progress over the JOURNEY route: step
   // advancement, voice, arrival (destination or met-latch) and
@@ -1672,8 +1691,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       activeRouteGeometry ?? journeyRoute.geometry,
       activeDistanceMeters || journeyRoute.distanceMeters,
       journeyOption?.durationSeconds ?? journeyRoute.durationSeconds,
-      steps
+      steps,
+      navAlongRef.current
     );
+    navAlongRef.current = progress.alongMeters;
     setNavProgress(progress);
 
     const arrive = (spoken: string) => {
@@ -1710,7 +1731,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         latitude: myDestination.lat,
         longitude: myDestination.lng,
       });
-      if (progress.remainingDistanceMeters <= 45 || straightLineToDest <= 45) {
+      if (
+        hasArrived({
+          remainingMeters: progress.remainingDistanceMeters,
+          crossTrackMeters: progress.crossTrackMeters,
+          straightLineMeters: straightLineToDest,
+          accuracyMeters: myLocation.accuracy,
+        })
+      ) {
         arrive('You have arrived at your destination');
         return;
       }
@@ -1734,18 +1762,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       Speech.speak(`${distText}${step.maneuver.instruction}`, { language: 'en', rate: 1.0 });
     }
 
-    const gpsReliable = myLocation.accuracy == null || myLocation.accuracy <= 40;
-    if (progress.crossTrackMeters > 50 && gpsReliable) {
-      offRouteSamplesRef.current += 1;
-    } else {
-      offRouteSamplesRef.current = 0;
-    }
+    offRouteSamplesRef.current = nextOffRouteSamples(
+      offRouteSamplesRef.current,
+      progress.crossTrackMeters,
+      myLocation.accuracy
+    );
+    if (progress.crossTrackMeters <= OFF_ROUTE_M) rerouteSpokenRef.current = false;
     if (offRouteSamplesRef.current >= 3 && Date.now() - rerouteCooldownRef.current > 10000) {
       rerouteCooldownRef.current = Date.now();
       offRouteSamplesRef.current = 0;
       navAnnouncedStepRef.current = -1;
       navSpokenStepRef.current = -1;
-      if (navVoiceEnabled) {
+      // Said once per detour: with no network the retry repeats every
+      // 10s, and so did the announcement.
+      if (navVoiceEnabled && !rerouteSpokenRef.current) {
+        rerouteSpokenRef.current = true;
         Speech.speak('Rerouting', { language: 'en', rate: 1.0 });
       }
       if (journeyKind === 'meet') {
@@ -2123,7 +2154,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           eligibleVoterIds: rosterOthers.map((r) => r.userId),
           votes: {},
           summary: route.summary || route.title || 'Alternative Route',
-          expiresAtMs: Date.now() + 120_000,
+          expiresAtMs: Date.now() + PROPOSAL_WINDOW_MS,
         },
       });
       broadcastRouteProposal(
@@ -2133,6 +2164,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           proposerUserId: appState.user?.id,
           proposerName: appState.user?.displayName || 'Driver',
           destinationName: myDestination?.name || 'Destination',
+          destinationVersion: destinationServerVersion ?? undefined,
           routeId: route.id,
           routeTitle: route.title,
           // Summary + corridor roads identify the corridor on the
@@ -2161,7 +2193,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 3000,
       });
     }
-  }, [tapGuard, selectedRouteOption, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, rosterOthers, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify, dispatch]);
+  }, [tapGuard, selectedRouteOption, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, rosterOthers, myRoute?.alternatives, appState.user, myDestination?.name, destinationServerVersion, appState.session?.id, notify, dispatch]);
 
   // Tapping the partner's dashed line in theirs view: inert, with
   // the view-only explanation — never a switch onto their route.
@@ -2204,16 +2236,28 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       }
     };
 
-    // Stale proposal: destination changed since it was made.
-    // Applying it would switch corridors for the wrong trip.
-    if (isProposalStaleForDestination(proposal.destinationName, myDestination?.name)) {
-      decide('rejected');
+    // Too late (2 min), or the destination changed since it was made:
+    // applying it would switch corridors for the wrong trip. A late
+    // tap casts no vote; the server closed the poll as well.
+    const expired = isProposalExpired(proposal, Date.now());
+    if (
+      expired ||
+      isProposalObsolete(
+        proposal,
+        myDestination
+          ? { name: myDestination.name, serverVersion: destinationServerVersion }
+          : null
+      )
+    ) {
+      if (!expired) decide('rejected');
       notify({
         id: `route-stale-${Date.now()}`,
         type: 'route',
         priority: 'normal',
         title: 'Route Proposal Expired',
-        message: 'The destination changed since that route was proposed, so nothing was switched.',
+        message: expired
+          ? 'That suggestion is no longer open, so nothing was switched.'
+          : 'The destination changed since that route was proposed, so nothing was switched.',
         duration: 5000,
       });
       return;
@@ -2276,7 +2320,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         duration: 5000,
       });
     }
-  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, myDestination?.name, fetchRouteNow, notify]);
+  }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch, myRoute?.alternatives, myDestination, destinationServerVersion, fetchRouteNow, notify]);
 
   const handleRejectRouteProposal = useCallback(async () => {
     const proposal = appState.routeProposal;
@@ -2288,7 +2332,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     // vote in the proposer's tally. Nobody else's route changes.
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
 
-    if (channel) {
+    if (channel && !isProposalExpired(proposal, Date.now())) {
       void broadcastRouteDecision(
         channel,
         proposal.id,
@@ -2307,6 +2351,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const handleDismissRouteProposal = useCallback(() => {
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
   }, [dispatch]);
+
+  // The banner closes itself when the suggestion window ends.
+  const proposalExpiresAtMs = appState.routeProposal?.expiresAtMs;
+  useEffect(() => {
+    if (typeof proposalExpiresAtMs !== 'number') return;
+    const timer = setTimeout(
+      () => dispatch({ type: 'EXPIRE_ROUTE_PROPOSALS', payload: { nowMs: Date.now() } }),
+      Math.max(0, proposalExpiresAtMs - Date.now())
+    );
+    return () => clearTimeout(timer);
+  }, [proposalExpiresAtMs, dispatch]);
 
   // Outgoing tally expires with the suggestion window (2 min,
   // matching the backend proposal expiry).
@@ -2330,10 +2385,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // Shared destination: anyone may set/change/clear. Attribution
   // is recorded locally and enforced server-side; after someone
   // ELSE's change a short cooldown stops flap wars (my own fix
-  // is always instant). Backend answers first (bounded): an
-  // explicit cooldown/conflict refusal reverts my optimistic
-  // change and nothing is broadcast; a network failure still
-  // broadcasts through the critical offline queue.
+  // is always instant). Shown at once, but only a change the
+  // server saved is broadcast; anything else is undone
+  // (services/destinationSave.ts).
   const handleDestinationChange = useCallback(
     async (dest: { name: string; lat: number; lng: number } | null) => {
       const remainingMs = destinationCooldownRemainingMs({
@@ -2355,97 +2409,53 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         return;
       }
       if (!tapGuard.tryAcquire('destination-change')) return;
-      const previous = myDestination;
-      const previousLastChange = appState.destinationLastChange;
+      const changeId = newEventId('dest-change');
+      const me = appState.user;
+      const lastChange = me
+        ? {
+            userId: me.id,
+            displayName: me.displayName,
+            atMs: Date.now(),
+            kind: dest ? ('set' as const) : ('cleared' as const),
+          }
+        : null;
+      const senderName = me?.displayName || 'Driver';
       try {
-        dispatch({
-          type: 'SET_MY_DESTINATION',
-          payload: {
-            destination: dest,
-            lastChange: appState.user
-              ? {
-                  userId: appState.user.id,
-                  displayName: appState.user.displayName,
-                  atMs: Date.now(),
-                  kind: dest ? ('set' as const) : ('cleared' as const),
-                }
-              : null,
-          },
-        });
         setDestModalOpen(false);
-
-        let refused = false;
-        let refusalMessage = '';
-        if (appState.session?.id) {
-          try {
-            const res = await authFetch(
-              `/api/sessions/${appState.session.id}/destination`,
-              {
-                method: 'POST',
-                timeoutMs: 4000,
-                body: JSON.stringify(
-                  dest
-                    ? {
-                        destinationName: dest.name,
-                        destinationLat: dest.lat,
-                        destinationLng: dest.lng,
-                      }
-                    : { clear: true }
-                ),
-              }
-            );
-            if (res.status === 429 || res.status === 409) {
-              refused = true;
-              const body = (await res.json().catch(() => ({}))) as {
-                retryAfterMs?: number;
-                error?: string;
-              };
-              refusalMessage =
-                res.status === 429
-                  ? `Another driver just changed it. Try again in ${Math.max(1, Math.ceil((body.retryAfterMs ?? 8000) / 1000))}s.`
-                  : 'The destination was just changed by someone else. Try again.';
+        await changeDestination({
+          fetcher: authFetch,
+          sessionId: appState.session?.id,
+          destination: dest,
+          changeId,
+          apply: () =>
+            dispatch({
+              type: 'SET_MY_DESTINATION',
+              payload: { destination: dest, lastChange, changeId },
+            }),
+          confirm: (serverVersion) =>
+            dispatch({
+              type: 'CONFIRM_DESTINATION',
+              payload: { changeId, destination: dest, serverVersion, lastChange },
+            }),
+          rollback: () => dispatch({ type: 'ROLLBACK_DESTINATION', payload: { changeId } }),
+          broadcast: (serverVersion) => {
+            if (!channel) return;
+            if (dest) {
+              broadcastDestinationSet(channel, dest, senderName, me?.id || '', serverVersion);
+            } else {
+              broadcastDestinationClear(channel, senderName, me?.id || '', serverVersion);
             }
-          } catch (err) {
-            // Offline/cold backend: broadcast queue carries it.
-            console.warn('[ActiveDrive] destination save warning:', err);
-          }
-        }
-
-        if (refused) {
-          dispatch({
-            type: 'SET_MY_DESTINATION',
-            payload: {
-              destination: previous,
-              lastChange: previousLastChange,
-            },
-          });
-          notify({
-            id: `dest-refused-${Date.now()}`,
-            type: 'destination',
-            priority: 'normal',
-            title: 'Destination not changed',
-            message: refusalMessage,
-            duration: 4500,
-          });
-          return;
-        }
-
-        if (channel) {
-          if (dest) {
-            broadcastDestinationSet(
-              channel,
-              dest,
-              appState.user?.displayName || 'Driver',
-              appState.user?.id || ''
-            );
-          } else {
-            broadcastDestinationClear(
-              channel,
-              appState.user?.displayName || 'Driver',
-              appState.user?.id || ''
-            );
-          }
-        }
+          },
+          refused: (message) =>
+            notify({
+              id: `dest-refused-${Date.now()}`,
+              type: 'destination',
+              priority: 'normal',
+              title: 'Destination not changed',
+              message,
+              duration: 4500,
+            }),
+        });
       } finally {
         tapGuard.release('destination-change');
       }
@@ -2454,7 +2464,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       appState.destinationLastChange,
       appState.user,
       appState.session?.id,
-      myDestination,
       tapGuard,
       dispatch,
       channel,

@@ -127,7 +127,24 @@ import {
   CRITICAL_SEND_TIMEOUT_MS,
   criticalQueueKey,
 } from '../services/syncRecovery';
-import { type RouteIdentity } from '../utils/routeProposalMatch';
+import {
+  isProposalExpired,
+  isProposalObsolete,
+  proposalDeadline,
+  PROPOSAL_WINDOW_MS,
+  type RouteIdentity,
+} from '../utils/routeProposalMatch';
+import {
+  admitDestinationChange,
+  applyDestination,
+  confirmDestination,
+  parseDestination,
+  rollbackDestination,
+  sameDestination,
+  serverRowIsNews,
+  serverVersionOf,
+  type DestinationSlice,
+} from '../utils/destinationSync';
 import {
   applyProposalVote,
   dequeueRouteProposal,
@@ -213,6 +230,8 @@ export interface RouteProposalItem {
   deltaDistanceMeters?: number;
   deltaDurationSeconds?: number;
   expiresAt?: string;
+  /** When this phone stops offering it (local clock). */
+  expiresAtMs?: number;
   createdAt?: number;
   status?: 'pending' | 'accepted' | 'rejected' | 'expired';
 }
@@ -338,6 +357,10 @@ export interface AppState {
   } | null;
   myDestination: DestinationData | null;
   destinationVersion: number;
+  /** Server version of the shown destination (destinationSync.ts). */
+  destinationServerVersion: number | null;
+  /** My change awaiting the server. */
+  pendingDestination: DestinationSlice['pendingDestination'];
   /** Who last set/cleared the shared destination (attribution +
    *  other-person cooldown). Anyone may change it. */
   destinationLastChange: DestinationLastChange | null;
@@ -479,9 +502,24 @@ export type AppAction =
         | {
             destination: DestinationData | null;
             version?: number;
+            serverVersion?: number | null;
             lastChange?: DestinationLastChange | null;
+            /** My own change: undone unless confirmed. */
+            changeId?: string;
           };
     }
+  | {
+      type: 'CONFIRM_DESTINATION';
+      payload: {
+        changeId: string;
+        destination: DestinationData | null;
+        serverVersion: number | null;
+        lastChange?: DestinationLastChange | null;
+      };
+    }
+  | { type: 'ROLLBACK_DESTINATION'; payload: { changeId: string } }
+  | { type: 'SET_DESTINATION_SERVER_VERSION'; payload: number | null }
+  | { type: 'EXPIRE_ROUTE_PROPOSALS'; payload: { nowMs: number } }
   | { type: 'SET_ALWAYS_ALLOW_MUSIC'; payload: boolean }
   | { type: 'SET_MUTED_MUSIC_SENDERS'; payload: string[] }
   | { type: 'SET_CURRENT_SONG'; payload: Song | null }
@@ -550,6 +588,8 @@ const initialState: AppState = {
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
+  destinationServerVersion: null,
+  pendingDestination: null,
   destinationLastChange: null,
   alwaysAllowMusic: true,
   mutedMusicSenderIds: [],
@@ -639,6 +679,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
+        destinationServerVersion: null,
+        pendingDestination: null,
         destinationLastChange: null,
         music: initialMusic,
         lastVibe: null,
@@ -885,33 +927,25 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'SET_MY_DESTINATION': {
       // A destination change invalidates every live route
       // proposal (they were calculated against the old one).
-      if (
+      const change =
         action.payload &&
         typeof action.payload === 'object' &&
         'destination' in action.payload
-      ) {
-        return {
-          ...state,
-          myDestination: action.payload.destination,
-          destinationVersion: action.payload.version ?? Date.now(),
-          destinationLastChange:
-            action.payload.lastChange !== undefined
-              ? action.payload.lastChange
-              : state.destinationLastChange,
-          routeProposal: null,
-          routeProposalQueue: [],
-          outgoingRouteProposal: null,
-        };
-      }
-      return {
-        ...state,
-        myDestination: action.payload as DestinationData | null,
-        destinationVersion: Date.now(),
-        routeProposal: null,
-        routeProposalQueue: [],
-        outgoingRouteProposal: null,
-      };
+          ? action.payload
+          : { destination: action.payload as DestinationData | null };
+      return applyDestination(state, change, Date.now());
     }
+
+    case 'CONFIRM_DESTINATION':
+      return confirmDestination(state, action.payload, Date.now());
+
+    case 'ROLLBACK_DESTINATION':
+      return rollbackDestination(state, action.payload.changeId);
+
+    case 'SET_DESTINATION_SERVER_VERSION':
+      return state.destinationServerVersion === action.payload
+        ? state
+        : { ...state, destinationServerVersion: action.payload };
 
     case 'SET_ALWAYS_ALLOW_MUSIC':
       return { ...state, alwaysAllowMusic: action.payload };
@@ -980,8 +1014,12 @@ function reducer(state: AppState, action: AppAction): AppState {
       // Item = enqueue behind the one visible banner (dedupe +
       // cap inside); null = pop the head (decided/dismissed) and
       // show the next queued suggestion, if any.
+      const nowMs = Date.now();
+      const live = state.routeProposalQueue.some((p) => isProposalExpired(p, nowMs))
+        ? state.routeProposalQueue.filter((p) => !isProposalExpired(p, nowMs))
+        : state.routeProposalQueue;
       const queue = action.payload
-        ? enqueueRouteProposal(state.routeProposalQueue, action.payload)
+        ? enqueueRouteProposal(live, action.payload)
         : dequeueRouteProposal(state.routeProposalQueue);
       if (queue === state.routeProposalQueue) return state;
       return {
@@ -989,6 +1027,14 @@ function reducer(state: AppState, action: AppAction): AppState {
         routeProposalQueue: queue as RouteProposalItem[],
         routeProposal: queue[0] ?? null,
       };
+    }
+
+    case 'EXPIRE_ROUTE_PROPOSALS': {
+      const queue = state.routeProposalQueue.filter(
+        (p) => !isProposalExpired(p, action.payload.nowMs)
+      );
+      if (queue.length === state.routeProposalQueue.length) return state;
+      return { ...state, routeProposalQueue: queue, routeProposal: queue[0] ?? null };
     }
 
     case 'SET_OUTGOING_ROUTE_PROPOSAL':
@@ -1403,6 +1449,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Last accepted invite order key, for equal-seq tie-breaking.
   const lastInviteOrderRef = useRef<{ seq: number; senderId: string } | null>(null);
+  const destinationSyncRef = useRef<
+    Pick<
+      AppState,
+      'destinationServerVersion' | 'pendingDestination' | 'destinationLastChange'
+    >
+  >(state);
+  destinationSyncRef.current = state;
+  const destinationChangesBySenderRef = useRef<Map<string, number[]>>(new Map());
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
   // PR-4: last destination-broadcast version accepted FROM THE
@@ -2187,6 +2241,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       lastInviteOrderRef.current = null;
       lastAuthorityTickAtRef.current = 0;
       lastPartnerDestinationVersionRef.current = new Map();
+      destinationChangesBySenderRef.current = new Map();
       dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
       const channel = supabase.channel(`session:${sessionId}`, {
@@ -2387,8 +2442,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         ({ payload }: { payload: any }) => {
           if (!payload) return;
 
-          const { destination, userName, sourceUserId } = payload;
-          if (!isFromPartner(sourceUserId) || !destination) return;
+          const { userName, sourceUserId } = payload;
+          if (!isFromPartner(sourceUserId)) return;
+          const destination = parseDestination(payload.destination);
+          if (!destination) return;
           if (isDuplicate(payload.eventId)) return;
           // PR-4 monotonic receive: a queued/duplicate flush older
           // than the last accepted partner change must not
@@ -2415,12 +2472,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // payload's). Identical re-broadcasts (e.g. creator
           // re-sends on every reconnect) apply silently.
           const current = myDestinationRef.current;
-          const isSameDestination =
-            current &&
-            current.lat === destination.lat &&
-            current.lng === destination.lng &&
-            current.name === destination.name;
-          if (isSameDestination) return;
+          if (sameDestination(current, destination)) return;
+          const verdict = admitDestinationChange({
+            senderId: sourceUserId,
+            serverVersion: payload.serverVersion,
+            knownServerVersion: destinationSyncRef.current.destinationServerVersion,
+            lastChange: destinationSyncRef.current.destinationLastChange,
+            recentBySender: destinationChangesBySenderRef.current,
+            nowMs: Date.now(),
+          });
+          if (!verdict.ok) return;
           const setterName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           dispatch({
@@ -2428,6 +2489,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             payload: {
               destination,
               version: payload.version,
+              serverVersion: verdict.serverVersion,
               lastChange: {
                 userId: sourceUserId,
                 displayName: setterName,
@@ -2448,7 +2510,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             'destination_changed',
             destination.name,
             payload.eventId || `dest:${destination.lat},${destination.lng}`,
-            { actorId: sourceUserId, actorName: userName }
+            { actorId: sourceUserId, actorName: setterName }
           );
         }
       );
@@ -2480,6 +2542,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             )
           );
           if (!myDestinationRef.current) return;
+          const verdict = admitDestinationChange({
+            senderId: sourceUserId,
+            serverVersion: payload.serverVersion,
+            knownServerVersion: destinationSyncRef.current.destinationServerVersion,
+            lastChange: destinationSyncRef.current.destinationLastChange,
+            recentBySender: destinationChangesBySenderRef.current,
+            nowMs: Date.now(),
+          });
+          if (!verdict.ok) return;
           const clearerName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           // Auto-apply + notify, consistent with set/change above.
@@ -2488,6 +2559,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             payload: {
               destination: null,
               version: payload.version,
+              serverVersion: verdict.serverVersion,
               lastChange: {
                 userId: sourceUserId,
                 displayName: clearerName,
@@ -2508,7 +2580,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             'destination_changed',
             'destination cleared',
             payload.eventId || `dest-clr:${Date.now()}`,
-            { actorId: sourceUserId, actorName: userName }
+            { actorId: sourceUserId, actorName: clearerName }
           );
         }
       );
@@ -4234,8 +4306,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           },
           deltaDistanceMeters,
           deltaDurationSeconds,
+          destinationVersion: serverVersionOf(payload.destinationVersion) ?? undefined,
           createdAt: Date.now(),
+          expiresAtMs: proposalDeadline(payload.expiresInMs, Date.now()),
         };
+        // Too late, or made for a destination already replaced here.
+        if (isProposalExpired(proposal, Date.now())) return;
+        const shown = myDestinationRef.current;
+        const knownVersion = destinationSyncRef.current.destinationServerVersion;
+        if (
+          proposal.destinationVersion &&
+          knownVersion !== null &&
+          proposal.destinationVersion < knownVersion &&
+          isProposalObsolete(
+            proposal,
+            shown ? { name: shown.name, serverVersion: knownVersion } : null
+          )
+        ) {
+          return;
+        }
 
         dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: proposal });
 
@@ -4279,6 +4368,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!outgoing || outgoing.proposalId !== proposalId) return;
         if (!outgoing.eligibleVoterIds.includes(decisionUserId)) return;
         if (outgoing.votes[decisionUserId]) return; // first vote wins
+        // Timers pause in the background: check the clock as well.
+        if (isProposalExpired(outgoing, Date.now())) return;
 
         dispatch({
           type: 'APPLY_ROUTE_PROPOSAL_VOTE',
@@ -4889,7 +4980,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // This is what guarantees a joiner (or a reconnected driver) ends up with the
           // shared destination even if every realtime broadcast was missed — previously
           // delivery depended entirely on one-shot broadcasts racing the subscription.
-          if (
+          // A reply that left the server before a change already shown
+          // here (or before my own save) must not undo it.
+          const destinationIsNews = serverRowIsNews(
+            destinationSyncRef.current,
+            serverSession.destinationVersion
+          );
+          if (!destinationIsNews) {
+            // keep what is shown
+          } else if (
             serverSession.destinationName &&
             typeof serverSession.destinationLat === 'number' &&
             typeof serverSession.destinationLng === 'number'
@@ -4900,12 +4999,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               lng: serverSession.destinationLng,
             };
             const current = myDestinationRef.current;
-            if (!current || current.lat !== serverDest.lat || current.lng !== serverDest.lng || current.name !== serverDest.name) {
+            if (sameDestination(current, serverDest)) {
+              dispatch({
+                type: 'SET_DESTINATION_SERVER_VERSION',
+                payload: serverVersionOf(serverSession.destinationVersion),
+              });
+            } else {
               dispatch({
                 type: 'SET_MY_DESTINATION',
                 payload: {
                   destination: serverDest,
                   version: serverSession.destinationVersion,
+                  serverVersion: serverSession.destinationVersion,
                   lastChange: serverSession.destinationSetBy
                     ? {
                         userId: serverSession.destinationSetBy,
@@ -4947,6 +5052,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'SET_MY_DESTINATION',
               payload: {
                 destination: null,
+                serverVersion: serverSession.destinationVersion,
                 lastChange: serverSession.destinationSetBy
                   ? {
                       userId: serverSession.destinationSetBy,
@@ -5047,7 +5153,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   channelRef.current,
                   myDestinationRef.current,
                   userRef.current?.displayName || 'Driver',
-                  userId
+                  userId,
+                  destinationSyncRef.current.destinationServerVersion
                 );
               }
             }
@@ -5211,6 +5318,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       deltaDistanceMeters: deltaDist,
                       deltaDurationSeconds: deltaDur,
                       expiresAt: p.expiresAt,
+                      destinationVersion: serverVersionOf(p.destinationVersion) ?? undefined,
+                      expiresAtMs: p.expiresAt
+                        ? proposalDeadline(
+                            Date.parse(p.expiresAt) - (Date.now() + clockOffsetMsRef.current),
+                            Date.now()
+                          )
+                        : proposalDeadline(undefined, Date.now()),
                       createdAt: p.createdAt ? new Date(p.createdAt).getTime() : Date.now(),
                       status: p.status,
                     },
@@ -5337,7 +5451,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   channelRef.current,
                   myDestinationRef.current,
                   userRef.current?.displayName || 'Driver',
-                  userRef.current?.id || ''
+                  userRef.current?.id || '',
+                  destinationSyncRef.current.destinationServerVersion
                 );
               }
             }
@@ -6798,9 +6913,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             dispatch({
               type: 'SET_MY_DESTINATION',
               payload: {
-                name: destName,
-                lat: serverSession.destinationLat,
-                lng: serverSession.destinationLng,
+                destination: {
+                  name: destName,
+                  lat: serverSession.destinationLat,
+                  lng: serverSession.destinationLng,
+                },
+                serverVersion: serverSession.destinationVersion,
               },
             });
           } else {
@@ -7188,7 +7306,9 @@ export function broadcastDestinationSet(
   channel: RealtimeChannel,
   destination: DestinationData,
   userName: string,
-  userId: string
+  userId: string,
+  /** Version the server stored it under; orders it on every phone. */
+  serverVersion?: number | null
 ): void {
   // Run-2 Low: destination coordinates + userId must not land in
   // release logcat. Dev-only, and even then name-only.
@@ -7204,6 +7324,7 @@ export function broadcastDestinationSet(
       userName,
       sourceUserId: userId,
       version: nextDestinationBroadcastVersion(),
+      ...(serverVersion ? { serverVersion } : null),
     },
     criticalQueueKey.destination
   );
@@ -7212,13 +7333,15 @@ export function broadcastDestinationSet(
 export function broadcastDestinationClear(
   channel: RealtimeChannel,
   userName: string,
-  userId: string
+  userId: string,
+  serverVersion?: number | null
 ): void {
   void sendCriticalOrQueue(channel, 'destination_cleared', {
       eventId: newEventId('dest-clr'),
       userName,
       sourceUserId: userId,
       version: nextDestinationBroadcastVersion(),
+      ...(serverVersion ? { serverVersion } : null),
     }, criticalQueueKey.destination);
 }
 
@@ -7631,6 +7754,8 @@ export async function broadcastRouteProposal(
     deltaDurationSeconds: proposal.deltaDurationSeconds ?? 0,
     status: 'pending',
     createdAt: Date.now(),
+    destinationVersion: proposal.destinationVersion,
+    expiresInMs: PROPOSAL_WINDOW_MS,
   };
 
   // 1. Broadcast FIRST. The partner's popup must not wait on a backend

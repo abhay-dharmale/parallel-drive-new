@@ -244,6 +244,42 @@ export function isProposalStaleForDestination(
   return proposed !== current;
 }
 
+/** How long a route suggestion stays open (backend: 2 minutes). */
+export const PROPOSAL_WINDOW_MS = 120_000;
+
+/** Local deadline for a suggestion that has `remaining` ms left. */
+export function proposalDeadline(remaining: unknown, nowMs: number): number {
+  const left =
+    typeof remaining === 'number' && Number.isFinite(remaining)
+      ? Math.min(PROPOSAL_WINDOW_MS, Math.max(0, remaining))
+      : PROPOSAL_WINDOW_MS;
+  return nowMs + left;
+}
+
+export function isProposalExpired(
+  proposal: { expiresAtMs?: number | null },
+  nowMs: number
+): boolean {
+  return typeof proposal.expiresAtMs === 'number' && nowMs >= proposal.expiresAtMs;
+}
+
+/**
+ * Was this suggestion made for a different destination than the one
+ * shown now? The server's destination version decides when both sides
+ * know it (two places can share a name); the name otherwise. With the
+ * destination cleared there is nothing left to route to.
+ */
+export function isProposalObsolete(
+  proposal: { destinationName?: string | null; destinationVersion?: number | null },
+  current: { name: string; serverVersion: number | null } | null
+): boolean {
+  if (!current) return true;
+  const proposed = proposal.destinationVersion;
+  if (typeof proposed === 'number' && proposed > 0 && current.serverVersion !== null) {
+    return proposed !== current.serverVersion;
+  }
+  return isProposalStaleForDestination(proposal.destinationName, current.name);
+}
 
 // Phase 3B: there is deliberately no proposer-side decision gate
 // here any more. Votes are local-decide + tally (groupSemantics):
