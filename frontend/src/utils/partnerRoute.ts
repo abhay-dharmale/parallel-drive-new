@@ -548,12 +548,16 @@ export function theirsViewOnlyToast(partnerName: string): {
 // ── Persisted journey intent (audit D14) ────────────────────────────
 
 export interface JourneyIntent {
-  version: 1;
+  // v2 (group drives) adds targetParticipantId: which member the
+  // meet/theirs journey is aimed at. v1 intents still parse — the
+  // target is simply the legacy partner, as before.
+  version: 1 | 2;
   sessionId: string;
   mode: PartnerMapMode;
   isNavigating: boolean;
   navMinimized: boolean;
   savedAt: number;
+  targetParticipantId?: string | null;
 }
 
 export function parseJourneyIntent(
@@ -564,7 +568,7 @@ export function parseJourneyIntent(
   try {
     const parsed = JSON.parse(raw) as Partial<JourneyIntent>;
     if (
-      parsed.version !== 1 ||
+      (parsed.version !== 1 && parsed.version !== 2) ||
       parsed.sessionId !== sessionId ||
       (parsed.mode !== 'none' && parsed.mode !== 'theirs' && parsed.mode !== 'meet') ||
       typeof parsed.isNavigating !== 'boolean' ||
@@ -572,7 +576,16 @@ export function parseJourneyIntent(
     ) {
       return null;
     }
-    return parsed as JourneyIntent;
+    return {
+      ...(parsed as JourneyIntent),
+      // A malformed target never resurrects a journey aimed at a
+      // stranger: anything but a non-empty string reads as legacy.
+      targetParticipantId:
+        typeof parsed.targetParticipantId === 'string' &&
+        parsed.targetParticipantId.length > 0
+          ? parsed.targetParticipantId
+          : null,
+    };
   } catch {
     return null;
   }

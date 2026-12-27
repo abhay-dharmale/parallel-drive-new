@@ -164,7 +164,7 @@ export default function RouteProposalModal({
           <View style={styles.privacyNotice}>
             <AppIcon name="privacy" size={18} color={colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
             <Text style={[styles.privacyText, { color: colors.onSurfaceVariant }]}>
-              Exact GPS coordinates are never exchanged. If accepted, your navigation will recalculate locally from your location to{' '}
+              No route coordinates are sent with this suggestion. If accepted, your navigation will recalculate locally from your location to{' '}
               <Text style={{ fontWeight: '700' }}>{destinationName}</Text>.
             </Text>
           </View>

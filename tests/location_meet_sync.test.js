@@ -64,7 +64,8 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     );
     const handlerIdx = ctx.indexOf("event: 'partner_joined'");
     const after = ctx.slice(handlerIdx, handlerIdx + 600);
-    assert.ok(after.includes('reconcileSession().catch(console.warn)'), 'handler reconciles at once');
+    // Phase 2: debounced membership reconcile (join bursts in group drives).
+    assert.ok(after.includes('reconcileMembership()'), 'handler reconciles at once');
     assert.ok(after.includes('sourceUserId === userRef.current?.id'), 'own broadcast ignored');
   });
 

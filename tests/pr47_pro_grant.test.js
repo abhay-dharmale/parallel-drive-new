@@ -165,6 +165,10 @@ test('webhook: transfer handled, clamp + null-expiry via lib', () => {
 
 test('vibe receive throttled on both paths', () => {
   const app = readSrc('frontend/src/context/AppContext.tsx');
-  const hits = app.match(/vibeThrottleRef\.current\.allow/g) || [];
+  // Phase 2: vibeAllowed = per-sender bucket + global bucket, so one
+  // member cannot starve the group and the group cannot flood.
+  const hits = app.match(/vibeAllowed\(/g) || [];
   assert.equal(hits.length, 2);
+  assert.ok(app.includes('vibeThrottleBySenderRef'));
+  assert.ok(app.includes('vibeThrottleRef.current.allow'));
 });

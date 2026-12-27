@@ -28,7 +28,11 @@ test('Integrity & Hardening Contracts (PR #16)', async (t) => {
     const joinBlock = limits.slice(limits.indexOf('export const joinLimiter'));
     assert.ok(joinBlock.includes('ipKey(req)'), 'join limiter is keyed per IP');
     assert.ok(limits.includes('::/64'), 'IPv6 keys are bucketed by /64 so address rotation cannot reset the budget');
-    assert.ok(/max:\s*15/.test(joinBlock), 'join limiter caps at 15/min');
+    assert.ok(joinBlock.includes('max: JOIN_ATTEMPTS_PER_MINUTE'), 'join limiter uses the shared cap constant');
+    assert.ok(
+      readSrc('backend/src/lib/sessionRateLimit.ts').includes('JOIN_ATTEMPTS_PER_MINUTE = 30'),
+      'join limiter caps at 30/min (5-device: four joiners on one NAT)'
+    );
 
     const sessions = readSrc('backend/src/routes/sessions.ts');
     const joinRoute = sessions.slice(sessions.indexOf("'/join'"), sessions.indexOf("'/join'") + 200);

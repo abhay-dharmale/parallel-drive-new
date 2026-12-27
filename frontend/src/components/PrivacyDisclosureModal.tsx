@@ -12,7 +12,9 @@ import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import AppIcon from './AppIcon';
 
 // v2: honest routing-server disclosure (audit F2) — bump forces re-acknowledgement.
-export const PRIVACY_TERMS_VERSION = 'v2';
+// v3: group drives — exact live location is shared with everyone in
+// the drive (up to 5 people), stated plainly; bump re-acknowledges.
+export const PRIVACY_TERMS_VERSION = 'v3';
 export const PRIVACY_STORAGE_KEY = `@parallel_drive_privacy_acknowledged_${PRIVACY_TERMS_VERSION}`;
 
 interface PrivacyDisclosureModalProps {
@@ -88,9 +90,9 @@ export default function PrivacyDisclosureModal({
                 1. Live Location & Proximity
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • Your exact location is never shown to your partner. Parallel Drive uses location data during an active session exclusively to calculate your relative distance and direction.
-                {'\n'}• Your location records are deleted when the session ends; there is no location history.
-                {'\n'}• One honest exception is route calculation, explained in the next section.
+                • Everyone in your drive can see your exact live location while the drive is active — in a group drive that is up to four other people. The app shows distance and direction, but every member's phone receives your exact position so the map, meet and proximity features work. Only share your drive code with people you trust; the host can lock joins or change the code at any time.
+                {'\n'}• Your location records are deleted when the session ends or when you leave; there is no location history.
+                {'\n'}• Route calculation is explained in the next section.
               </Text>
             </View>
 
@@ -99,9 +101,9 @@ export default function PrivacyDisclosureModal({
                 2. Destinations & Navigation Routing
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • Destinations you set are shared with your partner according to your chosen synchronization preference.
+                • Destinations you set are shared with everyone in the drive.
                 {'\n'}• To calculate a driving route, coordinates are sent to public routing servers (OSRM and Valhalla, run by the OpenStreetMap community). For your own routes, your exact location is sent — that is how the route starts where you are.
-                {'\n'}• Your partner's location is treated more carefully: only an approximate position (rounded to about a 100-metre grid, never their exact spot) is sent, only to one routing server, and only when you tap to view their route or navigate to meet them. The same applies to your approximate position on their phone.
+                {'\n'}• Another driver's location is treated more carefully with routing servers: only an approximate position (rounded to about a 100-metre grid) is sent, only to one routing server, and only when you tap to view their route or navigate to meet them. The same applies to your approximate position on their phone.
                 {'\n'}• Destination search sends what you type, plus your rough area (rounded to about 1 km), to Photon (komoot) or Nominatim (OpenStreetMap), so nearby places rank first. Your exact location is never sent for a search.
                 {'\n'}• Map tiles come from OpenFreeMap/OpenStreetMap servers, which see which map area you are viewing, like any map app.
               </Text>

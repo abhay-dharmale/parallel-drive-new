@@ -1,9 +1,9 @@
 # IDOR / BOLA test — Parallel Drive (staging only)
 
-Two-driver + outsider authorization test. It creates anonymous users
-**A** (creator) and **B** (partner) who share a live drive, plus **C**,
-an outsider who knows the session/proposal/user IDs but is not a
-participant, and then tries to read, write, end, join, decide, and
+Two-driver + group + outsider authorization test. It creates anonymous
+users **A** (creator) and **B** (partner) who share a live drive, plus
+**C**, an outsider who knows the session/proposal/user IDs but is not a
+participant, and **D**, the outsider for the Phase 2 group session, and then tries to read, write, end, join, decide, and
 broadcast into that drive as the wrong user — through the backend API,
 directly against Supabase tables/RPCs (what a modified client could
 attempt), and on the private realtime channel. Unauthenticated and
@@ -50,6 +50,7 @@ production project, never one holding real data). Then:
    13. `supabase/migrations/20261222_razorpay_payments.sql`
    14. `supabase/migrations/20261223_razorpay_env_isolation.sql`
    15. `supabase/migrations/20261227_session_participants.sql`
+   16. `supabase/migrations/20261227_session_participants_phase2.sql`
 
    Do **not** run `supabase/local_test_setup.sql` (a plain-Postgres
    mock) on Supabase. The `v5_*`/`v6_*` files are production
@@ -104,7 +105,7 @@ node scripts/idor-test/run.js
 
 Optional: `IDOR_JOIN_GUESS_ATTEMPTS` (default 32, hard max 40) bounds
 the session-code guessing check. 32 is deliberate: the join limiter
-allows 15/min/IP, so 32 guesses cross the limit in any window
+allows 30/min/IP, so 32 guesses cross the limit in any window
 alignment.
 
 Exit codes: `0` all checks passed · `1` check failures (listed at the
@@ -112,7 +113,7 @@ end) · `2` guard refusal (nothing was contacted). Output is a
 pass/fail table; tokens, keys, and session codes are never printed.
 
 **Wait 60 seconds between runs.** Rate limiters (60 session
-requests/min/user, 15 joins/min/IP) are part of what is being tested;
+requests/min/user, 30 joins/min/IP) are part of what is being tested;
 a fast re-run can trip them and produce misleading 429 failures. The
 script hints at this when it happens.
 
@@ -148,9 +149,19 @@ script hints at this when it happens.
   `maxParticipants` outside 2..5 is rejected at create. GET/heartbeat
   roster + legacy `partner*` fields are positive-controlled, as is the
   music snapshot authority being the selector, not the creator.
+- **Phase 2 group session (A host, B+C members, D outsider):** creating
+  or joining a >2 drive without the `group_sessions_v1` capability is
+  `426 UPDATE_REQUIRED` with nothing leaked; member join-lock / code
+  rotate / end-for-all / decision `end_now` are `403 NOT_HOST`; host
+  lock refuses new joins (`403 JOINS_LOCKED`) while member rejoin still
+  works; rotation kills the old code and keeps the lock state; member
+  leave deletes their participant + location rows and ends their
+  access; host leave transfers host to the longest-present member
+  (role/colour 0/mirror); last member leaving ends the session.
 - **RPCs as outsider:** `save_music_state`, `decide_route_proposal`,
   `update_session_destination`, `join_session_by_code` (also denied to
-  a legitimate member directly — service_role only),
+  a legitimate member directly — service_role only), `leave_session`,
+  `end_session_for_all`, `set_joins_locked`, `rotate_session_code`,
   `apply_pro_entitlement`,
   `cleanup_expired_sessions`, `cleanup_old_locations`,
   `cleanup_expired_route_proposals`, and `is_live_session_member`

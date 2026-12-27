@@ -41,6 +41,12 @@ import {
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { useTapGuard } from '../hooks/useTapGuard';
+import {
+  GROUP_LOCATION_CONSENT,
+  MAX_PARTICIPANT_OPTIONS,
+  normalizeRosterEntries,
+} from '../utils/participants';
+import { clientCapabilityFields } from '../services/sessionGroup';
 
 const START_ACTION_LABEL = 'Start driving';
 
@@ -64,6 +70,9 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [results, setResults] = useState<GeocodingResult[]>(initialResults);
   const [selected, setSelected] = useState<GeocodingResult | null>(initialSelected);
   const [searching, setSearching] = useState(false);
+  // Group drives: capacity chosen at create. 2 is the classic pair
+  // and stays the default; up to 5 drivers can share one code.
+  const [maxParticipants, setMaxParticipants] = useState(2);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -212,7 +221,11 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           const resp = await authFetch('/api/sessions/create', {
           timeoutMs: 12000,
             method: 'POST',
-            body: JSON.stringify({ displayName: trustedDisplayName }),
+            body: JSON.stringify({
+              displayName: trustedDisplayName,
+              maxParticipants,
+              ...clientCapabilityFields(),
+            }),
           });
 
           if (!resp.ok) {
@@ -248,8 +261,24 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               id: activeSessionId,
               code: newCode,
               status: newStatus,
+              maxParticipants:
+                typeof data.maxParticipants === 'number'
+                  ? data.maxParticipants
+                  : maxParticipants,
+              codeLocked: false,
+              hostId: data.hostId,
             },
           });
+          const createdEntries = normalizeRosterEntries(data.participants);
+          if (createdEntries.length > 0) {
+            dispatch({
+              type: 'SET_PARTICIPANTS',
+              payload: {
+                entries: createdEntries,
+                maxParticipants: data.maxParticipants,
+              },
+            });
+          }
 
           // Persist session context in background (do not block navigation transition)
           void saveActiveSession({
@@ -336,6 +365,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       navigation,
       previewRouteId,
       createGuard,
+      maxParticipants,
     ]
   );
 
@@ -580,6 +610,73 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             </View>
           )}
 
+          {/* Drivers selector (start mode): 2 by default, up to 5.
+              Group drives share exact live location with everyone
+              in the drive — said plainly before the code exists. */}
+          {mode === 'start' && !routeSessionId && (
+            <View style={styles.driversSelector}>
+              <Text
+                style={[
+                  Typography.labelMd,
+                  { color: colors.textSecondary, marginBottom: Spacing.xs },
+                ]}
+              >
+                Drivers in this drive
+              </Text>
+              <View style={styles.driversRow}>
+                {MAX_PARTICIPANT_OPTIONS.map((count) => {
+                  const active = maxParticipants === count;
+                  return (
+                    <Pressable
+                      key={count}
+                      onPress={() => setMaxParticipants(count)}
+                      disabled={loading}
+                      style={({ pressed }) => [
+                        styles.driverCountChip,
+                        {
+                          backgroundColor: active
+                            ? colors.cobalt
+                            : isDark
+                              ? colors.surfaceContainerLow
+                              : colors.surface,
+                          borderColor: active
+                            ? colors.cobalt
+                            : colors.borderDefault,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${count} drivers`}
+                    >
+                      <Text
+                        style={[
+                          Typography.labelMd,
+                          {
+                            color: active ? '#FFFFFF' : colors.textPrimary,
+                            fontWeight: '700',
+                          },
+                        ]}
+                      >
+                        {count}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {maxParticipants > 2 && (
+                <Text
+                  style={[
+                    Typography.bodySm,
+                    { color: colors.textSecondary, marginTop: Spacing.xs },
+                  ]}
+                >
+                  {GROUP_LOCATION_CONSENT}
+                </Text>
+              )}
+            </View>
+          )}
+
           {/* Bottom Actions */}
           <View style={styles.bottomArea}>
             <AppButton
@@ -685,6 +782,22 @@ const styles = StyleSheet.create({
   resultTextContainer: {
     flex: 1,
     marginRight: Spacing.sm,
+  },
+  driversSelector: {
+    marginBottom: Spacing.md,
+  },
+  driversRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+  },
+  driverCountChip: {
+    minWidth: 52,
+    height: 40,
+    borderRadius: BorderRadius.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.md,
   },
   bottomArea: {
     paddingTop: Spacing.xs,

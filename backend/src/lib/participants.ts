@@ -165,6 +165,98 @@ export function isRosterMember(
   return roster.some((p) => p.userId === userId);
 }
 
+// ─── Phase 2: group capability gate, host succession, end rights ──
+
+/**
+ * Capability a client declares when it can render a >2 roster
+ * (every member who receives its exact location is visible).
+ * Old apps send nothing, so absence is the old-app signal — no
+ * version floor is defined yet, and a bare version string does
+ * NOT count: only this capability (or the boolean alias) proves
+ * the client understands group sessions.
+ */
+export const GROUP_SESSIONS_CAPABILITY = 'group_sessions_v1';
+
+export function supportsGroupSessions(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const b = body as Record<string, unknown>;
+  if (b.supportsGroupSessions === true) return true;
+  const caps = b.clientCapabilities;
+  return (
+    Array.isArray(caps) &&
+    caps.some((c) => c === GROUP_SESSIONS_CAPABILITY)
+  );
+}
+
+/**
+ * Old-app gate: a client without the group capability must never
+ * create or join a >2 session — it would share its exact
+ * location with members its UI cannot show. 2-driver sessions
+ * are unaffected (every old client keeps working there).
+ */
+export function groupCapabilityRefusal(input: {
+  maxParticipants: number;
+  supportsGroup: boolean;
+}): 'UPDATE_REQUIRED' | null {
+  return input.maxParticipants > DEFAULT_MAX_PARTICIPANTS && !input.supportsGroup
+    ? 'UPDATE_REQUIRED'
+    : null;
+}
+
+/** Host = roster role 'host', with the creator mirror as fallback. */
+export function isSessionHost(
+  roster: SessionParticipant[],
+  userId: string,
+  creatorId?: string | null
+): boolean {
+  if (creatorId && creatorId === userId) return true;
+  return roster.some((p) => p.userId === userId && p.role === 'host');
+}
+
+/**
+ * Longest-present remaining member — the host successor when the
+ * host leaves. Join order is (joinedAt, colour slot), the same
+ * order the roster is presented in.
+ */
+export function pickHostSuccessor(
+  roster: SessionParticipant[],
+  leavingUserId: string
+): SessionParticipant | null {
+  const remaining = sortRoster(roster.filter((p) => p.userId !== leavingUserId));
+  return remaining[0] ?? null;
+}
+
+/**
+ * End-for-all rights. In a group (>2) session only the host may
+ * end the drive for everyone; members leave instead. A legacy
+ * 2-driver session keeps today's behaviour — either participant
+ * may end it — because old apps have no leave action and their
+ * End button must keep working.
+ */
+export function canEndForAll(input: {
+  maxParticipants: number;
+  isParticipant: boolean;
+  isHost: boolean;
+}): boolean {
+  if (!input.isParticipant) return false;
+  if (input.maxParticipants > DEFAULT_MAX_PARTICIPANTS) return input.isHost;
+  return true;
+}
+
+/** Strict { locked: boolean } body for the join-lock endpoint. */
+export function parseJoinLockBody(
+  body: unknown
+): { ok: true; locked: boolean } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'locked (boolean) is required' };
+  }
+  const locked = (body as Record<string, unknown>).locked;
+  if (typeof locked !== 'boolean') {
+    return { ok: false, error: 'locked (boolean) is required' };
+  }
+  return { ok: true, locked };
+}
+
 /** First other member in join order — the legacy "partner". */
 export function firstOtherMember(
   roster: SessionParticipant[],
@@ -234,8 +326,13 @@ export function isMigrationMissingError(error: unknown): boolean {
   const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
   return (
     (message.includes('join_session_by_code') ||
+      message.includes('leave_session') ||
+      message.includes('end_session_for_all') ||
+      message.includes('set_joins_locked') ||
+      message.includes('rotate_session_code') ||
       message.includes('session_participants') ||
-      message.includes('max_participants')) &&
+      message.includes('max_participants') ||
+      message.includes('joins_locked')) &&
     (message.includes('does not exist') ||
       message.includes('could not find') ||
       message.includes('schema cache'))

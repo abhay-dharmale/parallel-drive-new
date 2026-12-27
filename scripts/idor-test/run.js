@@ -128,21 +128,21 @@ async function main() {
     proposal1: null,
     musicRevision: 0,
     destVersion: 0,
-    ended1: false, ended2: false,
+    ended1: false, ended2: false, ended3: false,
     realtimeClients: [],
   };
   const api = (method, path, user, body) =>
     client.backend(config, method, path, user ? user.accessToken : null, body);
 
   try {
-    // ── Setup: three anonymous users ──────────────────────────────
+    // ── Setup: four anonymous users (D = Phase 2 group outsider) ──
     group('setup: anonymous users + paired session (positive controls)');
-    for (const label of ['A', 'B', 'C']) {
+    for (const label of ['A', 'B', 'C', 'D']) {
       state[label] = await client.anonSignIn(config);
       secrets.push(state[label].accessToken);
       check(`anon sign-in ${label}`, true, `user ${shortId(state[label].id)}`);
     }
-    const { A, B, C } = state;
+    const { A, B, C, D } = state;
 
     let res = await api('POST', '/api/sessions/create', A, { displayName: 'Idor Driver A' });
     setupCheck('A creates session1', res.status === 201 && res.json?.sessionId && res.json?.code,
@@ -279,6 +279,9 @@ async function main() {
       ['POST heartbeat', 'POST', `/api/sessions/${s1}/heartbeat`, {}],
       ['POST decision end_now', 'POST', `/api/sessions/${s1}/decision`, { action: 'end_now' }],
       ['PATCH end', 'PATCH', `/api/sessions/${s1}/end`, {}],
+      ['POST leave', 'POST', `/api/sessions/${s1}/leave`, {}],
+      ['POST join-lock', 'POST', `/api/sessions/${s1}/join-lock`, { locked: true }],
+      ['POST code/rotate', 'POST', `/api/sessions/${s1}/code/rotate`, {}],
       ['GET time', 'GET', `/api/sessions/${s1}/time`, undefined],
       ['GET pro-grant', 'GET', `/api/sessions/${s1}/pro-grant`, undefined],
       ['GET music-state', 'GET', `/api/sessions/${s1}/music-state`, undefined],
@@ -349,6 +352,9 @@ async function main() {
       ['POST heartbeat', 'POST', `/api/sessions/${s2}/heartbeat`, {}],
       ['POST decision end_now', 'POST', `/api/sessions/${s2}/decision`, { action: 'end_now' }],
       ['PATCH end', 'PATCH', `/api/sessions/${s2}/end`, {}],
+      ['POST leave', 'POST', `/api/sessions/${s2}/leave`, {}],
+      ['POST join-lock', 'POST', `/api/sessions/${s2}/join-lock`, { locked: true }],
+      ['POST code/rotate', 'POST', `/api/sessions/${s2}/code/rotate`, {}],
       ['GET time', 'GET', `/api/sessions/${s2}/time`, undefined],
       ['GET music-state', 'GET', `/api/sessions/${s2}/music-state`, undefined],
       ['POST destination', 'POST', `/api/sessions/${s2}/destination`, {
@@ -378,6 +384,9 @@ async function main() {
       ['POST heartbeat', 'POST', `/api/sessions/${s1}/heartbeat`, {}],
       ['POST decision', 'POST', `/api/sessions/${s1}/decision`, { action: 'end_now' }],
       ['PATCH end', 'PATCH', `/api/sessions/${s1}/end`, {}],
+      ['POST leave', 'POST', `/api/sessions/${s1}/leave`, {}],
+      ['POST join-lock', 'POST', `/api/sessions/${s1}/join-lock`, { locked: true }],
+      ['POST code/rotate', 'POST', `/api/sessions/${s1}/code/rotate`, {}],
       ['GET time', 'GET', `/api/sessions/${s1}/time`, undefined],
       ['GET pro-grant', 'GET', `/api/sessions/${s1}/pro-grant`, undefined],
       ['GET music-state', 'GET', `/api/sessions/${s1}/music-state`, undefined],
@@ -657,6 +666,19 @@ async function main() {
       }],
       ['join_session_by_code (direct, bypass backend)', {
         p_code: state.code1, p_user_id: C.id, p_display_name: 'Idor Outsider',
+        p_supports_group: true,
+      }],
+      ['leave_session (direct, kick A)', {
+        p_session_id: s1, p_user_id: A.id,
+      }],
+      ['end_session_for_all (direct)', {
+        p_session_id: s1, p_actor_id: C.id,
+      }],
+      ['set_joins_locked (direct)', {
+        p_session_id: s1, p_actor_id: C.id, p_locked: true,
+      }],
+      ['rotate_session_code (direct)', {
+        p_session_id: s1, p_actor_id: C.id, p_new_code: 'ZZZZ99',
       }],
       ['apply_pro_entitlement (grant self Pro)', {
         p_user_id: C.id, p_is_pro: true, p_expires_at_ms: Date.now() + 86400000,
@@ -858,9 +880,158 @@ async function main() {
     check('C joins ended session with its old code denied, no session id leaked',
       res.status === 404 && !res.json?.sessionId, `HTTP ${res.status}`);
 
+    // ── Phase 2: group session (A host, B+C members, D outsider) ──
+    group('Phase 2: group leave/transfer/lock/rotate + old-app gate');
+    const GROUP = { clientCapabilities: ['group_sessions_v1'] };
+    res = await api('POST', '/api/sessions/create', A,
+      { displayName: 'Idor Driver A', maxParticipants: 5 });
+    check('A create group without capability refused UPDATE_REQUIRED, no session leaked',
+      res.status === 426 && res.json?.code === 'UPDATE_REQUIRED' && !res.json?.sessionId,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/create', A,
+      { displayName: 'Idor Driver A', maxParticipants: 5, ...GROUP });
+    setupCheck('A creates group session3 (max 5, host, unlocked)',
+      res.status === 201 && res.json?.sessionId && res.json?.maxParticipants === 5 &&
+        res.json?.hostId === A.id && res.json?.joinsLocked === false,
+      `HTTP ${res.status}`);
+    state.session3 = res.json.sessionId;
+    state.code3 = res.json.code;
+    secrets.push(state.code3);
+    const s3 = state.session3;
+
+    res = await api('POST', '/api/sessions/join', D,
+      { displayName: 'Idor Outsider D', code: state.code3 });
+    check('D old-app join into group refused UPDATE_REQUIRED, no session/destination leaked',
+      res.status === 426 && res.json?.code === 'UPDATE_REQUIRED' &&
+        !res.json?.sessionId && !res.json?.destinationName && !res.json?.participants,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', B,
+      { displayName: 'Idor Driver B', code: state.code3, ...GROUP });
+    setupCheck('B joins group (roster 2, host A)',
+      res.status === 200 && res.json?.participants?.length === 2 && res.json?.hostId === A.id,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', C,
+      { displayName: 'Idor Driver C', code: state.code3, ...GROUP });
+    setupCheck('C joins group as member 3 (roster 3)',
+      res.status === 200 && res.json?.participants?.length === 3,
+      `HTTP ${res.status}`);
+
+    // Member boundaries: lock/rotate/end-for-all are host-only.
+    res = await api('POST', `/api/sessions/${s3}/join-lock`, B, { locked: true });
+    check('B (member) join-lock denied NOT_HOST',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/code/rotate`, B, {});
+    check('B (member) code rotate denied NOT_HOST',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    res = await api('PATCH', `/api/sessions/${s3}/end`, B, {});
+    check('B (member) end-for-all denied NOT_HOST (must leave instead)',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/decision`, B, { action: 'end_now' });
+    check('B (member) decision end_now denied NOT_HOST (no bypass)',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
+    check('D (outsider) leave denied NOT_PARTICIPANT',
+      res.status === 403 && res.json?.code === 'NOT_PARTICIPANT', `HTTP ${res.status}`);
+
+    // Host locks: new joins refused, existing rejoin still works.
+    res = await api('POST', `/api/sessions/${s3}/join-lock`, A, { locked: true });
+    check('A (host) locks joins (roster returned for broadcast)',
+      res.status === 200 && res.json?.joinsLocked === true &&
+        res.json?.participants?.length === 3, `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', D,
+      { displayName: 'Idor Outsider D', code: state.code3, ...GROUP });
+    check('D join while locked refused JOINS_LOCKED, no session leaked',
+      res.status === 403 && res.json?.code === 'JOINS_LOCKED' && !res.json?.sessionId,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', B,
+      { displayName: 'Idor Driver B', code: state.code3, ...GROUP });
+    check('B rejoin while locked still works (existing member)',
+      res.status === 200 && res.json?.rejoined === true && res.json?.joinsLocked === true,
+      `HTTP ${res.status}`);
+
+    // Host rotates: old code dies, lock state survives rotation.
+    const oldCode3 = state.code3;
+    res = await api('POST', `/api/sessions/${s3}/code/rotate`, A, {});
+    check('A (host) rotates code (new code, still locked)',
+      res.status === 200 && res.json?.code && res.json.code !== oldCode3 &&
+        res.json?.joinsLocked === true, `HTTP ${res.status}`);
+    state.code3 = res.json.code;
+    secrets.push(state.code3);
+    res = await api('POST', '/api/sessions/join', D,
+      { displayName: 'Idor Outsider D', code: oldCode3, ...GROUP });
+    check('D join with rotated-out code denied 404, no session leaked',
+      res.status === 404 && !res.json?.sessionId, `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', D,
+      { displayName: 'Idor Outsider D', code: state.code3, ...GROUP });
+    check('D join with new code while locked refused JOINS_LOCKED',
+      res.status === 403 && res.json?.code === 'JOINS_LOCKED', `HTTP ${res.status}`);
+
+    res = await api('POST', `/api/sessions/${s3}/join-lock`, A, { locked: false });
+    check('A (host) unlocks joins', res.status === 200 && res.json?.joinsLocked === false,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', D,
+      { displayName: 'Idor Outsider D', code: state.code3, ...GROUP });
+    setupCheck('D joins group as member 4 after unlock (roster 4)',
+      res.status === 200 && res.json?.participants?.length === 4, `HTTP ${res.status}`);
+
+    // Member leave: own rows gone, drive continues, access ends.
+    res = await client.pgInsert(config, D, 'session_locations', {
+      session_id: s3, user_id: D.id, latitude: 12.37, longitude: 56.8,
+      updated_at: new Date().toISOString(),
+    });
+    setupCheck('D writes own location row in group', res.status === 201, `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
+    check('D leaves group (roster 3 remains, host still A, not ended)',
+      res.status === 200 && res.json?.left === true && res.json?.ended === false &&
+        res.json?.hostId === A.id && res.json?.participants?.length === 3 &&
+        !res.json.participants.some((p) => p.userId === D.id),
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}`, D);
+    check('D GET group after leaving denied', res.status === 403, `HTTP ${res.status}`);
+    res = await client.pgSelect(config, B,
+      `session_locations?session_id=eq.${s3}&user_id=eq.${D.id}&select=user_id`);
+    check('D location row deleted on leave', rowsOf(res)?.length === 0,
+      `rows ${rowsOf(res)?.length}`);
+    res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
+    check('D leave retry denied NOT_PARTICIPANT (already left)',
+      res.status === 403 && res.json?.code === 'NOT_PARTICIPANT', `HTTP ${res.status}`);
+
+    // Host leave: transfer to longest-present member (B).
+    res = await api('POST', `/api/sessions/${s3}/leave`, A, {});
+    check('A (host) leaves: hostTransferred to B (longest-present), drive continues',
+      res.status === 200 && res.json?.wasHost === true &&
+        res.json?.hostTransferred === true && res.json?.newHostId === B.id &&
+        res.json?.hostId === B.id && res.json?.ended === false &&
+        res.json?.participants?.length === 2 &&
+        res.json.participants[0].userId === B.id &&
+        res.json.participants[0].role === 'host' &&
+        res.json.participants[0].colorIndex === 0,
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}`, B);
+    check('B GET after transfer: hostId B, legacy partner mirror is C, still active',
+      res.status === 200 && res.json?.status === 'active' &&
+        res.json?.hostId === B.id && res.json?.creatorId === B.id &&
+        res.json?.partnerId === C.id, `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}`, A);
+    check('A GET group after leaving denied', res.status === 403, `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/join-lock`, B, { locked: true });
+    check('B (new host) can lock joins', res.status === 200 && res.json?.joinsLocked === true,
+      `HTTP ${res.status}`);
+
+    // Remaining member leaves, then last member leaving ends it.
+    res = await api('POST', `/api/sessions/${s3}/leave`, C, {});
+    check('C leaves group (B alone, not ended)',
+      res.status === 200 && res.json?.ended === false &&
+        res.json?.participants?.length === 1, `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/leave`, B, {});
+    check('B (last member) leaves: session ended, empty roster',
+      res.status === 200 && res.json?.ended === true &&
+        res.json?.participants?.length === 0, `HTTP ${res.status}`);
+    state.ended3 = res.status === 200 && res.json?.ended === true;
+
     // ── Bounded session-code guessing (last: burns join budget) ───
     group('Session-code guessing: bounded rate-limit check');
-    const guesses = guard.deterministicGuessCodes(config.guessAttempts, [state.code1, state.code2]);
+    const guesses = guard.deterministicGuessCodes(config.guessAttempts, [state.code1, state.code2, state.code3]);
     const statuses = [];
     for (const code of guesses) {
       res = await api('POST', '/api/sessions/join', C, { displayName: 'Idor Outsider', code });
@@ -895,13 +1066,16 @@ async function main() {
       if (state.A && state.session2 && !state.ended2) {
         await api('PATCH', `/api/sessions/${state.session2}/end`, state.A, {});
       }
+      if (state.B && state.session3 && !state.ended3) {
+        await api('PATCH', `/api/sessions/${state.session3}/end`, state.B, {});
+      }
       if (config.serviceRoleKey) {
-        for (const sessionId of [state.session1, state.session2]) {
+        for (const sessionId of [state.session1, state.session2, state.session3]) {
           if (sessionId) {
             await client.pgDelete(config, 'service', `sessions?id=eq.${sessionId}`);
           }
         }
-        for (const label of ['A', 'B', 'C']) {
+        for (const label of ['A', 'B', 'C', 'D']) {
           const user = state[label];
           if (!user) continue;
           await client.pgDelete(config, 'service', `pro_entitlements?user_id=eq.${user.id}`);
@@ -910,7 +1084,7 @@ async function main() {
         }
         console.log('\ncleanup: staging sessions/users deleted via service role.');
       } else {
-        for (const label of ['A', 'B', 'C']) {
+        for (const label of ['A', 'B', 'C', 'D']) {
           if (state[label]) await client.signOut(config, state[label].accessToken);
         }
         console.log(

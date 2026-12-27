@@ -42,11 +42,14 @@ test('call sites mark partner points; partner route is tap-gated, meet throttle 
   assert.ok(util.includes('PARTNER_ROUTE_THROTTLE_MS = 15_000'));
 });
 
-test('disclosure is honest about routing servers and re-acknowledged (v2)', () => {
+test('disclosure is honest about routing servers and re-acknowledged (v3 group)', () => {
   const m = read('frontend/src/components/PrivacyDisclosureModal.tsx');
   assert.ok(!m.includes('never made public or accessible to third parties'));
   assert.ok(m.includes('public routing servers (OSRM and Valhalla'));
   assert.ok(m.includes('your exact location is sent'));
   assert.ok(m.includes('approximate position (rounded to about a 100-metre grid'));
-  assert.ok(m.includes("PRIVACY_TERMS_VERSION = 'v2'"));
+  // v3: group drives — exact live location shared with the group.
+  assert.ok(m.includes("PRIVACY_TERMS_VERSION = 'v3'"));
+  assert.ok(m.includes('Everyone in your drive can see your exact live location'));
+  assert.ok(!m.includes('never shown to your partner'));
 });
