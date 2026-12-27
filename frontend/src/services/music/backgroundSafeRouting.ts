@@ -42,6 +42,7 @@ import {
 } from './spotifyAuthService';
 import { isValidSpotifyTrackUri, sanitizeThumbnailUrl, spotifyTrackUriFromId } from './validation';
 import { selectConnectDevice } from './spotifyConnect';
+import { matchRecording } from './recordingMatch';
 
 export type PlaybackPath = 'youtube-webview' | 'spotify-connect' | 'audius-native';
 export type SafePlaybackPath = Exclude<PlaybackPath, 'youtube-webview'>;
@@ -152,7 +153,7 @@ async function resolveConnectCandidate(
   }
 }
 
-// Prefer an Audius match whose duration is within this many seconds
+// Only accept an Audius match whose duration is within this many seconds
 // of the original — a same-length match is almost certainly the same
 // recording; a wild mismatch is a cover, a sped-up edit, or a live
 // version that would desync the two cars.
@@ -180,21 +181,22 @@ async function resolveAudiusCandidate(
     const results = await searchResp.json().catch(() => null);
     if (!Array.isArray(results) || results.length === 0) return null;
 
-    let match = results[0];
-    const originalDuration = song.duration || 0;
-    if (originalDuration > 0) {
-      let bestWithinWindow: any = null;
-      let bestDelta = Infinity;
-      for (const candidate of results) {
-        const d = candidate?.duration || 0;
-        if (!d) continue;
-        const delta = Math.abs(d - originalDuration);
-        if (delta <= DURATION_MATCH_WINDOW_SECS && delta < bestDelta) {
-          bestDelta = delta;
-          bestWithinWindow = candidate;
-        }
+    let match: any = null;
+    let bestDelta = Infinity;
+    for (const candidate of results) {
+      if (!candidate?.id) continue;
+      const strength = matchRecording(song, candidate, {
+        windowSecs: DURATION_MATCH_WINDOW_SECS,
+      });
+      if (strength !== 'verified') continue;
+      const delta =
+        song.duration && candidate.duration
+          ? Math.abs(candidate.duration - song.duration)
+          : DURATION_MATCH_WINDOW_SECS;
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        match = candidate;
       }
-      if (bestWithinWindow) match = bestWithinWindow;
     }
     if (!match?.id) return null;
 

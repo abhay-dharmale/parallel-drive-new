@@ -113,8 +113,8 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
   test('6. Audius match: backend search, ~10s duration preference, identity preserved', () => {
     assert.ok(routing.includes('&source=audius'), 'search goes through the backend whitelist');
     assert.ok(routing.includes('DURATION_MATCH_WINDOW_SECS = 10'));
-    assert.ok(routing.includes('const delta = Math.abs(d - originalDuration);'));
-    assert.ok(routing.includes('delta <= DURATION_MATCH_WINDOW_SECS'));
+    // Behaviour is covered by T-170 in hardening_phase4_music.test.js.
+    assert.ok(routing.includes('windowSecs: DURATION_MATCH_WINDOW_SECS'));
     // Identity rule: safe copies keep the pick's id (the handshake
     // and status callbacks key off it) in BOTH candidates.
     assert.ok(count(routing, 'id: song.id') >= 2);

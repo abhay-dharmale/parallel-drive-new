@@ -11,7 +11,6 @@ import SetupScreen from '../screens/SetupScreen';
 import JoinScreen from '../screens/JoinScreen';
 import DestinationScreen from '../screens/DestinationScreen';
 import ActiveDriveScreen from '../screens/ActiveDriveScreen';
-import MusicSearchScreen from '../screens/MusicSearchScreen';
 // R2-6: the dev Preview/VisualReview screen (fixture screens with
 // live side effects) must not ship in production. It is required
 // only in __DEV__ so Metro drops it — and its fixtures — from
@@ -399,14 +398,6 @@ export default function RootNavigator(): React.ReactElement {
           name="ActiveDrive"
           component={ActiveDriveScreen}
           options={{ gestureEnabled: false }}
-        />
-        <Stack.Screen
-          name="MusicSearch"
-          component={MusicSearchScreen}
-          options={{
-            presentation: 'modal',
-            animation: 'slide_from_bottom',
-          }}
         />
         {__DEV__ && VisualReviewScreen ? (
           <Stack.Screen name="VisualReview" component={VisualReviewScreen} />

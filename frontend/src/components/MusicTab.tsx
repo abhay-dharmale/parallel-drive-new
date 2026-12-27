@@ -80,6 +80,13 @@ import {
   searchAudiusDirect,
 } from '../services/music/defaultTracks';
 import { resolveCrossMatch } from '../services/music/crossMatch';
+import { autoAdvanceTarget, skipTarget } from '../services/music/musicQueue';
+import {
+  audiusFallbackSongs,
+  cleanHtmlEntities,
+  itunesFallbackSongs,
+  youtubeFallbackSongs,
+} from '../services/music/searchFallback';
 import {
   MusicServiceError,
   fetchWithTimeoutRetry,
@@ -177,16 +184,6 @@ export async function prefetchTopHits(): Promise<void> {
       void persistTopHits('youtube', list);
     }
   } catch {}
-}
-
-function cleanHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'");
 }
 
 export interface MusicTabPreviewProps {
@@ -403,8 +400,8 @@ function MusicTabInner({
   // Latest partner-connection truth for closures created at selection
   // time (the status callback below must not auto-advance a track the
   // connected sync flow owns, even if the partner joined mid-track).
-  const partnerConnectedRef = useRef(false);
-  partnerConnectedRef.current = !!partner?.isConnected;
+  const othersConnectedRef = useRef(false);
+  othersConnectedRef.current = !!partner?.isConnected || groupConnected;
 
   // ── PR #37: whole now-playing card scroll ──────────────────────
   // Measure the card (onLayout) and the viewport, then scroll the
@@ -842,19 +839,7 @@ function MusicTabInner({
                   { timeoutMs: 6000, signal: controller.signal }
                 );
                 if (reqId !== searchRequestIdRef.current) return;
-                {
-                  if (Array.isArray(ytData) && ytData.length > 0) {
-                    songs = ytData.map((item: any) => ({
-                      id: item.id || item.youtubeVideoId,
-                      youtubeVideoId: item.youtubeVideoId || item.id,
-                      title: cleanHtmlEntities(item.title || 'Unknown Track'),
-                      artist: cleanHtmlEntities(item.artist || 'Artist'),
-                      thumbnail: item.thumbnail || '',
-                      duration: item.duration || 0,
-                      source: 'spotify' as const,
-                    }));
-                  }
-                }
+                songs = youtubeFallbackSongs(ytData);
               } catch (ytErr) {
                 console.warn('[YouTube fallback search error]:', ytErr);
               }
@@ -867,17 +852,7 @@ function MusicTabInner({
                 try {
                   const itunesData = await itunesRawPromise;
                   if (reqId !== searchRequestIdRef.current) return;
-                  if (itunesData && Array.isArray(itunesData.results) && itunesData.results.length > 0) {
-                    songs = itunesData.results.map((item: any) => ({
-                      id: String(item.trackId || item.collectionId),
-                      title: item.trackName || item.collectionName || 'Track',
-                      artist: item.artistName || 'Artist',
-                      thumbnail: item.artworkUrl100 || '',
-                      duration: Math.round((item.trackTimeMillis || 180000) / 1000),
-                      audioUrl: item.previewUrl || undefined,
-                      source: 'spotify' as const,
-                    }));
-                  }
+                  songs = itunesFallbackSongs(itunesData);
                 } catch (itunesErr) {
                   console.warn('[iTunes search fallback error]:', itunesErr);
                 }
@@ -888,11 +863,7 @@ function MusicTabInner({
                 try {
                   const fallbackList = await audiusRawPromise;
                   if (reqId !== searchRequestIdRef.current) return;
-                  songs = (Array.isArray(fallbackList) ? fallbackList : []).map((s: Song) => ({
-                    ...s,
-                    source: 'spotify' as const,
-                    uri: undefined,
-                  }));
+                  songs = audiusFallbackSongs(fallbackList);
                 } catch {}
               }
             }
@@ -1224,7 +1195,7 @@ function MusicTabInner({
               );
               return Array.isArray(data) ? data : [];
             },
-          });
+          }, { durationSec: song.duration });
           if (result?.kind === 'audius' && result.audioUrl) {
             audioUrl = result.audioUrl;
             audioUrlCache.current[song.id] = audioUrl;
@@ -1305,18 +1276,21 @@ function MusicTabInner({
               dispatch({ type: 'SET_PLAYING', payload: false });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
               dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
-              if (!partnerConnectedRef.current) {
-                const list =
+              const next = autoAdvanceTarget({
+                list:
                   skipContextRef.current.length > 0
                     ? skipContextRef.current
-                    : resultsRef.current;
-                const idx = list.findIndex((t) => t.id === song.id);
-                const next = idx >= 0 ? list[idx + 1] : undefined;
-                if (next) {
-                  setTimeout(() => {
-                    void handleSelectSongRef.current?.(next);
-                  }, 400);
-                }
+                    : resultsRef.current,
+                songId: song.id,
+                othersConnected: othersConnectedRef.current,
+              });
+              if (next) {
+                setTimeout(() => {
+                  // The driver picked something, or a car joined.
+                  if (statusGen !== trackStatusGenerationRef.current) return;
+                  if (othersConnectedRef.current) return;
+                  void handleSelectSongRef.current?.(next);
+                }, 400);
               }
             } else if (typeof status.playing === 'boolean' && unifiedTrack.youtubeVideoId) {
               dispatch({ type: 'SET_PLAYING', payload: status.playing });
@@ -1417,7 +1391,9 @@ function MusicTabInner({
             const prepared = await preparePromise;
             if (!prepared) return; // failure path below surfaces it
             if (gen !== selectionGenerationRef.current) return;
+            const stopEpoch = audioService.getStopEpoch();
             const started = await audioService.playPreparedAudio(inviteSongId, 0);
+            if (!started && audioService.getStopEpoch() !== stopEpoch) return;
             if (started) {
               dispatch({ type: 'SET_PLAYING', payload: true });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
@@ -1492,8 +1468,17 @@ function MusicTabInner({
             }
           };
 
+          // A pause during a slow start is not a failure: no error, and
+          // no fallback copy that would start playing anyway.
+          const stopEpoch = audioService.getStopEpoch();
+          const paused = (ok: boolean) => !ok && audioService.getStopEpoch() !== stopEpoch;
+
           let outcome = await attemptPlay(unifiedTrack);
           if (gen !== selectionGenerationRef.current) return;
+          if (paused(outcome.settled && outcome.ok)) {
+            dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
+            return;
+          }
 
           // Solo Spotify Connect failed: cross-match fallback before
           // giving up (no device / free tier / refusal all land here).
@@ -1507,11 +1492,19 @@ function MusicTabInner({
             const connectError = audioService.getLastPlaybackError();
             const matched = await crossMatch();
             if (gen !== selectionGenerationRef.current) return;
+            if (paused(false)) {
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
+              return;
+            }
             if (matched) {
               unifiedTrack = makeUnifiedTrack();
               dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
               outcome = await attemptPlay(unifiedTrack);
               if (gen !== selectionGenerationRef.current) return;
+              if (paused(outcome.settled && outcome.ok)) {
+                dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
+                return;
+              }
             } else if (connectError) {
               // Both paths failed: surface the Connect cause — it is
               // the one with an actionable next step.
@@ -1668,10 +1661,14 @@ function MusicTabInner({
           if (localResumeTimerRef.current) {
             clearTimeout(localResumeTimerRef.current);
           }
+          const stopEpoch = audioService.getStopEpoch();
           localResumeTimerRef.current = setTimeout(async () => {
             localResumeTimerRef.current = null;
             if (gen !== selectionGenerationRef.current) return;
+            // Another car paused before the shared resume moment.
+            if (audioService.getStopEpoch() !== stopEpoch) return;
             const resumed = await audioService.resumeAudio();
+            if (audioService.getStopEpoch() !== stopEpoch) return;
             if (!resumed) {
               await handleSelectSong(songToPlay);
               return;
@@ -1682,8 +1679,10 @@ function MusicTabInner({
             resumeMarginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
           ));
         } else {
+          const stopEpoch = audioService.getStopEpoch();
           const resumed = await audioService.resumeAudio();
           if (gen !== selectionGenerationRef.current) return;
+          if (audioService.getStopEpoch() !== stopEpoch) return;
 
           if (!resumed) {
             await handleSelectSong(songToPlay);
@@ -1766,13 +1765,7 @@ function MusicTabInner({
     (direction: -1 | 1) => {
       const list =
         skipContextRef.current.length > 0 ? skipContextRef.current : results;
-      if (!list || list.length === 0) return;
-      const idx = currentSong ? list.findIndex((item) => item.id === currentSong.id) : -1;
-      const nextIdx =
-        idx === -1
-          ? 0
-          : (idx + direction + list.length) % list.length;
-      const target = list[nextIdx];
+      const target = skipTarget(list, currentSong?.id, direction);
       if (target) {
         handleSelectSong(target);
       }

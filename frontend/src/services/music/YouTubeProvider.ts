@@ -69,6 +69,9 @@ export class YouTubeProvider implements IMusicProvider {
   // The host's re-assert pulse reads this (instead of app state), and
   // play/pause commands are verified against real player states.
   private desiredPlaying = false;
+  // Newest prepare/play/pause/unload. Anything older that is still
+  // waiting on the WebView stops, instead of sending one more command.
+  private commandSeq = 0;
   private stateWaiters: Array<{
     states: YouTubePlayerState[];
     resolve: (ok: boolean) => void;
@@ -282,16 +285,20 @@ export class YouTubeProvider implements IMusicProvider {
    * pushing, and the player's own late 'playing' event settles the UI
    * through the status callback.
    */
-  private async confirmPlayStarted(): Promise<'confirmed' | 'pending'> {
+  private async confirmPlayStarted(
+    cmd: number
+  ): Promise<'confirmed' | 'pending' | 'superseded'> {
     // Read through a fresh local each time: the field is mutated by
     // onPlayerStateChange between awaits, which TS's narrowing can't see.
     const state = (): YouTubePlayerState => this.lastKnownPlayerState;
     const deadline = Date.now() + YT_CONFIRM_PLAY_MS;
     let retried = false;
     while (Date.now() < deadline) {
+      if (cmd !== this.commandSeq) return 'superseded';
       if (state() === 'playing') return 'confirmed';
       const remaining = deadline - Date.now();
       await this.waitForPlayerState(['playing'], Math.min(2500, remaining));
+      if (cmd !== this.commandSeq) return 'superseded';
       if (state() === 'playing') return 'confirmed';
       if (!retried && state() !== 'buffering' && this.bridge) {
         retried = true;
@@ -319,6 +326,7 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     const gen = ++this.currentGeneration;
+    this.commandSeq++;
     this.currentTrackDurationSec = track.duration;
     this.desiredPlaying = false;
     this.confirmedTrack = {
@@ -379,6 +387,11 @@ export class YouTubeProvider implements IMusicProvider {
     return true;
   }
 
+  /** A start was overtaken: is this song still meant to be playing? */
+  private stillWanted(trackId: string): boolean {
+    return this.desiredPlaying && this.confirmedTrack?.songId === trackId;
+  }
+
   async playPrepared(trackId: string, positionMs = 0): Promise<boolean> {
     if (
       !this.confirmedTrack ||
@@ -389,6 +402,7 @@ export class YouTubeProvider implements IMusicProvider {
     }
 
     const gen = this.currentGeneration;
+    const cmd = ++this.commandSeq;
     this.lastPositionMs = positionMs;
     this.lastPositionReadAtMs = Date.now();
     this.desiredPlaying = true;
@@ -412,12 +426,14 @@ export class YouTubeProvider implements IMusicProvider {
     try {
       if (positionMs > 0) {
         await this.bridge.seekTo(positionMs / 1000);
+        if (cmd !== this.commandSeq) return this.stillWanted(trackId);
       }
       await this.bridge.play();
     } catch (err) {
       console.warn('[YouTubeProvider] playPrepared error:', err);
       return false;
     }
+    if (cmd !== this.commandSeq) return this.stillWanted(trackId);
 
     this.startPolling(trackId, gen);
 
@@ -427,7 +443,8 @@ export class YouTubeProvider implements IMusicProvider {
     // nothing is audible yet, and the player's late 'playing' event
     // settles everything. Returning false here used to strand the app
     // in an error state for a player that started a second later.
-    const outcome = await this.confirmPlayStarted();
+    const outcome = await this.confirmPlayStarted(cmd);
+    if (outcome === 'superseded') return this.stillWanted(trackId);
     if (outcome === 'confirmed') {
       this.confirmedTrack.status = 'playing';
     } else {
@@ -451,12 +468,15 @@ export class YouTubeProvider implements IMusicProvider {
     positionMs?: number,
     onStatusUpdate?: StatusCallback
   ): Promise<boolean> {
-    const prepared = await this.prepare(track, onStatusUpdate);
-    if (!prepared) return false;
+    const preparing = this.prepare(track, onStatusUpdate);
+    const cmd = this.commandSeq;
+    if (!(await preparing)) return false;
+    if (cmd !== this.commandSeq) return this.stillWanted(track.id);
     return this.playPrepared(track.id, positionMs);
   }
 
   async pause(): Promise<void> {
+    const cmd = ++this.commandSeq;
     this.desiredPlaying = false;
     let confirmed = this.lastKnownPlayerState === 'paused' || this.lastKnownPlayerState === 'ended';
     if (this.bridge) {
@@ -467,7 +487,7 @@ export class YouTubeProvider implements IMusicProvider {
         // it" bug. Polling stays alive during verification (it used to be
         // stopped first, leaving a state event as the only witness).
         confirmed = await this.waitForPlayerState(['paused', 'ended'], 1500);
-        if (!confirmed) {
+        if (!confirmed && cmd === this.commandSeq) {
           // One retry — the host bridge pulses the prop, which recovers
           // the stuck-state case.
           await this.bridge.pause();
@@ -475,6 +495,8 @@ export class YouTubeProvider implements IMusicProvider {
         }
       } catch {}
     }
+    // A resume or a new song took over while this waited.
+    if (cmd !== this.commandSeq) return;
     this.stopPolling();
     if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
     this.isPlayingState = false;
@@ -494,6 +516,8 @@ export class YouTubeProvider implements IMusicProvider {
 
   async resume(): Promise<boolean> {
     if (this.bridge && this.confirmedTrack) {
+      const cmd = ++this.commandSeq;
+      const trackId = this.confirmedTrack.songId;
       this.desiredPlaying = true;
       try {
         if (this.isPlayingState && this.lastKnownPlayerState === 'playing') {
@@ -503,12 +527,14 @@ export class YouTubeProvider implements IMusicProvider {
         }
         this.lastKnownPlayerState = 'buffering';
         await this.bridge.play();
+        if (cmd !== this.commandSeq) return this.stillWanted(trackId);
         this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
         // Same forgiving confirmation as playPrepared: 'pending' is a
         // success-with-patience, not a failure — returning false made
         // the caller tear down and re-cue from zero, which converted
         // slow starts into permanent ones.
-        const outcome = await this.confirmPlayStarted();
+        const outcome = await this.confirmPlayStarted(cmd);
+        if (outcome === 'superseded') return this.stillWanted(trackId);
         if (outcome === 'confirmed') {
           this.confirmedTrack.status = 'playing';
         } else {
@@ -612,11 +638,13 @@ export class YouTubeProvider implements IMusicProvider {
       }
       this.stateWaiters = [];
     }
-    await this.pause().catch(() => {});
+    // Forget the song BEFORE waiting for the player to stop: that can
+    // take seconds, and a song picked meanwhile must not be wiped.
     this.confirmedTrack = null;
     this.currentTrackDurationSec = undefined;
     this.currentGeneration++;
     this.currentStatusCallback = null;
+    await this.pause().catch(() => {});
   }
 
   isPlayerActive(): boolean {

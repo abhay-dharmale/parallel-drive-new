@@ -39,6 +39,7 @@ import { audiusProvider } from './AudiusProvider';
 import { isValidSpotifyTrackUri, spotifyTrackUriFromId } from './validation';
 import {
   SpotifyDevice,
+  connectPollOutcome,
   selectConnectDevice,
   isKnownFreeProduct,
   noDeviceError,
@@ -87,6 +88,11 @@ export class SpotifyProvider implements IMusicProvider {
   // so a partner-triggered end/switch cannot pause whatever else
   // the user is playing on Spotify.
   private connectStartedUri: string | null = null;
+  // Newest play/pause/unload, and whether it asked for sound. A play
+  // request takes seconds; if a pause came meanwhile, Spotify is told
+  // to stop again once the request lands.
+  private commandSeq = 0;
+  private wantsPlay = false;
   private lastError: PlaybackErrorInfo | null = null;
   private deviceCache: DeviceCache | null = null;
   private lastUsedDeviceId: string | null = null;
@@ -94,6 +100,24 @@ export class SpotifyProvider implements IMusicProvider {
 
   getLastError(): PlaybackErrorInfo | null {
     return this.lastError;
+  }
+
+  private command(play: boolean): number {
+    this.wantsPlay = play;
+    return ++this.commandSeq;
+  }
+
+  /** A start was overtaken: is this song still meant to be playing? */
+  private stillWanted(trackId: string): boolean {
+    return this.wantsPlay && this.confirmedTrack?.songId === trackId;
+  }
+
+  private async silenceDevice(deviceId: string): Promise<void> {
+    await this.apiCall(
+      `/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
+      { method: 'PUT' },
+      5000
+    ).catch(() => {});
   }
 
   private canControlConnect(): boolean {
@@ -273,13 +297,15 @@ export class SpotifyProvider implements IMusicProvider {
       const transferred = await this.transferToDevice(deviceId);
       if (!transferred) return null;
     }
-    this.connectDeviceId = deviceId;
     this.rememberDevice(deviceId);
     return deviceId;
   }
 
   private startPolling(expectedSongId: string, generation: number) {
     this.stopPolling();
+    const startedUri = this.connectStartedUri;
+    let seen = false;
+    let ownDurationMs = 0;
     this.pollTimer = setInterval(async () => {
       if (
         this.currentGeneration !== generation ||
@@ -294,6 +320,37 @@ export class SpotifyProvider implements IMusicProvider {
         const res = await this.apiCall('/me/player', {}, 5000);
         if (!res || res.status !== 200) return;
         const data = await res.json();
+        if (this.currentGeneration !== generation) return;
+        const outcome = startedUri
+          ? connectPollOutcome({
+              startedUri,
+              seen,
+              lastPositionMs: this.lastPositionMs,
+              durationMs: ownDurationMs,
+              data,
+            })
+          : 'mine';
+        if (outcome !== 'mine') {
+          this.stopPolling();
+          this.isPlayingState = false;
+          if (this.confirmedTrack) this.confirmedTrack.status = 'paused';
+          // Whatever plays now was not started here: never pause it.
+          if (data.item?.uri !== startedUri) this.connectStartedUri = null;
+          this.currentStatusCallback?.({
+            isLoaded: true,
+            playing: false,
+            positionMillis: outcome === 'finished' ? ownDurationMs : this.lastPositionMs,
+            durationMillis: ownDurationMs,
+            didJustFinish: outcome === 'finished',
+            songId: expectedSongId,
+          });
+          return;
+        }
+        const itemUri = data.item?.linked_from?.uri ?? data.item?.uri;
+        if (startedUri && (itemUri === startedUri || data.item?.uri === startedUri)) {
+          seen = true;
+          ownDurationMs = data.item?.duration_ms ?? 0;
+        }
         this.isPlayingState = data.is_playing ?? false;
         this.lastPositionMs = data.progress_ms ?? 0;
         // progress_ms was sampled on Spotify's side during the
@@ -333,6 +390,8 @@ export class SpotifyProvider implements IMusicProvider {
       this.currentStatusCallback = onStatusUpdate;
     }
     this.lastError = null;
+    const gen = ++this.currentGeneration;
+    const stale = () => gen !== this.currentGeneration;
 
     // R2-2: a supplied URI must be a strict track URI; anything else
     // is dropped (never sent to Connect) and we derive from a
@@ -352,12 +411,14 @@ export class SpotifyProvider implements IMusicProvider {
       getValidSpotifyAccessToken(),
       getStoredSpotifyTokens(),
     ]);
+    if (stale()) return false;
 
     // 1. In-app stream, when the selector resolved one (cross-match
     //    fallback / paired shared stream). Connect-first solo picks
     //    arrive WITHOUT an audioUrl, so they take path 2.
     if (track.audioUrl) {
       const ok = await audiusProvider.prepare(track, onStatusUpdate, timeoutMs);
+      if (stale()) return false;
       if (ok) {
         this.preparedViaStream = true;
         this.confirmedTrack = {
@@ -365,7 +426,7 @@ export class SpotifyProvider implements IMusicProvider {
           source: 'spotify',
           audioUrl: track.audioUrl,
           uri,
-          generation: ++this.currentGeneration,
+          generation: gen,
           status: 'ready',
         };
         return true;
@@ -409,13 +470,15 @@ export class SpotifyProvider implements IMusicProvider {
     }
 
     const deviceId = await this.armConnectDevice();
+    if (stale()) return false;
     if (!deviceId) return false; // lastError set by armConnectDevice
+    this.connectDeviceId = deviceId;
 
     this.confirmedTrack = {
       songId,
       source: 'spotify',
       uri,
-      generation: ++this.currentGeneration,
+      generation: gen,
       status: 'ready',
     };
     return true;
@@ -429,13 +492,16 @@ export class SpotifyProvider implements IMusicProvider {
     ) {
       return false;
     }
+    const track = this.confirmedTrack;
     const gen = this.currentGeneration;
+    const cmd = this.command(true);
 
-    if (this.preparedViaStream || !this.confirmedTrack.uri) {
-      if (this.confirmedTrack.audioUrl) {
+    if (this.preparedViaStream || !track.uri) {
+      if (track.audioUrl) {
         const ok = await audiusProvider.playPrepared(trackId, positionMs);
+        if (cmd !== this.commandSeq) return ok && this.stillWanted(trackId);
         if (ok) {
-          this.confirmedTrack.status = 'playing';
+          track.status = 'playing';
           this.isPlayingState = true;
           this.lastPositionMs = positionMs;
         }
@@ -444,7 +510,7 @@ export class SpotifyProvider implements IMusicProvider {
       return false;
     }
 
-    const uri = this.confirmedTrack.uri;
+    const uri = track.uri;
     const storedTokens = await getStoredSpotifyTokens().catch(() => null);
 
     // One play attempt on a given device; classifies the outcome so
@@ -503,25 +569,39 @@ export class SpotifyProvider implements IMusicProvider {
       if (!deviceId) return false;
     }
 
+    if (cmd !== this.commandSeq) return this.stillWanted(trackId);
+
     let outcome = await attemptPlay(deviceId);
-    if (outcome === 'device_gone') {
+    if (outcome === 'device_gone' && cmd === this.commandSeq) {
       // The pre-armed device vanished (Spotify app killed, transfer
       // raced) or a short rate-limit window passed: rediscover with
       // a fresh list, transfer if needed, retry exactly once. This
       // is the difference between a tap that works and a toast.
       this.deviceCache = null;
       const retryDeviceId = await this.armConnectDevice(true);
-      if (retryDeviceId) {
+      if (retryDeviceId && cmd === this.commandSeq) {
         outcome = await attemptPlay(retryDeviceId);
         deviceId = retryDeviceId;
       }
+    }
+
+    if (cmd !== this.commandSeq) {
+      if (outcome === 'ok' && !this.wantsPlay) {
+        if (this.confirmedTrack === track) {
+          // Paused, not replaced: a later resume can still control it.
+          this.connectDeviceId = deviceId;
+          this.connectStartedUri = uri;
+        }
+        await this.silenceDevice(deviceId);
+      }
+      return this.stillWanted(trackId);
     }
 
     if (outcome === 'ok') {
       this.connectDeviceId = deviceId;
       this.connectStartedUri = uri;
       this.rememberDevice(deviceId);
-      this.confirmedTrack.status = 'playing';
+      track.status = 'playing';
       this.isPlayingState = true;
       this.lastPositionMs = positionMs;
       this.lastPollAtMs = Date.now();
@@ -533,7 +613,7 @@ export class SpotifyProvider implements IMusicProvider {
     // Connect failed: an in-app stream, if this track carries one,
     // is still better than silence. It was never prepared (Connect
     // was the prepared path), so prepare it now before playing.
-    if (this.confirmedTrack.audioUrl) {
+    if (track.audioUrl) {
       const preparedStream = await audiusProvider.prepare(
         {
           id: trackId,
@@ -542,17 +622,18 @@ export class SpotifyProvider implements IMusicProvider {
           thumbnail: '',
           duration: 0,
           source: 'spotify',
-          audioUrl: this.confirmedTrack.audioUrl,
+          audioUrl: track.audioUrl,
           uri,
         },
         this.currentStatusCallback ?? undefined,
         10000
       );
+      if (cmd !== this.commandSeq) return this.stillWanted(trackId);
       const ok = preparedStream
         ? await audiusProvider.playPrepared(trackId, positionMs)
         : false;
       if (ok) {
-        this.confirmedTrack.status = 'playing';
+        track.status = 'playing';
         this.isPlayingState = true;
         this.lastPositionMs = positionMs;
       }
@@ -566,12 +647,15 @@ export class SpotifyProvider implements IMusicProvider {
     positionMs?: number,
     onStatusUpdate?: StatusCallback
   ): Promise<boolean> {
+    const cmd = this.command(true);
     const prepared = await this.prepare(track, onStatusUpdate);
     if (!prepared) return false;
+    if (cmd !== this.commandSeq) return this.stillWanted(track.id);
     return this.playPrepared(track.id, positionMs);
   }
 
   async pause(): Promise<void> {
+    this.command(false);
     this.stopPolling();
     if (this.confirmedTrack?.audioUrl && this.preparedViaStream) {
       return audiusProvider.pause();
@@ -596,18 +680,24 @@ export class SpotifyProvider implements IMusicProvider {
   }
 
   async resume(): Promise<boolean> {
+    const cmd = this.command(true);
     if (this.confirmedTrack?.audioUrl && this.preparedViaStream) {
       const ok = await audiusProvider.resume();
       if (ok && this.confirmedTrack) this.confirmedTrack.status = 'playing';
       return ok;
     }
     if (!this.canControlConnect()) return false;
+    const deviceId = this.connectDeviceId!;
     try {
       const res = await this.apiCall(
         `/me/player/play?device_id=${encodeURIComponent(this.connectDeviceId!)}`,
         { method: 'PUT' }
       );
       if (res && (res.ok || res.status === 204)) {
+        if (cmd !== this.commandSeq) {
+          if (!this.wantsPlay) await this.silenceDevice(deviceId);
+          return this.wantsPlay;
+        }
         if (this.confirmedTrack) {
           this.confirmedTrack.status = 'playing';
           this.startPolling(this.confirmedTrack.songId, this.currentGeneration);
@@ -666,18 +756,21 @@ export class SpotifyProvider implements IMusicProvider {
   }
 
   async unload(): Promise<void> {
+    this.command(false);
     this.stopPolling();
-    if (this.confirmedTrack?.audioUrl && this.preparedViaStream) {
-      await audiusProvider.unload();
-    } else if (this.canControlConnect()) {
-      await this.pause().catch(() => {});
-    }
+    const viaStream = !!this.confirmedTrack?.audioUrl && this.preparedViaStream;
+    const deviceId = this.canControlConnect() ? this.connectDeviceId : null;
+    // Forget the song before waiting on the network, so one picked
+    // meanwhile is not wiped when the request returns.
     this.confirmedTrack = null;
     this.connectStartedUri = null;
     this.connectDeviceId = null;
     this.preparedViaStream = false;
+    this.isPlayingState = false;
     this.currentGeneration++;
     this.currentStatusCallback = null;
+    if (viaStream) await audiusProvider.unload();
+    else if (deviceId) await this.silenceDevice(deviceId);
   }
 
   isPlayerActive(): boolean {

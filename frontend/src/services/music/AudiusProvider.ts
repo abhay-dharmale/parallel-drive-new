@@ -36,6 +36,21 @@ export class AudiusProvider implements IMusicProvider {
   private player: AudioPlayer | null = null;
   private confirmedTrack: ActiveTrackInfo | null = null;
   private currentGeneration = 0;
+  // Newest play/pause/unload. An older start that is still waiting on a
+  // load or a seek compares against it, so a pause always wins.
+  private commandSeq = 0;
+  private wantsPlay = false;
+
+  private command(play: boolean): number {
+    this.wantsPlay = play;
+    return ++this.commandSeq;
+  }
+
+  /** A start was overtaken: is this song still meant to be playing? */
+  private stillWanted(trackId: string): boolean {
+    return this.wantsPlay && this.confirmedTrack?.songId === trackId;
+  }
+
   private currentStatusSubscription: { remove: () => void } | null = null;
   private currentStatusCallback: StatusCallback | null = null;
 
@@ -433,6 +448,7 @@ export class AudiusProvider implements IMusicProvider {
     if (load.reused) return this.playPrepared(track.id, positionMs);
 
     const { gen } = load;
+    const cmd = this.command(true);
     this.confirmedTrack = {
       songId: track.id,
       source: 'audius',
@@ -447,6 +463,7 @@ export class AudiusProvider implements IMusicProvider {
         await this.player.seekTo(Math.max(0, positionMs / 1000));
       } catch {}
       if (this.currentGeneration !== gen || !this.player) return false;
+      if (cmd !== this.commandSeq) return this.stillWanted(track.id);
     }
 
     try {
@@ -484,7 +501,7 @@ export class AudiusProvider implements IMusicProvider {
         if (this.confirmedTrack?.songId === songId) {
           this.confirmedTrack.audioUrl = load.canonicalUrl;
         }
-        this.player.play();
+        if (this.wantsPlay) this.player.play();
         readiness = await this.waitForPlayerReady(
           this.player,
           load.gen,
@@ -524,6 +541,7 @@ export class AudiusProvider implements IMusicProvider {
     }
 
     const gen = this.currentGeneration;
+    const cmd = this.command(true);
 
     if (positionMs !== undefined && positionMs > 0) {
       const targetSecs = Math.max(0, positionMs / 1000);
@@ -542,6 +560,7 @@ export class AudiusProvider implements IMusicProvider {
     ) {
       return false;
     }
+    if (cmd !== this.commandSeq) return this.stillWanted(trackId);
 
     try {
       this.player.play();
@@ -561,12 +580,15 @@ export class AudiusProvider implements IMusicProvider {
     positionMs?: number,
     onStatusUpdate?: StatusCallback
   ): Promise<boolean> {
+    const cmd = this.command(true);
     const prepared = await this.prepare(track, onStatusUpdate);
     if (!prepared) return false;
+    if (cmd !== this.commandSeq) return this.stillWanted(track.id);
     return this.playPrepared(track.id, positionMs);
   }
 
   async pause(): Promise<void> {
+    this.command(false);
     if (this.player) {
       try {
         this.player.pause();
@@ -581,6 +603,7 @@ export class AudiusProvider implements IMusicProvider {
       this.confirmedTrack &&
       this.confirmedTrack.status !== 'error'
     ) {
+      this.command(true);
       try {
         this.player.play();
         this.confirmedTrack.status = 'playing';
@@ -625,6 +648,7 @@ export class AudiusProvider implements IMusicProvider {
   }
 
   async unload(): Promise<void> {
+    this.command(false);
     this.currentGeneration++;
     this.cleanupPlayer();
     this.currentStatusCallback = null;

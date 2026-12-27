@@ -16,11 +16,15 @@
  *   gone, with the canonical stream URL of the MATCHED track as
  *   fallback (never built from the Spotify id — that namespace
  *   collision could load a stranger's track).
- * - Results cache by normalised title+artist: re-tapping a track, or
+ * - A hit must be the same recording (recordingMatch.ts); a cover or
+ *   remix is refused rather than played out of sync.
+ * - Results cache by normalised title+artist+version+length: re-tapping a track, or
  *   the partner resolving the same pick, is instant. Stream URLs
  *   expire (~10 min), so Audius entries cache for 8 minutes; YouTube
  *   ids are stable and cache for the session (bounded).
  */
+
+import { matchRecording, RecordingInfo, versionWords } from './recordingMatch';
 
 export interface CrossMatchCandidate {
   id: string;
@@ -61,7 +65,10 @@ const inFlight = new Map<string, Promise<CrossMatchResult | null>>();
 export function crossMatchQuery(title: string, artist: string): string {
   const cleanTitle = (title || '').replace(/\([^)]*\)/g, '').trim();
   const primaryArtist = (artist || '').split(/[,&]|feat\.?/i)[0].trim();
-  return `${cleanTitle} ${primaryArtist}`.trim();
+  const query = `${cleanTitle} ${primaryArtist}`.trim();
+  // A live or remix pick must be searched for as one.
+  const missing = versionWords(title).filter((v) => !versionWords(cleanTitle).includes(v));
+  return query ? [query, ...missing].join(' ') : '';
 }
 
 function cacheKey(query: string): string {
@@ -73,8 +80,18 @@ export function clearCrossMatchCache(): void {
   inFlight.clear();
 }
 
-function audiusResult(candidates: CrossMatchCandidate[]): CrossMatchResult | null {
-  const match = (candidates || []).find((c) => c && c.id);
+// Audius uploads carry the master's length; YouTube videos often add
+// an intro or outro.
+const AUDIUS_WINDOW_SECS = 10;
+const YOUTUBE_WINDOW_SECS = 25;
+
+function audiusResult(
+  song: RecordingInfo,
+  candidates: CrossMatchCandidate[]
+): CrossMatchResult | null {
+  const match = (candidates || []).find(
+    (c) => c && c.id && matchRecording(song, c, { windowSecs: AUDIUS_WINDOW_SECS }) === 'verified'
+  );
   if (!match) return null;
   const audioUrl =
     typeof match.audioUrl === 'string' && match.audioUrl.startsWith('https://')
@@ -83,8 +100,18 @@ function audiusResult(candidates: CrossMatchCandidate[]): CrossMatchResult | nul
   return { kind: 'audius', audioUrl, matchedDurationSec: match.duration };
 }
 
-function youtubeResult(candidates: CrossMatchCandidate[]): CrossMatchResult | null {
-  const match = (candidates || []).find((c) => c && (c.youtubeVideoId || c.id));
+function youtubeResult(
+  song: RecordingInfo,
+  candidates: CrossMatchCandidate[]
+): CrossMatchResult | null {
+  const usable = (candidates || []).filter((c) => c && (c.youtubeVideoId || c.id));
+  const strength = (c: CrossMatchCandidate) =>
+    matchRecording(song, c, { windowSecs: YOUTUBE_WINDOW_SECS });
+  // Label channels often leave the singer out of the title, so a title
+  // match alone is accepted when nothing better was found.
+  const match =
+    usable.find((c) => strength(c) === 'verified') ??
+    usable.find((c) => strength(c) === 'title-only');
   if (!match) return null;
   return {
     kind: 'youtube',
@@ -97,11 +124,12 @@ export async function resolveCrossMatch(
   title: string,
   artist: string,
   searchers: CrossMatchSearchers,
-  opts?: { graceMs?: number; now?: () => number }
+  opts?: { graceMs?: number; now?: () => number; durationSec?: number }
 ): Promise<CrossMatchResult | null> {
   const query = crossMatchQuery(title, artist);
   if (!query) return null;
-  const key = cacheKey(query);
+  const song: RecordingInfo = { title, artist, duration: opts?.durationSec };
+  const key = cacheKey(`${query}|${Math.round(opts?.durationSec || 0)}`);
   const now = opts?.now ?? Date.now;
 
   const hit = cache.get(key);
@@ -114,11 +142,11 @@ export async function resolveCrossMatch(
   const work = (async (): Promise<CrossMatchResult | null> => {
     const audiusPromise = searchers
       .searchAudius(query)
-      .then(audiusResult)
+      .then((hits) => audiusResult(song, hits))
       .catch(() => null);
     const youtubePromise = searchers
       .searchYouTube(query)
-      .then(youtubeResult)
+      .then((hits) => youtubeResult(song, hits))
       .catch(() => null);
 
     // Race with preference: whichever lands first wins UNLESS it is

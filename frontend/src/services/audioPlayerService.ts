@@ -116,6 +116,11 @@ export async function pauseAudio(): Promise<void> {
   return unifiedMusicService.pause();
 }
 
+/** Changes whenever playback is paused or unloaded (T-141). */
+export function getStopEpoch(): number {
+  return unifiedMusicService.getStopEpoch();
+}
+
 export async function resumeAudio(): Promise<boolean> {
   return unifiedMusicService.resume();
 }

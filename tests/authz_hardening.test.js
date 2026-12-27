@@ -97,8 +97,9 @@ test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
 
   await t.test('6. F5: partner-supplied audioUrl is never fetched', () => {
     assert.ok(ctx.includes('void suppliedUrl;'), 'supplied invite URL is explicitly discarded');
-    assert.ok(ctx.includes("let resolvedAudioUrl = '';"),
-      'resolution starts empty, not from supplied/song URL');
+    // T-166 (hardening_phase4_music) proves the resolver ignores it.
+    assert.ok(ctx.includes("let resolvedAudioUrl = unifiedTrack.audioUrl ?? '';"),
+      'resolution comes from the resolver, not from supplied/song URL');
     assert.ok(!ctx.includes('suppliedUrl || song.audioUrl'),
       'old supplied-URL preference is gone');
     const audius = readSrc('frontend/src/services/music/AudiusProvider.ts');

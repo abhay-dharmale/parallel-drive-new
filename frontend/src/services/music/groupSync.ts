@@ -27,6 +27,9 @@ export const GROUP_START_TIMEOUT_MS = 7_000;
 export const AUTHORITY_SILENCE_MS = 5_000;
 /** Extra silence per election rank, so successors claim in order. */
 export const ELECTION_RANK_STEP_MS = 5_000;
+/** Longest silence allowed, whatever cadence a tick claims. */
+const MAX_AUTHORITY_SILENCE_MS = 10_000;
+const LEASE_CLAIM_REPEAT_MS = 2_000;
 
 export interface ReadyMember {
   userId: string;
@@ -259,6 +262,42 @@ export function clearOutgoingHandshake(eventId?: string): void {
 // ─── Lease election ────────────────────────────────────────────────
 
 /**
+ * How long an authority may be silent, given the tick cadence it
+ * announced. On a weak link ticks are 2.5s apart and arrive 4-6s apart,
+ * so a flat 5s took the lease from a phone that was still working.
+ * Older apps announce nothing and keep the 5s rule.
+ */
+export function electionSilenceMs(tickEveryMs: unknown): number {
+  if (typeof tickEveryMs !== 'number' || !(tickEveryMs > 0)) return AUTHORITY_SILENCE_MS;
+  return Math.min(MAX_AUTHORITY_SILENCE_MS, Math.max(AUTHORITY_SILENCE_MS, tickEveryMs * 4));
+}
+
+export interface HeldLease {
+  eventId: string;
+  previousAuthorityUserId: string;
+  lastSentAtMs: number;
+}
+
+/**
+ * The phone I took over from is still ticking: it missed my claim, and
+ * two writers would pull the group apart. Say it again.
+ */
+export function shouldRepeatLeaseClaim(input: {
+  lease: HeldLease | null;
+  tickEventId: unknown;
+  tickAuthorityUserId: unknown;
+  nowMs: number;
+}): boolean {
+  const { lease } = input;
+  return (
+    !!lease &&
+    input.tickEventId === lease.eventId &&
+    input.tickAuthorityUserId === lease.previousAuthorityUserId &&
+    input.nowMs - lease.lastSentAtMs >= LEASE_CLAIM_REPEAT_MS
+  );
+}
+
+/**
  * Who may claim the lease now. Candidates are roster members in
  * join order excluding the silent authority; rank 0 is eligible
  * after AUTHORITY_SILENCE_MS, rank 1 after another step, etc., so
@@ -269,20 +308,21 @@ export function clearOutgoingHandshake(eventId?: string): void {
 export function electionClaimant(
   rosterUserIdsInJoinOrder: readonly string[],
   authorityUserId: string | null,
-  silenceMs: number
+  silenceMs: number,
+  allowedSilenceMs: number = AUTHORITY_SILENCE_MS
 ): string | null {
-  if (!authorityUserId || silenceMs <= AUTHORITY_SILENCE_MS) return null;
+  if (!authorityUserId || silenceMs <= allowedSilenceMs) return null;
   const candidates = rosterUserIdsInJoinOrder.filter(
     (userId) => userId !== authorityUserId
   );
   for (let rank = 0; rank < candidates.length; rank += 1) {
-    if (silenceMs > AUTHORITY_SILENCE_MS + rank * ELECTION_RANK_STEP_MS) {
+    if (silenceMs > allowedSilenceMs + rank * ELECTION_RANK_STEP_MS) {
       // Highest eligible rank wins the computation; the caller only
       // acts when it IS that claimant, and lower ranks have had
       // their whole window already.
       if (
         rank === candidates.length - 1 ||
-        silenceMs <= AUTHORITY_SILENCE_MS + (rank + 1) * ELECTION_RANK_STEP_MS
+        silenceMs <= allowedSilenceMs + (rank + 1) * ELECTION_RANK_STEP_MS
       ) {
         return candidates[rank];
       }

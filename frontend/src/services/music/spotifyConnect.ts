@@ -272,3 +272,27 @@ export function networkPlaybackError(timedOut: boolean): PlaybackErrorInfo {
         fallbackEligible: true,
       };
 }
+
+/**
+ * What a /me/player poll says about the song this app started.
+ * 'replaced': the driver put on something else in Spotify; it is not
+ * ours to pause. `seen`: a poll has already shown our song, since the
+ * first ones after a start can still describe the previous one.
+ */
+export function connectPollOutcome(input: {
+  startedUri: string;
+  seen: boolean;
+  lastPositionMs: number;
+  /** Length of our song, from an earlier poll; 0 if unknown. */
+  durationMs: number;
+  data: any;
+}): 'mine' | 'finished' | 'replaced' {
+  const item = input.data?.item;
+  if (!input.seen || !item?.uri) return 'mine';
+  const nearEnd = input.durationMs > 0 && input.lastPositionMs >= input.durationMs - 4000;
+  if (item.uri === input.startedUri || item.linked_from?.uri === input.startedUri) {
+    const rewound = !input.data.is_playing && (input.data.progress_ms ?? 0) < 1500;
+    return nearEnd && rewound ? 'finished' : 'mine';
+  }
+  return nearEnd ? 'finished' : 'replaced';
+}

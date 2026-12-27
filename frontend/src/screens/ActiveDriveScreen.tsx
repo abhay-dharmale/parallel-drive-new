@@ -911,9 +911,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             startAtServerMs
           );
           if (driveResumeTimerRef.current) clearTimeout(driveResumeTimerRef.current);
+          const stopEpoch = audioService.getStopEpoch();
           driveResumeTimerRef.current = setTimeout(async () => {
             driveResumeTimerRef.current = null;
+            // Another car paused before the shared resume moment.
+            if (audioService.getStopEpoch() !== stopEpoch) return;
             const resumed = await audioService.resumeAudio();
+            if (audioService.getStopEpoch() !== stopEpoch) return;
             if (!resumed) {
               setActiveTab('music');
               return;
@@ -924,7 +928,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             resumeMarginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
           ));
         } else {
+          const stopEpoch = audioService.getStopEpoch();
           const resumed = await audioService.resumeAudio();
+          if (audioService.getStopEpoch() !== stopEpoch) return;
           if (!resumed) {
             setActiveTab('music');
             return;

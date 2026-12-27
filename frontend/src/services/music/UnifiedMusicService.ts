@@ -66,6 +66,30 @@ class UnifiedMusicService {
     return net.type === 'cellular' ? 'low' : 'high';
   }
 
+  // Newest prepare/play/unload: switching providers waits for the old
+  // one to stop, and an older request must not take over afterwards.
+  private requestSeq = 0;
+  private stopEpoch = 0;
+
+  /**
+   * Changes on every pause and unload. A caller compares it before and
+   * after a start: a start that a pause overtook is not a failure.
+   */
+  getStopEpoch(): number {
+    return this.stopEpoch;
+  }
+
+  /** Make `target` the active provider; false if a newer request won. */
+  private async switchTo(target: MusicSource): Promise<boolean> {
+    const request = ++this.requestSeq;
+    if (this.activeSource !== target) {
+      const previous = this.getProvider(this.activeSource);
+      this.activeSource = target;
+      await previous.unload();
+    }
+    return request === this.requestSeq;
+  }
+
   // ── Dispatcher API ────────────────────────────────────────────────────────
 
   async prepare(
@@ -85,12 +109,7 @@ class UnifiedMusicService {
           ? 'youtube'
           : (track.source || 'audius');
 
-    // If switching between providers, unload previous provider first
-    if (this.activeSource !== targetSource) {
-      const prevProvider = this.getProvider(this.activeSource);
-      await prevProvider.unload();
-      this.activeSource = targetSource;
-    }
+    if (!(await this.switchTo(targetSource))) return false;
 
     const provider = this.getProvider(targetSource);
     const cb = onStatusUpdate || this.currentStatusCallback || undefined;
@@ -119,11 +138,8 @@ class UnifiedMusicService {
           ? 'youtube'
           : (track.source || 'audius');
 
-    if (this.activeSource !== targetSource) {
-      const prevProvider = this.getProvider(this.activeSource);
-      await prevProvider.unload();
-      this.activeSource = targetSource;
-    }
+    const epoch = this.stopEpoch;
+    if (!(await this.switchTo(targetSource)) || epoch !== this.stopEpoch) return false;
 
     const provider = this.getProvider(targetSource);
     const cb = onStatusUpdate || this.currentStatusCallback || undefined;
@@ -137,6 +153,7 @@ class UnifiedMusicService {
   }
 
   async pause(): Promise<void> {
+    this.stopEpoch++;
     await this.getActiveProvider().pause();
   }
 
@@ -163,10 +180,11 @@ class UnifiedMusicService {
   }
 
   async unload(): Promise<void> {
-    // Unload all registered providers to guarantee silence
-    for (const provider of this.providers.values()) {
-      await provider.unload();
-    }
+    this.stopEpoch++;
+    this.requestSeq++;
+    // Unload all registered providers to guarantee silence. Together, so
+    // a slow one cannot reach a song picked after this call.
+    await Promise.all([...this.providers.values()].map((provider) => provider.unload()));
   }
 
   isPlayerActive(): boolean {

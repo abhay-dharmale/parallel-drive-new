@@ -27,7 +27,9 @@ function loadModule(rel, stubs = {}) {
 const spotifyConnect = loadModule('frontend/src/services/music/spotifyConnect.ts');
 const musicNet = loadModule('frontend/src/services/music/musicNet.ts');
 const syncTiming = loadModule('frontend/src/services/music/syncTiming.ts');
-const crossMatch = loadModule('frontend/src/services/music/crossMatch.ts');
+const crossMatch = loadModule('frontend/src/services/music/crossMatch.ts', {
+  './recordingMatch': loadModule('frontend/src/services/music/recordingMatch.ts'),
+});
 const validation = loadModule('frontend/src/services/music/validation.ts');
 
 function jsonResponse(status, body, headers = {}) {
@@ -209,9 +211,9 @@ test('PR #35 music reliability + latency', async (t) => {
     const searchers = {
       searchAudius: async () => {
         audiusCalls++;
-        return delay(120, [{ id: 'aud1', duration: 200 }]);
+        return delay(120, [{ id: 'aud1', title: 'Song', artist: 'Artist', duration: 200 }]);
       },
-      searchYouTube: async () => delay(10, [{ id: 'dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' }]),
+      searchYouTube: async () => delay(10, [{ id: 'dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ', title: 'Artist - Song' }]),
     };
     // Short grace: ready YouTube wins over slow Audius.
     let result = await crossMatch.resolveCrossMatch('Song', 'Artist', searchers, { graceMs: 30 });

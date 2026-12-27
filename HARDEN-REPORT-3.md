@@ -113,3 +113,40 @@ Migrations written: none.
 
 Risks / behaviour changes:
 - Android fixes a channel's sound when it is created, so turning sound or vibration off adds channels such as "Drive Alerts (no sound)" in the phone's settings.
+
+## Phase 4 — music
+
+Tests: before 770/770 → after 802/802 with the local database (new: 32) · tsc FE/BE clean
+
+Confirmed breaks fixed:
+- T-141 (S12): a pause during a slow start, seek or retry was undone on Audius, YouTube and Spotify. Every start now checks whether a newer command came in. All cars also re-check just before a shared start or resume.
+- T-141 (found here): unloading YouTube took seconds and then wiped a song picked meanwhile.
+- T-146/T-150 (found here): with two quick picks, the slower one could take over from the newer one.
+- T-152 (S13): the first search hit was played even when it was a cover, live version, remix, sped-up copy or different song. Hits must now match title, version, artist and length.
+- T-170 (found here): the background copy fell back to the first Audius hit when nothing matched.
+- T-154 (S14): fallback rows on the Spotify tab were labelled "spotify", so Audius songs asked for Pro and other cars got a wrong identity. The old MusicSearch screen, which played before inviting, is no longer registered.
+- T-161 (S30): on a weak link the lease was taken from a phone that was still working. The cadence is now sent with each tick, and a missed claim is repeated.
+- T-166 (found here): after a reconnect the app could show "playing" with nothing loaded.
+- T-168 (S15): in a group, a car whose first partner was away could move to the next song by itself.
+- T-144 (found here): reading the Spotify profile could store a replaced refresh token (signed out later), or undo a disconnect. No signal no longer discards a token that still works.
+- T-147: the end of a Spotify song was never noticed; music the driver started in Spotify was treated as ours.
+- T-173 (found here): one driver over the daily search limit failed another driver who searched the same words.
+
+Suspects disproven (tests kept):
+- T-172: no spelling of the source parameter passes the Pro check.
+- T-143: an unrequested YouTube start is stopped; invalid ids never reach the player.
+- T-174: invalid track ids are refused before any request.
+
+Already covered by existing tests: T-145, T-149, T-156, T-157, T-159, T-160, T-162, T-163, and parts of T-142, T-158, T-164, T-165, T-173.
+
+Not separately tested: T-148, T-151, T-153, T-167, T-169, T-171, T-175.
+
+Needs a phone: T-143 (adverts, killed player), T-145, T-148, T-155, T-156, T-160, T-161, T-164, T-166, T-170, T-171.
+
+Migrations written: none.
+
+Risks / behaviour changes:
+- There is still no shared queue: in a group, a song ends for everyone and someone picks the next. A shared queue would be a new feature.
+- Some Spotify picks will now say "not available" where a wrong recording used to play.
+- YouTube search results carry no length, so a cover with the same title and no version word can still be chosen when nothing better is found.
+- MusicSearchScreen.tsx and MusicCard.tsx are now unused. I did not delete them.

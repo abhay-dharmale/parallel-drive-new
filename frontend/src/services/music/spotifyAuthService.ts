@@ -193,13 +193,17 @@ export async function refreshSpotifyProfile(): Promise<SpotifyAccountSummary | n
       return null;
     }
     const profile = await res.json();
+    // Read again: the call above may have refreshed the tokens (Spotify
+    // then retires the old refresh token), or the driver disconnected.
+    const current = await getStoredSpotifyTokens();
+    if (!current?.refreshToken) return null;
     const updated: SpotifyTokens = {
-      ...tokens,
-      product: profile.product || tokens.product,
+      ...current,
+      product: profile.product || current.product,
       // Email scope no longer requested; drop any previously stored
       // address instead of persisting it indefinitely.
       userEmail: undefined,
-      displayName: profile.display_name || tokens.displayName,
+      displayName: profile.display_name || current.displayName,
     };
     await saveSpotifyTokens(updated);
     return {
@@ -325,7 +329,8 @@ export async function getValidSpotifyAccessToken(forceRefresh = false): Promise<
       return updated.accessToken;
     } catch (err) {
       console.warn('[spotifyAuth] token refresh error:', err);
-      return null;
+      // No signal is not a sign-out: use the token while it is valid.
+      return !forceRefresh && Date.now() < tokens.expiresAt ? tokens.accessToken : null;
     } finally {
       refreshPromise = null;
     }

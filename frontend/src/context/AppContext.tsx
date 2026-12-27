@@ -73,9 +73,9 @@ import {
   PlaybackPathKind,
 } from '../services/music/syncTiming';
 import {
-  resolveCrossMatch,
   backendCrossMatchSearchers,
 } from '../services/music/crossMatch';
+import { resolveReceiverTrack } from '../services/music/receiverTrack';
 import {
   getEffectivePlaybackPath,
   resolveBackgroundSafeCandidates,
@@ -175,6 +175,9 @@ import {
   alwaysAllowForSender,
   clearOutgoingHandshake,
   electionClaimant,
+  electionSilenceMs,
+  HeldLease,
+  shouldRepeatLeaseClaim,
   handshakeTimeoutDecision,
   leaseClaimAcceptable,
   markStarted,
@@ -1446,6 +1449,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Phase 3A lease election: last valid tick from the current
   // authority (or the instant playback started under them).
   const lastAuthorityTickAtRef = useRef<number>(0);
+  // Tick cadence the current authority announced (T-161).
+  const authorityCadenceRef = useRef<{ userId: string; everyMs: unknown } | null>(null);
+  const heldLeaseRef = useRef<HeldLease | null>(null);
   // Selector hybrid-start timer for the outgoing handshake.
   const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Last accepted invite order key, for equal-seq tie-breaking.
@@ -2876,49 +2882,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // (IP beacon / parser exposure, auto-fetched under
             // Always-Allow). Resolve only from the track identity.
             void suppliedUrl;
-            let resolvedAudioUrl = '';
-            let resolvedYoutubeVideoId = song.youtubeVideoId;
-            if (song.source === 'audius' || !song.source) {
-              // Receiver parity with the selector's fast path: an
-              // Audius track prepares against the public stream URL
-              // directly.
-              resolvedAudioUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(song.id)}/stream?app_name=ParallelDrive`;
-            } else if (song.source === 'spotify' && !resolvedYoutubeVideoId) {
-              // Spotify pick: resolve THIS device's playable copy.
-              // Parallel cached cross-match (PR #35) — the old chain
-              // first called the Audius play-resolver with the
-              // Spotify id (a namespace collision that could only
-              // 404 or, worse, resolve a stranger's track), then ran
-              // Audius search + play-resolution in series, all gated
-              // on the paired drive. If no stream matches, the
-              // prepare below falls back to Spotify Connect with
-              // the validated URI (inactive phone woken by transfer).
-              const match = await resolveCrossMatch(
-                song.title || '',
-                song.artist || '',
-                backendCrossMatchSearchers()
-              ).catch(() => null);
-              if (pendingInviteRef.current !== eventId) return;
-              if (match?.kind === 'audius' && match.audioUrl) {
-                resolvedAudioUrl = match.audioUrl;
-              } else if (match?.kind === 'youtube' && match.youtubeVideoId) {
-                resolvedYoutubeVideoId = match.youtubeVideoId;
-              }
-            }
+            const unifiedTrack: audioService.UnifiedTrack = await resolveReceiverTrack(
+              song,
+              backendCrossMatchSearchers()
+            );
+            if (pendingInviteRef.current !== eventId) return;
+            let resolvedAudioUrl = unifiedTrack.audioUrl ?? '';
 
             let loaded = false;
-
-            const unifiedTrack: audioService.UnifiedTrack = {
-              id: song.id,
-              source: song.source || 'audius',
-              title: song.title || '',
-              artist: song.artist || '',
-              thumbnail: song.thumbnail || '',
-              duration: song.duration || 0,
-              audioUrl: resolvedAudioUrl || undefined,
-              uri: song.uri,
-              youtubeVideoId: resolvedYoutubeVideoId,
-            };
 
             // Non-audius providers (Spotify, YouTube) prepare directly via UnifiedMusicService
             if (unifiedTrack.source === 'spotify' || unifiedTrack.source === 'youtube') {
@@ -3424,8 +3395,18 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
 
         const senderPath = playbackPathKind(audioService.getActiveTrack());
+        const transportAtSchedule = lastTransportRef.current;
+        const stopEpoch = audioService.getStopEpoch();
         setTimeout(async () => {
           if (musicRef.current.activeEventId !== eventId) return;
+          // A pause from any car after this was scheduled wins.
+          if (
+            audioService.getStopEpoch() !== stopEpoch ||
+            (lastTransportRef.current !== transportAtSchedule &&
+              lastTransportRef.current.kind === 'pause')
+          ) {
+            return;
+          }
           const started = await audioService.playPreparedAudio(
             songId,
             scheduledPlayPositionMs(
@@ -3435,6 +3416,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               senderPath
             )
           );
+          if (!started && audioService.getStopEpoch() !== stopEpoch) return;
           playbackStartedAtRef.current = Date.now();
           lastAuthorityTickAtRef.current = Date.now();
           if (started) {
@@ -3825,11 +3807,42 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           eventSeq?: number;
           tickSequence?: number;
           serverTimestamp?: number;
+          intervalMs?: number;
         };
 
         const activeEventId = musicRef.current.activeEventId;
         const tickAuthority = musicRef.current.tickAuthorityUserId;
         const currentSong = musicRef.current.currentSong;
+
+        // The phone this one took over from missed the claim: repeat it.
+        const lease = heldLeaseRef.current;
+        if (
+          lease &&
+          tickAuthority === userRef.current?.id &&
+          currentSong &&
+          shouldRepeatLeaseClaim({
+            lease,
+            tickEventId: p.eventId,
+            tickAuthorityUserId: p.authorityUserId,
+            nowMs: Date.now(),
+          })
+        ) {
+          lease.lastSentAtMs = Date.now();
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_lease_claim',
+              payload: {
+                eventId: lease.eventId,
+                songId: currentSong.id,
+                authorityUserId: tickAuthority,
+                previousAuthorityUserId: lease.previousAuthorityUserId,
+                serverTimestamp: Date.now() + clockOffsetMsRef.current,
+              },
+            })
+            .catch(() => {});
+          return;
+        }
 
         const incomingRev = p.revision ?? p.eventSeq;
         if (typeof incomingRev === 'number') {
@@ -3869,6 +3882,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         // Valid authority tick: lease is alive (election input).
         lastAuthorityTickAtRef.current = Date.now();
+        authorityCadenceRef.current = { userId: p.authorityUserId, everyMs: p.intervalMs };
 
         // 2. Strict native player check: active track must exist and match p.songId
         const activeTrack = audioService.getActiveTrack();
@@ -4120,7 +4134,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             ) {
               return;
             }
+            const stopEpoch = audioService.getStopEpoch();
             await audioService.resumeAudio();
+            if (audioService.getStopEpoch() !== stopEpoch) return; // paused meanwhile
             playbackStartedAtRef.current = Date.now();
             dispatch({ type: 'SET_PLAYING', payload: true });
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
@@ -4152,7 +4168,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         } else if (currentSong.audioUrl) {
           await audioService.prepareAudio(currentSong.id, currentSong.audioUrl);
-          await audioService.playPreparedAudio(currentSong.id, p.positionMs ?? 0);
+          const newest = lastTransportRef.current;
+          if (newest.kind === 'pause' && newest.seq >= resumeWatermark.seq) return;
+          if (!(await audioService.playPreparedAudio(currentSong.id, p.positionMs ?? 0))) return;
           dispatch({ type: 'SET_PLAYING', payload: true });
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
           if (p.eventId) {
@@ -5177,54 +5195,80 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   dispatch({ type: 'SET_TICK_AUTHORITY', payload: s.playbackAuthorityUserId });
                   dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: s.eventId });
 
+                  // Load this phone's own copy unless it is loaded already.
+                  const transportAtSnapshot = lastTransportRef.current;
+                  const stopEpoch = audioService.getStopEpoch();
+                  const overtaken = () =>
+                    musicRef.current.activeEventId !== s.eventId ||
+                    audioService.getStopEpoch() !== stopEpoch ||
+                    (lastTransportRef.current !== transportAtSnapshot &&
+                      lastTransportRef.current.kind === 'pause');
+                  const loadSnapshotSong = async (): Promise<boolean> => {
+                    const active = audioService.getActiveTrack();
+                    if (active && active.songId === s.songId && active.status !== 'error') return true;
+                    return audioService.prepareTrack(
+                      await resolveReceiverTrack(snapshotSong, backendCrossMatchSearchers())
+                    );
+                  };
+                  const snapshotStarted = (started: boolean) => {
+                    if (overtaken()) return;
+                    dispatch({ type: 'SET_PLAYING', payload: started });
+                    dispatch({ type: 'SET_SYNC_STATUS', payload: started ? 'synced' : 'error' });
+                  };
+
                   // Handle future scheduled start
                   if (typeof s.startAtServerMs === 'number' && s.startAtServerMs > nowServerMs) {
-                    const delay = s.startAtServerMs - nowServerMs;
-                    if (scheduledStartTimerRef.current) {
-                      clearTimeout(scheduledStartTimerRef.current);
-                    }
-                    scheduledStartTimerRef.current = setTimeout(async () => {
-                      scheduledStartTimerRef.current = null;
-                      if (s.songId) {
-                        await audioService.playPreparedAudio(s.songId, s.positionMs);
-                        dispatch({ type: 'SET_PLAYING', payload: true });
-                        dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-                      }
-                    }, delay);
                     dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: s.positionMs } });
                     dispatch({ type: 'SET_PLAYING', payload: false });
-                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
+                    await loadSnapshotSong();
+                    if (!overtaken()) {
+                      if (scheduledStartTimerRef.current) {
+                        clearTimeout(scheduledStartTimerRef.current);
+                      }
+                      const ownPath = playbackPathKind(audioService.getActiveTrack());
+                      const serverNow = () => Date.now() + clockOffsetMsRef.current;
+                      scheduledStartTimerRef.current = setTimeout(async () => {
+                        scheduledStartTimerRef.current = null;
+                        if (overtaken()) return;
+                        snapshotStarted(
+                          await audioService.playPreparedAudio(
+                            s.songId,
+                            scheduledPlayPositionMs(s.positionMs, s.startAtServerMs, serverNow(), ownPath)
+                          )
+                        );
+                      }, scheduledFireDelayMs(s.startAtServerMs, serverNow(), ownPath));
+                    }
                   } else if (s.isPlaying) {
-                    // Playback was active: extrapolate position from server timestamp
-                    const elapsed = typeof s.serverTimestamp === 'number' ? Math.max(0, nowServerMs - s.serverTimestamp) : 0;
-                    const targetPos = s.positionMs + elapsed;
+                    // Playback was active: extrapolate position from server
+                    // timestamp, read again after any (slow) load.
+                    const positionNow = () =>
+                      s.positionMs +
+                      (typeof s.serverTimestamp === 'number'
+                        ? Math.max(0, Date.now() + clockOffsetMsRef.current - s.serverTimestamp)
+                        : 0);
                     const activeTrack = audioService.getActiveTrack();
 
                     if (isSameSong && activeTrack && activeTrack.songId === s.songId && activeTrack.status !== 'error') {
                       const localPos = await audioService.getPosition();
-                      if (Math.abs(targetPos - localPos) > 1200) {
-                        await audioService.seekAudio(targetPos);
+                      if (Math.abs(positionNow() - localPos) > 1200) {
+                        await audioService.seekAudio(positionNow());
                       }
-                      if (!musicRef.current.isPlaying) {
-                        await audioService.resumeAudio();
-                      }
+                      snapshotStarted(
+                        musicRef.current.isPlaying ||
+                          (!overtaken() && (await audioService.resumeAudio()))
+                      );
                     } else {
-                      // Canonical resolution only (F5): never the
-                      // snapshot's partner-supplied audioUrl.
-                      await audioService.prepareTrack({
-                        ...snapshotSong,
-                        source: snapshotSong.source ?? 'audius',
-                        audioUrl:
-                          snapshotSong.source === 'audius' || !snapshotSong.source
-                            ? `https://api.audius.co/v1/tracks/${encodeURIComponent(snapshotSong.id)}/stream?app_name=ParallelDrive`
-                            : '',
-                      });
-                      await audioService.playPreparedAudio(s.songId, targetPos);
+                      const loaded = await loadSnapshotSong();
+                      if (!overtaken()) {
+                        snapshotStarted(
+                          loaded && (await audioService.playPreparedAudio(s.songId, positionNow()))
+                        );
+                      }
                     }
-
-                    dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: targetPos } });
-                    dispatch({ type: 'SET_PLAYING', payload: true });
-                    dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+                    if (!overtaken()) {
+                      dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: positionNow() } });
+                    }
                   } else {
                     // Playback was paused: restore exact paused position
                     const activeTrack = audioService.getActiveTrack();
@@ -5237,14 +5281,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                         await audioService.seekAudio(s.positionMs);
                       }
                     } else {
-                      await audioService.prepareTrack({
-                        ...snapshotSong,
-                        source: snapshotSong.source ?? 'audius',
-                        audioUrl:
-                          snapshotSong.source === 'audius' || !snapshotSong.source
-                            ? `https://api.audius.co/v1/tracks/${encodeURIComponent(snapshotSong.id)}/stream?app_name=ParallelDrive`
-                            : '',
-                      });
+                      await loadSnapshotSong();
                       await audioService.seekAudio(s.positionMs);
                     }
 
@@ -6313,16 +6350,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // group is now, not where it was when the position was captured.
   const migrateSoloToSafePath = useCallback(
     async (song: Song, positionMs: number, capturedAtMs?: number): Promise<boolean> => {
+      const stopEpoch = audioService.getStopEpoch();
       const candidates = await resolveBackgroundSafeCandidates(song);
       for (const candidate of candidates) {
         if (musicRef.current.currentSong?.id !== song.id) return false;
+        // Paused while looking: there is nothing left to move.
+        if (audioService.getStopEpoch() !== stopEpoch) return true;
         const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
+        if (audioService.getStopEpoch() !== stopEpoch) return true;
         if (!prepared) continue;
         const elapsedMs = capturedAtMs ? Math.max(0, Date.now() - capturedAtMs) : 0;
         const started = await audioService.playPreparedAudio(
           song.id,
           positionMs + elapsedMs
         );
+        if (audioService.getStopEpoch() !== stopEpoch) return true;
         if (!started) continue;
         dispatch({
           type: 'SET_PATH_OVERRIDE',
@@ -6484,7 +6526,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       const claimant = electionClaimant(
         participantsRef.current.map((r) => r.userId),
         authority,
-        silenceMs
+        silenceMs,
+        electionSilenceMs(
+          authorityCadenceRef.current?.userId === authority
+            ? authorityCadenceRef.current.everyMs
+            : undefined
+        )
       );
       if (claimant !== me) return;
       const channel = channelRef.current;
@@ -6494,6 +6541,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       lastAuthorityTickAtRef.current = Date.now();
       lastReceivedTickSeqRef.current = 0;
       localTickSequenceRef.current = 0;
+      heldLeaseRef.current = {
+        eventId,
+        previousAuthorityUserId: authority,
+        lastSentAtMs: Date.now(),
+      };
       channel
         .send({
           type: 'broadcast',
@@ -6579,6 +6631,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           eventSeq: musicRevisionRef.current,
           tickSequence: localTickSequenceRef.current,
           serverTimestamp: positionServerTs,
+          intervalMs: tickIntervalMs(connectionQualityRef.current),
         },
       }).catch(() => {});
     };
