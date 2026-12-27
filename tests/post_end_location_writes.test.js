@@ -45,7 +45,12 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
     const stopBody = loc.slice(loc.indexOf('export async function stopLocationTracking'));
     assert.ok(stopBody.includes('await stopBackgroundUpdates();'), 'full stop awaits background stop');
     assert.ok(!stopBody.includes('void stopBackgroundUpdates();'), 'no unawaited background stop remains');
-    assert.ok(loc.includes('stopLocationTracking(false)'), 'internal restart path preserved');
+    // Internal restart (nav cadence / sharing upgrade) removes the
+    // foreground subscription synchronously and bumps the watcher
+    // generation; it never routes through the full stop, so a
+    // sharing restart cannot kill background updates.
+    assert.ok(loc.includes('generation = ++watcherGeneration'), 'internal restart path preserved');
+    assert.ok(!loc.includes('stopLocationTracking(false)'), 'restart does not use full stop');
   });
 
   await t.test('4. Every drive-end path awaits the stop; unmount stops tracking', () => {

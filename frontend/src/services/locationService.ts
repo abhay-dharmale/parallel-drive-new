@@ -36,9 +36,45 @@ let currentLocationCallback: ((coords: RichCoords) => void) | null = null;
 let activeTrackingArgs: {
   sessionId: string;
   userId: string;
-  fallbackChannel: RealtimeChannel;
+  fallbackChannel: RealtimeChannel | null;
+  // False while waiting solo (no partner yet): the watcher feeds ONLY
+  // the local callback (own puck / navigation / progress) — nothing
+  // is broadcast, persisted, or background-shared until a partner
+  // exists to share with. Own location must move during navigation
+  // whether or not a partner has joined (device test 2026-12-27:
+  // tracking used to start only once a partner was present, so a
+  // solo/waiting navigation puck, camera, remaining distance and
+  // off-route detection were all frozen on the one-shot mount fix).
+  sharing: boolean;
 } | null = null;
 let navigationMode = false;
+
+// Watcher generation: every (re)start and every full stop bumps it.
+// watchPositionAsync resolves asynchronously, so a superseded start
+// can resolve AFTER its replacement — the old .then handler then
+// removed the CURRENT subscription and installed the stale one
+// (wrong cadence, and its callback closure still carried the old
+// session/user for persists). Stale generations now remove
+// themselves and their callbacks/one-shots are inert.
+let watcherGeneration = 0;
+// Last fix delivered to the local callback by ANY foreground path.
+// The background task uses it as a watchdog: if the foreground
+// watcher dies silently (native error, OEM kill) while the
+// background task lives, background fixes feed the own puck instead
+// of leaving it frozen while the partner sees us move.
+let lastOwnFixAtMs = 0;
+export const OWN_FIX_STALE_MS = 6_000;
+// Bounded watcher-start retry: a rejected watchPositionAsync used
+// to leave own location frozen for the whole drive with only a
+// console.warn. Retry a few times with backoff, reset on any fix.
+let watchRetryAttempts = 0;
+let watchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+const WATCH_RETRY_MAX = 3;
+
+function noteOwnFixDelivered(): void {
+  lastOwnFixAtMs = Date.now();
+  watchRetryAttempts = 0;
+}
 
 // ─── Adaptive broadcast cadence (PR #42) ─────────────────────────
 // The local callback still receives every fix (own puck/navigation
@@ -353,6 +389,44 @@ try {
       const userId = activeTrackingArgs?.userId ?? (await AsyncStorage.getItem(BG_USER_KEY));
       if (!sessionId || !userId) return;
 
+      // Own-puck watchdog (main JS context only): if no foreground
+      // fix has landed recently, this background fix is the freshest
+      // truth we have — feed the local callback so puck/camera/
+      // progress keep moving. Display only; the sharing gates below
+      // are unchanged, and a healthy foreground watcher (1s nav /
+      // 4s drive) always beats the 6s staleness bound, so this
+      // never double-feeds or yanks the puck backwards.
+      if (
+        isTrackingActive &&
+        activeTrackingArgs?.sharing &&
+        activeTrackingArgs.sessionId === sessionId &&
+        currentLocationCallback &&
+        Date.now() - lastOwnFixAtMs > OWN_FIX_STALE_MS
+      ) {
+        // Stamp only: a background fix must not reset the watcher
+        // retry budget (it proves nothing about the foreground
+        // watcher, and resetting would unbound the retry loop).
+        lastOwnFixAtMs = Date.now();
+        try {
+          currentLocationCallback({
+            latitude,
+            longitude,
+            heading:
+              latest.coords.heading != null && latest.coords.heading >= 0
+                ? latest.coords.heading
+                : null,
+            speed:
+              latest.coords.speed != null && latest.coords.speed >= 0
+                ? latest.coords.speed
+                : null,
+            accuracy: latest.coords.accuracy ?? null,
+            mocked: latest.mocked,
+          });
+        } catch {
+          // callback errors are logged inside the watch path
+        }
+      }
+
       const liveChannel = resolveChannel();
       const bgSpeed =
         latest.coords.speed != null && latest.coords.speed >= 0
@@ -594,11 +668,12 @@ export async function requestLocationPermission(): Promise<boolean> {
 export function startLocationTracking(
   sessionId: string,
   userId: string,
-  channel: RealtimeChannel,
+  channel: RealtimeChannel | null,
   onLocationUpdate?: (coords: RichCoords) => void,
-  force = false
+  force = false,
+  sharing = true
 ): void {
-  if (!sessionId || !userId || !channel) {
+  if (!sessionId || !userId || (sharing && !channel)) {
     console.warn('[location] startLocationTracking skipped: missing sessionId, userId, or channel');
     return;
   }
@@ -619,35 +694,56 @@ export function startLocationTracking(
     isTrackingActive &&
     activeTrackingArgs &&
     activeTrackingArgs.sessionId === sessionId &&
-    activeTrackingArgs.userId === userId
+    activeTrackingArgs.userId === userId &&
+    activeTrackingArgs.sharing === sharing
   ) {
-    activeTrackingArgs.fallbackChannel = channel;
+    if (channel) activeTrackingArgs.fallbackChannel = channel;
     return;
   }
 
-  activeTrackingArgs = { sessionId, userId, fallbackChannel: channel };
+  activeTrackingArgs = { sessionId, userId, fallbackChannel: channel, sharing };
 
-  stopLocationTracking(false); // clear any stale subscription but preserve callback
+  // Clear any stale subscription but preserve the callback. Done
+  // synchronously (not via the async stop) so the generation bump
+  // below is the single point that invalidates the old watcher.
+  if (locationSubscription) {
+    locationSubscription.remove();
+    locationSubscription = null;
+  }
+  if (watchRetryTimer) {
+    clearTimeout(watchRetryTimer);
+    watchRetryTimer = null;
+  }
+  const generation = ++watcherGeneration;
   isTrackingActive = true;
 
   // Background layer: keeps sharing (and the process, hence music)
   // alive when the app is minimised or the phone is locked. Guarded
-  // internally — declining the permission just skips it.
-  void ensureBackgroundUpdates(sessionId, userId);
+  // internally — declining the permission just skips it. Local-only
+  // (waiting solo) never starts it: there is nobody to share with,
+  // and no foreground-service notification should claim otherwise.
+  if (sharing) {
+    void ensureBackgroundUpdates(sessionId, userId);
+  } else {
+    void stopBackgroundUpdates();
+  }
 
   // Start watching — High accuracy engages GPS provider for real driving & emulators.
-  // During turn-by-turn navigation we switch to BestForNavigation at a 1s / 5m cadence:
+  // During turn-by-turn navigation we switch to BestForNavigation at a 1s cadence:
   // at 50 km/h the standard 4s cadence moves ~55m between fixes, enough to overshoot a turn.
+  // distanceInterval 0 in BOTH modes: a positive gate suppresses
+  // fixes until the phone has moved that far from the last
+  // DELIVERED fix, so walking pace, crawling traffic, or a slow
+  // emulator route left the navigation puck frozen between 5m
+  // hops. The 1s timeInterval is the cadence; reducer coalescing
+  // (<3m within 2s) and broadcast cadence gate render/network cost.
   Location.watchPositionAsync(
     navigationMode
-      ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 }
-      : // distanceInterval 0: a stationary foreground phone must keep
-        // producing heartbeat fixes, or the partner sees it go
-        // "quiet" while it sits parked with the app open. Broadcast
-        // cadence (parked: 15s) gates what leaves the device.
-        { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 0 },
+      ? { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 0 }
+      : { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 0 },
     async (location) => {
-      if (!isTrackingActive) return;
+      if (!isTrackingActive || generation !== watcherGeneration) return;
+      noteOwnFixDelivered();
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
 
       if (currentLocationCallback) {
@@ -667,6 +763,10 @@ export function startLocationTracking(
           console.warn('[location] onLocationUpdate callback error:', updateErr);
         }
       }
+
+      // Local-only (waiting solo): the callback above is the whole
+      // job — no broadcast, no durable write, no network at all.
+      if (!sharing) return;
 
       // Realtime is the hot path. Persist only every 15s; proximity updates still
       // travel every 4s (or after 10m) without paying a database write each time.
@@ -720,20 +820,42 @@ export function startLocationTracking(
       await Promise.allSettled(writes);
     }
   ).then((sub) => {
-    if (!isTrackingActive) {
-      // Stopped while promise was pending — clean up immediately
+    if (!isTrackingActive || generation !== watcherGeneration) {
+      // Stopped or superseded while the promise was pending: this
+      // subscription removes ITSELF — never the current watcher's.
       sub.remove();
       return;
     }
-    // Close the leak: if a previous start raced this one, remove its
-    // subscription instead of orphaning it (it would keep GPS running
-    // forever, unreachable by stopLocationTracking).
     if (locationSubscription && locationSubscription !== sub) {
       locationSubscription.remove();
     }
     locationSubscription = sub;
   }).catch((err) => {
     console.warn('[location] watchPositionAsync failed:', (err as Error).message);
+    // Bounded retry: without it one native rejection froze own
+    // location (puck/camera/progress/off-route) for the whole
+    // drive. Any delivered fix resets the attempt count.
+    if (
+      generation !== watcherGeneration ||
+      !isTrackingActive ||
+      watchRetryAttempts >= WATCH_RETRY_MAX
+    ) {
+      return;
+    }
+    watchRetryAttempts += 1;
+    const delayMs = 2_000 * watchRetryAttempts;
+    watchRetryTimer = setTimeout(() => {
+      watchRetryTimer = null;
+      if (generation !== watcherGeneration || !isTrackingActive) return;
+      startLocationTracking(
+        sessionId,
+        userId,
+        activeTrackingArgs?.fallbackChannel ?? channel,
+        undefined,
+        true,
+        sharing
+      );
+    }, delayMs);
   });
 
   // Emit one fix immediately. The watch callback alone can leave a
@@ -742,7 +864,8 @@ export function startLocationTracking(
   // they had already driven off.
   Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
     .then((loc) => {
-      if (!isTrackingActive) return;
+      if (!isTrackingActive || generation !== watcherGeneration) return;
+      noteOwnFixDelivered();
       const { latitude, longitude, heading, speed, accuracy } = loc.coords;
       if (currentLocationCallback) {
         try {
@@ -758,6 +881,7 @@ export function startLocationTracking(
           // callback errors are logged inside the watch path; ignore here
         }
       }
+      if (!sharing) return;
       try {
         const liveChannel = resolveChannel();
         if (liveChannel) {
@@ -786,17 +910,17 @@ export function startLocationTracking(
 }
 
 /**
- * Switch the active watcher between normal drive cadence (4s / 10m, High accuracy)
- * and navigation cadence (1s / 5m, BestForNavigation). No-op if tracking isn't running.
+ * Switch the active watcher between normal drive cadence (4s, High accuracy)
+ * and navigation cadence (1s, BestForNavigation). No-op if tracking isn't running.
  */
 export function setNavigationMode(enabled: boolean): void {
   if (navigationMode === enabled) return;
   navigationMode = enabled;
   if (isTrackingActive && activeTrackingArgs) {
-    const { sessionId, userId, fallbackChannel } = activeTrackingArgs;
+    const { sessionId, userId, fallbackChannel, sharing } = activeTrackingArgs;
     // Force: the cadence genuinely changes here, so a watcher restart is
     // intended (this is the one legitimate restart besides start/stop).
-    startLocationTracking(sessionId, userId, fallbackChannel, undefined, true);
+    startLocationTracking(sessionId, userId, fallbackChannel, undefined, true, sharing);
   }
 }
 
@@ -807,6 +931,14 @@ export function setNavigationMode(enabled: boolean): void {
 export async function stopLocationTracking(clearCallback = true): Promise<void> {
   isTrackingActive = false;
   lastPersistedAt = 0;
+  // Invalidate any pending watcher/one-shot/retry from before this
+  // stop; a drive started after this point bumps the generation
+  // again and is untouched by the cleanup below (R2-9).
+  const stopWatcherGen = ++watcherGeneration;
+  if (watchRetryTimer) {
+    clearTimeout(watchRetryTimer);
+    watchRetryTimer = null;
+  }
   if (clearCallback) {
     const stopGen = ++bgTrackingGen;
     lastBackgroundPersistAt = 0;
@@ -828,10 +960,15 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
     cadenceContext = { partnerGapM: null, meeting: false, screenOn: true, quality: 'live' };
     lastBroadcastAtMs = 0;
     lastBroadcastPos = null;
+    lastOwnFixAtMs = 0;
+    watchRetryAttempts = 0;
     currentLocationCallback = null;
     activeTrackingArgs = null;
   }
-  if (locationSubscription) {
+  // Only remove the subscription this stop owns: if a newer drive
+  // started while the background stop was awaited, its watcher is
+  // not ours to kill (its generation is newer than stopWatcherGen).
+  if (watcherGeneration === stopWatcherGen && locationSubscription) {
     locationSubscription.remove();
     locationSubscription = null;
   }
@@ -849,11 +986,12 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
  */
 export function refreshLocationSharingOnForeground(): void {
   if (!isTrackingActive || !activeTrackingArgs) return;
-  const { sessionId, userId } = activeTrackingArgs;
-  void ensureBackgroundUpdates(sessionId, userId);
+  const { sessionId, userId, sharing } = activeTrackingArgs;
+  if (sharing) void ensureBackgroundUpdates(sessionId, userId);
   Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
     .then((loc) => {
       if (!isTrackingActive || activeTrackingArgs?.sessionId !== sessionId) return;
+      noteOwnFixDelivered();
       const { latitude, longitude, heading, speed, accuracy } = loc.coords;
       try {
         currentLocationCallback?.({
@@ -867,6 +1005,8 @@ export function refreshLocationSharingOnForeground(): void {
       } catch {
         // callback errors are logged in the watch path
       }
+      // Local-only (waiting solo): own puck refreshed, nothing sent.
+      if (!sharing) return;
       const liveChannel = resolveChannel();
       if (liveChannel) {
         Promise.resolve(

@@ -101,7 +101,13 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
 export type MapFocusTarget = 'destination' | 'partner' | 'user';
 
 export interface DriveMapProps {
-  myLocation: { latitude: number; longitude: number; heading?: number | null } | null;
+  myLocation: {
+    latitude: number;
+    longitude: number;
+    heading?: number | null;
+    speed?: number | null;
+    updatedAtMs?: number;
+  } | null;
   partnerLocation?: { latitude: number; longitude: number } | null;
   // PR #42: last partner fix motion for dead-reckoned puck display.
   // Display only — camera/routing keep using partnerLocation.
@@ -352,6 +358,79 @@ function DriveMapComponent({
     partnerFixMotion?.fixAtMs,
   ]);
   const partnerMarkerPos = partnerDisplayPos ?? partnerLocation;
+
+  // ── Own puck dead reckoning (navigation only) ─────────────────
+  // Navigation fixes land at 1Hz; rendering the puck only at fix
+  // positions (and flying the camera in 250ms bursts) made it sit
+  // frozen for ~750ms of every second, then hop. Between fixes the
+  // puck + follow camera glide along the fix's speed/heading,
+  // capped at 2s: past that the puck holds at the capped point and
+  // a genuinely dead GPS reads as stopped, never as invented
+  // travel. Display only — route progress, remaining distance,
+  // off-route and meet logic keep consuming the raw fix in the
+  // screen. Overview (not navigating) renders the raw fix exactly.
+  const [ownDisplayPos, setOwnDisplayPos] = useState<{
+    latitude: number;
+    longitude: number;
+  } | null>(null);
+  const ownDisplayRef = useRef<typeof ownDisplayPos>(null);
+  ownDisplayRef.current = ownDisplayPos;
+  useEffect(() => {
+    if (!myLocation) {
+      setOwnDisplayPos(null);
+      return;
+    }
+    const raw = { latitude: myLocation.latitude, longitude: myLocation.longitude };
+    const canExtrapolate =
+      isNavigating &&
+      typeof myLocation.speed === 'number' &&
+      Number.isFinite(myLocation.speed) &&
+      myLocation.speed >= MIN_EXTRAPOLATE_SPEED_MPS &&
+      typeof myLocation.heading === 'number' &&
+      Number.isFinite(myLocation.heading);
+    if (!canExtrapolate) {
+      setOwnDisplayPos(raw);
+      return;
+    }
+    const fix = {
+      latitude: raw.latitude,
+      longitude: raw.longitude,
+      speedMps: myLocation.speed,
+      headingDeg: myLocation.heading,
+      fixAtMs: myLocation.updatedAtMs ?? Date.now(),
+    };
+    let lastFrameAt = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const target = deadReckonedPosition(fix, now, {
+        maxExtrapolateMs: 2_000,
+        speedDecayFloor: 0.85,
+      });
+      const current = ownDisplayRef.current;
+      const next = current ? easeTowardFix(current, target, now - lastFrameAt) : target;
+      lastFrameAt = now;
+      setOwnDisplayPos(next);
+      if (
+        now - fix.fixAtMs > 3_000 &&
+        Math.abs(next.latitude - target.latitude) < 1e-5 &&
+        Math.abs(next.longitude - target.longitude) < 1e-5
+      ) {
+        clearInterval(timer);
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    myLocation?.latitude,
+    myLocation?.longitude,
+    myLocation?.speed,
+    myLocation?.heading,
+    myLocation?.updatedAtMs,
+    isNavigating,
+  ]);
+  const ownMarkerPos = ownDisplayPos ?? myLocation;
   // Uncontrolled fallback for the partner sheet (screens that
   // don't need to open it from elsewhere, e.g. destination preview).
   const [internalSheetOpen, setInternalSheetOpen] = useState(false);
@@ -542,13 +621,26 @@ function DriveMapComponent({
   }, [recenterCamera]);
 
   const wasNavigatingRef = useRef(isNavigating);
+  const lastNavCamRef = useRef<{ lat: number; lng: number; bearing: number } | null>(null);
 
   // Mode transitions only: entering navigation hands the camera to the follow
   // effect below; leaving navigation resets pitch/bearing and refits the
   // overview. This effect must NOT run per GPS tick — previously it re-fit
   // the whole route every few seconds, so any pinch-zoom the user made was
   // immediately undone and zooming in to inspect a route was impossible.
+  const hasMyLocation = !!myLocation;
   useEffect(() => {
+    // Entering navigation hands the camera to follow IMMEDIATELY,
+    // even before the first fix / map load: previously this effect
+    // bailed when myLocation was null and never re-ran (myLocation
+    // was not a dependency), so an earlier overview pan left
+    // userCameraRef set and follow stayed dead for the whole drive
+    // until a manual recenter tap.
+    if (isNavigating && !wasNavigatingRef.current) {
+      wasNavigatingRef.current = true;
+      userCameraRef.current = false;
+      lastNavCamRef.current = null;
+    }
     if (!mapLoaded || !myLocation) return;
     const cam = cameraRef.current;
     if (!cam) return;
@@ -574,7 +666,7 @@ function DriveMapComponent({
       }, 220);
       return () => clearTimeout(timer);
     }
-  }, [isNavigating, mapLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isNavigating, mapLoaded, hasMyLocation]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Navigation follow: keep the camera on the user while navigating, unless
   // the user has grabbed the camera themselves (pinch/pan). Tapping the
@@ -582,29 +674,28 @@ function DriveMapComponent({
   // The animation is SHORT (250ms at a 1s fix cadence) and tiny movements
   // are skipped entirely — an 800ms flight restarted every second never
   // completed and made the map feel like it was permanently stuttering.
-  const lastNavCamRef = useRef<{ lat: number; lng: number; bearing: number } | null>(null);
   useEffect(() => {
-    if (!mapLoaded || !myLocation || !isNavigating) return;
+    if (!mapLoaded || !ownMarkerPos || !isNavigating) return;
     if (userCameraRef.current) return;
     const cam = cameraRef.current;
     if (!cam) return;
     const bearing = effectiveHeading ?? 0;
     const last = lastNavCamRef.current;
     if (last) {
-      const dLat = (myLocation.latitude - last.lat) * 110540;
+      const dLat = (ownMarkerPos.latitude - last.lat) * 110540;
       const dLng =
-        (myLocation.longitude - last.lng) *
+        (ownMarkerPos.longitude - last.lng) *
         111320 *
-        Math.cos(myLocation.latitude * (Math.PI / 180));
+        Math.cos(ownMarkerPos.latitude * (Math.PI / 180));
       const movedMeters = Math.sqrt(dLat * dLat + dLng * dLng);
       let bearingDelta = Math.abs(bearing - last.bearing) % 360;
       if (bearingDelta > 180) bearingDelta = 360 - bearingDelta;
       if (movedMeters < 3 && bearingDelta < 4) return;
     }
-    lastNavCamRef.current = { lat: myLocation.latitude, lng: myLocation.longitude, bearing };
+    lastNavCamRef.current = { lat: ownMarkerPos.latitude, lng: ownMarkerPos.longitude, bearing };
     if (typeof cam.flyTo === 'function') {
       cam.flyTo({
-        center: [myLocation.longitude, myLocation.latitude],
+        center: [ownMarkerPos.longitude, ownMarkerPos.latitude],
         zoom: 17.5,
         pitch: 50,
         bearing,
@@ -612,14 +703,14 @@ function DriveMapComponent({
       });
     } else if (typeof cam.setCamera === 'function') {
       cam.setCamera({
-        centerCoordinate: [myLocation.longitude, myLocation.latitude],
+        centerCoordinate: [ownMarkerPos.longitude, ownMarkerPos.latitude],
         zoomLevel: 17.5,
         pitch: 50,
         heading: bearing,
         animationDuration: 250,
       });
     }
-  }, [isNavigating, mapLoaded, myLocation, effectiveHeading]);
+  }, [isNavigating, mapLoaded, ownMarkerPos, effectiveHeading]);
 
   // Initial fit when map first finishes loading
   useEffect(() => {
@@ -923,10 +1014,10 @@ function DriveMapComponent({
           />
 
           {/* User Directional Navigation Marker */}
-          {myLocation && (
+          {myLocation && ownMarkerPos && (
             <Marker
               id="user-location-marker"
-              lngLat={[myLocation.longitude, myLocation.latitude]}
+              lngLat={[ownMarkerPos.longitude, ownMarkerPos.latitude]}
             >
               <View style={styles.navPuckContainer}>
                 <View

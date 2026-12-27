@@ -41,13 +41,26 @@ const EARTH_RADIUS_M = 6_371_000;
 const toRad = (deg: number) => (deg * Math.PI) / 180;
 const toDeg = (rad: number) => (rad * 180) / Math.PI;
 
+export interface DeadReckonOptions {
+  /** Extrapolation cap; defaults to MAX_EXTRAPOLATE_MS (partner). */
+  maxExtrapolateMs?: number;
+  /**
+   * Speed decays to this fraction by the cap. Partner default
+   * (0.35) assumes braking over a 10s gap; the OWN puck extrapolates
+   * at most ~2s between 1Hz navigation fixes, where near-constant
+   * speed (0.85) is the honest model.
+   */
+  speedDecayFloor?: number;
+}
+
 /**
  * Projected display position for a fix at `nowMs`. Returns the fix
  * itself when extrapolation is not warranted.
  */
 export function deadReckonedPosition(
   fix: PartnerFix,
-  nowMs: number
+  nowMs: number,
+  options?: DeadReckonOptions
 ): { latitude: number; longitude: number; extrapolated: boolean } {
   const base = { latitude: fix.latitude, longitude: fix.longitude, extrapolated: false };
   if (
@@ -71,12 +84,23 @@ export function deadReckonedPosition(
   const ageMs = nowMs - fix.fixAtMs;
   if (!Number.isFinite(ageMs) || ageMs <= 0) return base;
 
-  const tSec = Math.min(ageMs, MAX_EXTRAPOLATE_MS) / 1000;
-  const capSec = MAX_EXTRAPOLATE_MS / 1000;
-  // Integral of speed decaying linearly from 1 → SPEED_DECAY_FLOOR
+  const capMs =
+    typeof options?.maxExtrapolateMs === 'number' &&
+    Number.isFinite(options.maxExtrapolateMs) &&
+    options.maxExtrapolateMs > 0
+      ? options.maxExtrapolateMs
+      : MAX_EXTRAPOLATE_MS;
+  const decayFloor =
+    typeof options?.speedDecayFloor === 'number' &&
+    Number.isFinite(options.speedDecayFloor)
+      ? Math.min(1, Math.max(0, options.speedDecayFloor))
+      : SPEED_DECAY_FLOOR;
+  const tSec = Math.min(ageMs, capMs) / 1000;
+  const capSec = capMs / 1000;
+  // Integral of speed decaying linearly from 1 → decayFloor
   // across the cap window: d = v·(t − (1−floor)·t²/(2·cap)).
   const distanceM =
-    speed * (tSec - ((1 - SPEED_DECAY_FLOOR) * tSec * tSec) / (2 * capSec));
+    speed * (tSec - ((1 - decayFloor) * tSec * tSec) / (2 * capSec));
   if (distanceM <= 0) return base;
 
   const angular = distanceM / EARTH_RADIUS_M;
