@@ -115,6 +115,10 @@ import {
   CRITICAL_SEND_TIMEOUT_MS,
   criticalQueueKey,
 } from '../services/syncRecovery';
+import {
+  routeDecisionApplyAction,
+  type RouteIdentity,
+} from '../utils/routeProposalMatch';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -142,6 +146,10 @@ export interface RouteProposalItem {
   routeId?: string;
   routeTitle?: string;
   alternativeRouteSummary?: string;
+  /** Major road names of the proposed corridor (no coordinates).
+   *  This — not the per-device rank title or origin fingerprint id —
+   *  is what the recipient matches against their own alternatives. */
+  corridorRoads?: string[];
   routeSummary?: {
     summary?: string;
     distanceMeters: number;
@@ -296,6 +304,26 @@ export interface AppState {
   };
   lastVibe: VibeItem | null;
   routeProposal: RouteProposalItem | null;
+  /** Proposal THIS device made and switched to optimistically.
+   *  Without recording it, the partner's decision broadcast had
+   *  nothing to match (routeProposal only ever holds INCOMING
+   *  proposals) and was dropped — a rejection never reverted the
+   *  proposer, an acceptance never confirmed. */
+  outgoingRouteProposal: {
+    proposalId: string;
+    identity: RouteIdentity;
+    previousIdentity: RouteIdentity | null;
+  } | null;
+  /** Partner's decision on our outgoing proposal, consumed once by
+   *  the drive screen to keep (accepted) or revert (rejected) the
+   *  optimistic switch. */
+  routeDecisionOutcome: {
+    proposalId: string;
+    decision: 'accepted' | 'rejected';
+    identity: RouteIdentity;
+    previousIdentity: RouteIdentity | null;
+    at: number;
+  } | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
   navInvite: { fromName: string; at: number } | null;
 }
@@ -371,6 +399,8 @@ export type AppAction =
   | { type: 'SET_PATH_OVERRIDE'; payload: AppState['music']['pathOverride'] }
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
+  | { type: 'SET_OUTGOING_ROUTE_PROPOSAL'; payload: AppState['outgoingRouteProposal'] }
+  | { type: 'SET_ROUTE_DECISION_OUTCOME'; payload: AppState['routeDecisionOutcome'] }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
@@ -415,6 +445,8 @@ const initialState: AppState = {
   music: initialMusic,
   lastVibe: null,
   routeProposal: null,
+  outgoingRouteProposal: null,
+  routeDecisionOutcome: null,
   acceptedAlternativeRoute: null,
   navInvite: null,
 };
@@ -496,6 +528,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: initialMusic,
         lastVibe: null,
         routeProposal: null,
+        outgoingRouteProposal: null,
+        routeDecisionOutcome: null,
         acceptedAlternativeRoute: null,
         navInvite: null,
       };
@@ -640,6 +674,8 @@ function reducer(state: AppState, action: AppAction): AppState {
           myDestination: action.payload.destination,
           destinationVersion: action.payload.version ?? Date.now(),
           routeProposal: null,
+          outgoingRouteProposal: null,
+          routeDecisionOutcome: null,
         };
       }
       return {
@@ -647,6 +683,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         myDestination: action.payload as DestinationData | null,
         destinationVersion: Date.now(),
         routeProposal: null,
+        outgoingRouteProposal: null,
+        routeDecisionOutcome: null,
       };
     }
 
@@ -712,6 +750,12 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_ROUTE_PROPOSAL':
       return { ...state, routeProposal: action.payload };
+
+    case 'SET_OUTGOING_ROUTE_PROPOSAL':
+      return { ...state, outgoingRouteProposal: action.payload };
+
+    case 'SET_ROUTE_DECISION_OUTCOME':
+      return { ...state, routeDecisionOutcome: action.payload };
 
     case 'SET_NAV_INVITE':
       return { ...state, navInvite: action.payload };
@@ -964,6 +1008,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastPartnerDestinationVersionRef = useRef(0);
   const routeProposalRef = useRef(state.routeProposal);
   routeProposalRef.current = state.routeProposal;
+  const outgoingRouteProposalRef = useRef(state.outgoingRouteProposal);
+  outgoingRouteProposalRef.current = state.outgoingRouteProposal;
+  // Proposal ids whose decision was already applied on this device:
+  // a queued-flush re-delivery with a fresh eventId must not apply
+  // twice (duplicate decision). Bounded like processedEventIds.
+  const decidedRouteProposalIdsRef = useRef<Set<string>>(new Set());
 
   // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
@@ -3246,6 +3296,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           durationSeconds,
           deltaDistanceMeters,
           deltaDurationSeconds,
+          corridorRoads,
         } = payload;
 
         if (!isFromPartner(proposerUserId)) return;
@@ -3267,6 +3318,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           routeId: routeId || payload.routeId,
           routeTitle: routeTitle || payload.routeTitle || alternativeRouteSummary || 'Alternative Route',
           alternativeRouteSummary: alternativeRouteSummary || routeTitle || 'Alternative Route',
+          // Corridor identity (major road names only, sanitised):
+          // what "Keep New Route" matches against local alternatives.
+          corridorRoads: Array.isArray(corridorRoads)
+            ? corridorRoads
+                .filter((r: unknown) => typeof r === 'string' && r.trim().length > 0)
+                .map((r: string) => r.trim().slice(0, 100))
+                .slice(0, 6)
+            : undefined,
           routeSummary: routeSummary || {
             summary: alternativeRouteSummary || routeTitle || 'Alternative Route',
             distanceMeters: distanceMeters ?? (payload.distanceMeters || 0),
@@ -3286,12 +3345,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           type: 'route',
           priority: 'high',
           title: 'Route Proposal',
-          message: `${proposal.proposerName} suggested route via ${proposal.alternativeRouteSummary}`,
+          message: `${proposal.proposerName} suggested a new route: ${proposal.alternativeRouteSummary}`,
           duration: 12000,
         });
         interruptionEvent(
           'route_changed',
-          `suggested route via ${proposal.alternativeRouteSummary}`,
+          `suggested a new route`,
           propId
         );
       });
@@ -3307,63 +3366,90 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         } = payload;
 
         // The decider is the partner who RECEIVED the proposal —
-        // never the proposer. Binding to partner alone is not
-        // enough: on the receiver's phone the proposer IS the
-        // partner, so a forged acceptance from the proposer would
-        // pass a partner check (audit F8). Reject when the decider
-        // is the pending proposal's proposer.
+        // never the proposer (audit F8). Binding to partner alone
+        // is not enough: on the receiver's phone the proposer IS
+        // the partner, so a forged acceptance from the proposer
+        // would pass a partner check.
         if (!isFromPartner(decisionUserId)) return;
         if (isDuplicate(payload.eventId)) return;
         if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
-        // F8 residual: the decision must name the pending proposal.
-        // A decision for an unknown/stale proposalId is ignored —
-        // otherwise any partner broadcast could clear/accept state
-        // for a proposal that was never made on this device.
-        const pendingProposal = routeProposalRef.current;
-        if (
-          !pendingProposal ||
-          !proposalId ||
-          (pendingProposal.proposalId !== proposalId &&
-            pendingProposal.id !== proposalId)
-        ) {
+
+        // The decision that matters arrives on the PROPOSER's phone
+        // (broadcast self:false — the decider never hears their own
+        // decision). The proposer switched optimistically when
+        // proposing and recorded the outgoing proposal; match the
+        // decision against THAT. The old handler matched only the
+        // incoming-proposal slot, which is empty on the proposer,
+        // so every decision was dropped: rejection never reverted
+        // the proposer and acceptance never confirmed.
+        const outgoing = outgoingRouteProposalRef.current;
+        const action = routeDecisionApplyAction({
+          outgoingProposalId: outgoing?.proposalId,
+          decisionProposalId: proposalId,
+          decision,
+          alreadyDecidedProposalIds: decidedRouteProposalIdsRef.current,
+        });
+        if (action === 'ignore' || !outgoing) {
+          // Unknown / stale / duplicate decision: never clear or
+          // accept state for a proposal this device did not make
+          // (F8 residual), and never apply one twice.
           return;
         }
+        decidedRouteProposalIdsRef.current.add(proposalId);
+        if (decidedRouteProposalIdsRef.current.size > 50) {
+          const arr = Array.from(decidedRouteProposalIdsRef.current);
+          decidedRouteProposalIdsRef.current = new Set(arr.slice(arr.length - 25));
+        }
+        dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null });
+        // Drive screen consumes this once: accepted keeps/re-applies
+        // the proposed corridor, rejected reverts to the route held
+        // before proposing (map line, ETA and navigation all derive
+        // from that one selection).
+        dispatch({
+          type: 'SET_ROUTE_DECISION_OUTCOME',
+          payload: {
+            proposalId,
+            decision,
+            identity: outgoing.identity,
+            previousIdentity: outgoing.previousIdentity,
+            at: Date.now(),
+          },
+        });
 
         if (decision === 'accepted') {
           dispatch({
             type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
             payload: {
               proposalId,
-              summary: alternativeRouteSummary || 'Alternative Route',
+              summary: alternativeRouteSummary || outgoing.identity.summary || 'Alternative Route',
             },
           });
-          dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
           notify({
             id: `route-acc-${proposalId}`,
             type: 'route',
             priority: 'normal',
             title: 'Route Accepted',
-            message: `${decisionUserName || 'Partner'} accepted the route via ${alternativeRouteSummary || 'alternative route'}!`,
+            message: `${decisionUserName || 'Partner'} accepted the new route!`,
             duration: 5000,
           });
           interruptionEvent(
             'route_changed',
-            `accepted the route via ${alternativeRouteSummary || 'alternative route'}`,
+            'accepted the new route',
             `route-acc:${proposalId}`
           );
         } else {
-          dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+          dispatch({ type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE', payload: null });
           notify({
             id: `route-rej-${proposalId}`,
             type: 'route',
             priority: 'normal',
             title: 'Route Kept',
-            message: `${decisionUserName || 'Partner'} decided to stay on their current route.`,
+            message: `${decisionUserName || 'Partner'} kept the existing route — switching back.`,
             duration: 4000,
           });
           interruptionEvent(
             'route_changed',
-            'decided to stay on their current route',
+            'kept the existing route',
             `route-rej:${proposalId}`
           );
         }
@@ -4000,6 +4086,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                       routeId: routeSummaryObj.routeId ?? p.routeId,
                       routeTitle: routeSummaryObj.routeTitle ?? p.routeTitle,
                       alternativeRouteSummary: summaryText,
+                      corridorRoads: Array.isArray(routeSummaryObj.corridorRoads)
+                        ? routeSummaryObj.corridorRoads
+                        : Array.isArray(p.corridorRoads)
+                          ? p.corridorRoads
+                          : undefined,
                       routeSummary: {
                         summary: summaryText,
                         distanceMeters: routeSummaryObj.distanceMeters ?? p.distanceMeters ?? 0,
@@ -5974,6 +6065,7 @@ export async function broadcastRouteProposal(
     routeId?: string;
     routeTitle?: string;
     alternativeRouteSummary: string;
+    corridorRoads?: string[];
     distanceMeters?: number;
     durationSeconds?: number;
     deltaDistanceMeters?: number;
@@ -5983,7 +6075,17 @@ export async function broadcastRouteProposal(
   sessionId?: string
 ): Promise<boolean> {
   const destName = proposal.destinationName || proposal.destination?.name || '';
+  const proposalId = proposal.proposalId || newEventId('prop');
+  const corridorRoads = (proposal.corridorRoads ?? [])
+    .filter((r) => typeof r === 'string' && r.trim().length > 0)
+    .map((r) => r.trim().slice(0, 100))
+    .slice(0, 6);
   const allowlistedPayload = {
+    // The backend MUST persist under the same id the partner was
+    // broadcast: it used to mint its own, so the partner's decision
+    // POST named an id the backend had never seen (NOT_FOUND) and
+    // the persisted proposal stayed pending until expiry.
+    proposalId,
     destinationName: destName,
     // Route identity must survive the backend round-trip: without routeId /
     // routeTitle the canonical proposal came back anonymous and the
@@ -5992,6 +6094,7 @@ export async function broadcastRouteProposal(
     routeId: proposal.routeId,
     routeTitle: proposal.routeTitle || proposal.alternativeRouteSummary,
     alternativeRouteSummary: proposal.alternativeRouteSummary,
+    corridorRoads,
     distanceMeters: Math.round(proposal.distanceMeters ?? 0),
     durationSeconds: Math.round(proposal.durationSeconds ?? 0),
     deltaDistanceMeters: Math.round(proposal.deltaDistanceMeters ?? 0),
@@ -5999,7 +6102,6 @@ export async function broadcastRouteProposal(
     destinationVersion: proposal.destinationVersion,
   };
 
-  const proposalId = proposal.proposalId || newEventId('prop');
   const broadcastPayload = {
     id: proposalId,
     proposalId,
@@ -6009,10 +6111,11 @@ export async function broadcastRouteProposal(
     routeId: proposal.routeId,
     routeTitle: proposal.routeTitle || proposal.alternativeRouteSummary,
     alternativeRouteSummary: proposal.alternativeRouteSummary,
+    corridorRoads,
     distanceMeters: proposal.distanceMeters ?? 0,
     durationSeconds: proposal.durationSeconds ?? 0,
     routeSummary: {
-      summary: proposal.routeTitle || proposal.alternativeRouteSummary,
+      summary: proposal.alternativeRouteSummary,
       distanceMeters: proposal.distanceMeters ?? 0,
       durationSeconds: proposal.durationSeconds ?? 0,
       deltaDistanceMeters: proposal.deltaDistanceMeters ?? 0,

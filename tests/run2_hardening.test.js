@@ -156,8 +156,14 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
   });
 
   await t.test('8. F8/R2-8/lows: proposalId, end_now confirmation, logcat, scope, cron', () => {
-    assert.ok(ctx.includes('pendingProposal.proposalId !== proposalId'),
-      'route_decision must name the pending proposal');
+    // F8 residual, corrected 2026-12-27: the decision arrives on the
+    // PROPOSER's phone (self:false), so it must name the live
+    // OUTGOING proposal — matching the incoming slot dropped every
+    // decision. Unknown/stale/duplicate ids are ignored by the gate.
+    assert.ok(ctx.includes('outgoingProposalId: outgoing?.proposalId'),
+      'route_decision must name the outgoing proposal');
+    assert.ok(ctx.includes('alreadyDecidedProposalIds: decidedRouteProposalIdsRef.current'),
+      'duplicate decisions are ignored');
     assert.ok(ctx.includes('end_now not confirmed by server; ignoring'),
       'unconfirmed end_now ignored');
     assert.ok(!ctx.includes("console.log('[destination_set] broadcasting to channel:'"),

@@ -144,7 +144,7 @@ export default function RouteProposalModal({
                 PROPOSED ROUTE
               </Text>
               <Text style={{ fontSize: 13, fontWeight: '700', color: colors.cobalt }}>
-                {proposal.routeTitle || proposal.alternativeRouteSummary || 'Alternative Route'}
+                {proposal.alternativeRouteSummary || proposal.routeTitle || 'Alternative Route'}
               </Text>
             </View>
 
