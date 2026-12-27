@@ -121,10 +121,17 @@ import {
   CRITICAL_SEND_TIMEOUT_MS,
   criticalQueueKey,
 } from '../services/syncRecovery';
+import { type RouteIdentity } from '../utils/routeProposalMatch';
 import {
-  routeDecisionApplyAction,
-  type RouteIdentity,
-} from '../utils/routeProposalMatch';
+  applyProposalVote,
+  dequeueRouteProposal,
+  enqueueRouteProposal,
+  normalizeVibeTarget,
+  vibeIsForMe,
+  type DestinationLastChange,
+  type RouteProposalVotes,
+  type RouteVoteDecision,
+} from '../utils/groupSemantics';
 import {
   applyParticipantFix,
   clampMaxParticipants,
@@ -216,6 +223,12 @@ export interface VibeItem {
   emoji?: string;
   message?: string;
   fromName: string;
+  /** Roster-bound sender id; name/colour derive from the roster,
+   *  never from the payload's self-asserted name. */
+  fromUserId?: string | null;
+  fromColorIndex?: number | null;
+  /** True when sent to me specifically (not Everyone). */
+  targetedAtMe?: boolean;
 }
 
 export interface IncomingEvent {
@@ -317,6 +330,9 @@ export interface AppState {
   } | null;
   myDestination: DestinationData | null;
   destinationVersion: number;
+  /** Who last set/cleared the shared destination (attribution +
+   *  other-person cooldown). Anyone may change it. */
+  destinationLastChange: DestinationLastChange | null;
   alwaysAllowMusic: boolean;
   /** Members whose picks prompt instead of auto-accepting (local only). */
   mutedMusicSenderIds: string[];
@@ -357,26 +373,25 @@ export interface AppState {
     } | null;
   };
   lastVibe: VibeItem | null;
+  /** Head of routeProposalQueue — the one incoming suggestion
+   *  banner on screen. Kept in sync by the reducer. */
   routeProposal: RouteProposalItem | null;
-  /** Proposal THIS device made and switched to optimistically.
-   *  Without recording it, the partner's decision broadcast had
-   *  nothing to match (routeProposal only ever holds INCOMING
-   *  proposals) and was dropped — a rejection never reverted the
-   *  proposer, an acceptance never confirmed. */
+  /** Incoming suggestions, one banner at a time (max 3 queued,
+   *  never stacked modals while driving). */
+  routeProposalQueue: RouteProposalItem[];
+  /** Proposal THIS device made. Local-decide + tally (Phase 3B):
+   *  I already switched my own route; each other driver decides
+   *  for their own car only and their vote lands here. No vote —
+   *  majority or otherwise — ever reroutes or reverts anyone. */
   outgoingRouteProposal: {
     proposalId: string;
     identity: RouteIdentity;
     previousIdentity: RouteIdentity | null;
-  } | null;
-  /** Partner's decision on our outgoing proposal, consumed once by
-   *  the drive screen to keep (accepted) or revert (rejected) the
-   *  optimistic switch. */
-  routeDecisionOutcome: {
-    proposalId: string;
-    decision: 'accepted' | 'rejected';
-    identity: RouteIdentity;
-    previousIdentity: RouteIdentity | null;
-    at: number;
+    /** Roster snapshot at proposal time, proposer excluded. */
+    eligibleVoterIds: string[];
+    votes: RouteProposalVotes;
+    summary?: string;
+    expiresAtMs: number;
   } | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
   navInvite: { fromName: string; at: number } | null;
@@ -453,7 +468,11 @@ export type AppAction =
       payload:
         | DestinationData
         | null
-        | { destination: DestinationData | null; version?: number };
+        | {
+            destination: DestinationData | null;
+            version?: number;
+            lastChange?: DestinationLastChange | null;
+          };
     }
   | { type: 'SET_ALWAYS_ALLOW_MUSIC'; payload: boolean }
   | { type: 'SET_MUTED_MUSIC_SENDERS'; payload: string[] }
@@ -473,7 +492,14 @@ export type AppAction =
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_OUTGOING_ROUTE_PROPOSAL'; payload: AppState['outgoingRouteProposal'] }
-  | { type: 'SET_ROUTE_DECISION_OUTCOME'; payload: AppState['routeDecisionOutcome'] }
+  | {
+      type: 'APPLY_ROUTE_PROPOSAL_VOTE';
+      payload: {
+        proposalId: string;
+        voterId: string;
+        decision: RouteVoteDecision;
+      };
+    }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
@@ -516,13 +542,14 @@ const initialState: AppState = {
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
+  destinationLastChange: null,
   alwaysAllowMusic: true,
   mutedMusicSenderIds: [],
   music: initialMusic,
   lastVibe: null,
   routeProposal: null,
+  routeProposalQueue: [],
   outgoingRouteProposal: null,
-  routeDecisionOutcome: null,
   acceptedAlternativeRoute: null,
   navInvite: null,
 };
@@ -604,11 +631,12 @@ function reducer(state: AppState, action: AppAction): AppState {
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
+        destinationLastChange: null,
         music: initialMusic,
         lastVibe: null,
         routeProposal: null,
+        routeProposalQueue: [],
         outgoingRouteProposal: null,
-        routeDecisionOutcome: null,
         acceptedAlternativeRoute: null,
         navInvite: null,
       };
@@ -847,6 +875,8 @@ function reducer(state: AppState, action: AppAction): AppState {
     }
 
     case 'SET_MY_DESTINATION': {
+      // A destination change invalidates every live route
+      // proposal (they were calculated against the old one).
       if (
         action.payload &&
         typeof action.payload === 'object' &&
@@ -856,9 +886,13 @@ function reducer(state: AppState, action: AppAction): AppState {
           ...state,
           myDestination: action.payload.destination,
           destinationVersion: action.payload.version ?? Date.now(),
+          destinationLastChange:
+            action.payload.lastChange !== undefined
+              ? action.payload.lastChange
+              : state.destinationLastChange,
           routeProposal: null,
+          routeProposalQueue: [],
           outgoingRouteProposal: null,
-          routeDecisionOutcome: null,
         };
       }
       return {
@@ -866,8 +900,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         myDestination: action.payload as DestinationData | null,
         destinationVersion: Date.now(),
         routeProposal: null,
+        routeProposalQueue: [],
         outgoingRouteProposal: null,
-        routeDecisionOutcome: null,
       };
     }
 
@@ -934,14 +968,41 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: { ...state.music, revision: action.payload, eventSeq: action.payload },
       };
 
-    case 'SET_ROUTE_PROPOSAL':
-      return { ...state, routeProposal: action.payload };
+    case 'SET_ROUTE_PROPOSAL': {
+      // Item = enqueue behind the one visible banner (dedupe +
+      // cap inside); null = pop the head (decided/dismissed) and
+      // show the next queued suggestion, if any.
+      const queue = action.payload
+        ? enqueueRouteProposal(state.routeProposalQueue, action.payload)
+        : dequeueRouteProposal(state.routeProposalQueue);
+      if (queue === state.routeProposalQueue) return state;
+      return {
+        ...state,
+        routeProposalQueue: queue as RouteProposalItem[],
+        routeProposal: queue[0] ?? null,
+      };
+    }
 
     case 'SET_OUTGOING_ROUTE_PROPOSAL':
       return { ...state, outgoingRouteProposal: action.payload };
 
-    case 'SET_ROUTE_DECISION_OUTCOME':
-      return { ...state, routeDecisionOutcome: action.payload };
+    case 'APPLY_ROUTE_PROPOSAL_VOTE': {
+      const outgoing = state.outgoingRouteProposal;
+      if (!outgoing || outgoing.proposalId !== action.payload.proposalId) {
+        return state;
+      }
+      const votes = applyProposalVote(
+        outgoing.votes,
+        outgoing.eligibleVoterIds,
+        action.payload.voterId,
+        action.payload.decision
+      );
+      if (votes === outgoing.votes) return state;
+      return {
+        ...state,
+        outgoingRouteProposal: { ...outgoing, votes },
+      };
+    }
 
     case 'SET_NAV_INVITE':
       return { ...state, navInvite: action.payload };
@@ -1223,14 +1284,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastPartnerDestinationVersionRef = useRef<Map<string, number>>(
     new Map()
   );
-  const routeProposalRef = useRef(state.routeProposal);
-  routeProposalRef.current = state.routeProposal;
   const outgoingRouteProposalRef = useRef(state.outgoingRouteProposal);
   outgoingRouteProposalRef.current = state.outgoingRouteProposal;
-  // Proposal ids whose decision was already applied on this device:
-  // a queued-flush re-delivery with a fresh eventId must not apply
-  // twice (duplicate decision). Bounded like processedEventIds.
-  const decidedRouteProposalIdsRef = useRef<Set<string>>(new Set());
+  // Vote dedupe is per-voter first-wins in the reducer
+  // (applyProposalVote); eventId dedupe below covers re-delivery.
 
   // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
@@ -2120,6 +2177,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       };
       const isFromParticipant = isFromPartner;
 
+      // Roster record for a sender-bound id. Display name/colour
+      // for vibes, proposals and destination attribution derive
+      // from the roster — never the payload's self-asserted name,
+      // so a member cannot impersonate another member's identity
+      // in the UI (payload ids are already roster-bound above).
+      const rosterRecordFor = (senderId: unknown) =>
+        typeof senderId === 'string'
+          ? participantsRef.current.find((r) => r.userId === senderId) ?? null
+          : null;
+      const rosterNameFor = (senderId: unknown, fallback: string): string =>
+        rosterRecordFor(senderId)?.displayName ||
+        (partnerRef.current?.id === senderId
+          ? partnerRef.current?.displayName ?? fallback
+          : fallback);
+
       // Announce my Pro expiry so a free partner gets Pro features
       // for this drive. No-op when I am not Pro (nothing to grant);
       // test-unlock builds announce a bounded 7-day grant so the
@@ -2270,12 +2342,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             )
           );
 
-          // Shared-drive semantics: a destination set by either driver applies to BOTH.
-          // The old flow only prompted (KEEP/CHANGE) when the receiver already had a
-          // destination — and its CHANGE action was wired to a modal opener that was
-          // never registered, so the two maps could diverge permanently. Now: always
-          // apply, and notify. Identical re-broadcasts (e.g. creator re-sends on every
-          // reconnect) are applied silently without a duplicate notification.
+          // Shared-drive semantics: anyone may change the shared
+          // destination and it applies to everyone. Always apply
+          // and notify with attribution (roster name, not the
+          // payload's). Identical re-broadcasts (e.g. creator
+          // re-sends on every reconnect) apply silently.
           const current = myDestinationRef.current;
           const isSameDestination =
             current &&
@@ -2283,17 +2354,27 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             current.lng === destination.lng &&
             current.name === destination.name;
           if (isSameDestination) return;
+          const setterName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: { destination, version: payload.version },
+            payload: {
+              destination,
+              version: payload.version,
+              lastChange: {
+                userId: sourceUserId,
+                displayName: setterName,
+                atMs: Date.now(),
+                kind: 'set' as const,
+              },
+            },
           });
           notify({
             id: payload.eventId || `dest-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: current ? 'Destination Updated' : 'Destination Set',
-            message: `${userName} set the destination to ${destination.name}`,
+            message: `${setterName} set the shared destination to ${destination.name}`,
             duration: 4000,
           });
           interruptionEvent(
@@ -2331,18 +2412,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             )
           );
           if (!myDestinationRef.current) return;
+          const clearerName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           // Auto-apply + notify, consistent with set/change above.
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: { destination: null, version: payload.version },
+            payload: {
+              destination: null,
+              version: payload.version,
+              lastChange: {
+                userId: sourceUserId,
+                displayName: clearerName,
+                atMs: Date.now(),
+                kind: 'cleared' as const,
+              },
+            },
           });
           notify({
             id: payload.eventId || `dest-clr-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: 'Destination Cleared',
-            message: `${userName} cleared the destination`,
+            message: `${clearerName} cleared the shared destination`,
             duration: 4000,
           });
           interruptionEvent(
@@ -4052,7 +4143,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           proposalId: propId,
           proposerId: proposerUserId || '',
           proposerUserId,
-          proposerName: proposerName || 'Partner',
+          proposerName: rosterNameFor(proposerUserId, proposerName || 'Partner'),
           destinationName: destinationName || destination?.name || myDestinationRef.current?.name || 'Destination',
           routeId: routeId || payload.routeId,
           routeTitle: routeTitle || payload.routeTitle || alternativeRouteSummary || 'Alternative Route',
@@ -4083,8 +4174,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           id: propId,
           type: 'route',
           priority: 'high',
-          title: 'Route Proposal',
-          message: `${proposal.proposerName} suggested a new route: ${proposal.alternativeRouteSummary}`,
+          title: 'Route Suggestion',
+          message: `${proposal.proposerName} suggested a new route: ${proposal.alternativeRouteSummary}. Switching changes only your route.`,
           duration: 12000,
         });
         interruptionEvent(
@@ -4096,102 +4187,52 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       channel.on('broadcast', { event: 'route_decision' }, ({ payload }: { payload: any }) => {
         if (!payload) return;
-        const {
-          proposalId,
-          decisionUserId,
-          decisionUserName,
-          decision,
-          alternativeRouteSummary,
-        } = payload;
+        const { proposalId, decisionUserId, decision } = payload;
 
-        // The decider is the partner who RECEIVED the proposal —
-        // never the proposer (audit F8). Binding to partner alone
-        // is not enough: on the receiver's phone the proposer IS
-        // the partner, so a forged acceptance from the proposer
-        // would pass a partner check.
+        // A vote is sender-bound: the voter must be a roster
+        // member other than me. The proposer can never vote on
+        // their own suggestion — on a receiver's phone the
+        // proposer IS a roster member, so a forged vote naming
+        // the proposer must fail here as well as in the tally
+        // (eligible voters exclude the proposer by construction).
         if (!isFromPartner(decisionUserId)) return;
         if (isDuplicate(payload.eventId)) return;
-        if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
+        if (decision !== 'accepted' && decision !== 'rejected') return;
+        if (typeof proposalId !== 'string' || !proposalId) return;
 
-        // The decision that matters arrives on the PROPOSER's phone
-        // (broadcast self:false — the decider never hears their own
-        // decision). The proposer switched optimistically when
-        // proposing and recorded the outgoing proposal; match the
-        // decision against THAT. The old handler matched only the
-        // incoming-proposal slot, which is empty on the proposer,
-        // so every decision was dropped: rejection never reverted
-        // the proposer and acceptance never confirmed.
+        // Local-decide + tally: only the proposer's device
+        // tallies. A vote NEVER reroutes or reverts anyone —
+        // each driver already decided for their own car, and
+        // the proposer keeps the route they chose regardless of
+        // how the tally lands. Other receivers ignore votes.
         const outgoing = outgoingRouteProposalRef.current;
-        const action = routeDecisionApplyAction({
-          outgoingProposalId: outgoing?.proposalId,
-          decisionProposalId: proposalId,
-          decision,
-          alreadyDecidedProposalIds: decidedRouteProposalIdsRef.current,
-        });
-        if (action === 'ignore' || !outgoing) {
-          // Unknown / stale / duplicate decision: never clear or
-          // accept state for a proposal this device did not make
-          // (F8 residual), and never apply one twice.
-          return;
-        }
-        decidedRouteProposalIdsRef.current.add(proposalId);
-        if (decidedRouteProposalIdsRef.current.size > 50) {
-          const arr = Array.from(decidedRouteProposalIdsRef.current);
-          decidedRouteProposalIdsRef.current = new Set(arr.slice(arr.length - 25));
-        }
-        dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null });
-        // Drive screen consumes this once: accepted keeps/re-applies
-        // the proposed corridor, rejected reverts to the route held
-        // before proposing (map line, ETA and navigation all derive
-        // from that one selection).
+        if (!outgoing || outgoing.proposalId !== proposalId) return;
+        if (!outgoing.eligibleVoterIds.includes(decisionUserId)) return;
+        if (outgoing.votes[decisionUserId]) return; // first vote wins
+
         dispatch({
-          type: 'SET_ROUTE_DECISION_OUTCOME',
-          payload: {
-            proposalId,
-            decision,
-            identity: outgoing.identity,
-            previousIdentity: outgoing.previousIdentity,
-            at: Date.now(),
-          },
+          type: 'APPLY_ROUTE_PROPOSAL_VOTE',
+          payload: { proposalId, voterId: decisionUserId, decision },
         });
 
-        if (decision === 'accepted') {
-          dispatch({
-            type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
-            payload: {
-              proposalId,
-              summary: alternativeRouteSummary || outgoing.identity.summary || 'Alternative Route',
-            },
-          });
-          notify({
-            id: `route-acc-${proposalId}`,
-            type: 'route',
-            priority: 'normal',
-            title: 'Route Accepted',
-            message: `${decisionUserName || 'Partner'} accepted the new route!`,
-            duration: 5000,
-          });
-          interruptionEvent(
-            'route_changed',
-            'accepted the new route',
-            `route-acc:${proposalId}`
-          );
-        } else {
-          dispatch({ type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE', payload: null });
-          notify({
-            id: `route-rej-${proposalId}`,
-            type: 'route',
-            priority: 'normal',
-            title: 'Route Kept',
-            message: `${decisionUserName || 'Partner'} kept the existing route — switching back.`,
-            duration: 4000,
-          });
-          interruptionEvent(
-            'route_changed',
-            'kept the existing route',
-            `route-rej:${proposalId}`
-          );
-        }
+        const voterName = rosterNameFor(
+          decisionUserId,
+          payload.decisionUserName || 'Driver'
+        );
+        const acceptedCount =
+          Object.values(outgoing.votes).filter((v) => v === 'accepted')
+            .length + (decision === 'accepted' ? 1 : 0);
+        notify({
+          id: `route-vote-${proposalId}-${decisionUserId}`,
+          type: 'route',
+          priority: 'normal',
+          title: 'Route Suggestion',
+          message:
+            decision === 'accepted'
+              ? `${voterName} switched their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`
+              : `${voterName} kept their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`,
+          duration: 4000,
+        });
       });
 
       // ── Navigation start/stop sync ────────────────────────────
@@ -4389,14 +4430,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       });
 
       // ── Vibe sent ─────────────────────────────────────────────
+      // Targeting: absent target = Everyone (old builds too); a
+      // vibe targeted at another member is dropped BEFORE sound/
+      // throttle/notification so it never buzzes the wrong car.
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        const sourceUserId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
+        if (!isFromPartner(sourceUserId)) return;
+        const targetUserId = normalizeVibeTarget(
+          (payload as { targetUserId?: unknown } | null)?.targetUserId
+        );
+        if (!vibeIsForMe(targetUserId, userRef.current?.id)) return;
+        if (targetUserId && targetUserId === sourceUserId) return;
         if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
         // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
         const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
         if (!vibe) return;
-        if (!vibeAllowed((payload as { sourceUserId?: string } | null)?.sourceUserId ?? '')) return;
+        if (!vibeAllowed(typeof sourceUserId === 'string' ? sourceUserId : '')) return;
         playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
+        const sender = rosterRecordFor(sourceUserId);
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -4404,7 +4455,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             type: vibe.message ? 'message' : 'vibe',
             emoji: vibe.emoji,
             message: vibe.message || undefined,
-            fromName: vibe.userName,
+            fromName: rosterNameFor(sourceUserId, vibe.userName),
+            fromUserId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            fromColorIndex: sender?.colorIndex ?? null,
+            targetedAtMe: Boolean(targetUserId),
           },
         });
         interruptionEvent(
@@ -4416,12 +4470,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        if (!isFromPartner((payload as { sourceUserId?: unknown } | null)?.sourceUserId)) return;
+        const sourceUserId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
+        if (!isFromPartner(sourceUserId)) return;
+        const targetUserId = normalizeVibeTarget(
+          (payload as { targetUserId?: unknown } | null)?.targetUserId
+        );
+        if (!vibeIsForMe(targetUserId, userRef.current?.id)) return;
+        if (targetUserId && targetUserId === sourceUserId) return;
         if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
         const note = sanitizePartnerVibe(payload, 'emoji');
         if (!note || !note.message) return;
-        if (!vibeAllowed((payload as { sourceUserId?: string } | null)?.sourceUserId ?? '')) return;
+        if (!vibeAllowed(typeof sourceUserId === 'string' ? sourceUserId : '')) return;
         playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
+        const sender = rosterRecordFor(sourceUserId);
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -4429,7 +4490,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             type: 'message',
             emoji: note.emoji || '💬',
             message: note.message,
-            fromName: note.userName,
+            fromName: rosterNameFor(sourceUserId, note.userName),
+            fromUserId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            fromColorIndex: sender?.colorIndex ?? null,
+            targetedAtMe: Boolean(targetUserId),
           },
         });
         interruptionEvent(
@@ -4590,6 +4654,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             destinationLat?: number | null;
             destinationLng?: number | null;
             destinationVersion?: number;
+            destinationSetBy?: string | null;
+            destinationSetAt?: string | null;
             participants?: unknown;
             maxParticipants?: number;
             codeLocked?: boolean;
@@ -4732,7 +4798,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             if (!current || current.lat !== serverDest.lat || current.lng !== serverDest.lng || current.name !== serverDest.name) {
               dispatch({
                 type: 'SET_MY_DESTINATION',
-                payload: { destination: serverDest, version: serverSession.destinationVersion },
+                payload: {
+                  destination: serverDest,
+                  version: serverSession.destinationVersion,
+                  lastChange: serverSession.destinationSetBy
+                    ? {
+                        userId: serverSession.destinationSetBy,
+                        displayName:
+                          effectiveEntries.find(
+                            (e) => e.userId === serverSession.destinationSetBy
+                          )?.displayName ?? 'Driver',
+                        atMs: serverSession.destinationSetAt
+                          ? new Date(serverSession.destinationSetAt).getTime()
+                          : Date.now(),
+                        kind: 'set' as const,
+                      }
+                    : undefined,
+                },
               });
               // Catch-up path: a destination changed while we were
               // backgrounded/offline and the broadcast was missed.
@@ -4755,7 +4837,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // e.g. partner cleared it while we were offline. Trust the server.
             // (Version 0 + no name means one was never saved; a just-set local
             // destination whose save is still in flight must not be wiped.)
-            dispatch({ type: 'SET_MY_DESTINATION', payload: { destination: null } });
+            dispatch({
+              type: 'SET_MY_DESTINATION',
+              payload: {
+                destination: null,
+                lastChange: serverSession.destinationSetBy
+                  ? {
+                      userId: serverSession.destinationSetBy,
+                      displayName:
+                        effectiveEntries.find(
+                          (e) => e.userId === serverSession.destinationSetBy
+                        )?.displayName ?? 'Driver',
+                      atMs: serverSession.destinationSetAt
+                        ? new Date(serverSession.destinationSetAt).getTime()
+                        : Date.now(),
+                      kind: 'cleared' as const,
+                    }
+                  : undefined,
+              },
+            });
             interruptionEvent(
               'destination_changed',
               'destination cleared',
@@ -6800,13 +6900,23 @@ export function broadcastVibe(
   emoji: string,
   userName: string,
   message?: string,
-  sourceUserId?: string
+  sourceUserId?: string,
+  // Null/absent = Everyone (the default). A member id targets
+  // exactly that driver; other receivers drop it silently.
+  targetUserId?: string | null
 ): Promise<BroadcastSendResult> {
   return sendOrQueue(
     channel,
     'vibe_sent',
-    { eventId: newEventId('vibe'), vibeEmoji: emoji, userName, message, sourceUserId },
-    `vibe:${emoji}:${message ?? ''}`
+    {
+      eventId: newEventId('vibe'),
+      vibeEmoji: emoji,
+      userName,
+      message,
+      sourceUserId,
+      ...(targetUserId ? { targetUserId } : null),
+    },
+    `vibe:${emoji}:${message ?? ''}:${targetUserId ?? 'everyone'}`
   );
 }
 
@@ -6815,13 +6925,21 @@ export function broadcastMessage(
   message: string,
   userName: string,
   emoji?: string,
-  sourceUserId?: string
+  sourceUserId?: string,
+  targetUserId?: string | null
 ): Promise<BroadcastSendResult> {
   return sendOrQueue(
     channel,
     'quick_message',
-    { eventId: newEventId('msg'), message, userName, emoji, sourceUserId },
-    `msg:${message}`
+    {
+      eventId: newEventId('msg'),
+      message,
+      userName,
+      emoji,
+      sourceUserId,
+      ...(targetUserId ? { targetUserId } : null),
+    },
+    `msg:${message}:${targetUserId ?? 'everyone'}`
   );
 }
 

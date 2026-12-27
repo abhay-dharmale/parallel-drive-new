@@ -135,6 +135,13 @@ import { usePartnerRoute } from '../hooks/usePartnerRoute';
 import { useTapGuard } from '../hooks/useTapGuard';
 import { newEventId } from '../utils/eventId';
 import {
+  destinationAttributionLabel,
+  destinationCooldownRemainingMs,
+  dequeueVibeOverlay,
+  enqueueVibeOverlay,
+  proposalTally,
+} from '../utils/groupSemantics';
+import {
   isProposalStaleForDestination,
   matchProposedRoute,
   resolveSelectedRoute,
@@ -347,13 +354,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const myDestinationSlice = useAppSelector((state) => state.myDestination);
   const lastVibeSlice = useAppSelector((state) => state.lastVibe);
   const routeProposalSlice = useAppSelector((state) => state.routeProposal);
+  const routeProposalQueueSlice = useAppSelector(
+    (state) => state.routeProposalQueue
+  );
+  const outgoingRouteProposalSlice = useAppSelector(
+    (state) => state.outgoingRouteProposal
+  );
+  const destinationLastChangeSlice = useAppSelector(
+    (state) => state.destinationLastChange
+  );
   const navInviteSlice = useAppSelector((state) => state.navInvite);
   const userSlice = useAppSelector((state) => state.user);
   const acceptedRouteSlice = useAppSelector(
     (state) => state.acceptedAlternativeRoute
-  );
-  const routeDecisionOutcomeSlice = useAppSelector(
-    (state) => state.routeDecisionOutcome
   );
   const appState = {
     music: musicSlice,
@@ -369,10 +382,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     myDestination: myDestinationSlice,
     lastVibe: lastVibeSlice,
     routeProposal: routeProposalSlice,
+    routeProposalQueue: routeProposalQueueSlice,
+    outgoingRouteProposal: outgoingRouteProposalSlice,
+    destinationLastChange: destinationLastChangeSlice,
     navInvite: navInviteSlice,
     user: userSlice,
     acceptedAlternativeRoute: acceptedRouteSlice,
-    routeDecisionOutcome: routeDecisionOutcomeSlice,
   };
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -482,7 +497,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, []);
   const [notificationSettingsVisible, setNotificationSettingsVisible] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
-  const [activeVibe, setActiveVibe] = useState<VibeItem | null>(null);
+  // Vibe overlay queue (max 3, coalescing repeats): head shows,
+  // the rest wait — four senders cannot stack four pills.
+  const [vibeQueue, setVibeQueue] = useState<readonly VibeItem[]>([]);
+  const activeVibe = vibeQueue[0] ?? null;
+  const enqueueVibe = useCallback((item: VibeItem) => {
+    setVibeQueue((q) => enqueueVibeOverlay(q, item));
+  }, []);
 
   // ── Turn-by-turn navigation state ──────────────────────────────────────────
   // Real step tracking over the locked route (previously "Start Navigation" only
@@ -684,15 +705,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     }
   }, [appState.partner?.isConnected, isDark, setMode]);
 
-  // Watch for incoming partner vibes/status and show prominent reaction overlay & header pill
+  // Incoming vibes join the overlay queue (max 3, coalescing);
+  // sender name/colour were roster-derived in AppContext.
+  const lastEnqueuedVibeIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (appState.lastVibe) {
-      setActiveVibe({
+    if (appState.lastVibe && appState.lastVibe.id !== lastEnqueuedVibeIdRef.current) {
+      lastEnqueuedVibeIdRef.current = appState.lastVibe.id;
+      enqueueVibe({
         id: appState.lastVibe.id || String(Date.now()),
         type: appState.lastVibe.type || (appState.lastVibe.message ? 'message' : 'vibe'),
         emoji: appState.lastVibe.emoji,
         message: appState.lastVibe.message,
         fromName: appState.lastVibe.fromName || (previewOverrides?.partnerName ?? appState.partner?.displayName ?? 'Partner'),
+        fromUserId: appState.lastVibe.fromUserId,
+        fromColorIndex: appState.lastVibe.fromColorIndex,
+        targetedAtMe: appState.lastVibe.targetedAtMe,
       });
 
       setPartnerStatus({
@@ -705,7 +732,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         setPartnerStatus(null);
       }, 20000);
     }
-  }, [appState.lastVibe, previewOverrides?.partnerName, appState.partner?.displayName]);
+  }, [appState.lastVibe, previewOverrides?.partnerName, appState.partner?.displayName, enqueueVibe]);
 
   // Ergonomic driver quick-vibe send handler. PR #34: returns
   // whether the broadcast was accepted so the vibes sheet can close
@@ -715,7 +742,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // to send on at all.
   const lastVibeSentAtRef = useRef(0);
   const handleSendDriverVibe = useCallback(
-    async (emoji: string, _label: string): Promise<boolean> => {
+    async (
+      emoji: string,
+      _label: string,
+      targetUserId?: string | null
+    ): Promise<boolean> => {
       // Send-side cooldown: rapid-fire vibe taps used to broadcast —
       // and buzz/sound the partner's phone — once per tap. One vibe
       // per 2s is plenty for a human signal and immune to tap spam.
@@ -729,14 +760,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — the vibe cue plays only on the receiving
       // device (AppContext vibe handlers). Haptics remain as send feedback.
-      setActiveVibe({
+      const targetName = targetUserId
+        ? rosterOthers.find((r) => r.userId === targetUserId)?.displayName
+        : null;
+      enqueueVibe({
         id: String(Date.now()),
         type: 'vibe',
         emoji,
-        fromName: 'You',
+        fromName: targetName ? `You → ${targetName}` : 'You',
+        fromUserId: appState.user?.id,
       });
       try {
-        const result = await broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
+        const result = await broadcastVibe(channel, emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id, targetUserId);
         if (result !== 'ok') {
           // Let an immediate retry through instead of eating it in
           // the cooldown of a vibe that never landed.
@@ -749,30 +784,38 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         return false;
       }
     },
-    [channel, appState.user?.displayName, appState.user?.id]
+    [channel, appState.user?.displayName, appState.user?.id, rosterOthers, enqueueVibe]
   );
 
   // Custom text message send handler (same PR #34 contract).
   const handleSendCustomMessage = useCallback(
-    async (message: string, emoji?: string): Promise<boolean> => {
+    async (
+      message: string,
+      emoji?: string,
+      targetUserId?: string | null
+    ): Promise<boolean> => {
       if (!channel) return false;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — receiver-only cue (see handleSendDriverVibe).
-      setActiveVibe({
+      const targetName = targetUserId
+        ? rosterOthers.find((r) => r.userId === targetUserId)?.displayName
+        : null;
+      enqueueVibe({
         id: String(Date.now()),
         type: 'message',
         emoji: emoji || '💬',
         message,
-        fromName: 'You',
+        fromName: targetName ? `You → ${targetName}` : 'You',
+        fromUserId: appState.user?.id,
       });
       try {
-        const result = await broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji, appState.user?.id);
+        const result = await broadcastMessage(channel, message, appState.user?.displayName || 'Driver', emoji, appState.user?.id, targetUserId);
         return result === 'ok';
       } catch {
         return false;
       }
     },
-    [channel, appState.user?.displayName, appState.user?.id]
+    [channel, appState.user?.displayName, appState.user?.id, rosterOthers, enqueueVibe]
   );
 
   // Quick Play/Pause control from the Drive Tab Live Audio Capsule
@@ -2059,21 +2102,29 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     lastSelectedIdentityRef.current = identity;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
-    // If connected to a partner, broadcast this route change proposal so partner gets the prompt
-    if (channel && partner?.isConnected) {
+    // Suggest it to the group: I have already switched MY route;
+    // each other driver decides for their own car only.
+    if (channel && (partner?.isConnected || rosterOthers.length > 0)) {
       const primaryRoute = myRoute?.alternatives?.find((r) => r.isPrimary) || myRoute?.alternatives?.[0];
       const deltaSec = primaryRoute ? route.durationSeconds - primaryRoute.durationSeconds : 0;
       const deltaMeters = primaryRoute ? route.distanceMeters - primaryRoute.distanceMeters : 0;
 
       const proposalId = newEventId('prop');
-      // Record the outgoing proposal BEFORE broadcasting: we have
-      // already switched optimistically, so the partner's decision
-      // must find this record — accepted keeps the new corridor,
-      // rejected reverts to previousIdentity. Without it the
-      // decision broadcast was dropped on this device.
+      // Record the outgoing suggestion BEFORE broadcasting, with
+      // the eligible-voter snapshot (everyone else right now) so
+      // votes tally as "X of Y accepted". Votes never reroute or
+      // revert me — I keep the route I just chose either way.
       dispatch({
         type: 'SET_OUTGOING_ROUTE_PROPOSAL',
-        payload: { proposalId, identity, previousIdentity },
+        payload: {
+          proposalId,
+          identity,
+          previousIdentity,
+          eligibleVoterIds: rosterOthers.map((r) => r.userId),
+          votes: {},
+          summary: route.summary || route.title || 'Alternative Route',
+          expiresAtMs: Date.now() + 120_000,
+        },
       });
       broadcastRouteProposal(
         channel,
@@ -2103,11 +2154,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         type: 'route',
         priority: 'low',
         title: 'Route Selected',
-        message: `Switched to ${route.summary || route.title}. Proposed to ${partner.displayName || 'partner'}.`,
+        message:
+          rosterOthers.length > 1
+            ? `Switched your route to ${route.summary || route.title}. Suggested to ${rosterOthers.length} drivers — each decides for themselves.`
+            : `Switched your route to ${route.summary || route.title}. Suggested to ${partner?.displayName || 'your partner'}.`,
         duration: 3000,
       });
     }
-  }, [tapGuard, selectedRouteOption, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify, dispatch]);
+  }, [tapGuard, selectedRouteOption, partnerMapMode, activePartnerName, channel, partner?.isConnected, partner?.displayName, rosterOthers, myRoute?.alternatives, appState.user, myDestination?.name, appState.session?.id, notify, dispatch]);
 
   // Tapping the partner's dashed line in theirs view: inert, with
   // the view-only explanation — never a switch onto their route.
@@ -2210,8 +2264,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } else {
       // Could not identify that corridor on this device. Keep our
-      // own route and tell the proposer honestly (their device
-      // reverts its optimistic switch on this rejection).
+      // own route and tell the proposer honestly (a decline vote;
+      // their route is untouched either way).
       decide('rejected');
       notify({
         id: `route-match-fail-${Date.now()}`,
@@ -2230,8 +2284,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (!tapGuard.tryAcquire(`route-decision:${proposal.id}`)) return;
 
     // Dismiss first (see handleAcceptRouteProposal) — never wait on network.
-    // Selection is untouched: Reject keeps the old route here, and
-    // the decision broadcast reverts the proposer's optimistic switch.
+    // Local decide: declining keeps MY route and records a decline
+    // vote in the proposer's tally. Nobody else's route changes.
     dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
 
     if (channel) {
@@ -2249,52 +2303,164 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, [tapGuard, appState.routeProposal, appState.user, appState.session?.id, channel, dispatch]);
 
-  // Partner decided on OUR proposal (AppContext matched it against
-  // the outgoing record; duplicates/stale ids never reach here).
-  // Accepted: keep/re-apply the proposed corridor. Rejected: revert
-  // the optimistic switch to the route held before proposing —
-  // unless the user has since deliberately picked another route.
-  const routeDecisionOutcome = appState.routeDecisionOutcome;
+  // Dismiss the banner without voting (tally stays pending).
+  const handleDismissRouteProposal = useCallback(() => {
+    dispatch({ type: 'SET_ROUTE_PROPOSAL', payload: null });
+  }, [dispatch]);
+
+  // Outgoing tally expires with the suggestion window (2 min,
+  // matching the backend proposal expiry).
+  const outgoingProposal = appState.outgoingRouteProposal;
   useEffect(() => {
-    if (!routeDecisionOutcome) return;
-    dispatch({ type: 'SET_ROUTE_DECISION_OUTCOME', payload: null });
-    const alternatives = myRoute?.alternatives;
-    if (routeDecisionOutcome.decision === 'accepted') {
-      const match = matchProposedRoute(alternatives, routeDecisionOutcome.identity);
-      if (match) {
-        setSelectedRouteId(match.id);
-        lastSelectedIdentityRef.current = routeIdentityForOption(
-          match,
-          myDestination?.name
-        );
-      }
+    if (!outgoingProposal) return;
+    const remaining = outgoingProposal.expiresAtMs - Date.now();
+    if (remaining <= 0) {
+      dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null });
       return;
     }
-    const current = selectedRouteOption;
-    const stillOnProposed =
-      !!current &&
-      (current.id === routeDecisionOutcome.identity.routeId ||
-        matchProposedRoute([current], routeDecisionOutcome.identity) === current);
-    if (!stillOnProposed) return;
-    const revertTo =
-      matchProposedRoute(alternatives, routeDecisionOutcome.previousIdentity) ??
-      alternatives?.find((r) => r.isPrimary) ??
-      alternatives?.[0] ??
-      null;
-    if (revertTo) {
-      setSelectedRouteId(revertTo.id);
-      lastSelectedIdentityRef.current = routeIdentityForOption(
-        revertTo,
-        myDestination?.name
-      );
-    } else {
-      setSelectedRouteId(null);
-      lastSelectedIdentityRef.current = routeDecisionOutcome.previousIdentity;
-    }
-    // selectedRouteOption/myRoute are read at outcome time only;
-    // re-running on their changes would re-apply a consumed outcome.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeDecisionOutcome, dispatch]);
+    const timer = setTimeout(() => {
+      dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null });
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [outgoingProposal?.proposalId, outgoingProposal?.expiresAtMs, dispatch]);
+  const outgoingTally = outgoingProposal
+    ? proposalTally(outgoingProposal.votes, outgoingProposal.eligibleVoterIds)
+    : null;
+
+  // Shared destination: anyone may set/change/clear. Attribution
+  // is recorded locally and enforced server-side; after someone
+  // ELSE's change a short cooldown stops flap wars (my own fix
+  // is always instant). Backend answers first (bounded): an
+  // explicit cooldown/conflict refusal reverts my optimistic
+  // change and nothing is broadcast; a network failure still
+  // broadcasts through the critical offline queue.
+  const handleDestinationChange = useCallback(
+    async (dest: { name: string; lat: number; lng: number } | null) => {
+      const remainingMs = destinationCooldownRemainingMs({
+        lastChange: appState.destinationLastChange,
+        myUserId: appState.user?.id,
+        nowMs: Date.now(),
+      });
+      if (remainingMs > 0) {
+        const changer =
+          appState.destinationLastChange?.displayName || 'Another driver';
+        notify({
+          id: `dest-cooldown-${Date.now()}`,
+          type: 'destination',
+          priority: 'normal',
+          title: 'Destination just changed',
+          message: `${changer} just changed the shared destination. You can change it in ${Math.ceil(remainingMs / 1000)}s.`,
+          duration: 4000,
+        });
+        return;
+      }
+      if (!tapGuard.tryAcquire('destination-change')) return;
+      const previous = myDestination;
+      const previousLastChange = appState.destinationLastChange;
+      try {
+        dispatch({
+          type: 'SET_MY_DESTINATION',
+          payload: {
+            destination: dest,
+            lastChange: appState.user
+              ? {
+                  userId: appState.user.id,
+                  displayName: appState.user.displayName,
+                  atMs: Date.now(),
+                  kind: dest ? ('set' as const) : ('cleared' as const),
+                }
+              : null,
+          },
+        });
+        setDestModalOpen(false);
+
+        let refused = false;
+        let refusalMessage = '';
+        if (appState.session?.id) {
+          try {
+            const res = await authFetch(
+              `/api/sessions/${appState.session.id}/destination`,
+              {
+                method: 'POST',
+                timeoutMs: 4000,
+                body: JSON.stringify(
+                  dest
+                    ? {
+                        destinationName: dest.name,
+                        destinationLat: dest.lat,
+                        destinationLng: dest.lng,
+                      }
+                    : { clear: true }
+                ),
+              }
+            );
+            if (res.status === 429 || res.status === 409) {
+              refused = true;
+              const body = (await res.json().catch(() => ({}))) as {
+                retryAfterMs?: number;
+                error?: string;
+              };
+              refusalMessage =
+                res.status === 429
+                  ? `Another driver just changed it. Try again in ${Math.max(1, Math.ceil((body.retryAfterMs ?? 8000) / 1000))}s.`
+                  : 'The destination was just changed by someone else. Try again.';
+            }
+          } catch (err) {
+            // Offline/cold backend: broadcast queue carries it.
+            console.warn('[ActiveDrive] destination save warning:', err);
+          }
+        }
+
+        if (refused) {
+          dispatch({
+            type: 'SET_MY_DESTINATION',
+            payload: {
+              destination: previous,
+              lastChange: previousLastChange,
+            },
+          });
+          notify({
+            id: `dest-refused-${Date.now()}`,
+            type: 'destination',
+            priority: 'normal',
+            title: 'Destination not changed',
+            message: refusalMessage,
+            duration: 4500,
+          });
+          return;
+        }
+
+        if (channel) {
+          if (dest) {
+            broadcastDestinationSet(
+              channel,
+              dest,
+              appState.user?.displayName || 'Driver',
+              appState.user?.id || ''
+            );
+          } else {
+            broadcastDestinationClear(
+              channel,
+              appState.user?.displayName || 'Driver',
+              appState.user?.id || ''
+            );
+          }
+        }
+      } finally {
+        tapGuard.release('destination-change');
+      }
+    },
+    [
+      appState.destinationLastChange,
+      appState.user,
+      appState.session?.id,
+      myDestination,
+      tapGuard,
+      dispatch,
+      channel,
+      notify,
+    ]
+  );
 
   // Format elapsed time: mm:ss
   // Mini-player transport: stable identities so the memoised card
@@ -2947,6 +3113,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       <View style={{ flex: 1, marginLeft: 10 }}>
                         <Text style={[styles.routeDestTitle, { color: colors.onBackground }]} numberOfLines={1}>
                           {myDestination.name}
+                        </Text>
+                        <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+                          {destinationAttributionLabel(
+                            appState.destinationLastChange,
+                            appState.user?.id
+                          )}
                         </Text>
                         <Text style={[styles.routeMetricsText, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
                           {destinationSubtitle({
@@ -3789,6 +3961,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setStatusSheetOpen(false)}
         onReopen={() => setStatusSheetOpen(true)}
         partnerName={partner?.displayName || 'Partner'}
+        targets={rosterOthers}
         onSendVibe={handleSendDriverVibe}
         onSendMessage={handleSendCustomMessage}
       />
@@ -3799,64 +3972,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setDestModalOpen(false)}
         currentDestination={myDestination}
         userLocation={myLocation}
-        onClear={async () => {
-          if (!tapGuard.tryAcquire('destination-change')) return;
-          try {
-          // Navigation consequence (stop direct / retarget meet)
-          // runs in the one destination-change handler, identical
-          // for local and partner clears (D4).
-          dispatch({ type: 'SET_MY_DESTINATION', payload: null });
-          setDestModalOpen(false);
-          try {
-            if (channel) {
-              broadcastDestinationClear(channel, appState.user?.displayName || 'Driver', appState.user?.id || '');
-            }
-            if (appState.session?.id) {
-              // Authoritative clear via backend: nulls name AND coordinates and
-              // bumps destination_version. The old client-side update nulled only
-              // the name, leaving stale coordinates paired with no destination.
-              await authFetch(`/api/sessions/${appState.session.id}/destination`, {
-                method: 'POST',
-                body: JSON.stringify({ clear: true }),
-              });
-            }
-          } catch (err) {
-            console.warn('[ActiveDrive] destination clear warning:', err);
-          }
-          } finally {
-            tapGuard.release('destination-change');
-          }
-        }}
-        onSelect={async (dest: any) => {
-          if (!tapGuard.tryAcquire('destination-change')) return;
-          try {
-          dispatch({ type: 'SET_MY_DESTINATION', payload: dest });
-          setDestModalOpen(false);
-          try {
-            if (channel) {
-              broadcastDestinationSet(channel, dest, appState.user?.displayName || 'Driver', appState.user?.id || '');
-            }
-            if (appState.session?.id) {
-              // Authoritative save via backend (name + coordinates + version bump).
-              // The old client-side update saved only the name, so the database
-              // ended up with the new name paired with the previous destination's
-              // coordinates.
-              await authFetch(`/api/sessions/${appState.session.id}/destination`, {
-                method: 'POST',
-                body: JSON.stringify({
-                  destinationName: dest.name,
-                  destinationLat: dest.lat,
-                  destinationLng: dest.lng,
-                }),
-              });
-            }
-          } catch (err) {
-            console.warn('[ActiveDrive] destination update warning:', err);
-          }
-          } finally {
-            tapGuard.release('destination-change');
-          }
-        }}
+        onClear={() => void handleDestinationChange(null)}
+        onSelect={(dest: any) => void handleDestinationChange(dest)}
       />
 
       {/* ── End Drive Confirmation Modal ────────────────────────── */}
@@ -3941,13 +4058,54 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setNotificationSettingsVisible(false)}
       />
 
-      {/* Route Proposal Modal (Partner suggested an alternative route preference) */}
+      {/* Route suggestion banner: one at a time, queued behind,
+          never a stacked modal. Accept/decline is local-only. */}
       <RouteProposalModal
         visible={!!appState.routeProposal}
         proposal={appState.routeProposal}
+        queuedCount={Math.max(0, appState.routeProposalQueue.length - 1)}
         onAccept={handleAcceptRouteProposal}
         onReject={handleRejectRouteProposal}
+        onDismiss={handleDismissRouteProposal}
       />
+
+      {/* Proposer tally: X of Y accepted. Informational only —
+          no majority binds anyone's route. */}
+      {outgoingProposal &&
+      outgoingProposal.eligibleVoterIds.length > 0 &&
+      !appState.routeProposal ? (
+        <View
+          style={[
+            styles.tallyChip,
+            {
+              bottom: Math.max(insets.bottom + 96, 120),
+              backgroundColor: isDark
+                ? 'rgba(10, 18, 42, 0.96)'
+                : 'rgba(255, 255, 255, 0.98)',
+              borderColor: colors.divider,
+            },
+          ]}
+          pointerEvents="box-none"
+          accessibilityLabel={`Route suggestion tally: ${outgoingTally?.label}`}
+        >
+          <Text style={[styles.tallyText, { color: colors.onBackground }]}>
+            {`Your route suggestion · ${outgoingTally?.label}`}
+            {(outgoingTally?.declined ?? 0) > 0
+              ? ` · ${outgoingTally?.declined} kept theirs`
+              : ''}
+          </Text>
+          <TouchableOpacity
+            onPress={() =>
+              dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null })
+            }
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss route suggestion tally"
+          >
+            <AppIcon name="close" size={14} color={colors.muted} />
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       {/* Navigation Invite Modal (Partner started navigation on their device) */}
       <NavInviteModal
@@ -3961,7 +4119,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       {/* ── Prominent Attention-Grabbing Vibe Reaction Overlay ──── */}
       <VibeOverlay
         vibe={activeVibe}
-        onFinished={() => setActiveVibe(null)}
+        onFinished={() => setVibeQueue((q) => dequeueVibeOverlay(q))}
         isNavigating={isNavigating && !navMinimized}
         bottomOffset={
           shouldShowMusicVibeBar({
@@ -3981,6 +4139,23 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 }
 
 const styles = StyleSheet.create({
+  tallyChip: {
+    position: 'absolute',
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 22,
+    borderWidth: 1,
+    zIndex: 890,
+    maxWidth: '92%',
+  },
+  tallyText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
   container: {
     flex: 1,
   },

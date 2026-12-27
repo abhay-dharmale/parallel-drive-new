@@ -1,22 +1,19 @@
 /**
- * RouteProposalModal.tsx
+ * RouteProposalModal.tsx — route suggestion banner (Phase 3B).
  *
- * Dedicated route-change proposal decision sheet.
- * Displays partner recommendation, distance/duration deltas, and local route preview.
+ * Local-decide + tally: a suggestion each driver decides on for
+ * their OWN car only. This is a non-modal banner sheet anchored
+ * above the dock — never a stacked Modal while driving, and
+ * incoming suggestions queue behind it one at a time (AppContext
+ * routeProposalQueue). Dismissing (×) is not a vote; "Keep my
+ * route" is the decline vote, "Switch my route" the accept.
  *
- * Privacy Invariant:
- * Previews are calculated exclusively from the recipient's own GPS to the shared destination.
- * Proposer's raw origin or coordinate geometry is never exchanged or displayed.
+ * Privacy invariant: previews are calculated from the recipient's
+ * own GPS to the shared destination; the proposer's origin or
+ * coordinate geometry is never exchanged or displayed.
  */
 import React, { useEffect, useState } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  Modal,
-  TouchableOpacity,
-  Platform,
-} from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
@@ -33,22 +30,26 @@ interface Props {
     distanceMeters: number;
     durationSeconds: number;
   } | null;
+  /** Suggestions queued behind this one. */
+  queuedCount?: number;
   onAccept: () => void;
   onReject: () => void;
+  /** Dismiss without voting. Defaults to onReject for old callers. */
+  onDismiss?: () => void;
 }
 
 export default function RouteProposalModal({
   visible,
   proposal,
-  recipientLocalRoute,
+  queuedCount = 0,
   onAccept,
   onReject,
+  onDismiss,
 }: Props): React.ReactElement | null {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
-  // PR-4: first decision tap wins; both buttons disable instantly
-  // so an accept+decline double-tap cannot fire twice before the
-  // parent unmounts the sheet. Reset for each new proposal.
+  // First decision tap wins; both buttons disable instantly so an
+  // accept+decline double-tap cannot fire twice. Reset per proposal.
   const [decided, setDecided] = useState(false);
   const proposalId = proposal?.id;
   useEffect(() => {
@@ -65,172 +66,139 @@ export default function RouteProposalModal({
 
   const { proposerName, destinationName, routeSummary } = proposal;
   const deltaMeters = routeSummary?.deltaDistanceMeters ?? proposal.deltaDistanceMeters ?? 0;
-
   const distDeltaText =
     deltaMeters === 0
       ? 'Same distance'
       : deltaMeters > 0
-      ? `+${(deltaMeters / 1000).toFixed(1)} km longer`
-      : `${(Math.abs(deltaMeters) / 1000).toFixed(1)} km shorter`;
+        ? `+${(deltaMeters / 1000).toFixed(1)} km longer`
+        : `${(Math.abs(deltaMeters) / 1000).toFixed(1)} km shorter`;
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      onRequestClose={decide(onReject)}
+    <View
+      style={[styles.root, { bottom: Math.max(insets.bottom + 96, 120) }]}
+      pointerEvents="box-none"
     >
-      <View style={styles.backdrop}>
-        <View
-          style={[
-            styles.container,
-            {
-              backgroundColor: isDark
-                ? colors.surfaceContainerLow
-                : colors.surfaceContainerLowest,
-              borderColor: colors.divider,
-              paddingBottom: Math.max(insets.bottom + 16, Spacing.lg),
-            },
-          ]}
-        >
-          {/* Header */}
-          <View style={styles.header}>
-            <View style={[styles.badge, { backgroundColor: colors.primaryContainer }]}>
-              <Text style={[styles.badgeText, { color: colors.onPrimary }]}>
-                ROUTE PROPOSAL
-              </Text>
-            </View>
-            <TouchableOpacity
-              onPress={decide(onReject)}
-              disabled={decided}
-              style={[
-                styles.closeBtn,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainer
-                    : colors.surfaceContainerHigh,
-                },
-              ]}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss route proposal"
-            >
-              <AppIcon name="close" size={18} color={colors.onSurface} />
-            </TouchableOpacity>
+      <View
+        style={[
+          styles.container,
+          {
+            backgroundColor: isDark
+              ? colors.surfaceContainerLow
+              : colors.surfaceContainerLowest,
+            borderColor: colors.divider,
+          },
+        ]}
+        accessibilityLabel={`Route suggestion from ${proposerName}`}
+      >
+        <View style={styles.header}>
+          <View style={[styles.badge, { backgroundColor: colors.primaryContainer }]}>
+            <Text style={[styles.badgeText, { color: colors.onPrimary }]}>
+              ROUTE SUGGESTION
+            </Text>
           </View>
-
-          {/* Heading */}
-          <Text style={[styles.title, { color: colors.onSurface }]}>
-            {proposerName} changed the route
-          </Text>
-          <Text style={[styles.destinationLabel, { color: colors.onSurfaceVariant }]}>
-            Destination: <Text style={{ color: colors.primary, fontWeight: '700' }}>{destinationName}</Text>
-          </Text>
-
-          {/* Partner Metrics Summary */}
-          <View
+          {queuedCount > 0 ? (
+            <Text style={[styles.queuedText, { color: colors.onSurfaceVariant }]}>
+              +{queuedCount} more
+            </Text>
+          ) : null}
+          <TouchableOpacity
+            onPress={decide(onDismiss ?? onReject)}
+            disabled={decided}
             style={[
-              styles.metricsCard,
+              styles.closeBtn,
               {
                 backgroundColor: isDark
                   ? colors.surfaceContainer
-                  : colors.surfaceContainerLow,
+                  : colors.surfaceContainerHigh,
+              },
+            ]}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss route suggestion without voting"
+          >
+            <AppIcon name="close" size={18} color={colors.onSurface} />
+          </TouchableOpacity>
+        </View>
+
+        <Text style={[styles.title, { color: colors.onSurface }]}>
+          {proposerName} suggested a new route
+        </Text>
+        <Text style={[styles.destinationLabel, { color: colors.onSurfaceVariant }]}>
+          To{' '}
+          <Text style={{ color: colors.primary, fontWeight: '700' }}>
+            {destinationName}
+          </Text>
+          {' · '}
+          {proposal.alternativeRouteSummary || proposal.routeTitle || 'Alternative Route'}
+          {' · '}
+          {formatDistance(routeSummary?.distanceMeters ?? 0)} ({distDeltaText})
+        </Text>
+        <Text style={[styles.localNote, { color: colors.onSurfaceVariant }]}>
+          Switching changes only your route — everyone else decides for themselves.
+        </Text>
+
+        <View style={styles.actions}>
+          <TouchableOpacity
+            onPress={decide(onAccept)}
+            disabled={decided}
+            style={[
+              styles.acceptBtn,
+              { backgroundColor: colors.cobalt, opacity: decided ? 0.55 : 1 },
+            ]}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Switch my route"
+          >
+            <AppIcon name="route" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
+            <Text style={styles.acceptText}>Switch my route</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={decide(onReject)}
+            disabled={decided}
+            style={[
+              styles.rejectBtn,
+              {
+                backgroundColor: isDark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
                 borderColor: colors.divider,
               },
             ]}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Keep my route"
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-              <Text style={[styles.cardSectionTag, { color: colors.onSurfaceVariant, marginBottom: 0 }]}>
-                PROPOSED ROUTE
-              </Text>
-              <Text style={{ fontSize: 13, fontWeight: '700', color: colors.cobalt }}>
-                {proposal.alternativeRouteSummary || proposal.routeTitle || 'Alternative Route'}
-              </Text>
-            </View>
-
-            <View style={styles.statsRow}>
-              <View style={styles.statCol}>
-                <Text style={[styles.statVal, { color: colors.onSurface }]}>
-                  {formatDistance(routeSummary?.distanceMeters ?? 0)}
-                </Text>
-                <Text style={[styles.statSub, { color: colors.onSurfaceVariant }]}>
-                  {distDeltaText}
-                </Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Privacy & Local Calculation Notice */}
-          <View style={styles.privacyNotice}>
-            <AppIcon name="privacy" size={18} color={colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
-            <Text style={[styles.privacyText, { color: colors.onSurfaceVariant }]}>
-              No route coordinates are sent with this suggestion. If accepted, your navigation will recalculate locally from your location to{' '}
-              <Text style={{ fontWeight: '700' }}>{destinationName}</Text>.
+            <Text style={[styles.rejectText, { color: colors.onSurface }]}>
+              Keep my route
             </Text>
-          </View>
-
-          {/* Action Buttons */}
-          <View style={styles.actions}>
-            <TouchableOpacity
-              onPress={decide(onAccept)}
-              disabled={decided}
-              style={[styles.acceptBtn, { backgroundColor: colors.cobalt, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', opacity: decided ? 0.55 : 1 }]}
-              activeOpacity={0.85}
-              accessibilityRole="button"
-              accessibilityLabel="Keep new route"
-            >
-              <AppIcon name="route" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
-              <Text style={[styles.acceptText, { color: '#FFFFFF' }]}>
-                Keep New Route
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={decide(onReject)}
-              disabled={decided}
-              style={[
-                styles.rejectBtn,
-                {
-                  backgroundColor: isDark
-                    ? colors.surfaceContainerHigh
-                    : colors.surfaceContainer,
-                  borderColor: colors.divider,
-                  borderWidth: 1,
-                },
-              ]}
-              activeOpacity={0.85}
-              accessibilityRole="button"
-              accessibilityLabel="Keep existing route"
-            >
-              <Text style={[styles.rejectText, { color: colors.onSurface }]}>
-                Keep Existing Route
-              </Text>
-            </TouchableOpacity>
-          </View>
+          </TouchableOpacity>
         </View>
       </View>
-    </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.6)',
-    justifyContent: 'flex-end',
+  root: {
+    position: 'absolute',
+    left: Spacing.md,
+    right: Spacing.md,
+    zIndex: 900,
   },
   container: {
-    borderTopLeftRadius: BorderRadius.xl,
-    borderTopRightRadius: BorderRadius.xl,
-    borderTopWidth: 1,
+    borderRadius: BorderRadius.xl,
+    borderWidth: 1,
     paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.lg,
+    paddingTop: Spacing.md,
+    paddingBottom: Spacing.md,
+    ...Shadows.ambient,
   },
   header: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: Spacing.sm,
+    gap: Spacing.sm,
   },
   badge: {
     paddingHorizontal: Spacing.sm,
@@ -243,100 +211,60 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 1,
   },
+  queuedText: {
+    ...Typography.bodySm,
+    fontSize: 12,
+    fontWeight: '600',
+  },
   closeBtn: {
+    marginLeft: 'auto',
     width: 32,
     height: 32,
     borderRadius: 16,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  closeIcon: {
-    fontSize: 15,
-    fontWeight: '600',
-  },
   title: {
     ...Typography.titleLg,
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '700',
-    lineHeight: 26,
-    marginTop: 4,
+    lineHeight: 24,
   },
   destinationLabel: {
     ...Typography.bodySm,
     fontSize: 13,
     marginTop: 4,
-    marginBottom: Spacing.md,
   },
-  metricsCard: {
-    borderWidth: 1,
-    borderRadius: BorderRadius.md,
-    padding: Spacing.md,
-    marginBottom: Spacing.md,
-  },
-  cardSectionTag: {
-    ...Typography.labelSm,
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 1,
-    marginBottom: Spacing.sm,
-  },
-  statsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  statCol: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  statDivider: {
-    width: 1,
-    height: 36,
-    backgroundColor: 'rgba(0,0,0,0.08)',
-  },
-  statVal: {
-    ...Typography.headlineMedium,
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  statSub: {
+  localNote: {
     ...Typography.bodySm,
     fontSize: 12,
-    marginTop: 2,
-  },
-  privacyNotice: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: Spacing.sm,
-    paddingHorizontal: Spacing.xs,
-    marginBottom: Spacing.lg,
-  },
-  privacyIcon: {
-    fontSize: 14,
-    marginTop: 1,
-  },
-  privacyText: {
-    ...Typography.bodySm,
-    fontSize: 12,
-    lineHeight: 17,
-    flex: 1,
+    marginTop: 4,
+    marginBottom: Spacing.md,
   },
   actions: {
+    flexDirection: 'row',
     gap: Spacing.sm,
   },
   acceptBtn: {
+    flex: 1,
     borderRadius: BorderRadius.md,
-    paddingVertical: 14,
+    paddingVertical: 13,
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
   },
   acceptText: {
     ...Typography.labelLg,
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
+    color: '#FFFFFF',
   },
   rejectBtn: {
+    flex: 1,
     borderRadius: BorderRadius.md,
-    paddingVertical: 14,
+    paddingVertical: 13,
     alignItems: 'center',
+    borderWidth: 1,
   },
   rejectText: {
     ...Typography.labelLg,

@@ -244,39 +244,9 @@ export function isProposalStaleForDestination(
   return proposed !== current;
 }
 
-export type RouteDecisionApplyAction =
-  | 'apply-accepted'
-  | 'revert-rejected'
-  | 'ignore';
 
-/**
- * Proposer-side decision gate. The proposer switches optimistically
- * when proposing, so:
- *  - accepted => keep (re-apply) the proposed corridor;
- *  - rejected => revert to the route held before proposing;
- *  - anything naming a proposal that is not the live outgoing one
- *    (duplicate delivery after the first decision cleared it, a
- *    stale proposal superseded by a newer one, a forged/unknown id)
- *    is ignored — the first decision wins, exactly once.
- */
-export function routeDecisionApplyAction(input: {
-  outgoingProposalId: string | null | undefined;
-  decisionProposalId: string | null | undefined;
-  decision: string | null | undefined;
-  alreadyDecidedProposalIds?: ReadonlySet<string> | readonly string[];
-}): RouteDecisionApplyAction {
-  const { outgoingProposalId, decisionProposalId, decision } = input;
-  if (!outgoingProposalId || !decisionProposalId) return 'ignore';
-  if (decisionProposalId !== outgoingProposalId) return 'ignore';
-  const decided = input.alreadyDecidedProposalIds;
-  if (decided) {
-    const has =
-      typeof (decided as ReadonlySet<string>).has === 'function'
-        ? (decided as ReadonlySet<string>).has(decisionProposalId)
-        : (decided as readonly string[]).includes(decisionProposalId);
-    if (has) return 'ignore';
-  }
-  if (decision === 'accepted') return 'apply-accepted';
-  if (decision === 'rejected') return 'revert-rejected';
-  return 'ignore';
-}
+// Phase 3B: there is deliberately no proposer-side decision gate
+// here any more. Votes are local-decide + tally (groupSemantics):
+// a decline never reverts the proposer and no majority binds
+// anyone, so nothing on the proposer's device "applies" a vote
+// to their route — it only counts it.

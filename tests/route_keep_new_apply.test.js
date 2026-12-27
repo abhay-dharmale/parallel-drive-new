@@ -112,27 +112,22 @@ test('stale proposal: destination changed since proposal', () => {
   assert.equal(M.isProposalStaleForDestination('Airport', null), false);
 });
 
-test('decision gate: accept keeps, reject reverts, duplicate/stale ignored', () => {
-  const base = { outgoingProposalId: 'prop-1' };
-  assert.equal(M.routeDecisionApplyAction({ ...base, decisionProposalId: 'prop-1', decision: 'accepted' }), 'apply-accepted');
-  assert.equal(M.routeDecisionApplyAction({ ...base, decisionProposalId: 'prop-1', decision: 'rejected' }), 'revert-rejected');
-  // Duplicate delivery after first decision applied.
-  assert.equal(M.routeDecisionApplyAction({
-    ...base, decisionProposalId: 'prop-1', decision: 'accepted',
-    alreadyDecidedProposalIds: new Set(['prop-1']),
-  }), 'ignore');
-  // Stale/unknown proposal id (superseded or forged).
-  assert.equal(M.routeDecisionApplyAction({ ...base, decisionProposalId: 'prop-old', decision: 'accepted' }), 'ignore');
-  // No outgoing proposal (decision for a proposal we never made).
-  assert.equal(M.routeDecisionApplyAction({ outgoingProposalId: null, decisionProposalId: 'prop-1', decision: 'accepted' }), 'ignore');
-  assert.equal(M.routeDecisionApplyAction({ ...base, decisionProposalId: 'prop-1', decision: 'maybe' }), 'ignore');
+test('local-decide: no proposer revert gate remains (Phase 3B)', () => {
+  // Votes tally only (groupSemantics); nothing on the proposer
+  // device applies a vote to their route.
+  assert.equal(M.routeDecisionApplyAction, undefined);
+  const ctx = readSrc('frontend/src/context/AppContext.tsx');
+  assert.ok(!ctx.includes('SET_ROUTE_DECISION_OUTCOME'));
+  assert.ok(ctx.includes("type: 'APPLY_ROUTE_PROPOSAL_VOTE'"));
 });
 
-test('wiring: proposer records outgoing, decision matches it, reject reverts', () => {
+test('wiring: proposer records outgoing + eligible voters, accept matches corridor', () => {
   const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
   assert.ok(screen.includes("type: 'SET_OUTGOING_ROUTE_PROPOSAL'"),
     'proposer records outgoing proposal before broadcast');
+  assert.ok(screen.includes('eligibleVoterIds: rosterOthers.map'),
+    'eligible voter snapshot taken at proposal time');
   assert.ok(screen.includes('corridorRoads: identity.corridorRoads'),
     'proposal carries corridor identity');
   assert.ok(screen.includes('alternativeRouteSummary: route.summary'),
@@ -145,10 +140,8 @@ test('wiring: proposer records outgoing, decision matches it, reject reverts', (
     'accept refuses stale-destination proposals');
   assert.ok(screen.includes('resolveSelectedRoute('),
     'selection re-matches corridor after refetch');
-  assert.ok(ctx.includes('routeDecisionApplyAction({'),
-    'decision handler gates on the outgoing proposal');
-  assert.ok(ctx.includes("type: 'SET_ROUTE_DECISION_OUTCOME'"),
-    'decision outcome reaches the drive screen for keep/revert');
+  assert.ok(ctx.includes('outgoing.eligibleVoterIds.includes(decisionUserId)'),
+    'vote handler gates on eligible voters');
   assert.ok(!ctx.includes('pendingProposal.proposalId !== proposalId'),
     'old dead incoming-slot decision match is gone');
 });
