@@ -309,8 +309,8 @@ async function main() {
       res = await api(method, path, C, body);
       check(`C ${name} denied`, res.status === 403, `HTTP ${res.status}`);
     }
-    // decide_route_proposal returns UNAUTHORIZED, which the route maps
-    // to 400 (default branch) — denied either way; state must not move.
+    // decide_route_proposal returns UNAUTHORIZED for non-participants,
+    // mapped to 403 NOT_PARTICIPANT; state must not move.
     res = await api('POST', `/api/sessions/${s1}/route-proposal/${state.proposal1}/decision`, C,
       { decision: 'accepted' });
     check('C decides A route proposal denied', [400, 403, 404].includes(res.status),
@@ -457,6 +457,66 @@ async function main() {
     res = await api('POST', `/api/sessions/${s1}/route-proposal/${state.proposal1}/decision`, A,
       { decision: 'accepted' });
     check('A cannot decide own route proposal', res.status === 403, `HTTP ${res.status}`);
+
+    // Phase 3B local-decide + tally: B's vote records only B's
+    // choice; the proposal stays pending, the destination does
+    // not move, and a repeat vote returns the recorded one.
+    res = await api('GET', `/api/sessions/${s1}`, A);
+    const destVersionBeforeVote = res.json?.destinationVersion;
+    res = await api('POST', `/api/sessions/${s1}/route-proposal/${state.proposal1}/decision`, B,
+      { decision: 'accepted' });
+    check('B vote accepted with tally 1/0',
+      res.status === 200 && res.json?.tally?.accepted === 1 &&
+        res.json?.tally?.declined === 0 && res.json?.duplicate === false,
+      `HTTP ${res.status}, tally ${JSON.stringify(res.json?.tally)}`);
+    res = await api('POST', `/api/sessions/${s1}/route-proposal/${state.proposal1}/decision`, B,
+      { decision: 'rejected' });
+    check('B repeat vote is idempotent (first wins, duplicate flagged)',
+      res.status === 200 && res.json?.decision === 'accepted' &&
+        res.json?.duplicate === true && res.json?.tally?.accepted === 1,
+      `HTTP ${res.status}, decision ${res.json?.decision}`);
+    res = await client.pgSelect(config, B,
+      `session_route_proposals?id=eq.${encodeURIComponent(state.proposal1)}&select=status`);
+    check('proposal still pending after B vote (no global flip)',
+      rowsOf(res)?.[0]?.status === 'pending', `status ${rowsOf(res)?.[0]?.status}`);
+    res = await api('GET', `/api/sessions/${s1}`, A);
+    check('destination version unchanged by vote (no binding)',
+      res.json?.destinationVersion === destVersionBeforeVote,
+      `destVersion ${res.json?.destinationVersion} vs ${destVersionBeforeVote}`);
+    res = await api('GET', `/api/sessions/${s1}/route-proposals/active`, B);
+    check('active proposal no longer offered to B after voting',
+      res.status === 200 && res.json?.proposal?.id !== state.proposal1,
+      `HTTP ${res.status}, proposal ${res.json?.proposal?.id ?? 'null'}`);
+    res = await api('POST', `/api/sessions/${s2}/route-proposal/${state.proposal1}/decision`, B,
+      { decision: 'accepted' });
+    check('B cannot vote on session1 proposal via session2 path (cross-session IDOR)',
+      [400, 403, 404].includes(res.status), `HTTP ${res.status}`);
+    res = await client.pgSelect(config, B,
+      `session_route_proposal_votes?session_id=eq.${s1}&select=voter_id,decision`);
+    check('B cannot read votes table directly (counts only via API)',
+      res.status !== 200 || (rowsOf(res)?.length ?? 0) === 0,
+      `HTTP ${res.status}, rows ${rowsOf(res)?.length}`);
+
+    // Phase 3B destination: attribution is the authenticated
+    // actor (body spoof ignored); other-person cooldown 429s.
+    res = await api('POST', `/api/sessions/${s1}/destination`, A, {
+      destinationName: 'Idor Test Destination',
+      destinationLat: 12.34,
+      destinationLng: 56.78,
+      destinationSetBy: C.id,
+    });
+    check('A destination change attribution is A, not spoofed body value',
+      res.status === 200 && res.json?.destinationSetBy === A.id,
+      `HTTP ${res.status}, setBy ${res.json?.destinationSetBy ? 'present' : 'absent'}`);
+    res = await api('POST', `/api/sessions/${s1}/destination`, B, {
+      destinationName: 'Idor Flap Destination',
+      destinationLat: 1,
+      destinationLng: 1,
+    });
+    check('B immediate destination change cooldown-denied 429',
+      res.status === 429 && res.json?.code === 'DESTINATION_COOLDOWN' &&
+        typeof res.json?.retryAfterMs === 'number',
+      `HTTP ${res.status}, code ${res.json?.code}`);
 
     res = await api('GET', `/api/sessions/${s1}`, A);
     state.destVersion = res.json?.destinationVersion ?? state.destVersion;
@@ -916,6 +976,82 @@ async function main() {
       res.status === 200 && res.json?.participants?.length === 3,
       `HTTP ${res.status}`);
 
+    // ── Phase 3A: group music lease + group Pro ─────────────────
+    // Member 3 (C) selects: snapshot authority must be C (selector
+    // lease), readable by the group, invisible to outsider D.
+    res = await api('POST', `/api/sessions/${s3}/music-state`, C, {
+      eventId: 'idor-group-music-c1',
+      songId: 'idor-group-song',
+      positionMs: 2000,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 0,
+      playbackAuthorityUserId: C.id,
+      songMetadata: { id: 'idor-group-song', title: 'Group Song', artist: 'Idor', source: 'audius' },
+    });
+    setupCheck('C (member 3) posts music-state as selector/lease holder',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === C.id,
+      `HTTP ${res.status}, authority ${shortId(res.json?.state?.playbackAuthorityUserId)}`);
+    res = await api('GET', `/api/sessions/${s3}/music-state`, B);
+    check('B reads group music-state with C as lease holder',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === C.id,
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}/music-state`, D);
+    check('D (outsider) GET group music-state denied', res.status === 403,
+      `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/music-state`, D, {
+      eventId: 'idor-group-music-d1',
+      songId: 'pwned',
+      positionMs: 0,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 1,
+      playbackAuthorityUserId: D.id,
+      songMetadata: { id: 'pwned', title: 'Pwned', artist: 'D', source: 'audius' },
+    });
+    check('D (outsider) POST group music-state denied (no lease theft)',
+      res.status === 403, `HTTP ${res.status}`);
+    // Claiming an outsider as authority must not install them:
+    // backend resolves authority to a participant (the actor).
+    res = await api('POST', `/api/sessions/${s3}/music-state`, B, {
+      eventId: 'idor-group-music-b1',
+      songId: 'idor-group-song',
+      positionMs: 3000,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 1,
+      playbackAuthorityUserId: D.id,
+      songMetadata: { id: 'idor-group-song', title: 'Group Song', artist: 'Idor', source: 'audius' },
+    });
+    check('B claiming outsider D as authority resolves to participant B',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === B.id,
+      `HTTP ${res.status}, authority ${shortId(res.json?.state?.playbackAuthorityUserId)}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, C);
+    check('C (member 3) pro-grant answered for the group (shape, no leak)',
+      res.status === 200 && typeof res.json?.granted === 'boolean' &&
+        ['self', 'partner', 'group', 'grace', 'pre-launch', 'none'].includes(res.json?.source),
+      `HTTP ${res.status}, source ${res.json?.source}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, D);
+    check('D (outsider) pro-grant denied (grace never grants outsiders)',
+      res.status === 403 && !res.json?.granted, `HTTP ${res.status}`);
+    // Grace table is backend-only: no client read/write, member or not.
+    res = await client.pgSelect(config, C,
+      `session_pro_grace?session_id=eq.${s3}&select=payer_user_id,expires_at_ms`);
+    check('C direct select session_pro_grace empty/denied (fail-closed RLS)',
+      emptyOrDenied(res), `HTTP ${res.status}, rows ${rowsOf(res)?.length ?? '-'}`);
+    res = await client.pgInsert(config, D, 'session_pro_grace', {
+      session_id: s3, payer_user_id: D.id,
+      expires_at_ms: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    check('D direct insert session_pro_grace denied (cannot forge grace)',
+      writeDenied(res), `HTTP ${res.status}`);
+    res = await client.pgInsert(config, C, 'session_pro_grace', {
+      session_id: s3, payer_user_id: C.id,
+      expires_at_ms: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    check('C (member) direct insert session_pro_grace denied (backend-only)',
+      writeDenied(res), `HTTP ${res.status}`);
+
     // Member boundaries: lock/rotate/end-for-all are host-only.
     res = await api('POST', `/api/sessions/${s3}/join-lock`, B, { locked: true });
     check('B (member) join-lock denied NOT_HOST',
@@ -995,6 +1131,13 @@ async function main() {
     res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
     check('D leave retry denied NOT_PARTICIPANT (already left)',
       res.status === 403 && res.json?.code === 'NOT_PARTICIPANT', `HTTP ${res.status}`);
+
+    res = await api('GET', `/api/sessions/${s3}/music-state`, D);
+    check('D GET group music-state after leaving denied', res.status === 403,
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, D);
+    check('D pro-grant after leaving denied (ex-member, grace does not follow)',
+      res.status === 403, `HTTP ${res.status}`);
 
     // Host leave: transfer to longest-present member (B).
     res = await api('POST', `/api/sessions/${s3}/leave`, A, {});

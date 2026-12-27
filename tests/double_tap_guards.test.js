@@ -121,8 +121,12 @@ test('ActiveDrive: nav, meet/theirs, route, decisions, destination, transport', 
     'accept + decline latch per proposal');
   assert.equal((s.match(/tryAcquire\(`nav-invite:\$\{invite\.at\}`\)/g) || []).length, 2,
     'nav invite accept + decline latch');
-  assert.equal((s.match(/tryAcquire\('destination-change'\)/g) || []).length, 2,
-    'destination select + clear in-flight');
+  // Phase 3B: one shared destination-change handler serves both
+  // select and clear, so exactly one in-flight latch exists.
+  assert.equal((s.match(/tryAcquire\('destination-change'\)/g) || []).length, 1,
+    'destination select + clear share one in-flight latch');
+  assert.ok(s.includes('handleDestinationChange(null)'), 'clear uses shared handler');
+  assert.ok(s.includes('handleDestinationChange(dest)'), 'select uses shared handler');
   assert.ok(s.includes("tryAcquire('drive-transport')"), 'drive transport in-flight');
 });
 
@@ -165,7 +169,7 @@ test('map: layers/external/recenter guarded, auto-fit never blocked', () => {
 test('idempotency: UUID eventIds on broadcasts, no Date.now ids', () => {
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
   for (const prefix of ['dest-set', 'dest-clr', 'nav-start', 'nav-stop', 'nav-ended',
-    'music-inv', 'music-play', 'music-mig', 'prop', 'route-decision',
+    'music-inv', 'music-play', 'prop', 'route-decision',
     'session-decision', 'vibe', 'msg']) {
     assert.ok(ctx.includes(`newEventId('${prefix}')`), `${prefix} UUID eventId`);
   }
@@ -186,7 +190,7 @@ test('idempotency: receiver dedupe + destination monotonic receive', () => {
   assert.equal((ctx.match(/isStaleDestinationVersion\(/g) || []).length, 2,
     'set + clear both monotonic-gated');
   assert.ok(ctx.includes('nextDestinationBroadcastVersion()'), 'sender monotonic version');
-  assert.ok(ctx.includes('payload: { destination: null, version: payload.version }'),
+  assert.ok(ctx.includes('destination: null,') && ctx.includes('version: payload.version'),
     'clear carries its version into state');
   // Acked session decision: one id minted before sendOnce, reused on retry.
   const acked = ctx.slice(ctx.indexOf('broadcastSessionDecisionAcked'));

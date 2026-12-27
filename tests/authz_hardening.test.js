@@ -64,13 +64,21 @@ test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
   });
 
   await t.test('4. F8: route_decision decider can never be the proposer', () => {
+    // Phase 3B: eligible voters exclude the proposer by
+    // construction, and the voter id is roster-bound.
     assert.ok(
-      ctx.includes('routeProposalRef.current?.proposerUserId === decisionUserId'),
-      'proposer-forged acceptance is rejected'
+      ctx.includes('outgoing.eligibleVoterIds.includes(decisionUserId)'),
+      'proposer-forged vote is rejected (not an eligible voter)'
     );
+    assert.ok(ctx.includes('if (!isFromPartner(decisionUserId)) return;'),
+      'vote sender is roster-bound');
   });
 
   await t.test('5. F7: senders stamp sourceUserId on vibe/message/session_decision', () => {
+    assert.ok(ctx.includes('vibeEmoji: emoji') && ctx.includes('sourceUserId,'),
+      'vibe payload carries sender id');
+    assert.ok(ctx.includes("eventId: newEventId('msg')") && ctx.includes('sourceUserId,'),
+      'quick_message payload carries sender id');
     assert.ok(ctx.includes("eventId: newEventId('vibe')") && ctx.includes('vibeEmoji: emoji'),
       'vibe payload carries sender id');
     assert.ok(ctx.includes("eventId: newEventId('msg')"),

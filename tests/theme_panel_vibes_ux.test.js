@@ -186,7 +186,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     );
     assert.ok(vibe.includes('Promise<boolean>'), 'vibe handler reports acceptance');
     assert.ok(
-      vibe.indexOf('if (!channel) return false;') < vibe.indexOf('setActiveVibe({'),
+      vibe.indexOf('if (!channel) return false;') < vibe.indexOf('enqueueVibe({'),
       'no "You" overlay when there is no channel to send on'
     );
     assert.ok(vibe.includes("if (result !== 'ok')"), 'broadcast failure reported');
@@ -201,7 +201,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     );
     assert.ok(msg.includes('Promise<boolean>'), 'message handler reports acceptance');
     assert.ok(
-      msg.indexOf('if (!channel) return false;') < msg.indexOf('setActiveVibe({'),
+      msg.indexOf('if (!channel) return false;') < msg.indexOf('enqueueVibe({'),
       'no false overlay for notes either'
     );
     assert.ok(msg.includes("return result === 'ok';"), 'note failure reported');

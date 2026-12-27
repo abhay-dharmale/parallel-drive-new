@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { getVibeName } from '../utils/vibes';
+import { participantColor } from '../utils/participants';
 
 import AppIcon from './AppIcon';
 
@@ -21,6 +22,12 @@ export interface VibeItem {
   emoji?: string;
   message?: string;
   fromName: string;
+  fromUserId?: string | null;
+  /** Sender's roster colour slot — colour + name identify them. */
+  fromColorIndex?: number | null;
+  targetedAtMe?: boolean;
+  /** Coalesced repeats ("👋 ×3"). */
+  count?: number;
 }
 
 interface VibeOverlayProps {
@@ -161,7 +168,15 @@ export default function VibeOverlay({
               backgroundColor: isDark
                 ? 'rgba(10, 18, 42, 0.96)'
                 : 'rgba(255, 255, 255, 0.98)',
-              borderColor: isDark ? '#4D74FF' : '#1B46F5',
+              borderColor:
+                vibe.fromColorIndex != null
+                  ? participantColor(
+                      { colorIndex: vibe.fromColorIndex },
+                      { isDark }
+                    )
+                  : isDark
+                    ? '#4D74FF'
+                    : '#1B46F5',
               transform: [{ scale }],
               opacity,
             },
@@ -173,8 +188,37 @@ export default function VibeOverlay({
             <View style={[styles.pillDot, { backgroundColor: colors.cobalt }]} />
           )}
 
-          <Text style={[styles.pillSender, { color: isDark ? '#A5B4FC' : '#1B46F5' }]}>
-            {vibe.fromName.toUpperCase()}:
+          {vibe.fromColorIndex != null ? (
+            <View
+              style={[
+                styles.pillDot,
+                {
+                  backgroundColor: participantColor(
+                    { colorIndex: vibe.fromColorIndex },
+                    { isDark }
+                  ),
+                },
+              ]}
+            />
+          ) : null}
+          <Text
+            style={[
+              styles.pillSender,
+              {
+                color:
+                  vibe.fromColorIndex != null
+                    ? participantColor(
+                        { colorIndex: vibe.fromColorIndex },
+                        { isDark }
+                      )
+                    : isDark
+                      ? '#A5B4FC'
+                      : '#1B46F5',
+              },
+            ]}
+          >
+            {vibe.fromName.toUpperCase()}
+            {vibe.targetedAtMe ? ' → YOU' : ''}:
           </Text>
 
           <Text
@@ -183,6 +227,7 @@ export default function VibeOverlay({
             ellipsizeMode="tail"
           >
             {displayMessage}
+            {(vibe.count ?? 1) > 1 ? ` ×${vibe.count}` : ''}
           </Text>
 
           {/* Close Button */}

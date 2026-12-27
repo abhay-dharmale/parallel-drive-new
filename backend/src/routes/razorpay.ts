@@ -313,7 +313,7 @@ razorpayPublicRouter.get(
 <div class="card">
   <h1>Parallel Drive Pro</h1>
   <p>${escapeHtml(plan.title)} · ₹${escapeHtml(amountInr)} · one payment, no auto-renew.<br>
-  You pay, your partner rides free.</p>
+  One person pays, everyone in the drive rides free (up to 5 cars).</p>
   <button id="pay" type="button">Pay ₹${escapeHtml(amountInr)}</button>
   <a id="doneBtn" class="btn" style="display:none" href="paralleldrive://payment-return?status=success&amp;order_id=${escapeHtml(orderId)}">Return to Parallel Drive</a>
   <p id="note">Secure checkout by Razorpay (UPI, cards, netbanking).<br>

@@ -34,6 +34,7 @@ import {
   acceptPendingMusicInvite,
   dismissPendingMusicInvite,
   ALWAYS_ALLOW_MUSIC_KEY,
+  MUTED_MUSIC_SENDERS_KEY,
   Song,
 } from '../context/AppContext';
 import { authFetch } from '../services/supabaseClient';
@@ -51,6 +52,10 @@ import {
 } from '../services/music/youtubeTimeouts';
 import { isValidYouTubeVideoId } from '../services/music/validation';
 import { playbackPathKind, startLeadMs } from '../services/music/syncTiming';
+import {
+  handshakePending,
+  toggleMutedSender,
+} from '../services/music/groupSync';
 import {
   dedupePool,
   initialPage,
@@ -267,6 +272,32 @@ function MusicTabInner({
     [sessionId]
   );
   const alwaysAllowMusic = useAppSelector((state) => state.alwaysAllowMusic);
+  const mutedMusicSenderIds = useAppSelector(
+    (state) => state.mutedMusicSenderIds
+  );
+  // Group roster (Phase 3A): other members as a stable primitive
+  // key so GPS-fix roster churn does not re-render the tab; names
+  // ride the same key for the per-member auto-accept list.
+  const rosterOthersKey = useAppSelector((state) =>
+    state.participants
+      .filter((r) => r.userId !== state.user?.id)
+      .map((r) => `${r.userId}:${r.displayName}`)
+      .join('|')
+  );
+  const rosterOthers = useMemo(
+    () =>
+      rosterOthersKey
+        ? rosterOthersKey.split('|').map((entry) => {
+            const idx = entry.indexOf(':');
+            return {
+              userId: entry.slice(0, idx),
+              displayName: entry.slice(idx + 1) || 'Driver',
+            };
+          })
+        : [],
+    [rosterOthersKey]
+  );
+  const groupConnected = rosterOthers.length > 0;
   const connectionQuality = useAppSelector((state) => state.connectionQuality);
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -1126,7 +1157,7 @@ function MusicTabInner({
   //   the fallback when Connect is unavailable: no device, free
   //   tier, no token, Spotify refusal.
   // - Paired Spotify pick: shared in-app stream first, because the
-  //   partner may have no Spotify/Premium; both cars must be able
+  //   others may have no Spotify/Premium; every car must be able
   //   to play the same thing. Connect remains the sender fallback
   //   if no stream matches, and the receiver resolves its own copy.
   // - The invite broadcasts WHILE the sender prepares (the receiver's
@@ -1160,7 +1191,7 @@ function MusicTabInner({
       lastScrolledSongRef.current = song.id;
       scrollCardIntoView(song.id);
 
-      const partnerConnected = !!partner?.isConnected;
+      const partnerConnected = !!partner?.isConnected || groupConnected;
       const isSpotifyPick = song.source === 'spotify';
 
       try {
@@ -1358,6 +1389,12 @@ function MusicTabInner({
           const inviteSongId = song.id;
           const startSoloFromInvite = async (announce: boolean) => {
             if (gen !== selectionGenerationRef.current) return;
+            // Group handshake still collecting ready members: the
+            // hybrid start (all-ready or 7s timeout) owns the
+            // start; solo-starting here would restart the group.
+            // The manual "Play now" path (announce=false) still
+            // forces an immediate start.
+            if (announce && handshakePending(eventId)) return;
             const m = musicStateRef.current;
             if (
               m.currentSong?.id !== inviteSongId ||
@@ -1371,10 +1408,9 @@ function MusicTabInner({
                 id: `music-invite-timeout-${Date.now()}`,
                 type: 'music',
                 priority: 'normal',
-                title: 'Partner Didn’t Respond',
-                message: `Playing on your device — ${
-                  partner?.displayName || 'your partner'
-                } can still join in from their Music tab.`,
+                title: 'No Response Yet',
+                message:
+                  'Playing on your device — everyone else can still join in from their Music tab.',
                 duration: 5000,
               });
             }
@@ -1535,7 +1571,7 @@ function MusicTabInner({
         setLoadingAudioId((cur) => (cur === song.id ? null : cur));
       }
     },
-    [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, dispatch, notify, scrollCardIntoView]
+    [channel, user, session?.id, eventSeq, partner?.isConnected, partner?.displayName, groupConnected, dispatch, notify, scrollCardIntoView]
   );
   const handleSelectSong = useCallback(
     async (song: Song) => {
@@ -1785,6 +1821,17 @@ function MusicTabInner({
     [dispatch, alwaysAllowMusic, notify]
   );
 
+  const handleToggleMutedSender = useCallback(
+    (userId: string) => {
+      const next = toggleMutedSender(mutedMusicSenderIds, userId);
+      dispatch({ type: 'SET_MUTED_MUSIC_SENDERS', payload: next });
+      AsyncStorage.setItem(MUTED_MUSIC_SENDERS_KEY, JSON.stringify(next)).catch(
+        () => {}
+      );
+    },
+    [dispatch, mutedMusicSenderIds]
+  );
+
   const artworkUrl = getTrackArtwork(currentSong);
   const artworkSource = useMemo(() => (artworkUrl ? { uri: artworkUrl } : null), [artworkUrl]);
 
@@ -1996,7 +2043,7 @@ function MusicTabInner({
                     style={styles.playNowBtn}
                     activeOpacity={0.85}
                     accessibilityRole="button"
-                    accessibilityLabel="Play now without waiting for your partner"
+                    accessibilityLabel="Play now without waiting for the group"
                   >
                     <AppIcon name="play" size={13} color="#0A122A" />
                     <Text style={styles.playNowBtnText}>Play now</Text>
@@ -2193,7 +2240,7 @@ function MusicTabInner({
                     : spotifyAccount?.product === 'premium'
                       ? 'Premium linked · Spotify Connect or in-app stream'
                       : spotifyAccount?.product === 'free' || spotifyAccount?.product === 'open'
-                        ? 'Account linked · Streams in-app across both cars'
+                        ? 'Account linked · Streams in-app across every car'
                         : spotifyAccount?.product
                           ? `Account linked · ${spotifyAccount.product} plan`
                           : spotifyAccount?.displayName
@@ -2297,6 +2344,49 @@ function MusicTabInner({
                 thumbColor="#FFFFFF"
               />
             </View>
+          </View>
+        )}
+
+        {/* Group auto-accept (Phase 3A): Always-Allow covers the
+            whole group; muting a member makes only their picks
+            prompt. Local setting, never broadcast. */}
+        {alwaysAllowMusic && rosterOthers.length > 1 && (
+          <View
+            style={[
+              styles.queueRow,
+              {
+                backgroundColor: isDark ? colors.surface : colors.surface,
+                borderColor: colors.line,
+                flexDirection: 'column',
+                alignItems: 'stretch',
+              },
+            ]}
+          >
+            <Text style={[styles.queueSubtitle, { color: colors.onSurfaceVariant }]}>
+              Auto-accept picks from
+            </Text>
+            {rosterOthers.map((member) => (
+              <View
+                key={member.userId}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingVertical: 6,
+                }}
+              >
+                <Text style={[styles.queueTitle, { color: colors.onBackground }]}>
+                  {member.displayName}
+                </Text>
+                <Switch
+                  value={!mutedMusicSenderIds.includes(member.userId)}
+                  onValueChange={() => handleToggleMutedSender(member.userId)}
+                  trackColor={{ false: colors.line, true: colors.cobalt }}
+                  thumbColor="#FFFFFF"
+                  accessibilityLabel={`Auto-accept picks from ${member.displayName}`}
+                />
+              </View>
+            ))}
           </View>
         )}
 

@@ -121,10 +121,17 @@ import {
   CRITICAL_SEND_TIMEOUT_MS,
   criticalQueueKey,
 } from '../services/syncRecovery';
+import { type RouteIdentity } from '../utils/routeProposalMatch';
 import {
-  routeDecisionApplyAction,
-  type RouteIdentity,
-} from '../utils/routeProposalMatch';
+  applyProposalVote,
+  dequeueRouteProposal,
+  enqueueRouteProposal,
+  normalizeVibeTarget,
+  vibeIsForMe,
+  type DestinationLastChange,
+  type RouteProposalVotes,
+  type RouteVoteDecision,
+} from '../utils/groupSemantics';
 import {
   applyParticipantFix,
   clampMaxParticipants,
@@ -139,6 +146,23 @@ import {
   type RosterEntry,
 } from '../utils/participants';
 import { sendSessionLeave } from '../services/sessionGroup';
+import {
+  alwaysAllowForSender,
+  clearOutgoingHandshake,
+  electionClaimant,
+  handshakeTimeoutDecision,
+  leaseClaimAcceptable,
+  markStarted,
+  musicOrderSupersedes,
+  outgoingHandshake,
+  parseMutedSenders,
+  readySetMarginInputs,
+  recordDeclined,
+  recordReady,
+  registerOutgoingInvite,
+  GROUP_START_TIMEOUT_MS,
+  type MusicHandshake,
+} from '../services/music/groupSync';
 
 export type { ParticipantRecord, RosterEntry };
 
@@ -200,6 +224,12 @@ export interface VibeItem {
   emoji?: string;
   message?: string;
   fromName: string;
+  /** Roster-bound sender id; name/colour derive from the roster,
+   *  never from the payload's self-asserted name. */
+  fromUserId?: string | null;
+  fromColorIndex?: number | null;
+  /** True when sent to me specifically (not Everyone). */
+  targetedAtMe?: boolean;
 }
 
 export interface IncomingEvent {
@@ -301,7 +331,12 @@ export interface AppState {
   } | null;
   myDestination: DestinationData | null;
   destinationVersion: number;
+  /** Who last set/cleared the shared destination (attribution +
+   *  other-person cooldown). Anyone may change it. */
+  destinationLastChange: DestinationLastChange | null;
   alwaysAllowMusic: boolean;
+  /** Members whose picks prompt instead of auto-accepting (local only). */
+  mutedMusicSenderIds: string[];
   music: {
     currentSong: Song | null;
     isPlaying: boolean;
@@ -339,26 +374,25 @@ export interface AppState {
     } | null;
   };
   lastVibe: VibeItem | null;
+  /** Head of routeProposalQueue — the one incoming suggestion
+   *  banner on screen. Kept in sync by the reducer. */
   routeProposal: RouteProposalItem | null;
-  /** Proposal THIS device made and switched to optimistically.
-   *  Without recording it, the partner's decision broadcast had
-   *  nothing to match (routeProposal only ever holds INCOMING
-   *  proposals) and was dropped — a rejection never reverted the
-   *  proposer, an acceptance never confirmed. */
+  /** Incoming suggestions, one banner at a time (max 3 queued,
+   *  never stacked modals while driving). */
+  routeProposalQueue: RouteProposalItem[];
+  /** Proposal THIS device made. Local-decide + tally (Phase 3B):
+   *  I already switched my own route; each other driver decides
+   *  for their own car only and their vote lands here. No vote —
+   *  majority or otherwise — ever reroutes or reverts anyone. */
   outgoingRouteProposal: {
     proposalId: string;
     identity: RouteIdentity;
     previousIdentity: RouteIdentity | null;
-  } | null;
-  /** Partner's decision on our outgoing proposal, consumed once by
-   *  the drive screen to keep (accepted) or revert (rejected) the
-   *  optimistic switch. */
-  routeDecisionOutcome: {
-    proposalId: string;
-    decision: 'accepted' | 'rejected';
-    identity: RouteIdentity;
-    previousIdentity: RouteIdentity | null;
-    at: number;
+    /** Roster snapshot at proposal time, proposer excluded. */
+    eligibleVoterIds: string[];
+    votes: RouteProposalVotes;
+    summary?: string;
+    expiresAtMs: number;
   } | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
   navInvite: { fromName: string; at: number } | null;
@@ -435,9 +469,14 @@ export type AppAction =
       payload:
         | DestinationData
         | null
-        | { destination: DestinationData | null; version?: number };
+        | {
+            destination: DestinationData | null;
+            version?: number;
+            lastChange?: DestinationLastChange | null;
+          };
     }
   | { type: 'SET_ALWAYS_ALLOW_MUSIC'; payload: boolean }
+  | { type: 'SET_MUTED_MUSIC_SENDERS'; payload: string[] }
   | { type: 'SET_CURRENT_SONG'; payload: Song | null }
   | { type: 'SET_PLAYBACK_STATE'; payload: AppState['music']['playbackState'] }
   | { type: 'SET_TICK_AUTHORITY'; payload: string | null }
@@ -454,7 +493,14 @@ export type AppAction =
   | { type: 'SET_LAST_VIBE'; payload: VibeItem | null }
   | { type: 'SET_ROUTE_PROPOSAL'; payload: RouteProposalItem | null }
   | { type: 'SET_OUTGOING_ROUTE_PROPOSAL'; payload: AppState['outgoingRouteProposal'] }
-  | { type: 'SET_ROUTE_DECISION_OUTCOME'; payload: AppState['routeDecisionOutcome'] }
+  | {
+      type: 'APPLY_ROUTE_PROPOSAL_VOTE';
+      payload: {
+        proposalId: string;
+        voterId: string;
+        decision: RouteVoteDecision;
+      };
+    }
   | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
@@ -497,12 +543,14 @@ const initialState: AppState = {
   myLocation: null,
   myDestination: null,
   destinationVersion: 0,
+  destinationLastChange: null,
   alwaysAllowMusic: true,
+  mutedMusicSenderIds: [],
   music: initialMusic,
   lastVibe: null,
   routeProposal: null,
+  routeProposalQueue: [],
   outgoingRouteProposal: null,
-  routeDecisionOutcome: null,
   acceptedAlternativeRoute: null,
   navInvite: null,
 };
@@ -510,6 +558,7 @@ const initialState: AppState = {
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 
 export const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
+export const MUTED_MUSIC_SENDERS_KEY = '@parallel_drive_muted_music_senders';
 
 // GPS-weak detection (PR #22): my own fix accuracy staying above
 // 50m continuously for ~15s means weak satellite geometry. The
@@ -583,11 +632,12 @@ function reducer(state: AppState, action: AppAction): AppState {
         myLocation: null,
         myDestination: null,
         destinationVersion: 0,
+        destinationLastChange: null,
         music: initialMusic,
         lastVibe: null,
         routeProposal: null,
+        routeProposalQueue: [],
         outgoingRouteProposal: null,
-        routeDecisionOutcome: null,
         acceptedAlternativeRoute: null,
         navInvite: null,
       };
@@ -826,6 +876,8 @@ function reducer(state: AppState, action: AppAction): AppState {
     }
 
     case 'SET_MY_DESTINATION': {
+      // A destination change invalidates every live route
+      // proposal (they were calculated against the old one).
       if (
         action.payload &&
         typeof action.payload === 'object' &&
@@ -835,9 +887,13 @@ function reducer(state: AppState, action: AppAction): AppState {
           ...state,
           myDestination: action.payload.destination,
           destinationVersion: action.payload.version ?? Date.now(),
+          destinationLastChange:
+            action.payload.lastChange !== undefined
+              ? action.payload.lastChange
+              : state.destinationLastChange,
           routeProposal: null,
+          routeProposalQueue: [],
           outgoingRouteProposal: null,
-          routeDecisionOutcome: null,
         };
       }
       return {
@@ -845,13 +901,16 @@ function reducer(state: AppState, action: AppAction): AppState {
         myDestination: action.payload as DestinationData | null,
         destinationVersion: Date.now(),
         routeProposal: null,
+        routeProposalQueue: [],
         outgoingRouteProposal: null,
-        routeDecisionOutcome: null,
       };
     }
 
     case 'SET_ALWAYS_ALLOW_MUSIC':
       return { ...state, alwaysAllowMusic: action.payload };
+
+    case 'SET_MUTED_MUSIC_SENDERS':
+      return { ...state, mutedMusicSenderIds: action.payload };
 
     case 'SET_CURRENT_SONG':
       return {
@@ -910,14 +969,41 @@ function reducer(state: AppState, action: AppAction): AppState {
         music: { ...state.music, revision: action.payload, eventSeq: action.payload },
       };
 
-    case 'SET_ROUTE_PROPOSAL':
-      return { ...state, routeProposal: action.payload };
+    case 'SET_ROUTE_PROPOSAL': {
+      // Item = enqueue behind the one visible banner (dedupe +
+      // cap inside); null = pop the head (decided/dismissed) and
+      // show the next queued suggestion, if any.
+      const queue = action.payload
+        ? enqueueRouteProposal(state.routeProposalQueue, action.payload)
+        : dequeueRouteProposal(state.routeProposalQueue);
+      if (queue === state.routeProposalQueue) return state;
+      return {
+        ...state,
+        routeProposalQueue: queue as RouteProposalItem[],
+        routeProposal: queue[0] ?? null,
+      };
+    }
 
     case 'SET_OUTGOING_ROUTE_PROPOSAL':
       return { ...state, outgoingRouteProposal: action.payload };
 
-    case 'SET_ROUTE_DECISION_OUTCOME':
-      return { ...state, routeDecisionOutcome: action.payload };
+    case 'APPLY_ROUTE_PROPOSAL_VOTE': {
+      const outgoing = state.outgoingRouteProposal;
+      if (!outgoing || outgoing.proposalId !== action.payload.proposalId) {
+        return state;
+      }
+      const votes = applyProposalVote(
+        outgoing.votes,
+        outgoing.eligibleVoterIds,
+        action.payload.voterId,
+        action.payload.decision
+      );
+      if (votes === outgoing.votes) return state;
+      return {
+        ...state,
+        outgoingRouteProposal: { ...outgoing, votes },
+      };
+    }
 
     case 'SET_NAV_INVITE':
       return { ...state, navInvite: action.payload };
@@ -1301,6 +1387,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [checkMembersQuietNow]);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
+  const mutedMusicSendersRef = useRef(state.mutedMusicSenderIds);
+  mutedMusicSendersRef.current = state.mutedMusicSenderIds;
+  // Phase 3A lease election: last valid tick from the current
+  // authority (or the instant playback started under them).
+  const lastAuthorityTickAtRef = useRef<number>(0);
+  // Selector hybrid-start timer for the outgoing handshake.
+  const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Last accepted invite order key, for equal-seq tie-breaking.
+  const lastInviteOrderRef = useRef<{ seq: number; senderId: string } | null>(null);
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
   // PR-4: last destination-broadcast version accepted FROM THE
@@ -1314,14 +1409,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastPartnerDestinationVersionRef = useRef<Map<string, number>>(
     new Map()
   );
-  const routeProposalRef = useRef(state.routeProposal);
-  routeProposalRef.current = state.routeProposal;
   const outgoingRouteProposalRef = useRef(state.outgoingRouteProposal);
   outgoingRouteProposalRef.current = state.outgoingRouteProposal;
-  // Proposal ids whose decision was already applied on this device:
-  // a queued-flush re-delivery with a fresh eventId must not apply
-  // twice (duplicate decision). Bounded like processedEventIds.
-  const decidedRouteProposalIdsRef = useRef<Set<string>>(new Set());
+  // Vote dedupe is per-voter first-wins in the reducer
+  // (applyProposalVote); eventId dedupe below covers re-delivery.
 
   // Processed event ID deduplication set
   const processedEventIds = useRef<Set<string>>(new Set());
@@ -1931,6 +2022,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // ── Load persisted Always Allow preference ────────────────────
   useEffect(() => {
+    AsyncStorage.getItem(MUTED_MUSIC_SENDERS_KEY)
+      .then((val) => {
+        dispatch({
+          type: 'SET_MUTED_MUSIC_SENDERS',
+          payload: parseMutedSenders(val),
+        });
+      })
+      .catch(() => {});
     AsyncStorage.getItem(ALWAYS_ALLOW_MUSIC_KEY)
       .then((val) => {
         if (val !== null) {
@@ -2146,6 +2245,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       pendingInviteRef.current = null;
       pendingAcceptRef.current = null;
+      clearOutgoingHandshake();
+      if (handshakeTimerRef.current) {
+        clearTimeout(handshakeTimerRef.current);
+        handshakeTimerRef.current = null;
+      }
+      lastInviteOrderRef.current = null;
+      lastAuthorityTickAtRef.current = 0;
       lastPartnerDestinationVersionRef.current = new Map();
       dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
@@ -2199,6 +2305,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         return !!partnerId && typeof senderId === 'string' && senderId === partnerId;
       };
       const isFromParticipant = isFromPartner;
+
+      // Roster record for a sender-bound id. Display name/colour
+      // for vibes, proposals and destination attribution derive
+      // from the roster — never the payload's self-asserted name,
+      // so a member cannot impersonate another member's identity
+      // in the UI (payload ids are already roster-bound above).
+      const rosterRecordFor = (senderId: unknown) =>
+        typeof senderId === 'string'
+          ? participantsRef.current.find((r) => r.userId === senderId) ?? null
+          : null;
+      const rosterNameFor = (senderId: unknown, fallback: string): string =>
+        rosterRecordFor(senderId)?.displayName ||
+        (partnerRef.current?.id === senderId
+          ? partnerRef.current?.displayName ?? fallback
+          : fallback);
 
       // Announce my Pro expiry so a free partner gets Pro features
       // for this drive. No-op when I am not Pro (nothing to grant);
@@ -2350,12 +2471,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             )
           );
 
-          // Shared-drive semantics: a destination set by either driver applies to BOTH.
-          // The old flow only prompted (KEEP/CHANGE) when the receiver already had a
-          // destination — and its CHANGE action was wired to a modal opener that was
-          // never registered, so the two maps could diverge permanently. Now: always
-          // apply, and notify. Identical re-broadcasts (e.g. creator re-sends on every
-          // reconnect) are applied silently without a duplicate notification.
+          // Shared-drive semantics: anyone may change the shared
+          // destination and it applies to everyone. Always apply
+          // and notify with attribution (roster name, not the
+          // payload's). Identical re-broadcasts (e.g. creator
+          // re-sends on every reconnect) apply silently.
           const current = myDestinationRef.current;
           const isSameDestination =
             current &&
@@ -2363,17 +2483,27 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             current.lng === destination.lng &&
             current.name === destination.name;
           if (isSameDestination) return;
+          const setterName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: { destination, version: payload.version },
+            payload: {
+              destination,
+              version: payload.version,
+              lastChange: {
+                userId: sourceUserId,
+                displayName: setterName,
+                atMs: Date.now(),
+                kind: 'set' as const,
+              },
+            },
           });
           notify({
             id: payload.eventId || `dest-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: current ? 'Destination Updated' : 'Destination Set',
-            message: `${userName} set the destination to ${destination.name}`,
+            message: `${setterName} set the shared destination to ${destination.name}`,
             duration: 4000,
           });
           interruptionEvent(
@@ -2412,18 +2542,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             )
           );
           if (!myDestinationRef.current) return;
+          const clearerName = rosterNameFor(sourceUserId, userName || 'Driver');
 
           // Auto-apply + notify, consistent with set/change above.
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: { destination: null, version: payload.version },
+            payload: {
+              destination: null,
+              version: payload.version,
+              lastChange: {
+                userId: sourceUserId,
+                displayName: clearerName,
+                atMs: Date.now(),
+                kind: 'cleared' as const,
+              },
+            },
           });
           notify({
             id: payload.eventId || `dest-clr-${Date.now()}`,
             type: 'destination',
             priority: 'normal',
             title: 'Destination Cleared',
-            message: `${userName} cleared the destination`,
+            message: `${clearerName} cleared the shared destination`,
             duration: 4000,
           });
           interruptionEvent(
@@ -2478,8 +2618,44 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               });
               return;
             }
+            // Equal-seq selects minted in the same instant by two
+            // members: sender id tie-breaks so every device keeps
+            // the same winner regardless of arrival order (Phase
+            // 3A deterministic ordering; see groupSync).
+            const own = outgoingHandshake();
+            const orderBaseline =
+              own && own.eventId !== eventId && typeof own.eventSeq === 'number'
+                ? { seq: own.eventSeq, senderId: own.selectorUserId ?? '' }
+                : lastInviteOrderRef.current;
+            if (
+              orderBaseline &&
+              eventSeq === orderBaseline.seq &&
+              !musicOrderSupersedes(
+                { seq: eventSeq, senderId: String(sourceUserId) },
+                orderBaseline
+              )
+            ) {
+              logMusicSync('music_invite dropped equal-seq tie-break', {
+                incoming: eventSeq,
+              });
+              return;
+            }
             musicEventSeqRef.current = eventSeq;
             dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: eventSeq });
+            lastInviteOrderRef.current = {
+              seq: eventSeq,
+              senderId: String(sourceUserId),
+            };
+          }
+          // A newer select from another member supersedes my own
+          // outgoing handshake: I stop being selector/authority for
+          // the old event the moment I accept theirs below.
+          if (outgoingHandshake() && outgoingHandshake()?.eventId !== eventId) {
+            clearOutgoingHandshake();
+            if (handshakeTimerRef.current) {
+              clearTimeout(handshakeTimerRef.current);
+              handshakeTimerRef.current = null;
+            }
           }
 
           // Invalidate any older scheduled start or preload timers
@@ -2525,6 +2701,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               pendingInviteRef.current = null;
               pendingAcceptRef.current = null;
               dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+              // Watchdog start must install the event + lease
+              // holder, or the authority's ticks are rejected
+              // forever (activeEventId/authority mismatch) and this
+              // device drifts unsynced for the whole song.
+              dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+              dispatch({ type: 'SET_TICK_AUTHORITY', payload: sourceUserId });
+              lastAuthorityTickAtRef.current = Date.now();
               dispatch({ type: 'SET_PLAYING', payload: true });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
               notify({
@@ -2532,15 +2715,39 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 type: 'music',
                 priority: 'normal',
                 title: 'Playing on Your Device',
-                message: `Weak connection — "${songTitle}" started here and will sync up with your partner.`,
+                message: `Weak connection — "${songTitle}" started here and will sync up with the group.`,
                 duration: 5000,
               });
             }, localStartAtMs);
             receiverWatchdogRef.current = { eventId, timers: [resendTimer, startTimer] };
           };
 
+          // Tell the selector this device will not ready, so the
+          // group start stops waiting for it (hybrid start). Old
+          // selectors ignore the unknown event.
+          const sendMusicDeclined = (reason: string) => {
+            channel
+              .send({
+                type: 'broadcast',
+                event: 'music_declined',
+                payload: {
+                  eventId,
+                  songId: song.id,
+                  receiverUserId: userRef.current?.id,
+                  reason,
+                },
+              })
+              .catch(() => {});
+          };
+
           const executeAccept = async (opts?: { forcedSafePath?: boolean }) => {
             if (pendingInviteRef.current !== eventId) return;
+
+            // Lease transfer on select: the selector is tick
+            // authority for this event from accept onwards.
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: sourceUserId });
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+            lastAuthorityTickAtRef.current = Date.now();
 
             // Accepting consumes the invite: the join card clears the
             // moment acceptance starts, whichever surface triggered it
@@ -2748,6 +2955,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn(`[music] ${unifiedTrack.source} track preparation failed for song:`, song.id);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 const playbackError = audioService.getLastPlaybackError();
@@ -2819,6 +3027,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn('[music] Fresh audio resolution failed:', err);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 notify({
@@ -2859,6 +3068,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn('[music] Audio preparation failed on fresh URL retry for song:', song.id);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 notify({
@@ -2928,7 +3138,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // If Always Allow enabled, auto-accept immediately and notify user.
           // This path never parks the invite: no pending state, no stored
           // accept closure (any stale one from an earlier invite is dropped).
-          if (alwaysAllowRef.current) {
+          if (
+            alwaysAllowForSender(
+              alwaysAllowRef.current,
+              mutedMusicSendersRef.current,
+              sourceUserId
+            )
+          ) {
             pendingAcceptRef.current = null;
             notify({
               id: `sync-notice-${eventId}`,
@@ -2988,6 +3204,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     pendingInviteRef.current = null;
                     pendingAcceptRef.current = null;
                     dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+                    sendMusicDeclined('dismissed');
                   }
                 },
               },
@@ -2996,7 +3213,278 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       );
 
-      // Step 2: Sender receives music_ready from Receiver
+      // Step 2: Selector (lease holder) collects music_ready into
+      // the group ready-set (Phase 3A). Start is hybrid: all
+      // expected members answered (ready/declined) OR the 7s
+      // timeout from the invite, min one ready, exactly once.
+      // A ready after the start is a targeted catch-up for that
+      // device only — never a group restart.
+      const expectedReceiverIds = (): string[] => {
+        const others = participantsRef.current
+          .map((r) => r.userId)
+          .filter((id) => id && id !== userRef.current?.id);
+        if (others.length > 0) return others;
+        return partnerRef.current?.id ? [partnerRef.current.id] : [];
+      };
+
+      const sendTargetedCatchUp = async (
+        hs: MusicHandshake,
+        targetUserId: string
+      ) => {
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || musicRef.current.activeEventId !== hs.eventId) return;
+        const member = hs.ready.get(targetUserId);
+        const nowServerMs = Date.now() + clockOffsetMsRef.current;
+        // Group start still in the future: the late member simply
+        // rides the same shared instant.
+        if (
+          hs.startAtServerMs !== null &&
+          hs.startAtServerMs > nowServerMs + 100 &&
+          hs.targetPositionMs !== null
+        ) {
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_start_at',
+              payload: {
+                eventId: hs.eventId,
+                eventSeq: musicEventSeqRef.current,
+                songId: currentSong.id,
+                targetPositionMs: hs.targetPositionMs,
+                startAtServerMs: hs.startAtServerMs,
+                authorityUserId: userRef.current?.id,
+                targetUserId,
+                serverTimestamp: nowServerMs,
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        if (!musicRef.current.isPlaying) {
+          // Paused group: align the late device paused; the next
+          // resume broadcast starts everyone together.
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_pause',
+              payload: {
+                positionMs: Math.max(0, Math.round(musicRef.current.positionMs)),
+                songId: currentSong.id,
+                authorityUserId: userRef.current?.id,
+                requestingUserId: userRef.current?.id,
+                eventId: hs.eventId,
+                eventSeq: musicEventSeqRef.current,
+                serverTimestamp: nowServerMs,
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        const margin = startMarginMs(
+          playbackPathKind(audioService.getActiveTrack()),
+          member?.playbackPath ?? null,
+          Math.max(member?.clockRttMs ?? 0, lastClockRttMsRef.current ?? 0) || null,
+          clockJitterMsRef.current
+        );
+        const currentPos = await audioService.getPosition();
+        if (musicRef.current.activeEventId !== hs.eventId) return;
+        const startAtServerMs = Date.now() + clockOffsetMsRef.current + margin;
+        channel
+          .send({
+            type: 'broadcast',
+            event: 'music_start_at',
+            payload: {
+              eventId: hs.eventId,
+              eventSeq: musicEventSeqRef.current,
+              songId: currentSong.id,
+              // Position the group will be at on the shared instant.
+              targetPositionMs: currentPos + margin,
+              startAtServerMs,
+              authorityUserId: userRef.current?.id,
+              targetUserId,
+              serverTimestamp: Date.now() + clockOffsetMsRef.current,
+            },
+          })
+          .catch(() => {});
+      };
+
+      const startGroupFromHandshake = async (hs: MusicHandshake) => {
+        const eventId = hs.eventId;
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || musicRef.current.activeEventId !== eventId) return;
+        const songId = currentSong.id;
+
+        // The invite broadcasts while the selector prepares, so
+        // ready can arrive before this device is ready. Wait for
+        // local readiness (bounded); a failed prepare releases the
+        // group via the selection flow's pause broadcast.
+        {
+          const waitDeadline = Date.now() + 10000;
+          while (Date.now() < waitDeadline) {
+            const active = audioService.getActiveTrack();
+            if (
+              active &&
+              active.songId === songId &&
+              (active.status === 'ready' ||
+                active.status === 'playing' ||
+                active.status === 'paused')
+            ) {
+              break;
+            }
+            if (musicRef.current.activeEventId !== eventId) return;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          const active = audioService.getActiveTrack();
+          if (!active || active.songId !== songId || active.status === 'error') {
+            console.warn('[music_ready] local track not ready in time for songId:', songId);
+            return;
+          }
+        }
+        if (musicRef.current.activeEventId !== eventId) return;
+        // Already playing this event (solo fallback / MusicSearch
+        // pre-start): late members catch up targeted, no restart.
+        if (musicRef.current.isPlaying) {
+          if (markStarted(hs, Date.now(), null, null)) {
+            for (const userId of hs.ready.keys()) {
+              void sendTargetedCatchUp(hs, userId);
+            }
+          }
+          return;
+        }
+
+        await ensureFreshClock(sessionId);
+        if (musicRef.current.activeEventId !== eventId) return;
+        const migrationStash = migrationStartRef.current;
+        const isMigrationStart =
+          !!migrationStash && migrationStash.eventId === eventId;
+        if (isMigrationStart) {
+          migrationStartRef.current = null;
+          if (migrationFallbackTimerRef.current) {
+            clearTimeout(migrationFallbackTimerRef.current);
+            migrationFallbackTimerRef.current = null;
+          }
+        }
+        const targetPositionMs = isMigrationStart
+          ? migrationStash.positionMs
+          : await audioService.getPosition();
+        // Margin covers the slowest starter in the ready set and
+        // the worst measured clock RTT among them (Phase 3A).
+        const { receiverPaths, maxClockRttMs } = readySetMarginInputs(hs);
+        const startDelay = startMarginMs(
+          playbackPathKind(audioService.getActiveTrack()),
+          receiverPaths,
+          Math.max(maxClockRttMs ?? 0, lastClockRttMsRef.current ?? 0) || null,
+          clockJitterMsRef.current
+        );
+        const nowServerMs = Date.now() + clockOffsetMsRef.current;
+        const startAtServerMs = nowServerMs + startDelay;
+
+        // Start-once: only the first decision to reach here starts
+        // the group; every later ready is a targeted catch-up.
+        if (!markStarted(hs, Date.now(), startAtServerMs, targetPositionMs)) {
+          return;
+        }
+        if (handshakeTimerRef.current) {
+          clearTimeout(handshakeTimerRef.current);
+          handshakeTimerRef.current = null;
+        }
+        const newSeq = (musicEventSeqRef.current || 0) + 1;
+        musicEventSeqRef.current = newSeq;
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
+        dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
+        lastAuthorityTickAtRef.current = Date.now();
+
+        channel
+          .send({
+            type: 'broadcast',
+            event: 'music_start_at',
+            payload: {
+              eventId,
+              eventSeq: newSeq,
+              songId,
+              targetPositionMs,
+              startAtServerMs,
+              startAt: Date.now() + startDelay,
+              authorityUserId: userRef.current?.id,
+              serverTimestamp: nowServerMs,
+            },
+          })
+          .catch(() => {});
+
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+
+        const senderPath = playbackPathKind(audioService.getActiveTrack());
+        setTimeout(async () => {
+          if (musicRef.current.activeEventId !== eventId) return;
+          const started = await audioService.playPreparedAudio(
+            songId,
+            scheduledPlayPositionMs(
+              targetPositionMs,
+              startAtServerMs,
+              Date.now() + clockOffsetMsRef.current,
+              senderPath
+            )
+          );
+          playbackStartedAtRef.current = Date.now();
+          lastAuthorityTickAtRef.current = Date.now();
+          if (started) {
+            dispatch({ type: 'SET_PLAYING', payload: true });
+          } else {
+            dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+            notify({
+              id: `music-start-fail-${Date.now()}`,
+              type: 'music',
+              priority: 'high',
+              title: 'Playback Failed',
+              message: 'This device could not start the track. Try selecting it again.',
+              duration: 5000,
+            });
+          }
+        }, scheduledFireDelayMs(
+          startAtServerMs,
+          Date.now() + clockOffsetMsRef.current,
+          senderPath
+        ));
+
+        // Snapshot persists the lease holder (the selector).
+        persistAuthoritativeMusicState(sessionId, {
+          eventId,
+          eventSeq: newSeq,
+          songId,
+          songMetadata: currentSong,
+          playbackAuthorityUserId: userRef.current?.id || '',
+          requestingUserId: userRef.current?.id || '',
+          positionMs: targetPositionMs,
+          isPlaying: true,
+          startAtServerMs,
+        });
+      };
+
+      const applyHandshakeDecision = (
+        hs: MusicHandshake,
+        decision: ReturnType<typeof recordReady>
+      ) => {
+        if (decision.kind === 'start-group' || decision.kind === 'start-solo') {
+          void startGroupFromHandshake(hs);
+        } else if (decision.kind === 'catch-up') {
+          void sendTargetedCatchUp(hs, decision.userId);
+        } else if (decision.kind === 'wait' && !hs.started) {
+          // Hybrid timeout from the invite instant.
+          if (handshakeTimerRef.current) clearTimeout(handshakeTimerRef.current);
+          const delay = Math.max(
+            0,
+            hs.invitedAtMs + GROUP_START_TIMEOUT_MS - Date.now()
+          );
+          handshakeTimerRef.current = setTimeout(() => {
+            handshakeTimerRef.current = null;
+            applyHandshakeDecision(
+              hs,
+              handshakeTimeoutDecision(hs, Date.now())
+            );
+          }, delay);
+        }
+      };
+
       channel.on(
         'broadcast',
         { event: 'music_ready' },
@@ -3013,8 +3501,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
             return;
           }
-
-          // Strict identity verification: event ID and song ID must match active state
           if (
             !currentSong ||
             !songId ||
@@ -3022,171 +3508,151 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             !eventId ||
             musicRef.current.activeEventId !== eventId
           ) {
-            console.warn(
-              '[music_ready] Rejected: mismatched eventId or songId (expected event:',
-              musicRef.current.activeEventId,
-              'got:',
-              eventId,
-              'expected song:',
-              currentSong?.id,
-              'got:',
-              songId,
-              ')'
-            );
             return;
           }
+          // Only the selector/lease holder runs the handshake;
+          // other members also hear every ready broadcast.
+          const hs =
+            outgoingHandshake(eventId) ??
+            (musicRef.current.tickAuthorityUserId === userRef.current?.id
+              ? registerOutgoingInvite(eventId, songId, Date.now(), userRef.current?.id, eventSeq)
+              : null);
+          if (!hs) return;
+          if (musicRef.current.tickAuthorityUserId !== userRef.current?.id) return;
 
-          // The invite now broadcasts while the sender prepares
-          // (PR #35), so music_ready can legitimately arrive before
-          // this device is ready. Wait for local readiness (bounded)
-          // instead of scheduling a start this player cannot meet;
-          // the sender's own failure path releases the partner if
-          // prepare ultimately fails.
-          {
-            const waitDeadline = Date.now() + 10000;
-            while (Date.now() < waitDeadline) {
-              const active = audioService.getActiveTrack();
-              if (
-                active &&
-                active.songId === songId &&
-                (active.status === 'ready' ||
-                  active.status === 'playing' ||
-                  active.status === 'paused')
-              ) {
-                break;
-              }
-              if (musicRef.current.activeEventId !== eventId) return;
-              await new Promise((r) => setTimeout(r, 80));
-            }
-            const active = audioService.getActiveTrack();
-            if (!active || active.songId !== songId || active.status === 'error') {
-              console.warn('[music_ready] local track not ready in time for songId:', songId);
-              return;
-            }
+          // Selector already playing (solo fallback beat the ready,
+          // or MusicSearch pre-started): this ready is late.
+          if (musicRef.current.isPlaying && !hs.started) {
+            markStarted(hs, Date.now(), null, null);
           }
-
-          await ensureFreshClock(sessionId);
-          // A paired background-safe migration (PR #23) stashes the
-          // position the fragile player had reached before the safe
-          // copy replaced it; getPosition() here would read the fresh
-          // safe player (still at 0) and restart the song. Normal
-          // selections keep the live read — their prepared position
-          // IS the target.
-          const migrationStash = migrationStartRef.current;
-          const isMigrationStart =
-            !!migrationStash && migrationStash.eventId === eventId;
-          if (isMigrationStart) {
-            migrationStartRef.current = null;
-            if (migrationFallbackTimerRef.current) {
-              clearTimeout(migrationFallbackTimerRef.current);
-              migrationFallbackTimerRef.current = null;
-            }
-          }
-          const currentPos = isMigrationStart
-            ? migrationStash.positionMs
-            : await audioService.getPosition();
-          const targetPositionMs = currentPos;
-          // Margin sized to both players' start work + measured
-          // clock RTT (PR #35; was a flat 1000ms). The start instant
-          // is computed HERE, after the position read — previously
-          // it was computed before an awaited getPosition(), so the
-          // receiver's instant could already be in the past by the
-          // time the broadcast landed while the sender waited a
-          // full extra margin. Both timers now derive from the
-          // same startAtServerMs.
-          const receiverPath: PlaybackPathKind | null =
-            playbackPath === 'native' || playbackPath === 'connect' || playbackPath === 'youtube'
-              ? playbackPath
-              : null;
-          const startDelay = startMarginMs(
-            playbackPathKind(audioService.getActiveTrack()),
-            receiverPath,
-            Math.max(
-              typeof clockRttMs === 'number' ? clockRttMs : 0,
-              lastClockRttMsRef.current ?? 0
-            ) || null,
-            clockJitterMsRef.current
+          const decision = recordReady(
+            hs,
+            {
+              userId: receiverUserId,
+              playbackPath:
+                playbackPath === 'native' ||
+                playbackPath === 'connect' ||
+                playbackPath === 'youtube'
+                  ? playbackPath
+                  : null,
+              clockRttMs: typeof clockRttMs === 'number' ? clockRttMs : null,
+              readyAtMs: Date.now(),
+            },
+            expectedReceiverIds(),
+            Date.now()
           );
-          const nowServerMs = Date.now() + clockOffsetMsRef.current;
-          const startAtServerMs = nowServerMs + startDelay;
-          const newSeq = (musicEventSeqRef.current || 0) + 1;
-          musicEventSeqRef.current = newSeq;
-          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
+          applyHandshakeDecision(hs, decision);
+        }
+      );
 
-          // Assign tick authority to sender
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
+      // A member declined / could not prepare: stop waiting for them.
+      channel.on(
+        'broadcast',
+        { event: 'music_declined' },
+        ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, receiverUserId } = payload;
+          if (!isFromPartner(receiverUserId)) return;
+          const hs = outgoingHandshake(eventId);
+          if (!hs || musicRef.current.activeEventId !== eventId) return;
+          if (musicRef.current.tickAuthorityUserId !== userRef.current?.id) return;
+          applyHandshakeDecision(
+            hs,
+            recordDeclined(hs, receiverUserId, expectedReceiverIds(), Date.now())
+          );
+        }
+      );
 
-          channel
-            .send({
-              type: 'broadcast',
-              event: 'music_start_at',
-              payload: {
-                eventId,
-                eventSeq: newSeq,
-                songId,
-                targetPositionMs,
-                startAtServerMs,
-                startAt: Date.now() + startDelay,
-                authorityUserId: userRef.current?.id,
-                serverTimestamp: nowServerMs,
-              },
+      // ── Lease claim (election / handover successor) ───────────
+      channel.on(
+        'broadcast',
+        { event: 'music_lease_claim' },
+        ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, songId, authorityUserId, previousAuthorityUserId } = payload;
+          if (!isFromParticipant(authorityUserId)) return;
+          const currentSong = musicRef.current.currentSong;
+          if (!currentSong || currentSong.id !== songId) return;
+          if (
+            musicRef.current.activeEventId !== eventId &&
+            pendingInviteRef.current !== eventId
+          ) {
+            return;
+          }
+          const silenceMs =
+            Date.now() -
+            (lastAuthorityTickAtRef.current || playbackStartedAtRef.current || Date.now());
+          if (
+            !leaseClaimAcceptable({
+              claimantUserId: authorityUserId,
+              previousAuthorityUserId,
+              currentAuthorityUserId: musicRef.current.tickAuthorityUserId,
+              selfUserId: userRef.current?.id ?? null,
+              rosterUserIds: participantsRef.current.map((r) => r.userId),
+              silenceMs,
+              viaHandover: payload.viaHandover === true,
             })
-            .catch(() => {});
+          ) {
+            return;
+          }
+          // New lease holder. If that was me, my tick effect stops
+          // (authority no longer me) — single writer restored.
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          lastAuthorityTickAtRef.current = Date.now();
+          lastReceivedTickSeqRef.current = 0;
+          logMusicSync('music_lease_claim_accepted', { eventId });
+        }
+      );
 
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-
-          // Local playback starts at the exact scheduled instant. If the
-          // timer fires late (busy JS thread), compensate by starting at
-          // target + overshoot instead of pretending no time passed. And
-          // check the start result — previously SET_PLAYING was dispatched
-          // unconditionally, so a device whose start failed believed it was
-          // playing (and became tick authority) while silent.
-          const senderPath = playbackPathKind(audioService.getActiveTrack());
-          setTimeout(async () => {
-            // Fire early by this player's start lead so audible
-            // start lands on startAtServerMs (see startLeadMs);
-            // position advances only if we fire genuinely late.
-            const started = await audioService.playPreparedAudio(
+      // ── Authority handover (backgrounding authority, no safe
+      // copy): the named successor claims the lease; everyone else
+      // pre-installs them so ticks land the moment they start.
+      channel.on(
+        'broadcast',
+        { event: 'music_authority_handover' },
+        async ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, songId, fromUserId, toUserId } = payload;
+          if (!isFromParticipant(fromUserId)) return;
+          if (musicRef.current.tickAuthorityUserId !== fromUserId) return;
+          const currentSong = musicRef.current.currentSong;
+          if (!currentSong || currentSong.id !== songId) return;
+          if (musicRef.current.activeEventId !== eventId) return;
+          if (toUserId === userRef.current?.id) {
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: toUserId });
+            lastAuthorityTickAtRef.current = Date.now();
+            lastReceivedTickSeqRef.current = 0;
+            localTickSequenceRef.current = 0;
+            channel
+              .send({
+                type: 'broadcast',
+                event: 'music_lease_claim',
+                payload: {
+                  eventId,
+                  songId,
+                  authorityUserId: toUserId,
+                  previousAuthorityUserId: fromUserId,
+                  viaHandover: true,
+                  serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                },
+              })
+              .catch(() => {});
+            persistAuthoritativeMusicState(sessionId, {
+              eventId,
+              eventSeq: musicEventSeqRef.current,
               songId,
-              scheduledPlayPositionMs(
-                targetPositionMs,
-                startAtServerMs,
-                Date.now() + clockOffsetMsRef.current,
-                senderPath
-              )
-            );
-            playbackStartedAtRef.current = Date.now();
-            if (started) {
-              dispatch({ type: 'SET_PLAYING', payload: true });
-            } else {
-              dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-              notify({
-                id: `music-start-fail-${Date.now()}`,
-                type: 'music',
-                priority: 'high',
-                title: 'Playback Failed',
-                message: 'This device could not start the track. Try selecting it again.',
-                duration: 5000,
-              });
-            }
-          }, scheduledFireDelayMs(
-            startAtServerMs,
-            Date.now() + clockOffsetMsRef.current,
-            senderPath
-          ));
-
-          // Persist authoritative music state to backend
-          persistAuthoritativeMusicState(sessionId, {
-            eventId,
-            eventSeq: newSeq,
-            songId,
-            songMetadata: currentSong,
-            playbackAuthorityUserId: userRef.current?.id || '',
-            requestingUserId: userRef.current?.id || '',
-            positionMs: targetPositionMs,
-            isPlaying: true,
-            startAtServerMs,
-          });
+              songMetadata: currentSong,
+              playbackAuthorityUserId: toUserId,
+              requestingUserId: toUserId,
+              positionMs: await audioService.getPosition().catch(() => musicRef.current.positionMs),
+              isPlaying: musicRef.current.isPlaying,
+            });
+          } else if (isFromParticipant(toUserId)) {
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: toUserId });
+            lastAuthorityTickAtRef.current = Date.now();
+            lastReceivedTickSeqRef.current = 0;
+          }
         }
       );
 
@@ -3204,12 +3670,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             startAt,
             targetPositionMs,
             authorityUserId,
+            targetUserId,
           } = payload;
 
           if (!eventId || !songId || !authorityUserId) {
             return;
           }
           if (!isFromPartner(authorityUserId)) return;
+          // Targeted catch-up (Phase 3A): only the named device
+          // acts; the rest of the group is undisturbed. Old builds
+          // never send targetUserId and never receive one in a
+          // group (old-app gate), so 2-driver behaviour is intact.
+          if (targetUserId && targetUserId !== userRef.current?.id) return;
+          // Already playing this event: a catch-up resend must not
+          // restart us; ticks own drift from here.
+          if (
+            targetUserId &&
+            musicRef.current.isPlaying &&
+            musicRef.current.activeEventId === eventId &&
+            musicRef.current.currentSong?.id === songId
+          ) {
+            return;
+          }
 
           if (typeof eventSeq === 'number') {
             if (eventSeq < musicEventSeqRef.current) {
@@ -3306,6 +3788,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               // sequence 0 (previously a stale high watermark could make
               // us drop a new authority's ticks for minutes).
               lastReceivedTickSeqRef.current = 0;
+              lastAuthorityTickAtRef.current = Date.now();
               dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
               dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
               dispatch({ type: 'SET_PLAYING', payload: true });
@@ -3373,6 +3856,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         ) {
           return;
         }
+
+        // Valid authority tick: lease is alive (election input).
+        lastAuthorityTickAtRef.current = Date.now();
 
         // 2. Strict native player check: active track must exist and match p.songId
         const activeTrack = audioService.getActiveTrack();
@@ -3788,7 +4274,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           proposalId: propId,
           proposerId: proposerUserId || '',
           proposerUserId,
-          proposerName: proposerName || 'Partner',
+          proposerName: rosterNameFor(proposerUserId, proposerName || 'Partner'),
           destinationName: destinationName || destination?.name || myDestinationRef.current?.name || 'Destination',
           routeId: routeId || payload.routeId,
           routeTitle: routeTitle || payload.routeTitle || alternativeRouteSummary || 'Alternative Route',
@@ -3819,8 +4305,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           id: propId,
           type: 'route',
           priority: 'high',
-          title: 'Route Proposal',
-          message: `${proposal.proposerName} suggested a new route: ${proposal.alternativeRouteSummary}`,
+          title: 'Route Suggestion',
+          message: `${proposal.proposerName} suggested a new route: ${proposal.alternativeRouteSummary}. Switching changes only your route.`,
           duration: 12000,
         });
         interruptionEvent(
@@ -3833,104 +4319,60 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       channel.on('broadcast', { event: 'route_decision' }, ({ payload }: { payload: any }) => {
         if (!payload) return;
-        const {
-          proposalId,
-          decisionUserId,
-          decisionUserName,
-          decision,
-          alternativeRouteSummary,
-        } = payload;
+        const { proposalId, decisionUserId, decision } = payload;
 
-        // The decider is the partner who RECEIVED the proposal —
-        // never the proposer (audit F8). Binding to partner alone
-        // is not enough: on the receiver's phone the proposer IS
-        // the partner, so a forged acceptance from the proposer
-        // would pass a partner check.
+        // A vote is sender-bound: the voter must be a roster
+        // member other than me. The proposer can never vote on
+        // their own suggestion — on a receiver's phone the
+        // proposer IS a roster member, so a forged vote naming
+        // the proposer must fail here as well as in the tally
+        // (eligible voters exclude the proposer by construction).
         if (!isFromPartner(decisionUserId)) return;
         if (isDuplicate(payload.eventId)) return;
-        if (routeProposalRef.current?.proposerUserId === decisionUserId) return;
+        if (decision !== 'accepted' && decision !== 'rejected') return;
+        if (typeof proposalId !== 'string' || !proposalId) return;
 
-        // The decision that matters arrives on the PROPOSER's phone
-        // (broadcast self:false — the decider never hears their own
-        // decision). The proposer switched optimistically when
-        // proposing and recorded the outgoing proposal; match the
-        // decision against THAT. The old handler matched only the
-        // incoming-proposal slot, which is empty on the proposer,
-        // so every decision was dropped: rejection never reverted
-        // the proposer and acceptance never confirmed.
+        // Local-decide + tally: only the proposer's device
+        // tallies. A vote NEVER reroutes or reverts anyone —
+        // each driver already decided for their own car, and
+        // the proposer keeps the route they chose regardless of
+        // how the tally lands. Other receivers ignore votes.
         const outgoing = outgoingRouteProposalRef.current;
-        const action = routeDecisionApplyAction({
-          outgoingProposalId: outgoing?.proposalId,
-          decisionProposalId: proposalId,
-          decision,
-          alreadyDecidedProposalIds: decidedRouteProposalIdsRef.current,
-        });
-        if (action === 'ignore' || !outgoing) {
-          // Unknown / stale / duplicate decision: never clear or
-          // accept state for a proposal this device did not make
-          // (F8 residual), and never apply one twice.
-          return;
-        }
-        decidedRouteProposalIdsRef.current.add(proposalId);
-        if (decidedRouteProposalIdsRef.current.size > 50) {
-          const arr = Array.from(decidedRouteProposalIdsRef.current);
-          decidedRouteProposalIdsRef.current = new Set(arr.slice(arr.length - 25));
-        }
-        dispatch({ type: 'SET_OUTGOING_ROUTE_PROPOSAL', payload: null });
-        // Drive screen consumes this once: accepted keeps/re-applies
-        // the proposed corridor, rejected reverts to the route held
-        // before proposing (map line, ETA and navigation all derive
-        // from that one selection).
+        if (!outgoing || outgoing.proposalId !== proposalId) return;
+        if (!outgoing.eligibleVoterIds.includes(decisionUserId)) return;
+        if (outgoing.votes[decisionUserId]) return; // first vote wins
+
         dispatch({
-          type: 'SET_ROUTE_DECISION_OUTCOME',
-          payload: {
-            proposalId,
-            decision,
-            identity: outgoing.identity,
-            previousIdentity: outgoing.previousIdentity,
-            at: Date.now(),
-          },
+          type: 'APPLY_ROUTE_PROPOSAL_VOTE',
+          payload: { proposalId, voterId: decisionUserId, decision },
         });
 
-        if (decision === 'accepted') {
-          dispatch({
-            type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE',
-            payload: {
-              proposalId,
-              summary: alternativeRouteSummary || outgoing.identity.summary || 'Alternative Route',
-            },
-          });
-          notify({
-            id: `route-acc-${proposalId}`,
-            type: 'route',
-            priority: 'normal',
-            title: 'Route Accepted',
-            message: `${decisionUserName || 'Partner'} accepted the new route!`,
-            duration: 5000,
-          });
-          interruptionEvent(
-            'route_changed',
-            'accepted the new route',
-            `route-acc:${proposalId}`,
-            { actorId: decisionUserId, actorName: decisionUserName }
-          );
-        } else {
-          dispatch({ type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE', payload: null });
-          notify({
-            id: `route-rej-${proposalId}`,
-            type: 'route',
-            priority: 'normal',
-            title: 'Route Kept',
-            message: `${decisionUserName || 'Partner'} kept the existing route — switching back.`,
-            duration: 4000,
-          });
-          interruptionEvent(
-            'route_changed',
-            'kept the existing route',
-            `route-rej:${proposalId}`,
-            { actorId: decisionUserId, actorName: decisionUserName }
-          );
-        }
+        const voterName = rosterNameFor(
+          decisionUserId,
+          payload.decisionUserName || 'Driver'
+        );
+        const acceptedCount =
+          Object.values(outgoing.votes).filter((v) => v === 'accepted')
+            .length + (decision === 'accepted' ? 1 : 0);
+        notify({
+          id: `route-vote-${proposalId}-${decisionUserId}`,
+          type: 'route',
+          priority: 'normal',
+          title: 'Route Suggestion',
+          message:
+            decision === 'accepted'
+              ? `${voterName} switched their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`
+              : `${voterName} kept their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`,
+          duration: 4000,
+        });
+        interruptionEvent(
+          'route_changed',
+          decision === 'accepted'
+            ? `switched their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`
+            : `kept their route · ${acceptedCount} of ${outgoing.eligibleVoterIds.length} accepted`,
+          `route-vote:${proposalId}:${decisionUserId}`,
+          { actorId: decisionUserId, actorName: voterName }
+        );
       });
 
       // ── Navigation start/stop sync ────────────────────────────
@@ -4018,6 +4460,33 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromParticipant(payload.sourceUserId)) return;
         reconcileMembership();
+        // Payer may have left: re-verify so the server grace grant
+        // (to session end) replaces the payer-present grant.
+        if (activeSessionIdRef.current) {
+          verifyPartnerProGrant(activeSessionIdRef.current, { force: true });
+        }
+        // Leaver was holding the music lease: backdate tick
+        // silence so the deterministic election claims promptly
+        // instead of waiting out the full silence window.
+        if (
+          musicRef.current.tickAuthorityUserId === payload.sourceUserId &&
+          musicRef.current.isPlaying
+        ) {
+          lastAuthorityTickAtRef.current = Date.now() - 6_000;
+        }
+        // Leaver was still expected in my outgoing handshake:
+        // stop waiting for their ready.
+        const hs = outgoingHandshake();
+        if (
+          hs &&
+          !hs.started &&
+          musicRef.current.tickAuthorityUserId === userRef.current?.id
+        ) {
+          applyHandshakeDecision(
+            hs,
+            recordDeclined(hs, payload.sourceUserId, expectedReceiverIds(), Date.now())
+          );
+        }
       });
 
       // Host code controls, mirrored to the group so every phone
@@ -4047,7 +4516,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
       });
 
-      // ── Host Pro grant (host pays, partner free) ─────────────
+      // ── Group Pro grant (any member pays, group rides free) ─────────────
       // R3-1: the broadcast is only a HINT. Sender-bound like every
       // other handler, then the backend verifies against the
       // webhook-fed pro_entitlements table — a claimed expiry alone
@@ -4104,27 +4573,24 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       });
 
       // ── Vibe sent ─────────────────────────────────────────────
+      // Targeting: absent target = Everyone (old builds too); a
+      // vibe targeted at another member is dropped BEFORE sound/
+      // throttle/notification so it never buzzes the wrong car.
       channel.on('broadcast', { event: 'vibe_sent' }, ({ payload }) => {
-        const senderId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
-        if (!isFromPartner(senderId)) return;
+        const sourceUserId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
+        if (!isFromPartner(sourceUserId)) return;
+        const targetUserId = normalizeVibeTarget(
+          (payload as { targetUserId?: unknown } | null)?.targetUserId
+        );
+        if (!vibeIsForMe(targetUserId, userRef.current?.id)) return;
+        if (targetUserId && targetUserId === sourceUserId) return;
         if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
-        // Targeted vibe (group drives): addressed to one driver —
-        // everyone else drops it entirely (no sound, no overlay, no
-        // notification). No target = everyone.
-        const targetUserId = (payload as { targetUserId?: unknown } | null)
-          ?.targetUserId;
-        if (
-          typeof targetUserId === 'string' &&
-          targetUserId &&
-          targetUserId !== userRef.current?.id
-        ) {
-          return;
-        }
         // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
         const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
         if (!vibe) return;
-        if (!vibeAllowed(typeof senderId === 'string' ? senderId : '')) return;
+        if (!vibeAllowed(typeof sourceUserId === 'string' ? sourceUserId : '')) return;
         playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
+        const sender = rosterRecordFor(sourceUserId);
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -4132,46 +4598,44 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             type: vibe.message ? 'message' : 'vibe',
             emoji: vibe.emoji,
             message: vibe.message || undefined,
-            fromName: vibe.userName,
+            fromName: rosterNameFor(sourceUserId, vibe.userName),
+            fromUserId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            fromColorIndex: sender?.colorIndex ?? null,
+            targetedAtMe: Boolean(targetUserId),
           },
         });
         interruptionEvent(
           'vibe_message',
           vibe.message || (vibe.emoji ? `${vibe.emoji} vibe` : null),
           (payload as { eventId?: string } | null)?.eventId ||
-            `vibe:${typeof senderId === 'string' ? senderId : ''}:${vibe.emoji ?? ''}:${vibe.message ?? ''}:${Math.floor(Date.now() / 15000)}`,
+            `vibe:${typeof sourceUserId === 'string' ? sourceUserId : ''}:${vibe.emoji ?? ''}:${vibe.message ?? ''}:${Math.floor(Date.now() / 15000)}`,
           {
-            actorId: typeof senderId === 'string' ? senderId : null,
+            actorId: typeof sourceUserId === 'string' ? sourceUserId : null,
             actorName: vibe.userName,
-            audience:
-              typeof targetUserId === 'string' && targetUserId
-                ? 'targeted'
-                : participantsRef.current.length > 2
-                  ? 'everyone'
-                  : undefined,
+            audience: targetUserId
+              ? 'targeted'
+              : participantsRef.current.length > 2
+                ? 'everyone'
+                : undefined,
           }
         );
       });
 
       // ── Quick message ─────────────────────────────────────────
       channel.on('broadcast', { event: 'quick_message' }, ({ payload }) => {
-        const senderId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
-        if (!isFromPartner(senderId)) return;
+        const sourceUserId = (payload as { sourceUserId?: unknown } | null)?.sourceUserId;
+        if (!isFromPartner(sourceUserId)) return;
+        const targetUserId = normalizeVibeTarget(
+          (payload as { targetUserId?: unknown } | null)?.targetUserId
+        );
+        if (!vibeIsForMe(targetUserId, userRef.current?.id)) return;
+        if (targetUserId && targetUserId === sourceUserId) return;
         if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
-        // Targeted message: same drop-for-non-targets rule as vibes.
-        const targetUserId = (payload as { targetUserId?: unknown } | null)
-          ?.targetUserId;
-        if (
-          typeof targetUserId === 'string' &&
-          targetUserId &&
-          targetUserId !== userRef.current?.id
-        ) {
-          return;
-        }
         const note = sanitizePartnerVibe(payload, 'emoji');
         if (!note || !note.message) return;
-        if (!vibeAllowed(typeof senderId === 'string' ? senderId : '')) return;
+        if (!vibeAllowed(typeof sourceUserId === 'string' ? sourceUserId : '')) return;
         playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
+        const sender = rosterRecordFor(sourceUserId);
         dispatch({
           type: 'SET_LAST_VIBE',
           payload: {
@@ -4179,23 +4643,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             type: 'message',
             emoji: note.emoji || '💬',
             message: note.message,
-            fromName: note.userName,
+            fromName: rosterNameFor(sourceUserId, note.userName),
+            fromUserId: typeof sourceUserId === 'string' ? sourceUserId : null,
+            fromColorIndex: sender?.colorIndex ?? null,
+            targetedAtMe: Boolean(targetUserId),
           },
         });
         interruptionEvent(
           'vibe_message',
           note.message,
           (payload as { eventId?: string } | null)?.eventId ||
-            `msg:${typeof senderId === 'string' ? senderId : ''}:${note.message}:${Math.floor(Date.now() / 15000)}`,
+            `msg:${typeof sourceUserId === 'string' ? sourceUserId : ''}:${note.message}:${Math.floor(Date.now() / 15000)}`,
           {
-            actorId: typeof senderId === 'string' ? senderId : null,
+            actorId: typeof sourceUserId === 'string' ? sourceUserId : null,
             actorName: note.userName,
-            audience:
-              typeof targetUserId === 'string' && targetUserId
-                ? 'targeted'
-                : participantsRef.current.length > 2
-                  ? 'everyone'
-                  : undefined,
+            audience: targetUserId
+              ? 'targeted'
+              : participantsRef.current.length > 2
+                ? 'everyone'
+                : undefined,
           }
         );
       });
@@ -4350,6 +4816,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             destinationLat?: number | null;
             destinationLng?: number | null;
             destinationVersion?: number;
+            destinationSetBy?: string | null;
+            destinationSetAt?: string | null;
             participants?: unknown;
             maxParticipants?: number;
             codeLocked?: boolean;
@@ -4497,7 +4965,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             if (!current || current.lat !== serverDest.lat || current.lng !== serverDest.lng || current.name !== serverDest.name) {
               dispatch({
                 type: 'SET_MY_DESTINATION',
-                payload: { destination: serverDest, version: serverSession.destinationVersion },
+                payload: {
+                  destination: serverDest,
+                  version: serverSession.destinationVersion,
+                  lastChange: serverSession.destinationSetBy
+                    ? {
+                        userId: serverSession.destinationSetBy,
+                        displayName:
+                          effectiveEntries.find(
+                            (e) => e.userId === serverSession.destinationSetBy
+                          )?.displayName ?? 'Driver',
+                        atMs: serverSession.destinationSetAt
+                          ? new Date(serverSession.destinationSetAt).getTime()
+                          : Date.now(),
+                        kind: 'set' as const,
+                      }
+                    : undefined,
+                },
               });
               // Catch-up path: a destination changed while we were
               // backgrounded/offline and the broadcast was missed.
@@ -4521,7 +5005,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             // e.g. partner cleared it while we were offline. Trust the server.
             // (Version 0 + no name means one was never saved; a just-set local
             // destination whose save is still in flight must not be wiped.)
-            dispatch({ type: 'SET_MY_DESTINATION', payload: { destination: null } });
+            dispatch({
+              type: 'SET_MY_DESTINATION',
+              payload: {
+                destination: null,
+                lastChange: serverSession.destinationSetBy
+                  ? {
+                      userId: serverSession.destinationSetBy,
+                      displayName:
+                        effectiveEntries.find(
+                          (e) => e.userId === serverSession.destinationSetBy
+                        )?.displayName ?? 'Driver',
+                      atMs: serverSession.destinationSetAt
+                        ? new Date(serverSession.destinationSetAt).getTime()
+                        : Date.now(),
+                      kind: 'cleared' as const,
+                    }
+                  : undefined,
+              },
+            });
             interruptionEvent(
               'destination_changed',
               'destination cleared',
@@ -5793,20 +6295,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Solo migration: purely local. Candidates are resolved BEFORE
   // anything is prepared — resolution is network reads only, so a
   // song with no safe copy leaves the fragile player untouched.
+  // Phase 3A: this is now the FIRST move for every device, group
+  // or paired. The old paired migration re-invited the whole group
+  // on every backgrounding (at 5 devices: four auto-accepts, four
+  // safe-copy resolves and a group restart because ONE phone went
+  // in a pocket). A local safe copy keeps this device — authority
+  // or receiver — in the same event, following/issuing the same
+  // ticks; nobody else is disturbed. Elapsed prepare time is
+  // added to the start position so the copy rejoins where the
+  // group is now, not where it was when the position was captured.
   const migrateSoloToSafePath = useCallback(
-    async (song: Song, positionMs: number): Promise<boolean> => {
+    async (song: Song, positionMs: number, capturedAtMs?: number): Promise<boolean> => {
       const candidates = await resolveBackgroundSafeCandidates(song);
       for (const candidate of candidates) {
         if (musicRef.current.currentSong?.id !== song.id) return false;
         const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
         if (!prepared) continue;
-        const started = await audioService.playPreparedAudio(song.id, positionMs);
+        const elapsedMs = capturedAtMs ? Math.max(0, Date.now() - capturedAtMs) : 0;
+        const started = await audioService.playPreparedAudio(
+          song.id,
+          positionMs + elapsedMs
+        );
         if (!started) continue;
         dispatch({
           type: 'SET_PATH_OVERRIDE',
           payload: { songId: song.id, path: candidate.path, label: candidate.label },
         });
         dispatch({ type: 'SET_PLAYING', payload: true });
+        playbackStartedAtRef.current = Date.now();
         return true;
       }
       return false;
@@ -5814,102 +6330,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     []
   );
 
-  // Paired migration: a fresh music_invite for the SAME song, flagged
-  // pathSwitch/forcedSafePath so receivers auto-accept and resolve
-  // THEIR OWN safe copy (devices may legitimately land on different
-  // safe providers — Connect is per-device, and the tick system
-  // already applies per-provider thresholds on the receiving side).
-  // This device prepares its own safe copy first, exactly like a
-  // fresh selection, and becomes the event's sender/authority.
-  const initiatePairedMigration = useCallback(
-    async (song: Song, positionMs: number): Promise<boolean> => {
-      const channel = channelRef.current;
-      const user = userRef.current;
-      if (!channel || !user) return false;
-
-      const candidates = await resolveBackgroundSafeCandidates(song);
-      let chosen: SafeTrackCandidate | null = null;
-      for (const candidate of candidates) {
-        if (musicRef.current.currentSong?.id !== song.id) return false;
-        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
-        if (prepared) {
-          chosen = candidate;
-          break;
-        }
-      }
-      if (!chosen) return false;
-
-      const eventId = newEventId('music-mig');
-      const nextSeq = musicEventSeqRef.current + 1;
-      // Stash the fragile player's position for the music_ready
-      // handler (see migrationStartRef) before the state resets
-      // below make this device look like a fresh selection at 0.
-      migrationStartRef.current = { eventId, positionMs };
-      dispatch({ type: 'SET_CURRENT_SONG', payload: song });
-      dispatch({ type: 'SET_PLAYING', payload: false });
-      dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-      dispatch({ type: 'SET_TICK_AUTHORITY', payload: user.id });
-      dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
-      dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
-      dispatch({
-        type: 'SET_PATH_OVERRIDE',
-        payload: { songId: song.id, path: chosen.path, label: chosen.label },
-      });
-      broadcastMusicInvite(
-        channel,
-        song,
-        positionMs,
-        user.displayName || 'Driver',
-        user.id,
-        eventId,
-        nextSeq,
-        clockOffsetMsRef.current,
-        { pathSwitch: true, forcedSafePath: true }
-      );
-
-      // If the partner never readies (an old build treats the
-      // migration as a normal invite and its prompt goes unanswered),
-      // start the safe copy solo at the stashed position instead of
-      // sitting in 'syncing' — the same escape hatch the selection
-      // flow's invite timeout provides.
-      if (migrationFallbackTimerRef.current) {
-        clearTimeout(migrationFallbackTimerRef.current);
-      }
-      migrationFallbackTimerRef.current = setTimeout(async () => {
-        migrationFallbackTimerRef.current = null;
-        const m = musicRef.current;
-        if (m.activeEventId !== eventId || m.isPlaying || m.syncStatus !== 'syncing') {
-          return;
-        }
-        const stash = migrationStartRef.current;
-        migrationStartRef.current = null;
-        const started = await audioService.playPreparedAudio(
-          song.id,
-          stash?.positionMs ?? positionMs
-        );
-        if (started) {
-          dispatch({ type: 'SET_PLAYING', payload: true });
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-        } else {
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-        }
-      }, 10000);
-      return true;
-    },
-    []
-  );
-
   const runBackgroundMigration = useCallback(
     async (backgroundedAt: number): Promise<void> => {
-      // The debounce fired, but the app may have come back already
-      // (an 'active' event cancels the timer; this is the
-      // belt-and-braces check for races between the two).
       if (RNAppState.currentState === 'active') return;
       const music = musicRef.current;
       const song = music.currentSong;
-      // Playing only: a paused track has nothing to rescue, and
-      // migrating it would restart audio the user deliberately
-      // stopped.
       if (!song || !music.isPlaying) return;
 
       const lastAttempt = migrationAttemptRef.current;
@@ -5922,33 +6347,59 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       migrationAttemptRef.current = { songId: song.id, backgroundedAt };
 
-      // Only the fragile WebView path needs rescuing. If a safe copy
-      // is already the playing instance this returns a safe path and
-      // we stop here — a migration never re-fires for its own track.
       const active = audioService.getActiveTrack();
       if (!active || active.songId !== song.id) return;
       if (getEffectivePlaybackPath() !== 'youtube-webview') return;
       if (music.pathOverride?.songId === song.id) return;
 
-      // Capture the position BEFORE any prepare: preparing the safe
-      // copy replaces the fragile player, whose position is the
-      // continuity the migration exists to preserve.
+      const capturedAtMs = Date.now();
       const positionMs = await audioService.getPosition().catch(() => 0);
       if (musicRef.current.currentSong?.id !== song.id) return;
 
-      const paired =
-        !!partnerRef.current?.isConnected && !!channelRef.current && !!userRef.current;
-      const migrated = paired
-        ? await initiatePairedMigration(song, positionMs)
-        : await migrateSoloToSafePath(song, positionMs);
-      if (!migrated) {
-        // No safe copy on this device. Nothing else to do now — the
-        // fragile path keeps playing for as long as the OS lets it —
-        // but the user is owed the explanation when they return.
-        pendingSafePathNoticeRef.current = song.id;
+      // Targeted migration (Phase 3A): local safe copy first,
+      // whoever holds the lease. Authority keeps ticking from the
+      // safe copy; a receiver keeps following the authority.
+      const migrated = await migrateSoloToSafePath(song, positionMs, capturedAtMs);
+      if (migrated) return;
+
+      // No safe copy on this device. Only the authority's death
+      // hurts the group: hand the lease to the deterministic
+      // successor instead of re-inviting everyone. A receiver with
+      // no safe copy simply risks its own playback; the group
+      // plays on and ticks resync it if it survives.
+      const channel = channelRef.current;
+      const user = userRef.current;
+      const eventId = musicRef.current.activeEventId;
+      if (
+        channel &&
+        user &&
+        eventId &&
+        musicRef.current.tickAuthorityUserId === user.id
+      ) {
+        const successor = participantsRef.current.find(
+          (r) => r.userId !== user.id
+        );
+        if (successor) {
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_authority_handover',
+              payload: {
+                eventId,
+                songId: song.id,
+                fromUserId: user.id,
+                toUserId: successor.userId,
+                serverTimestamp: Date.now() + clockOffsetMsRef.current,
+              },
+            })
+            .catch(() => {});
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successor.userId });
+          lastAuthorityTickAtRef.current = Date.now();
+        }
       }
+      pendingSafePathNoticeRef.current = song.id;
     },
-    [initiatePairedMigration, migrateSoloToSafePath]
+    [migrateSoloToSafePath]
   );
 
   useEffect(() => {
@@ -6003,6 +6454,71 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     };
   }, [runBackgroundMigration, notify]);
+
+  // ── Lease election (Phase 3A) ─────────────────────────────────
+  // Authority silent >5s while playing (dead phone, killed app,
+  // left without a broadcast): the deterministic successor claims
+  // the lease, broadcasts the claim, and persists the snapshot so
+  // reconnects install the new holder. Rank-staggered so a dead
+  // successor does not block the next member. Local 1s check, no
+  // network until a claim actually fires.
+  const electionSessionId = state.session?.id ?? null;
+  useEffect(() => {
+    if (!electionSessionId) return;
+    const timer = setInterval(() => {
+      const music = musicRef.current;
+      const me = userRef.current?.id;
+      const authority = music.tickAuthorityUserId;
+      if (!me || !authority || authority === me) return;
+      if (!music.isPlaying || !music.currentSong || !music.activeEventId) return;
+      const silenceMs =
+        Date.now() -
+        (lastAuthorityTickAtRef.current || playbackStartedAtRef.current || Date.now());
+      const claimant = electionClaimant(
+        participantsRef.current.map((r) => r.userId),
+        authority,
+        silenceMs
+      );
+      if (claimant !== me) return;
+      const channel = channelRef.current;
+      if (!channel) return;
+      const { activeEventId: eventId, currentSong: song } = music;
+      dispatch({ type: 'SET_TICK_AUTHORITY', payload: me });
+      lastAuthorityTickAtRef.current = Date.now();
+      lastReceivedTickSeqRef.current = 0;
+      localTickSequenceRef.current = 0;
+      channel
+        .send({
+          type: 'broadcast',
+          event: 'music_lease_claim',
+          payload: {
+            eventId,
+            songId: song.id,
+            authorityUserId: me,
+            previousAuthorityUserId: authority,
+            serverTimestamp: Date.now() + clockOffsetMsRef.current,
+          },
+        })
+        .catch(() => {});
+      void audioService
+        .getPosition()
+        .catch(() => music.positionMs)
+        .then((positionMs) =>
+          persistAuthoritativeMusicState(electionSessionId, {
+            eventId,
+            eventSeq: musicEventSeqRef.current,
+            songId: song.id,
+            songMetadata: song,
+            playbackAuthorityUserId: me,
+            requestingUserId: me,
+            positionMs,
+            isPlaying: true,
+          })
+        );
+      logMusicSync('music_lease_claimed_election', { eventId });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [electionSessionId, persistAuthoritativeMusicState, logMusicSync]);
 
   // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
@@ -6643,9 +7159,9 @@ export function broadcastVibe(
   userName: string,
   message?: string,
   sourceUserId?: string,
-  // Group drives: address the vibe to one driver; receivers who
-  // are not the target drop it. Undefined = everyone (classic).
-  targetUserId?: string
+  // Null/absent = Everyone (the default). A member id targets
+  // exactly that driver; other receivers drop it silently.
+  targetUserId?: string | null
 ): Promise<BroadcastSendResult> {
   return sendOrQueue(
     channel,
@@ -6658,7 +7174,7 @@ export function broadcastVibe(
       sourceUserId,
       ...(targetUserId ? { targetUserId } : null),
     },
-    `vibe:${targetUserId ?? 'everyone'}:${emoji}:${message ?? ''}`
+    `vibe:${emoji}:${message ?? ''}:${targetUserId ?? 'everyone'}`
   );
 }
 
@@ -6668,7 +7184,7 @@ export function broadcastMessage(
   userName: string,
   emoji?: string,
   sourceUserId?: string,
-  targetUserId?: string
+  targetUserId?: string | null
 ): Promise<BroadcastSendResult> {
   return sendOrQueue(
     channel,
@@ -6681,7 +7197,7 @@ export function broadcastMessage(
       sourceUserId,
       ...(targetUserId ? { targetUserId } : null),
     },
-    `msg:${targetUserId ?? 'everyone'}:${message}`
+    `msg:${message}:${targetUserId ?? 'everyone'}`
   );
 }
 
@@ -6804,6 +7320,9 @@ export function broadcastMusicInvite(
   options?: { pathSwitch?: boolean; forcedSafePath?: boolean }
 ): void {
   const actualEventId = eventId || newEventId('music-inv');
+  // Selector registers the outgoing group handshake (ready-set,
+  // hybrid timeout, start-once) before the invite goes out.
+  registerOutgoingInvite(actualEventId, song.id, Date.now(), userId, eventSeq ?? 1);
   channel.send({
     type: 'broadcast',
     event: 'music_invite',
@@ -6815,6 +7334,8 @@ export function broadcastMusicInvite(
       audioUrl: song.audioUrl,
       userName,
       sourceUserId: userId,
+      // Lease transfer on select: selector is tick authority.
+      authorityUserId: userId,
       positionMs,
       serverTimestamp: Date.now() + clockOffsetMs,
       // Background-safe migration flags (PR #23). Spread in ONLY

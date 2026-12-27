@@ -2,7 +2,7 @@
  * ProPaywallModal.tsx
  *
  * Parallel Drive Pro paywall (PR #43, approved 2026-12-19):
- * host-only pays, partner free. Trip Pass prepaid tiers
+ * any one member pays, the whole group (up to 5) rides free. Trip Pass prepaid tiers
  * (3-day ₹79 / 1-week ₹149, top-ups stack, no auto-renew),
  * Monthly ₹149, Yearly ₹999.
  * Checkout is Razorpay web checkout (UPI/cards) opened in the
@@ -232,8 +232,9 @@ export default function ProPaywallModal({
             </View>
             <Text style={[styles.title, { color: colors.onSurface }]}>Parallel Drive Pro</Text>
             <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-              You pay, your partner rides free. Spotify & YouTube music sync for
-              both cars — core driving together stays free for everyone.
+              One person pays, everyone in the drive rides free — up to 5
+              cars. Spotify & YouTube music sync for the whole group; core
+              driving together stays free for everyone.
             </Text>
             {alreadyProUntil != null && (
               <Text style={[styles.alreadyPro, { color: isDark ? colors.mint : colors.moss }]}>
@@ -362,8 +363,9 @@ export default function ProPaywallModal({
               Every plan here is one payment with no auto-renew and no trial;
               access starts once payment is verified and top-ups add days on
               top. (Yearly bought through Google Play, where offered, includes
-              a 7-day free trial and auto-renews there instead.) Spotify
-              control needs Spotify Premium. Your partner never needs to pay.
+              a 7-day free trial and auto-renews there instead.) Nobody else
+              in your group needs to pay. Spotify control needs each
+              driver's own Spotify Premium.
             </Text>
             <View style={styles.legalRow}>
               <TouchableOpacity onPress={() => Linking.openURL(TERMS_URL).catch(() => {})}>

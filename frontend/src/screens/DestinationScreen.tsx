@@ -303,7 +303,17 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
           dispatch({
             type: 'SET_MY_DESTINATION',
-            payload: destPayload,
+            payload: {
+              destination: destPayload,
+              lastChange: appState.user
+                ? {
+                    userId: appState.user.id,
+                    displayName: trustedDisplayName,
+                    atMs: Date.now(),
+                    kind: 'set' as const,
+                  }
+                : null,
+            },
           });
 
           // setupChannel is idempotent per session now (returns the live

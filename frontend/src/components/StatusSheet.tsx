@@ -19,6 +19,7 @@ import { useChannel, useAppSelector, broadcastVibe, broadcastMessage } from '../
 import { useNotification } from '../context/NotificationContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import { VIBE_EMOJI } from '../utils/vibes';
+import { participantColor } from '../utils/participants';
 
 import AppIcon, { IconName } from './AppIcon';
 
@@ -102,9 +103,18 @@ const VIBE_TINTS: Record<
 // text is the content, a per-note emoji picker was clutter.
 const NOTE_EMOJI = '💬';
 
+export interface VibeTarget {
+  userId: string;
+  displayName: string;
+  colorIndex: number;
+}
+
 interface Props {
   visible: boolean;
   onClose: () => void;
+  /** Other group members. With more than one, a target picker
+   *  shows (default Everyone); with one, Everyone is that driver. */
+  targets?: VibeTarget[];
   /** Reopen after a failed send (PR #34). Without it a failure only
    *  toasts; the drive screen passes its open setter. */
   onReopen?: () => void;
@@ -112,8 +122,16 @@ interface Props {
   initialSelectedId?: string;
   /** Resolve true when the broadcast was accepted. The sheet closes
    *  immediately on tap and reopens + toasts if this resolves false. */
-  onSendVibe?: (emoji: string, label: string) => Promise<boolean> | boolean;
-  onSendMessage?: (message: string, emoji?: string) => Promise<boolean> | boolean;
+  onSendVibe?: (
+    emoji: string,
+    label: string,
+    targetUserId?: string | null
+  ) => Promise<boolean> | boolean;
+  onSendMessage?: (
+    message: string,
+    emoji?: string,
+    targetUserId?: string | null
+  ) => Promise<boolean> | boolean;
 }
 
 // How far below the screen the sheet starts / ends its travel when
@@ -124,6 +142,7 @@ export default function StatusSheet({
   visible,
   onClose,
   onReopen,
+  targets,
   partnerName = 'Partner',
   initialSelectedId,
   onSendVibe,
@@ -137,6 +156,11 @@ export default function StatusSheet({
   const { keyboardHeight } = useKeyboardHeight();
 
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? null);
+  // Vibe target: null = Everyone (the default, reset on each open
+  // so a one-off targeted vibe never silently sticks).
+  const [targetUserId, setTargetUserId] = useState<string | null>(null);
+  const targetName =
+    targets?.find((t) => t.userId === targetUserId)?.displayName ?? null;
   const [customText, setCustomText] = useState('');
   // A send is in flight: tiles/send disable and repeat taps are
   // ignored (double-tap protection). The ref guards synchronously,
@@ -181,6 +205,7 @@ export default function StatusSheet({
     if (visible) {
       setRendered(true);
       setSelectedId(initialSelectedId ?? null);
+      setTargetUserId(null);
       // customText is deliberately NOT reset here: a draft survives
       // close/reopen, and a failed note send reopens with its text
       // intact. It clears only after a successful send.
@@ -260,10 +285,10 @@ export default function StatusSheet({
       const sendPromise = (async (): Promise<boolean> => {
         try {
           if (onSendVibe) {
-            return await onSendVibe(item.emoji, item.label);
+            return await onSendVibe(item.emoji, item.label, targetUserId);
           }
           if (!channel) return false;
-          const result = await broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id);
+          const result = await broadcastVibe(channel, item.emoji, appState.user?.displayName || 'Driver', undefined, appState.user?.id, targetUserId);
           return result === 'ok';
         } catch {
           return false;
@@ -279,7 +304,7 @@ export default function StatusSheet({
         onReopen?.();
       }
     },
-    [channel, appState.user?.displayName, appState.user?.id, onSendVibe, onClose, onReopen, notifySendFailed]
+    [channel, appState.user?.displayName, appState.user?.id, onSendVibe, onClose, onReopen, notifySendFailed, targetUserId]
   );
 
   // Handle sending custom text message (same immediate-close flow;
@@ -297,10 +322,10 @@ export default function StatusSheet({
     const sendPromise = (async (): Promise<boolean> => {
       try {
         if (onSendMessage) {
-          return await onSendMessage(trimmed, NOTE_EMOJI);
+          return await onSendMessage(trimmed, NOTE_EMOJI, targetUserId);
         }
         if (!channel) return false;
-        const result = await broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id);
+        const result = await broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id, targetUserId);
         return result === 'ok';
       } catch {
         return false;
@@ -318,7 +343,7 @@ export default function StatusSheet({
       notifySendFailed('note');
       onReopen?.();
     }
-  }, [customText, onSendMessage, channel, appState.user?.displayName, appState.user?.id, onClose, onReopen, notifySendFailed]);
+  }, [customText, onSendMessage, channel, appState.user?.displayName, appState.user?.id, onClose, onReopen, notifySendFailed, targetUserId]);
 
   const canSend = customText.trim().length > 0 && !sending;
 
@@ -378,7 +403,11 @@ export default function StatusSheet({
             <View style={styles.headerTextContainer}>
               <Text style={[styles.title, { color: colors.onBackground }]}>Send a vibe</Text>
               <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-                {`To ${partnerName}`}
+                {targets && targets.length > 1
+                  ? targetName
+                    ? `To ${targetName} only`
+                    : 'To everyone in this drive'
+                  : `To ${partnerName}`}
               </Text>
             </View>
             <TouchableOpacity
@@ -401,6 +430,82 @@ export default function StatusSheet({
               <AppIcon name="close" size={16} color={colors.onBackground} />
             </TouchableOpacity>
           </View>
+
+          {/* ── Target picker (group only; default Everyone) ── */}
+          {targets && targets.length > 1 ? (
+            <View style={styles.targetRow}>
+              <TouchableOpacity
+                onPress={() => setTargetUserId(null)}
+                style={[
+                  styles.targetChip,
+                  {
+                    backgroundColor:
+                      targetUserId === null
+                        ? colors.cobalt
+                        : isDark
+                          ? 'rgba(255, 255, 255, 0.06)'
+                          : '#F4F6FC',
+                    borderColor:
+                      targetUserId === null ? colors.cobalt : colors.divider,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: targetUserId === null }}
+                accessibilityLabel="Send to everyone"
+              >
+                <Text
+                  style={[
+                    styles.targetChipText,
+                    {
+                      color:
+                        targetUserId === null ? '#FFFFFF' : colors.onBackground,
+                    },
+                  ]}
+                >
+                  Everyone
+                </Text>
+              </TouchableOpacity>
+              {targets.map((target) => {
+                const selected = targetUserId === target.userId;
+                const color = participantColor(target, { isDark });
+                return (
+                  <TouchableOpacity
+                    key={target.userId}
+                    onPress={() => setTargetUserId(target.userId)}
+                    style={[
+                      styles.targetChip,
+                      {
+                        backgroundColor: selected
+                          ? colors.cobalt
+                          : isDark
+                            ? 'rgba(255, 255, 255, 0.06)'
+                            : '#F4F6FC',
+                        borderColor: selected ? colors.cobalt : colors.divider,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`Send only to ${target.displayName}`}
+                  >
+                    <View
+                      style={[styles.targetDot, { backgroundColor: color }]}
+                    />
+                    <Text
+                      style={[
+                        styles.targetChipText,
+                        {
+                          color: selected ? '#FFFFFF' : colors.onBackground,
+                        },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {target.displayName}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          ) : null}
 
           {/* ── Quick Vibes (first — the 1-tap path is the point) ── */}
           <View style={styles.grid}>
@@ -476,7 +581,7 @@ export default function StatusSheet({
           >
             <TextInput
               style={[styles.noteInput, { color: colors.onBackground }]}
-              placeholder={`Type a note to ${partnerName}...`}
+              placeholder={`Type a note to ${targetName ?? (targets && targets.length > 1 ? 'everyone' : partnerName)}...`}
               placeholderTextColor={isDark ? 'rgba(255, 255, 255, 0.38)' : 'rgba(10, 18, 48, 0.4)'}
               value={customText}
               onChangeText={setCustomText}
@@ -588,6 +693,31 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  targetRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: Spacing.md,
+  },
+  targetChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  targetDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  targetChipText: {
+    ...Typography.bodySm,
+    fontSize: 13,
+    fontWeight: '700',
   },
   grid: {
     flexDirection: 'row',

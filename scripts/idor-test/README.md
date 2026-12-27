@@ -158,6 +158,14 @@ script hints at this when it happens.
   leave deletes their participant + location rows and ends their
   access; host leave transfers host to the longest-present member
   (role/colour 0/mirror); last member leaving ends the session.
+- **Phase 3A group music + Pro:** member 3 posts music-state as
+  selector/lease holder and the group reads that authority back;
+  outsider music-state read/write and pro-grant are denied; claiming
+  an outsider as playback authority resolves to the participant
+  actor; member-3 pro-grant is answered with a group/grace-aware
+  source; `session_pro_grace` direct select/insert is denied to
+  members and outsiders alike (backend-only, fail-closed RLS);
+  ex-member music-state/pro-grant after leaving are denied.
 - **RPCs as outsider:** `save_music_state`, `decide_route_proposal`,
   `update_session_destination`, `join_session_by_code` (also denied to
   a legitimate member directly — service_role only), `leave_session`,
