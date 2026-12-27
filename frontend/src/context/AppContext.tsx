@@ -14,7 +14,13 @@ import { RealtimeChannel } from '@supabase/supabase-js';
 import { AppState as RNAppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
-import { supabase, authFetch } from '../services/supabaseClient';
+import {
+  supabase,
+  authFetch,
+  mintIdentity,
+  resolveIdentity,
+} from '../services/supabaseClient';
+import { startAuthBootstrap } from '../services/authBootstrap';
 import {
   calculateProximity,
   ProximityResult,
@@ -2073,120 +2079,45 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [notify]);
 
   // ── Anonymous Auth ────────────────────────────────────────────
+  // Start-up identity lives in services/authBootstrap.ts: retries on
+  // anything transient, mints only when no identity exists.
   useEffect(() => {
     let mounted = true;
-    let signingIn = false;
-    let autoRetries = 0;
-
-    // After the in-call retries are exhausted, AUTH_READY(null) used to
-    // leave the app on a permanent "Connection unavailable — retrying…"
-    // screen where nothing ever retried. Schedule real retries (bounded)
-    // so the message is true and a transient outage self-heals.
-    function scheduleAutoRetry() {
-      if (!mounted || autoRetries >= 4) return;
-      autoRetries += 1;
-      setTimeout(() => {
-        if (mounted) void signInAnon(1);
-      }, 6000);
-    }
-
-    async function signInAnon(attempt = 1): Promise<void> {
-      if (signingIn || !mounted) return;
-      signingIn = true;
-      try {
-        const { data, error } = await supabase.auth.signInAnonymously();
-        if (!mounted) return;
-        if (error) {
-          if (attempt < 3) {
-            signingIn = false;
-            await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
-            return signInAnon(attempt + 1);
-          }
-          dispatch({ type: 'AUTH_READY', payload: null });
-          scheduleAutoRetry();
-          return;
-        }
-        dispatch({
-          type: 'AUTH_READY',
-          payload: data.user ? { id: data.user.id, displayName: '' } : null,
-        });
-      } catch {
-        signingIn = false;
-        if (attempt < 3) {
-          await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
-          return signInAnon(attempt + 1);
-        }
-        dispatch({ type: 'AUTH_READY', payload: null });
-        scheduleAutoRetry();
-      } finally {
-        signingIn = false;
-      }
-    }
-
-    async function initAuth() {
-      // getSession() reads the keystore (and, for an expired stored
-      // token, performs a network refresh inside the call). It had NO
-      // timeout here: a hung keystore read hung the startup screen
-      // forever. Race it at 6s — a timeout is treated as "no stored
-      // session" and falls through to anonymous sign-in, whose own
-      // retry loop reports honestly if that also fails.
-      const sessionResult = await Promise.race([
-        supabase.auth.getSession(),
-        new Promise<{ data: { session: null } }>((resolve) =>
-          setTimeout(() => resolve({ data: { session: null } }), 6000)
-        ),
-      ]).catch(() => ({ data: { session: null } }));
-      const {
-        data: { session },
-      } = sessionResult;
-
-      if (session?.user && mounted) {
-        // AUTH_READY fires immediately: the display name is only needed
-        // when creating/joining a drive, but this users-table query used
-        // to gate EVERY cold start on a sequential network round-trip.
-        // Fetch it in the background and patch it in when it lands.
-        dispatch({
-          type: 'AUTH_READY',
-          payload: { id: session.user.id, displayName: '' },
-        });
+    const stop = startAuthBootstrap({
+      resolveIdentity,
+      mintIdentity,
+      onAuthChange: (cb) => {
+        const { data } = supabase.auth.onAuthStateChange((event, session) =>
+          cb(event, session?.user?.id ?? null)
+        );
+        return () => data.subscription.unsubscribe();
+      },
+      onUser: (id) => {
+        // Fires immediately: the display name is only needed when
+        // creating/joining a drive, so it is patched in when it lands
+        // instead of gating every cold start on a round-trip.
+        dispatch({ type: 'AUTH_READY', payload: { id, displayName: '' } });
         void (async () => {
           try {
             const { data: userData } = await supabase
               .from('users')
               .select('display_name')
-              .eq('id', session.user.id)
+              .eq('id', id)
               .maybeSingle();
             const name = userData?.display_name ?? '';
-            if (mounted && name) {
-              dispatch({
-                type: 'SET_USER',
-                payload: { id: session.user.id, displayName: name },
-              });
+            if (mounted && name && userRef.current?.id === id) {
+              dispatch({ type: 'SET_USER', payload: { id, displayName: name } });
             }
           } catch {
             // Name stays blank until the user sets it at drive setup.
           }
         })();
-        return;
-      }
-
-      await signInAnon();
-    }
-
-    initAuth();
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!mounted) return;
-      if (!session) {
-        signInAnon().catch(console.warn);
-      }
+      },
+      onUnavailable: () => dispatch({ type: 'AUTH_READY', payload: null }),
     });
-
     return () => {
       mounted = false;
-      subscription.unsubscribe();
+      stop();
     };
   }, []);
 
@@ -6678,6 +6609,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // Security check: verify authenticated user matches stored participant identity
         if (stored.userId !== currentUserId) {
           console.warn('[SessionRecovery] User mismatch. Stored:', stored.userId, 'Current:', currentUserId);
+          await locationService.stopLocationTracking().catch(() => {});
           await clearActiveSession();
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
@@ -6712,6 +6644,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // If session expired, deleted, or access denied -> purge storage and proceed to Home
           if (res.status === 403 || res.status === 404 || res.status === 410) {
             console.log(`[SessionRecovery] Session returned ${res.status}. Purging active session.`);
+            await locationService.stopLocationTracking().catch(() => {});
             await clearActiveSession();
             dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
             return;
@@ -6752,6 +6685,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         if (serverSession.status === 'ended') {
           console.log('[SessionRecovery] Session ended on server. Purging active session.');
+          await locationService.stopLocationTracking().catch(() => {});
           await clearActiveSession();
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
@@ -6770,6 +6704,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         );
         if (!isCreator && !isPartner && !isRosterMember) {
           console.warn('[SessionRecovery] User is not a session participant. Purging storage.');
+          await locationService.stopLocationTracking().catch(() => {});
           await clearActiveSession();
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
@@ -6928,12 +6863,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     }
   }, [state.user?.id, runSessionRecovery]);
 
-  // Automatic storage cleanup when session transitions to null
+  // Storage cleanup when a LIVE session ends. Only the transition
+  // counts: "no session in state" is also what a failed restore looks
+  // like (offline relaunch), and wiping the stored drive then left
+  // Retry with nothing to restore. Recovery clears its own dead ends.
+  const hadSessionRef = useRef(false);
   useEffect(() => {
-    if (state.authReady && state.session === null && state.sessionRecoveryReady) {
+    if (state.session) {
+      hadSessionRef.current = true;
+    } else if (hadSessionRef.current) {
+      hadSessionRef.current = false;
       clearActiveSession().catch(console.warn);
     }
-  }, [state.authReady, state.session, state.sessionRecoveryReady]);
+  }, [state.session]);
 
   // ─── Drive notification (session surface with music controls) ─────
   // The single notification-response listener lives for the provider's

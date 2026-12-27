@@ -1,12 +1,14 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type Session } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import {
   isDefinitiveAuthFailure,
   mayMintIdentity,
   withTimeout,
+  type AuthErrorLike,
   type TokenResolution,
 } from './authIdentity';
+import type { IdentityResolution } from './authBootstrap';
 import {
   AUTH_UNAVAILABLE_BACKOFF_MS,
   REQUEST_TIMEOUT_MS,
@@ -36,67 +38,133 @@ if (!supabaseUrl || !supabaseAnonKey) {
  * migrate it, so existing installs are not signed out by the switch.
  */
 const SECURE_CHUNK_SIZE = 1600;
-const secureAuthStorage = {
+
+// Two slots, one pointer. A write fills the slot that is NOT live and
+// then flips the pointer in a single keystore write, so a kill at any
+// moment leaves either the old session or the new one — overwriting
+// the live chunks in place could leave a mix that parses as nothing,
+// which read as "no session" and cost the user their identity.
+// Pointer `${key}__chunks`: "a:3" / "b:2"; a bare "3" is the older
+// single-slot layout (chunks at `${key}__0`…), still readable.
+type SecureSlot = 'a' | 'b' | 'legacy';
+const MAX_SECURE_CHUNKS = 64;
+
+function parsePointer(raw: string | null): { slot: SecureSlot; count: number } | null {
+  const match = /^(?:([ab]):)?(\d{1,2})$/.exec(raw ?? '');
+  if (!match) return null;
+  return { slot: (match[1] as SecureSlot | undefined) ?? 'legacy', count: Number(match[2]) };
+}
+
+function chunkKey(key: string, slot: SecureSlot, index: number): string {
+  return slot === 'legacy' ? `${key}__${index}` : `${key}__${slot}_${index}`;
+}
+
+async function deleteSlot(key: string, slot: SecureSlot, fromIndex = 0): Promise<void> {
+  for (let i = fromIndex; i < MAX_SECURE_CHUNKS; i++) {
+    if ((await SecureStore.getItemAsync(chunkKey(key, slot, i))) == null) return;
+    await SecureStore.deleteItemAsync(chunkKey(key, slot, i));
+  }
+}
+
+async function writeSecure(key: string, value: string): Promise<void> {
+  const live = parsePointer(await SecureStore.getItemAsync(`${key}__chunks`));
+  const next: SecureSlot = live?.slot === 'a' ? 'b' : 'a';
+  const count = Math.ceil(value.length / SECURE_CHUNK_SIZE);
+  for (let i = 0; i < count; i++) {
+    await SecureStore.setItemAsync(
+      chunkKey(key, next, i),
+      value.slice(i * SECURE_CHUNK_SIZE, (i + 1) * SECURE_CHUNK_SIZE)
+    );
+  }
+  await SecureStore.setItemAsync(`${key}__chunks`, `${next}:${count}`);
+  // The new session is live from here; tidying up is best-effort.
+  try {
+    await deleteSlot(key, next, count);
+    if (live) await deleteSlot(key, live.slot);
+  } catch {
+    // leftovers are overwritten or removed by a later write/sign-out
+  }
+}
+
+/** Reads the stored value; THROWS when the keystore cannot answer. */
+async function readSecure(key: string): Promise<string | null> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const pointer = parsePointer(await SecureStore.getItemAsync(`${key}__chunks`));
+    if (!pointer) break;
+    // Chunks are independent keystore reads — fetch them in parallel:
+    // a sequential loop paid one native round-trip per ~1600 chars on
+    // EVERY getSession().
+    const parts = await Promise.all(
+      Array.from({ length: pointer.count }, (_, i) =>
+        SecureStore.getItemAsync(chunkKey(key, pointer.slot, i))
+      )
+    );
+    if (parts.every((part) => part != null)) return parts.join('');
+    // A concurrent write flipped the slot under us: read again.
+  }
+  const legacy = await AsyncStorage.getItem(key);
+  if (!legacy) return null;
+  try {
+    await writeSecure(key, legacy);
+    await AsyncStorage.removeItem(key);
+  } catch (err) {
+    // Keep the only readable copy; the next read retries the move.
+    console.warn('[supabase] secure storage migration failed:', (err as Error)?.message);
+  }
+  return legacy;
+}
+
+// Writes are serialised so two of them can never fill the same slot.
+let secureWriteChain: Promise<void> = Promise.resolve();
+function serialiseWrite(op: () => Promise<void>): Promise<void> {
+  const run = secureWriteChain.then(op, op);
+  secureWriteChain = run.catch(() => {});
+  return run;
+}
+
+export const secureAuthStorage = {
   getItem: async (key: string): Promise<string | null> => {
     try {
-      const countRaw = await SecureStore.getItemAsync(`${key}__chunks`);
-      if (countRaw) {
-        const count = parseInt(countRaw, 10);
-        // Chunks are independent keystore reads — fetch them in
-        // parallel. The old sequential loop paid one native round-trip
-        // per ~1600 chars on EVERY getSession() (app start, and every
-        // authFetch via getAccessToken), stacking up to a visible
-        // slice of the startup wait.
-        const parts = await Promise.all(
-          Array.from({ length: count }, (_, i) =>
-            SecureStore.getItemAsync(`${key}__${i}`)
-          )
-        );
-        if (parts.some((part) => part == null)) return null;
-        return parts.join('');
-      }
-      const legacy = await AsyncStorage.getItem(key);
-      if (legacy) {
-        await secureAuthStorage.setItem(key, legacy);
-        await AsyncStorage.removeItem(key).catch(() => {});
-        return legacy;
-      }
-      return null;
+      return await readSecure(key);
     } catch {
-      return null;
+      return null; // callers that must tell "empty" from "failed" use readStoredUserId
     }
   },
-  setItem: async (key: string, value: string): Promise<void> => {
-    try {
-      const prevRaw = await SecureStore.getItemAsync(`${key}__chunks`);
-      const prevCount = prevRaw ? parseInt(prevRaw, 10) : 0;
-      const chunks: string[] = [];
-      for (let i = 0; i < value.length; i += SECURE_CHUNK_SIZE) {
-        chunks.push(value.slice(i, i + SECURE_CHUNK_SIZE));
-      }
-      for (let i = 0; i < chunks.length; i++) {
-        await SecureStore.setItemAsync(`${key}__${i}`, chunks[i]);
-      }
-      await SecureStore.setItemAsync(`${key}__chunks`, String(chunks.length));
-      for (let i = chunks.length; i < prevCount; i++) {
-        await SecureStore.deleteItemAsync(`${key}__${i}`);
-      }
-    } catch (err) {
-      console.warn('[supabase] secure storage write failed:', err);
-    }
-  },
+  setItem: (key: string, value: string): Promise<void> =>
+    serialiseWrite(() => writeSecure(key, value)).catch((err) => {
+      console.warn('[supabase] secure storage write failed:', (err as Error)?.message);
+    }),
   removeItem: async (key: string): Promise<void> => {
-    try {
-      const countRaw = await SecureStore.getItemAsync(`${key}__chunks`);
-      const count = countRaw ? parseInt(countRaw, 10) : 0;
-      for (let i = 0; i < count; i++) {
-        await SecureStore.deleteItemAsync(`${key}__${i}`);
-      }
+    await serialiseWrite(async () => {
       await SecureStore.deleteItemAsync(`${key}__chunks`);
-    } catch {}
+      for (const slot of ['a', 'b', 'legacy'] as const) await deleteSlot(key, slot);
+    }).catch(() => {});
     await AsyncStorage.removeItem(key).catch(() => {});
   },
 };
+
+/**
+ * auth-js deletes the stored session on any refresh error it does not
+ * consider retryable, and it does not consider 429 or 500 retryable —
+ * a rate limit or an auth-server fault then cost the user their
+ * identity. Those answers say nothing about the refresh token, so
+ * they are presented as 503, which auth-js retries and survives.
+ */
+async function authSafeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input as RequestInfo, init);
+  const url = typeof input === 'string' ? input : (input as { url?: string })?.url ?? String(input);
+  if (
+    url.includes('/auth/v1/token') &&
+    url.includes('grant_type=refresh_token') &&
+    (res.status === 429 || res.status >= 500)
+  ) {
+    return new Response('{"message":"Auth temporarily unavailable"}', {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  return res;
+}
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
@@ -105,6 +173,7 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     persistSession: true,
     detectSessionInUrl: false, // Required for React Native — no URL scheme
   },
+  global: { fetch: authSafeFetch },
 });
 
 function resolveApiUrl(raw?: string): string {
@@ -151,8 +220,76 @@ function memoizeToken(token: string | null | undefined, expiresAtSec?: number): 
   return token;
 }
 
+// The memo follows the auth client: a refresh, sign-out or identity
+// change made anywhere else can never leave a stale token here.
+supabase.auth.onAuthStateChange((_event, session) => {
+  clearAccessTokenMemo();
+  if (session) memoizeToken(session.access_token, session.expires_at);
+});
+
 /** Bound on each auth round-trip (refresh / anonymous sign-in). */
 const AUTH_CALL_TIMEOUT_MS = 6_000;
+
+const STORED_READ_TIMEOUT_MS = 2_000;
+
+/**
+ * User id of the persisted session, read straight from storage: null
+ * means there is none. THROWS when storage fails or stalls, so "could
+ * not read" is never mistaken for "nobody is signed in".
+ */
+async function readStoredUserId(): Promise<string | null> {
+  const storageKey = (supabase.auth as unknown as { storageKey: string }).storageKey;
+  const raw = await Promise.race([
+    readSecure(storageKey),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('auth storage read timed out')), STORED_READ_TIMEOUT_MS)
+    ),
+  ]);
+  if (!raw) return null;
+  try {
+    const id = (JSON.parse(raw) as { user?: { id?: unknown } })?.user?.id;
+    return typeof id === 'string' && id ? id : null;
+  } catch {
+    return null; // unparseable: nothing left to preserve
+  }
+}
+
+/** What a null session really means (see authIdentity.ts). */
+async function classifyMissingSession(
+  error: AuthErrorLike | null | undefined
+): Promise<
+  { kind: 'no_session' } | { kind: 'identity_lost' } | { kind: 'transient'; userId: string | null }
+> {
+  if (isDefinitiveAuthFailure(error)) return { kind: 'identity_lost' };
+  try {
+    const userId = await readStoredUserId();
+    return userId || error ? { kind: 'transient', userId } : { kind: 'no_session' };
+  } catch {
+    return { kind: 'transient', userId: null };
+  }
+}
+
+/**
+ * Who is this device? Used at app start. The stored user id answers
+ * even when the token cannot be refreshed right now: the identity is
+ * known, only the network is missing.
+ */
+export async function resolveIdentity(): Promise<IdentityResolution> {
+  try {
+    const result = await withTimeout(supabase.auth.getSession(), 4000, null);
+    const user = result?.data?.session?.user;
+    if (user?.id) return { kind: 'user', userId: user.id };
+    if (!result) {
+      const stored = await readStoredUserId();
+      return stored ? { kind: 'user', userId: stored } : { kind: 'transient' };
+    }
+    const missing = await classifyMissingSession(result.error);
+    if (missing.kind !== 'transient') return missing;
+    return missing.userId ? { kind: 'user', userId: missing.userId } : { kind: 'transient' };
+  } catch {
+    return { kind: 'transient' };
+  }
+}
 
 /**
  * Resolve the access token WITHOUT ever replacing the identity on a
@@ -170,7 +307,10 @@ async function resolveAccessToken(): Promise<TokenResolution> {
     const result = await withTimeout(supabase.auth.getSession(), 4000, 'timeout' as const);
     if (result === 'timeout') return { kind: 'transient' };
     const session = result?.data?.session;
-    if (!session) return { kind: 'no_session' };
+    if (!session) {
+      const missing = await classifyMissingSession(result?.error);
+      return missing.kind === 'transient' ? { kind: 'transient' } : missing;
+    }
 
     if (session.expires_at && session.expires_at * 1000 < Date.now() + 60_000) {
       const refreshRes = await withTimeout(
@@ -209,19 +349,55 @@ export async function getAccessToken(): Promise<string | null> {
   return resolution.kind === 'token' ? resolution.token : null;
 }
 
+interface MintedIdentity {
+  userId: string;
+  token: string;
+}
+
+// One mint at a time, app-wide: start-up, warm-up and the first
+// requests all notice the empty store together, and each used to sign
+// in its own user. Held until the sign-in actually settles — a caller
+// that gives up at 6s must not let the next one start a second.
+let mintInFlight: Promise<MintedIdentity | null> | null = null;
+const MINT_ABANDON_MS = 30_000;
+
 /**
  * Mint a new anonymous identity — ONLY for no_session/identity_lost
  * (authIdentity.mayMintIdentity). Local sign-out first so a dead
  * refresh token is not re-sent; bounded so a dead link cannot hang.
  */
-async function mintAnonymousIdentity(clearExisting: boolean): Promise<string | null> {
+async function mintAnonymousIdentity(clearExisting: boolean): Promise<MintedIdentity | null> {
+  if (!mintInFlight) {
+    const flight = runMint(clearExisting)
+      .catch(() => null)
+      .finally(() => {
+        if (mintInFlight === flight) mintInFlight = null;
+      });
+    mintInFlight = flight;
+  }
+  return withTimeout(mintInFlight, AUTH_CALL_TIMEOUT_MS, null);
+}
+
+async function runMint(clearExisting: boolean): Promise<MintedIdentity | null> {
+  const toMinted = (session: Session | null | undefined): MintedIdentity | null =>
+    session?.access_token && session.user?.id
+      ? { userId: session.user.id, token: memoizeToken(session.access_token, session.expires_at)! }
+      : null;
+  // The caller's "no session" may predate a mint that just finished.
+  const current = await withTimeout(supabase.auth.getSession(), 4000, null);
+  const existing = toMinted(current?.data?.session);
+  if (existing) return existing;
   clearAccessTokenMemo();
   if (clearExisting) {
     await withTimeout(supabase.auth.signOut({ scope: 'local' }), AUTH_CALL_TIMEOUT_MS, null);
   }
-  const anon = await withTimeout(supabase.auth.signInAnonymously(), AUTH_CALL_TIMEOUT_MS, null);
-  const session = anon?.data?.session;
-  return session?.access_token ? memoizeToken(session.access_token, session.expires_at) : null;
+  const anon = await withTimeout(supabase.auth.signInAnonymously(), MINT_ABANDON_MS, null);
+  return toMinted(anon?.data?.session);
+}
+
+/** Mint for start-up: resolves the new (or just-minted) user id. */
+export async function mintIdentity(clearExisting: boolean): Promise<string | null> {
+  return (await mintAnonymousIdentity(clearExisting))?.userId ?? null;
 }
 
 /**
@@ -253,7 +429,7 @@ export async function authFetch(
   // unrecoverable — never on a transient miss (authIdentity.ts).
   if (!token && mayMintIdentity(resolution)) {
     try {
-      token = await mintAnonymousIdentity(resolution.kind === 'identity_lost');
+      token = (await mintAnonymousIdentity(resolution.kind === 'identity_lost'))?.token ?? null;
     } catch (e) {
       console.warn('[authFetch] anonymous sign-in error:', e);
     }
@@ -348,7 +524,7 @@ export async function authFetch(
         if (freshToken) {
           memoizeToken(freshToken, refreshRes?.data?.session?.expires_at);
         } else if (refreshRes && isDefinitiveAuthFailure(refreshRes.error)) {
-          freshToken = await mintAnonymousIdentity(true);
+          freshToken = (await mintAnonymousIdentity(true))?.token;
         }
       } catch (refreshErr) {
         console.warn('[authFetch] session refresh after 401 failed:', refreshErr);
