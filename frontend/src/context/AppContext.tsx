@@ -138,6 +138,23 @@ import {
   type RosterEntry,
 } from '../utils/participants';
 import { sendSessionLeave } from '../services/sessionGroup';
+import {
+  alwaysAllowForSender,
+  clearOutgoingHandshake,
+  electionClaimant,
+  handshakeTimeoutDecision,
+  leaseClaimAcceptable,
+  markStarted,
+  musicOrderSupersedes,
+  outgoingHandshake,
+  parseMutedSenders,
+  readySetMarginInputs,
+  recordDeclined,
+  recordReady,
+  registerOutgoingInvite,
+  GROUP_START_TIMEOUT_MS,
+  type MusicHandshake,
+} from '../services/music/groupSync';
 
 export type { ParticipantRecord, RosterEntry };
 
@@ -301,6 +318,8 @@ export interface AppState {
   myDestination: DestinationData | null;
   destinationVersion: number;
   alwaysAllowMusic: boolean;
+  /** Members whose picks prompt instead of auto-accepting (local only). */
+  mutedMusicSenderIds: string[];
   music: {
     currentSong: Song | null;
     isPlaying: boolean;
@@ -437,6 +456,7 @@ export type AppAction =
         | { destination: DestinationData | null; version?: number };
     }
   | { type: 'SET_ALWAYS_ALLOW_MUSIC'; payload: boolean }
+  | { type: 'SET_MUTED_MUSIC_SENDERS'; payload: string[] }
   | { type: 'SET_CURRENT_SONG'; payload: Song | null }
   | { type: 'SET_PLAYBACK_STATE'; payload: AppState['music']['playbackState'] }
   | { type: 'SET_TICK_AUTHORITY'; payload: string | null }
@@ -497,6 +517,7 @@ const initialState: AppState = {
   myDestination: null,
   destinationVersion: 0,
   alwaysAllowMusic: true,
+  mutedMusicSenderIds: [],
   music: initialMusic,
   lastVibe: null,
   routeProposal: null,
@@ -509,6 +530,7 @@ const initialState: AppState = {
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 
 export const ALWAYS_ALLOW_MUSIC_KEY = '@parallel_drive_always_allow_music';
+export const MUTED_MUSIC_SENDERS_KEY = '@parallel_drive_muted_music_senders';
 
 // GPS-weak detection (PR #22): my own fix accuracy staying above
 // 50m continuously for ~15s means weak satellite geometry. The
@@ -852,6 +874,9 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'SET_ALWAYS_ALLOW_MUSIC':
       return { ...state, alwaysAllowMusic: action.payload };
 
+    case 'SET_MUTED_MUSIC_SENDERS':
+      return { ...state, mutedMusicSenderIds: action.payload };
+
     case 'SET_CURRENT_SONG':
       return {
         ...state,
@@ -1176,6 +1201,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [presentInterruption]);
   const alwaysAllowRef = useRef(state.alwaysAllowMusic);
   alwaysAllowRef.current = state.alwaysAllowMusic;
+  const mutedMusicSendersRef = useRef(state.mutedMusicSenderIds);
+  mutedMusicSendersRef.current = state.mutedMusicSenderIds;
+  // Phase 3A lease election: last valid tick from the current
+  // authority (or the instant playback started under them).
+  const lastAuthorityTickAtRef = useRef<number>(0);
+  // Selector hybrid-start timer for the outgoing handshake.
+  const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Last accepted invite order key, for equal-seq tie-breaking.
+  const lastInviteOrderRef = useRef<{ seq: number; senderId: string } | null>(null);
   const destVersionRef = useRef(state.destinationVersion);
   destVersionRef.current = state.destinationVersion;
   // PR-4: last destination-broadcast version accepted FROM THE
@@ -1802,6 +1836,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
   // ── Load persisted Always Allow preference ────────────────────
   useEffect(() => {
+    AsyncStorage.getItem(MUTED_MUSIC_SENDERS_KEY)
+      .then((val) => {
+        dispatch({
+          type: 'SET_MUTED_MUSIC_SENDERS',
+          payload: parseMutedSenders(val),
+        });
+      })
+      .catch(() => {});
     AsyncStorage.getItem(ALWAYS_ALLOW_MUSIC_KEY)
       .then((val) => {
         if (val !== null) {
@@ -2017,6 +2059,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       pendingInviteRef.current = null;
       pendingAcceptRef.current = null;
+      clearOutgoingHandshake();
+      if (handshakeTimerRef.current) {
+        clearTimeout(handshakeTimerRef.current);
+        handshakeTimerRef.current = null;
+      }
+      lastInviteOrderRef.current = null;
+      lastAuthorityTickAtRef.current = 0;
       lastPartnerDestinationVersionRef.current = new Map();
       dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
@@ -2347,8 +2396,44 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               });
               return;
             }
+            // Equal-seq selects minted in the same instant by two
+            // members: sender id tie-breaks so every device keeps
+            // the same winner regardless of arrival order (Phase
+            // 3A deterministic ordering; see groupSync).
+            const own = outgoingHandshake();
+            const orderBaseline =
+              own && own.eventId !== eventId && typeof own.eventSeq === 'number'
+                ? { seq: own.eventSeq, senderId: own.selectorUserId ?? '' }
+                : lastInviteOrderRef.current;
+            if (
+              orderBaseline &&
+              eventSeq === orderBaseline.seq &&
+              !musicOrderSupersedes(
+                { seq: eventSeq, senderId: String(sourceUserId) },
+                orderBaseline
+              )
+            ) {
+              logMusicSync('music_invite dropped equal-seq tie-break', {
+                incoming: eventSeq,
+              });
+              return;
+            }
             musicEventSeqRef.current = eventSeq;
             dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: eventSeq });
+            lastInviteOrderRef.current = {
+              seq: eventSeq,
+              senderId: String(sourceUserId),
+            };
+          }
+          // A newer select from another member supersedes my own
+          // outgoing handshake: I stop being selector/authority for
+          // the old event the moment I accept theirs below.
+          if (outgoingHandshake() && outgoingHandshake()?.eventId !== eventId) {
+            clearOutgoingHandshake();
+            if (handshakeTimerRef.current) {
+              clearTimeout(handshakeTimerRef.current);
+              handshakeTimerRef.current = null;
+            }
           }
 
           // Invalidate any older scheduled start or preload timers
@@ -2394,6 +2479,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               pendingInviteRef.current = null;
               pendingAcceptRef.current = null;
               dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+              // Watchdog start must install the event + lease
+              // holder, or the authority's ticks are rejected
+              // forever (activeEventId/authority mismatch) and this
+              // device drifts unsynced for the whole song.
+              dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+              dispatch({ type: 'SET_TICK_AUTHORITY', payload: sourceUserId });
+              lastAuthorityTickAtRef.current = Date.now();
               dispatch({ type: 'SET_PLAYING', payload: true });
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
               notify({
@@ -2401,15 +2493,39 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 type: 'music',
                 priority: 'normal',
                 title: 'Playing on Your Device',
-                message: `Weak connection — "${songTitle}" started here and will sync up with your partner.`,
+                message: `Weak connection — "${songTitle}" started here and will sync up with the group.`,
                 duration: 5000,
               });
             }, localStartAtMs);
             receiverWatchdogRef.current = { eventId, timers: [resendTimer, startTimer] };
           };
 
+          // Tell the selector this device will not ready, so the
+          // group start stops waiting for it (hybrid start). Old
+          // selectors ignore the unknown event.
+          const sendMusicDeclined = (reason: string) => {
+            channel
+              .send({
+                type: 'broadcast',
+                event: 'music_declined',
+                payload: {
+                  eventId,
+                  songId: song.id,
+                  receiverUserId: userRef.current?.id,
+                  reason,
+                },
+              })
+              .catch(() => {});
+          };
+
           const executeAccept = async (opts?: { forcedSafePath?: boolean }) => {
             if (pendingInviteRef.current !== eventId) return;
+
+            // Lease transfer on select: the selector is tick
+            // authority for this event from accept onwards.
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: sourceUserId });
+            dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+            lastAuthorityTickAtRef.current = Date.now();
 
             // Accepting consumes the invite: the join card clears the
             // moment acceptance starts, whichever surface triggered it
@@ -2617,6 +2733,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn(`[music] ${unifiedTrack.source} track preparation failed for song:`, song.id);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 const playbackError = audioService.getLastPlaybackError();
@@ -2688,6 +2805,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn('[music] Fresh audio resolution failed:', err);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 notify({
@@ -2728,6 +2846,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 console.warn('[music] Audio preparation failed on fresh URL retry for song:', song.id);
                 if (pendingInviteRef.current !== eventId) return;
                 pendingInviteRef.current = null;
+                sendMusicDeclined('prepare_failed');
                 dispatch({ type: 'SET_PLAYBACK_STATE', payload: 'error' });
                 dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
                 notify({
@@ -2797,7 +2916,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // If Always Allow enabled, auto-accept immediately and notify user.
           // This path never parks the invite: no pending state, no stored
           // accept closure (any stale one from an earlier invite is dropped).
-          if (alwaysAllowRef.current) {
+          if (
+            alwaysAllowForSender(
+              alwaysAllowRef.current,
+              mutedMusicSendersRef.current,
+              sourceUserId
+            )
+          ) {
             pendingAcceptRef.current = null;
             notify({
               id: `sync-notice-${eventId}`,
@@ -2857,6 +2982,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     pendingInviteRef.current = null;
                     pendingAcceptRef.current = null;
                     dispatch({ type: 'SET_PENDING_INVITE', payload: null });
+                    sendMusicDeclined('dismissed');
                   }
                 },
               },
@@ -2865,7 +2991,278 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
       );
 
-      // Step 2: Sender receives music_ready from Receiver
+      // Step 2: Selector (lease holder) collects music_ready into
+      // the group ready-set (Phase 3A). Start is hybrid: all
+      // expected members answered (ready/declined) OR the 7s
+      // timeout from the invite, min one ready, exactly once.
+      // A ready after the start is a targeted catch-up for that
+      // device only — never a group restart.
+      const expectedReceiverIds = (): string[] => {
+        const others = participantsRef.current
+          .map((r) => r.userId)
+          .filter((id) => id && id !== userRef.current?.id);
+        if (others.length > 0) return others;
+        return partnerRef.current?.id ? [partnerRef.current.id] : [];
+      };
+
+      const sendTargetedCatchUp = async (
+        hs: MusicHandshake,
+        targetUserId: string
+      ) => {
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || musicRef.current.activeEventId !== hs.eventId) return;
+        const member = hs.ready.get(targetUserId);
+        const nowServerMs = Date.now() + clockOffsetMsRef.current;
+        // Group start still in the future: the late member simply
+        // rides the same shared instant.
+        if (
+          hs.startAtServerMs !== null &&
+          hs.startAtServerMs > nowServerMs + 100 &&
+          hs.targetPositionMs !== null
+        ) {
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_start_at',
+              payload: {
+                eventId: hs.eventId,
+                eventSeq: musicEventSeqRef.current,
+                songId: currentSong.id,
+                targetPositionMs: hs.targetPositionMs,
+                startAtServerMs: hs.startAtServerMs,
+                authorityUserId: userRef.current?.id,
+                targetUserId,
+                serverTimestamp: nowServerMs,
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        if (!musicRef.current.isPlaying) {
+          // Paused group: align the late device paused; the next
+          // resume broadcast starts everyone together.
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_pause',
+              payload: {
+                positionMs: Math.max(0, Math.round(musicRef.current.positionMs)),
+                songId: currentSong.id,
+                authorityUserId: userRef.current?.id,
+                requestingUserId: userRef.current?.id,
+                eventId: hs.eventId,
+                eventSeq: musicEventSeqRef.current,
+                serverTimestamp: nowServerMs,
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        const margin = startMarginMs(
+          playbackPathKind(audioService.getActiveTrack()),
+          member?.playbackPath ?? null,
+          Math.max(member?.clockRttMs ?? 0, lastClockRttMsRef.current ?? 0) || null,
+          clockJitterMsRef.current
+        );
+        const currentPos = await audioService.getPosition();
+        if (musicRef.current.activeEventId !== hs.eventId) return;
+        const startAtServerMs = Date.now() + clockOffsetMsRef.current + margin;
+        channel
+          .send({
+            type: 'broadcast',
+            event: 'music_start_at',
+            payload: {
+              eventId: hs.eventId,
+              eventSeq: musicEventSeqRef.current,
+              songId: currentSong.id,
+              // Position the group will be at on the shared instant.
+              targetPositionMs: currentPos + margin,
+              startAtServerMs,
+              authorityUserId: userRef.current?.id,
+              targetUserId,
+              serverTimestamp: Date.now() + clockOffsetMsRef.current,
+            },
+          })
+          .catch(() => {});
+      };
+
+      const startGroupFromHandshake = async (hs: MusicHandshake) => {
+        const eventId = hs.eventId;
+        const currentSong = musicRef.current.currentSong;
+        if (!currentSong || musicRef.current.activeEventId !== eventId) return;
+        const songId = currentSong.id;
+
+        // The invite broadcasts while the selector prepares, so
+        // ready can arrive before this device is ready. Wait for
+        // local readiness (bounded); a failed prepare releases the
+        // group via the selection flow's pause broadcast.
+        {
+          const waitDeadline = Date.now() + 10000;
+          while (Date.now() < waitDeadline) {
+            const active = audioService.getActiveTrack();
+            if (
+              active &&
+              active.songId === songId &&
+              (active.status === 'ready' ||
+                active.status === 'playing' ||
+                active.status === 'paused')
+            ) {
+              break;
+            }
+            if (musicRef.current.activeEventId !== eventId) return;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          const active = audioService.getActiveTrack();
+          if (!active || active.songId !== songId || active.status === 'error') {
+            console.warn('[music_ready] local track not ready in time for songId:', songId);
+            return;
+          }
+        }
+        if (musicRef.current.activeEventId !== eventId) return;
+        // Already playing this event (solo fallback / MusicSearch
+        // pre-start): late members catch up targeted, no restart.
+        if (musicRef.current.isPlaying) {
+          if (markStarted(hs, Date.now(), null, null)) {
+            for (const userId of hs.ready.keys()) {
+              void sendTargetedCatchUp(hs, userId);
+            }
+          }
+          return;
+        }
+
+        await ensureFreshClock(sessionId);
+        if (musicRef.current.activeEventId !== eventId) return;
+        const migrationStash = migrationStartRef.current;
+        const isMigrationStart =
+          !!migrationStash && migrationStash.eventId === eventId;
+        if (isMigrationStart) {
+          migrationStartRef.current = null;
+          if (migrationFallbackTimerRef.current) {
+            clearTimeout(migrationFallbackTimerRef.current);
+            migrationFallbackTimerRef.current = null;
+          }
+        }
+        const targetPositionMs = isMigrationStart
+          ? migrationStash.positionMs
+          : await audioService.getPosition();
+        // Margin covers the slowest starter in the ready set and
+        // the worst measured clock RTT among them (Phase 3A).
+        const { receiverPaths, maxClockRttMs } = readySetMarginInputs(hs);
+        const startDelay = startMarginMs(
+          playbackPathKind(audioService.getActiveTrack()),
+          receiverPaths,
+          Math.max(maxClockRttMs ?? 0, lastClockRttMsRef.current ?? 0) || null,
+          clockJitterMsRef.current
+        );
+        const nowServerMs = Date.now() + clockOffsetMsRef.current;
+        const startAtServerMs = nowServerMs + startDelay;
+
+        // Start-once: only the first decision to reach here starts
+        // the group; every later ready is a targeted catch-up.
+        if (!markStarted(hs, Date.now(), startAtServerMs, targetPositionMs)) {
+          return;
+        }
+        if (handshakeTimerRef.current) {
+          clearTimeout(handshakeTimerRef.current);
+          handshakeTimerRef.current = null;
+        }
+        const newSeq = (musicEventSeqRef.current || 0) + 1;
+        musicEventSeqRef.current = newSeq;
+        dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
+        dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
+        lastAuthorityTickAtRef.current = Date.now();
+
+        channel
+          .send({
+            type: 'broadcast',
+            event: 'music_start_at',
+            payload: {
+              eventId,
+              eventSeq: newSeq,
+              songId,
+              targetPositionMs,
+              startAtServerMs,
+              startAt: Date.now() + startDelay,
+              authorityUserId: userRef.current?.id,
+              serverTimestamp: nowServerMs,
+            },
+          })
+          .catch(() => {});
+
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+
+        const senderPath = playbackPathKind(audioService.getActiveTrack());
+        setTimeout(async () => {
+          if (musicRef.current.activeEventId !== eventId) return;
+          const started = await audioService.playPreparedAudio(
+            songId,
+            scheduledPlayPositionMs(
+              targetPositionMs,
+              startAtServerMs,
+              Date.now() + clockOffsetMsRef.current,
+              senderPath
+            )
+          );
+          playbackStartedAtRef.current = Date.now();
+          lastAuthorityTickAtRef.current = Date.now();
+          if (started) {
+            dispatch({ type: 'SET_PLAYING', payload: true });
+          } else {
+            dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
+            notify({
+              id: `music-start-fail-${Date.now()}`,
+              type: 'music',
+              priority: 'high',
+              title: 'Playback Failed',
+              message: 'This device could not start the track. Try selecting it again.',
+              duration: 5000,
+            });
+          }
+        }, scheduledFireDelayMs(
+          startAtServerMs,
+          Date.now() + clockOffsetMsRef.current,
+          senderPath
+        ));
+
+        // Snapshot persists the lease holder (the selector).
+        persistAuthoritativeMusicState(sessionId, {
+          eventId,
+          eventSeq: newSeq,
+          songId,
+          songMetadata: currentSong,
+          playbackAuthorityUserId: userRef.current?.id || '',
+          requestingUserId: userRef.current?.id || '',
+          positionMs: targetPositionMs,
+          isPlaying: true,
+          startAtServerMs,
+        });
+      };
+
+      const applyHandshakeDecision = (
+        hs: MusicHandshake,
+        decision: ReturnType<typeof recordReady>
+      ) => {
+        if (decision.kind === 'start-group' || decision.kind === 'start-solo') {
+          void startGroupFromHandshake(hs);
+        } else if (decision.kind === 'catch-up') {
+          void sendTargetedCatchUp(hs, decision.userId);
+        } else if (decision.kind === 'wait' && !hs.started) {
+          // Hybrid timeout from the invite instant.
+          if (handshakeTimerRef.current) clearTimeout(handshakeTimerRef.current);
+          const delay = Math.max(
+            0,
+            hs.invitedAtMs + GROUP_START_TIMEOUT_MS - Date.now()
+          );
+          handshakeTimerRef.current = setTimeout(() => {
+            handshakeTimerRef.current = null;
+            applyHandshakeDecision(
+              hs,
+              handshakeTimeoutDecision(hs, Date.now())
+            );
+          }, delay);
+        }
+      };
+
       channel.on(
         'broadcast',
         { event: 'music_ready' },
@@ -2882,8 +3279,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             });
             return;
           }
-
-          // Strict identity verification: event ID and song ID must match active state
           if (
             !currentSong ||
             !songId ||
@@ -2891,171 +3286,151 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             !eventId ||
             musicRef.current.activeEventId !== eventId
           ) {
-            console.warn(
-              '[music_ready] Rejected: mismatched eventId or songId (expected event:',
-              musicRef.current.activeEventId,
-              'got:',
-              eventId,
-              'expected song:',
-              currentSong?.id,
-              'got:',
-              songId,
-              ')'
-            );
             return;
           }
+          // Only the selector/lease holder runs the handshake;
+          // other members also hear every ready broadcast.
+          const hs =
+            outgoingHandshake(eventId) ??
+            (musicRef.current.tickAuthorityUserId === userRef.current?.id
+              ? registerOutgoingInvite(eventId, songId, Date.now(), userRef.current?.id, eventSeq)
+              : null);
+          if (!hs) return;
+          if (musicRef.current.tickAuthorityUserId !== userRef.current?.id) return;
 
-          // The invite now broadcasts while the sender prepares
-          // (PR #35), so music_ready can legitimately arrive before
-          // this device is ready. Wait for local readiness (bounded)
-          // instead of scheduling a start this player cannot meet;
-          // the sender's own failure path releases the partner if
-          // prepare ultimately fails.
-          {
-            const waitDeadline = Date.now() + 10000;
-            while (Date.now() < waitDeadline) {
-              const active = audioService.getActiveTrack();
-              if (
-                active &&
-                active.songId === songId &&
-                (active.status === 'ready' ||
-                  active.status === 'playing' ||
-                  active.status === 'paused')
-              ) {
-                break;
-              }
-              if (musicRef.current.activeEventId !== eventId) return;
-              await new Promise((r) => setTimeout(r, 80));
-            }
-            const active = audioService.getActiveTrack();
-            if (!active || active.songId !== songId || active.status === 'error') {
-              console.warn('[music_ready] local track not ready in time for songId:', songId);
-              return;
-            }
+          // Selector already playing (solo fallback beat the ready,
+          // or MusicSearch pre-started): this ready is late.
+          if (musicRef.current.isPlaying && !hs.started) {
+            markStarted(hs, Date.now(), null, null);
           }
-
-          await ensureFreshClock(sessionId);
-          // A paired background-safe migration (PR #23) stashes the
-          // position the fragile player had reached before the safe
-          // copy replaced it; getPosition() here would read the fresh
-          // safe player (still at 0) and restart the song. Normal
-          // selections keep the live read — their prepared position
-          // IS the target.
-          const migrationStash = migrationStartRef.current;
-          const isMigrationStart =
-            !!migrationStash && migrationStash.eventId === eventId;
-          if (isMigrationStart) {
-            migrationStartRef.current = null;
-            if (migrationFallbackTimerRef.current) {
-              clearTimeout(migrationFallbackTimerRef.current);
-              migrationFallbackTimerRef.current = null;
-            }
-          }
-          const currentPos = isMigrationStart
-            ? migrationStash.positionMs
-            : await audioService.getPosition();
-          const targetPositionMs = currentPos;
-          // Margin sized to both players' start work + measured
-          // clock RTT (PR #35; was a flat 1000ms). The start instant
-          // is computed HERE, after the position read — previously
-          // it was computed before an awaited getPosition(), so the
-          // receiver's instant could already be in the past by the
-          // time the broadcast landed while the sender waited a
-          // full extra margin. Both timers now derive from the
-          // same startAtServerMs.
-          const receiverPath: PlaybackPathKind | null =
-            playbackPath === 'native' || playbackPath === 'connect' || playbackPath === 'youtube'
-              ? playbackPath
-              : null;
-          const startDelay = startMarginMs(
-            playbackPathKind(audioService.getActiveTrack()),
-            receiverPath,
-            Math.max(
-              typeof clockRttMs === 'number' ? clockRttMs : 0,
-              lastClockRttMsRef.current ?? 0
-            ) || null,
-            clockJitterMsRef.current
+          const decision = recordReady(
+            hs,
+            {
+              userId: receiverUserId,
+              playbackPath:
+                playbackPath === 'native' ||
+                playbackPath === 'connect' ||
+                playbackPath === 'youtube'
+                  ? playbackPath
+                  : null,
+              clockRttMs: typeof clockRttMs === 'number' ? clockRttMs : null,
+              readyAtMs: Date.now(),
+            },
+            expectedReceiverIds(),
+            Date.now()
           );
-          const nowServerMs = Date.now() + clockOffsetMsRef.current;
-          const startAtServerMs = nowServerMs + startDelay;
-          const newSeq = (musicEventSeqRef.current || 0) + 1;
-          musicEventSeqRef.current = newSeq;
-          dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
+          applyHandshakeDecision(hs, decision);
+        }
+      );
 
-          // Assign tick authority to sender
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
+      // A member declined / could not prepare: stop waiting for them.
+      channel.on(
+        'broadcast',
+        { event: 'music_declined' },
+        ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, receiverUserId } = payload;
+          if (!isFromPartner(receiverUserId)) return;
+          const hs = outgoingHandshake(eventId);
+          if (!hs || musicRef.current.activeEventId !== eventId) return;
+          if (musicRef.current.tickAuthorityUserId !== userRef.current?.id) return;
+          applyHandshakeDecision(
+            hs,
+            recordDeclined(hs, receiverUserId, expectedReceiverIds(), Date.now())
+          );
+        }
+      );
 
-          channel
-            .send({
-              type: 'broadcast',
-              event: 'music_start_at',
-              payload: {
-                eventId,
-                eventSeq: newSeq,
-                songId,
-                targetPositionMs,
-                startAtServerMs,
-                startAt: Date.now() + startDelay,
-                authorityUserId: userRef.current?.id,
-                serverTimestamp: nowServerMs,
-              },
+      // ── Lease claim (election / handover successor) ───────────
+      channel.on(
+        'broadcast',
+        { event: 'music_lease_claim' },
+        ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, songId, authorityUserId, previousAuthorityUserId } = payload;
+          if (!isFromParticipant(authorityUserId)) return;
+          const currentSong = musicRef.current.currentSong;
+          if (!currentSong || currentSong.id !== songId) return;
+          if (
+            musicRef.current.activeEventId !== eventId &&
+            pendingInviteRef.current !== eventId
+          ) {
+            return;
+          }
+          const silenceMs =
+            Date.now() -
+            (lastAuthorityTickAtRef.current || playbackStartedAtRef.current || Date.now());
+          if (
+            !leaseClaimAcceptable({
+              claimantUserId: authorityUserId,
+              previousAuthorityUserId,
+              currentAuthorityUserId: musicRef.current.tickAuthorityUserId,
+              selfUserId: userRef.current?.id ?? null,
+              rosterUserIds: participantsRef.current.map((r) => r.userId),
+              silenceMs,
+              viaHandover: payload.viaHandover === true,
             })
-            .catch(() => {});
+          ) {
+            return;
+          }
+          // New lease holder. If that was me, my tick effect stops
+          // (authority no longer me) — single writer restored.
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
+          dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
+          lastAuthorityTickAtRef.current = Date.now();
+          lastReceivedTickSeqRef.current = 0;
+          logMusicSync('music_lease_claim_accepted', { eventId });
+        }
+      );
 
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-
-          // Local playback starts at the exact scheduled instant. If the
-          // timer fires late (busy JS thread), compensate by starting at
-          // target + overshoot instead of pretending no time passed. And
-          // check the start result — previously SET_PLAYING was dispatched
-          // unconditionally, so a device whose start failed believed it was
-          // playing (and became tick authority) while silent.
-          const senderPath = playbackPathKind(audioService.getActiveTrack());
-          setTimeout(async () => {
-            // Fire early by this player's start lead so audible
-            // start lands on startAtServerMs (see startLeadMs);
-            // position advances only if we fire genuinely late.
-            const started = await audioService.playPreparedAudio(
+      // ── Authority handover (backgrounding authority, no safe
+      // copy): the named successor claims the lease; everyone else
+      // pre-installs them so ticks land the moment they start.
+      channel.on(
+        'broadcast',
+        { event: 'music_authority_handover' },
+        async ({ payload }: { payload: any }) => {
+          if (!payload) return;
+          const { eventId, songId, fromUserId, toUserId } = payload;
+          if (!isFromParticipant(fromUserId)) return;
+          if (musicRef.current.tickAuthorityUserId !== fromUserId) return;
+          const currentSong = musicRef.current.currentSong;
+          if (!currentSong || currentSong.id !== songId) return;
+          if (musicRef.current.activeEventId !== eventId) return;
+          if (toUserId === userRef.current?.id) {
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: toUserId });
+            lastAuthorityTickAtRef.current = Date.now();
+            lastReceivedTickSeqRef.current = 0;
+            localTickSequenceRef.current = 0;
+            channel
+              .send({
+                type: 'broadcast',
+                event: 'music_lease_claim',
+                payload: {
+                  eventId,
+                  songId,
+                  authorityUserId: toUserId,
+                  previousAuthorityUserId: fromUserId,
+                  viaHandover: true,
+                  serverTimestamp: Date.now() + clockOffsetMsRef.current,
+                },
+              })
+              .catch(() => {});
+            persistAuthoritativeMusicState(sessionId, {
+              eventId,
+              eventSeq: musicEventSeqRef.current,
               songId,
-              scheduledPlayPositionMs(
-                targetPositionMs,
-                startAtServerMs,
-                Date.now() + clockOffsetMsRef.current,
-                senderPath
-              )
-            );
-            playbackStartedAtRef.current = Date.now();
-            if (started) {
-              dispatch({ type: 'SET_PLAYING', payload: true });
-            } else {
-              dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-              notify({
-                id: `music-start-fail-${Date.now()}`,
-                type: 'music',
-                priority: 'high',
-                title: 'Playback Failed',
-                message: 'This device could not start the track. Try selecting it again.',
-                duration: 5000,
-              });
-            }
-          }, scheduledFireDelayMs(
-            startAtServerMs,
-            Date.now() + clockOffsetMsRef.current,
-            senderPath
-          ));
-
-          // Persist authoritative music state to backend
-          persistAuthoritativeMusicState(sessionId, {
-            eventId,
-            eventSeq: newSeq,
-            songId,
-            songMetadata: currentSong,
-            playbackAuthorityUserId: userRef.current?.id || '',
-            requestingUserId: userRef.current?.id || '',
-            positionMs: targetPositionMs,
-            isPlaying: true,
-            startAtServerMs,
-          });
+              songMetadata: currentSong,
+              playbackAuthorityUserId: toUserId,
+              requestingUserId: toUserId,
+              positionMs: await audioService.getPosition().catch(() => musicRef.current.positionMs),
+              isPlaying: musicRef.current.isPlaying,
+            });
+          } else if (isFromParticipant(toUserId)) {
+            dispatch({ type: 'SET_TICK_AUTHORITY', payload: toUserId });
+            lastAuthorityTickAtRef.current = Date.now();
+            lastReceivedTickSeqRef.current = 0;
+          }
         }
       );
 
@@ -3073,12 +3448,28 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             startAt,
             targetPositionMs,
             authorityUserId,
+            targetUserId,
           } = payload;
 
           if (!eventId || !songId || !authorityUserId) {
             return;
           }
           if (!isFromPartner(authorityUserId)) return;
+          // Targeted catch-up (Phase 3A): only the named device
+          // acts; the rest of the group is undisturbed. Old builds
+          // never send targetUserId and never receive one in a
+          // group (old-app gate), so 2-driver behaviour is intact.
+          if (targetUserId && targetUserId !== userRef.current?.id) return;
+          // Already playing this event: a catch-up resend must not
+          // restart us; ticks own drift from here.
+          if (
+            targetUserId &&
+            musicRef.current.isPlaying &&
+            musicRef.current.activeEventId === eventId &&
+            musicRef.current.currentSong?.id === songId
+          ) {
+            return;
+          }
 
           if (typeof eventSeq === 'number') {
             if (eventSeq < musicEventSeqRef.current) {
@@ -3175,6 +3566,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               // sequence 0 (previously a stale high watermark could make
               // us drop a new authority's ticks for minutes).
               lastReceivedTickSeqRef.current = 0;
+              lastAuthorityTickAtRef.current = Date.now();
               dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
               dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityUserId });
               dispatch({ type: 'SET_PLAYING', payload: true });
@@ -3242,6 +3634,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         ) {
           return;
         }
+
+        // Valid authority tick: lease is alive (election input).
+        lastAuthorityTickAtRef.current = Date.now();
 
         // 2. Strict native player check: active track must exist and match p.songId
         const activeTrack = audioService.getActiveTrack();
@@ -3882,6 +4277,33 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromParticipant(payload.sourceUserId)) return;
         reconcileMembership();
+        // Payer may have left: re-verify so the server grace grant
+        // (to session end) replaces the payer-present grant.
+        if (activeSessionIdRef.current) {
+          verifyPartnerProGrant(activeSessionIdRef.current, { force: true });
+        }
+        // Leaver was holding the music lease: backdate tick
+        // silence so the deterministic election claims promptly
+        // instead of waiting out the full silence window.
+        if (
+          musicRef.current.tickAuthorityUserId === payload.sourceUserId &&
+          musicRef.current.isPlaying
+        ) {
+          lastAuthorityTickAtRef.current = Date.now() - 6_000;
+        }
+        // Leaver was still expected in my outgoing handshake:
+        // stop waiting for their ready.
+        const hs = outgoingHandshake();
+        if (
+          hs &&
+          !hs.started &&
+          musicRef.current.tickAuthorityUserId === userRef.current?.id
+        ) {
+          applyHandshakeDecision(
+            hs,
+            recordDeclined(hs, payload.sourceUserId, expectedReceiverIds(), Date.now())
+          );
+        }
       });
 
       // Host code controls, mirrored to the group so every phone
@@ -3911,7 +4333,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         });
       });
 
-      // ── Host Pro grant (host pays, partner free) ─────────────
+      // ── Group Pro grant (any member pays, group rides free) ─────────────
       // R3-1: the broadcast is only a HINT. Sender-bound like every
       // other handler, then the backend verifies against the
       // webhook-fed pro_entitlements table — a claimed expiry alone
@@ -5515,20 +5937,34 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Solo migration: purely local. Candidates are resolved BEFORE
   // anything is prepared — resolution is network reads only, so a
   // song with no safe copy leaves the fragile player untouched.
+  // Phase 3A: this is now the FIRST move for every device, group
+  // or paired. The old paired migration re-invited the whole group
+  // on every backgrounding (at 5 devices: four auto-accepts, four
+  // safe-copy resolves and a group restart because ONE phone went
+  // in a pocket). A local safe copy keeps this device — authority
+  // or receiver — in the same event, following/issuing the same
+  // ticks; nobody else is disturbed. Elapsed prepare time is
+  // added to the start position so the copy rejoins where the
+  // group is now, not where it was when the position was captured.
   const migrateSoloToSafePath = useCallback(
-    async (song: Song, positionMs: number): Promise<boolean> => {
+    async (song: Song, positionMs: number, capturedAtMs?: number): Promise<boolean> => {
       const candidates = await resolveBackgroundSafeCandidates(song);
       for (const candidate of candidates) {
         if (musicRef.current.currentSong?.id !== song.id) return false;
         const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
         if (!prepared) continue;
-        const started = await audioService.playPreparedAudio(song.id, positionMs);
+        const elapsedMs = capturedAtMs ? Math.max(0, Date.now() - capturedAtMs) : 0;
+        const started = await audioService.playPreparedAudio(
+          song.id,
+          positionMs + elapsedMs
+        );
         if (!started) continue;
         dispatch({
           type: 'SET_PATH_OVERRIDE',
           payload: { songId: song.id, path: candidate.path, label: candidate.label },
         });
         dispatch({ type: 'SET_PLAYING', payload: true });
+        playbackStartedAtRef.current = Date.now();
         return true;
       }
       return false;
@@ -5536,102 +5972,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     []
   );
 
-  // Paired migration: a fresh music_invite for the SAME song, flagged
-  // pathSwitch/forcedSafePath so receivers auto-accept and resolve
-  // THEIR OWN safe copy (devices may legitimately land on different
-  // safe providers — Connect is per-device, and the tick system
-  // already applies per-provider thresholds on the receiving side).
-  // This device prepares its own safe copy first, exactly like a
-  // fresh selection, and becomes the event's sender/authority.
-  const initiatePairedMigration = useCallback(
-    async (song: Song, positionMs: number): Promise<boolean> => {
-      const channel = channelRef.current;
-      const user = userRef.current;
-      if (!channel || !user) return false;
-
-      const candidates = await resolveBackgroundSafeCandidates(song);
-      let chosen: SafeTrackCandidate | null = null;
-      for (const candidate of candidates) {
-        if (musicRef.current.currentSong?.id !== song.id) return false;
-        const prepared = await audioService.prepareTrack(candidate.track, undefined, 10000);
-        if (prepared) {
-          chosen = candidate;
-          break;
-        }
-      }
-      if (!chosen) return false;
-
-      const eventId = newEventId('music-mig');
-      const nextSeq = musicEventSeqRef.current + 1;
-      // Stash the fragile player's position for the music_ready
-      // handler (see migrationStartRef) before the state resets
-      // below make this device look like a fresh selection at 0.
-      migrationStartRef.current = { eventId, positionMs };
-      dispatch({ type: 'SET_CURRENT_SONG', payload: song });
-      dispatch({ type: 'SET_PLAYING', payload: false });
-      dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
-      dispatch({ type: 'SET_TICK_AUTHORITY', payload: user.id });
-      dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
-      dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
-      dispatch({
-        type: 'SET_PATH_OVERRIDE',
-        payload: { songId: song.id, path: chosen.path, label: chosen.label },
-      });
-      broadcastMusicInvite(
-        channel,
-        song,
-        positionMs,
-        user.displayName || 'Driver',
-        user.id,
-        eventId,
-        nextSeq,
-        clockOffsetMsRef.current,
-        { pathSwitch: true, forcedSafePath: true }
-      );
-
-      // If the partner never readies (an old build treats the
-      // migration as a normal invite and its prompt goes unanswered),
-      // start the safe copy solo at the stashed position instead of
-      // sitting in 'syncing' — the same escape hatch the selection
-      // flow's invite timeout provides.
-      if (migrationFallbackTimerRef.current) {
-        clearTimeout(migrationFallbackTimerRef.current);
-      }
-      migrationFallbackTimerRef.current = setTimeout(async () => {
-        migrationFallbackTimerRef.current = null;
-        const m = musicRef.current;
-        if (m.activeEventId !== eventId || m.isPlaying || m.syncStatus !== 'syncing') {
-          return;
-        }
-        const stash = migrationStartRef.current;
-        migrationStartRef.current = null;
-        const started = await audioService.playPreparedAudio(
-          song.id,
-          stash?.positionMs ?? positionMs
-        );
-        if (started) {
-          dispatch({ type: 'SET_PLAYING', payload: true });
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
-        } else {
-          dispatch({ type: 'SET_SYNC_STATUS', payload: 'error' });
-        }
-      }, 10000);
-      return true;
-    },
-    []
-  );
-
   const runBackgroundMigration = useCallback(
     async (backgroundedAt: number): Promise<void> => {
-      // The debounce fired, but the app may have come back already
-      // (an 'active' event cancels the timer; this is the
-      // belt-and-braces check for races between the two).
       if (RNAppState.currentState === 'active') return;
       const music = musicRef.current;
       const song = music.currentSong;
-      // Playing only: a paused track has nothing to rescue, and
-      // migrating it would restart audio the user deliberately
-      // stopped.
       if (!song || !music.isPlaying) return;
 
       const lastAttempt = migrationAttemptRef.current;
@@ -5644,33 +5989,59 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       migrationAttemptRef.current = { songId: song.id, backgroundedAt };
 
-      // Only the fragile WebView path needs rescuing. If a safe copy
-      // is already the playing instance this returns a safe path and
-      // we stop here — a migration never re-fires for its own track.
       const active = audioService.getActiveTrack();
       if (!active || active.songId !== song.id) return;
       if (getEffectivePlaybackPath() !== 'youtube-webview') return;
       if (music.pathOverride?.songId === song.id) return;
 
-      // Capture the position BEFORE any prepare: preparing the safe
-      // copy replaces the fragile player, whose position is the
-      // continuity the migration exists to preserve.
+      const capturedAtMs = Date.now();
       const positionMs = await audioService.getPosition().catch(() => 0);
       if (musicRef.current.currentSong?.id !== song.id) return;
 
-      const paired =
-        !!partnerRef.current?.isConnected && !!channelRef.current && !!userRef.current;
-      const migrated = paired
-        ? await initiatePairedMigration(song, positionMs)
-        : await migrateSoloToSafePath(song, positionMs);
-      if (!migrated) {
-        // No safe copy on this device. Nothing else to do now — the
-        // fragile path keeps playing for as long as the OS lets it —
-        // but the user is owed the explanation when they return.
-        pendingSafePathNoticeRef.current = song.id;
+      // Targeted migration (Phase 3A): local safe copy first,
+      // whoever holds the lease. Authority keeps ticking from the
+      // safe copy; a receiver keeps following the authority.
+      const migrated = await migrateSoloToSafePath(song, positionMs, capturedAtMs);
+      if (migrated) return;
+
+      // No safe copy on this device. Only the authority's death
+      // hurts the group: hand the lease to the deterministic
+      // successor instead of re-inviting everyone. A receiver with
+      // no safe copy simply risks its own playback; the group
+      // plays on and ticks resync it if it survives.
+      const channel = channelRef.current;
+      const user = userRef.current;
+      const eventId = musicRef.current.activeEventId;
+      if (
+        channel &&
+        user &&
+        eventId &&
+        musicRef.current.tickAuthorityUserId === user.id
+      ) {
+        const successor = participantsRef.current.find(
+          (r) => r.userId !== user.id
+        );
+        if (successor) {
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'music_authority_handover',
+              payload: {
+                eventId,
+                songId: song.id,
+                fromUserId: user.id,
+                toUserId: successor.userId,
+                serverTimestamp: Date.now() + clockOffsetMsRef.current,
+              },
+            })
+            .catch(() => {});
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successor.userId });
+          lastAuthorityTickAtRef.current = Date.now();
+        }
       }
+      pendingSafePathNoticeRef.current = song.id;
     },
-    [initiatePairedMigration, migrateSoloToSafePath]
+    [migrateSoloToSafePath]
   );
 
   useEffect(() => {
@@ -5725,6 +6096,71 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     };
   }, [runBackgroundMigration, notify]);
+
+  // ── Lease election (Phase 3A) ─────────────────────────────────
+  // Authority silent >5s while playing (dead phone, killed app,
+  // left without a broadcast): the deterministic successor claims
+  // the lease, broadcasts the claim, and persists the snapshot so
+  // reconnects install the new holder. Rank-staggered so a dead
+  // successor does not block the next member. Local 1s check, no
+  // network until a claim actually fires.
+  const electionSessionId = state.session?.id ?? null;
+  useEffect(() => {
+    if (!electionSessionId) return;
+    const timer = setInterval(() => {
+      const music = musicRef.current;
+      const me = userRef.current?.id;
+      const authority = music.tickAuthorityUserId;
+      if (!me || !authority || authority === me) return;
+      if (!music.isPlaying || !music.currentSong || !music.activeEventId) return;
+      const silenceMs =
+        Date.now() -
+        (lastAuthorityTickAtRef.current || playbackStartedAtRef.current || Date.now());
+      const claimant = electionClaimant(
+        participantsRef.current.map((r) => r.userId),
+        authority,
+        silenceMs
+      );
+      if (claimant !== me) return;
+      const channel = channelRef.current;
+      if (!channel) return;
+      const { activeEventId: eventId, currentSong: song } = music;
+      dispatch({ type: 'SET_TICK_AUTHORITY', payload: me });
+      lastAuthorityTickAtRef.current = Date.now();
+      lastReceivedTickSeqRef.current = 0;
+      localTickSequenceRef.current = 0;
+      channel
+        .send({
+          type: 'broadcast',
+          event: 'music_lease_claim',
+          payload: {
+            eventId,
+            songId: song.id,
+            authorityUserId: me,
+            previousAuthorityUserId: authority,
+            serverTimestamp: Date.now() + clockOffsetMsRef.current,
+          },
+        })
+        .catch(() => {});
+      void audioService
+        .getPosition()
+        .catch(() => music.positionMs)
+        .then((positionMs) =>
+          persistAuthoritativeMusicState(electionSessionId, {
+            eventId,
+            eventSeq: musicEventSeqRef.current,
+            songId: song.id,
+            songMetadata: song,
+            playbackAuthorityUserId: me,
+            requestingUserId: me,
+            positionMs,
+            isPlaying: true,
+          })
+        );
+      logMusicSync('music_lease_claimed_election', { eventId });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [electionSessionId, persistAuthoritativeMusicState, logMusicSync]);
 
   // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
@@ -6508,6 +6944,9 @@ export function broadcastMusicInvite(
   options?: { pathSwitch?: boolean; forcedSafePath?: boolean }
 ): void {
   const actualEventId = eventId || newEventId('music-inv');
+  // Selector registers the outgoing group handshake (ready-set,
+  // hybrid timeout, start-once) before the invite goes out.
+  registerOutgoingInvite(actualEventId, song.id, Date.now(), userId, eventSeq ?? 1);
   channel.send({
     type: 'broadcast',
     event: 'music_invite',
@@ -6519,6 +6958,8 @@ export function broadcastMusicInvite(
       audioUrl: song.audioUrl,
       userName,
       sourceUserId: userId,
+      // Lease transfer on select: selector is tick authority.
+      authorityUserId: userId,
       positionMs,
       serverTimestamp: Date.now() + clockOffsetMs,
       // Background-safe migration flags (PR #23). Spread in ONLY

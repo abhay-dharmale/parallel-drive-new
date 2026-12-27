@@ -9,7 +9,7 @@
  *   The browser callback never unlocks Pro by itself.
  * - RevenueCat / Google Play (Play build, when products are live).
  *
- * Approved design (2026-12-19): host-only pays, partner free.
+ * Approved design (2026-12-19): any one member pays, the whole group (up to 5) rides free.
  * One Play subscription product `pro`, four base plans:
  * Trip Pass 3-day ₹79 / 1-week ₹149 (prepaid, top-ups stack),
  * Monthly ₹149, Yearly ₹999 with 7-day trial (auto-renew).
@@ -115,7 +115,7 @@ function notifyProChanged(): void {
   });
 }
 
-// ── Partner grant (host pays, partner free) ─────────────────────────
+// ── Partner grant (any member pays, group rides free) ─────────────────────────
 // Server-verified (audit R3-1): the pro_status broadcast is only a
 // HINT to ask the backend; authority is pro_entitlements via
 // GET /api/sessions/:id/pro-grant (participant-checked). A claimed
@@ -197,7 +197,10 @@ export function verifyPartnerProGrant(
  * backend verification for the current session.
  */
 export function partnerProGrantHint(sessionId: string | null): void {
-  if (sessionId) verifyPartnerProGrant(sessionId, { force: true });
+  // Not forced: in a group, up to four members announce Pro at
+  // once, and the 30s verify throttle collapses that hint storm
+  // into one backend check. Join/reconcile paths still force.
+  if (sessionId) verifyPartnerProGrant(sessionId);
 }
 
 export function clearPartnerProGrant(): void {

@@ -1,7 +1,7 @@
 /**
  * tripPass.ts — pure subscription catalogue + Trip Pass date mapping.
  *
- * Approved design (2026-12-19): host-only pays, partner free.
+ * Approved design (2026-12-19): any one member pays, the whole group (up to 5) rides free.
  * Google Play has no arbitrary-duration or future-dated subscription,
  * so the trip plan is prepaid base plans (3-day / 1-week) under the
  * same `pro` subscription as monthly/yearly auto-renew. Prepaid
@@ -236,7 +236,7 @@ export function cachedEntitlementUsable(
   return nowMs - cached.checkedAtMs <= OFFLINE_GRACE_MS;
 }
 
-/** Partner-grant rule (host pays, partner free): a partner's Pro
+/** Partner-grant rule (any member pays, group rides free): a partner's Pro
  *  broadcast unlocks this device only until the stated expiry, and
  *  never beyond a sane cap — a forged far-future expiry is clamped. */
 // 48h, not the payer's full term: the grant only needs to cover
