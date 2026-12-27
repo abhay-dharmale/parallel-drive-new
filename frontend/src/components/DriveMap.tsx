@@ -73,11 +73,17 @@ try {
 interface MapErrorBoundaryProps {
   fallback: React.ReactNode;
   children: React.ReactNode;
+  onError: () => void;
 }
 
 interface MapErrorBoundaryState {
   hasError: boolean;
 }
+
+/** Height of the guidance bar the drive screen draws over the map. */
+const NAV_BAR_CLEARANCE = 112;
+/** Automatic reload interval while the map cannot load. */
+const MAP_RETRY_MS = 30_000;
 
 class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBoundaryState> {
   state: MapErrorBoundaryState = { hasError: false };
@@ -88,6 +94,7 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
 
   componentDidCatch(error: Error): void {
     console.warn('[DriveMap] Native map failed to render, using fallback:', error?.message);
+    this.props.onError();
   }
 
   render(): React.ReactNode {
@@ -331,6 +338,24 @@ function DriveMapComponent({
 
   const [mapError, setMapError] = useState<boolean>(!MapLibreComponents);
   const [mapLoaded, setMapLoaded] = useState<boolean>(false);
+  // A failed load is retried with a fresh map: by hand from the
+  // fallback, and on its own so a dead zone heals hands-free.
+  const [mapAttempt, setMapAttempt] = useState(0);
+  const [mapCrashed, setMapCrashed] = useState(false);
+  const handleMapCrash = useCallback(() => setMapCrashed(true), []);
+  const retryMap = useCallback(() => {
+    if (!MapLibreComponents) return;
+    hasFittedInitialRef.current = false;
+    setMapLoaded(false);
+    setMapCrashed(false);
+    setMapError(false);
+    setMapAttempt((n) => n + 1);
+  }, []);
+  useEffect(() => {
+    if (!mapError || !MapLibreComponents) return;
+    const timer = setTimeout(retryMap, MAP_RETRY_MS);
+    return () => clearTimeout(timer);
+  }, [mapError, mapAttempt, retryMap]);
   const cameraRef = useRef<any>(null);
   const hasFittedInitialRef = useRef<boolean>(false);
   const lastTargetRef = useRef<MapFocusTarget>(focusedTarget);
@@ -1089,7 +1114,9 @@ function DriveMapComponent({
           Live Navigation Map
         </Text>
         <Text style={[styles.fallbackSubtitle, { color: colors.onSurfaceVariant }]}>
-          {myLocation
+          {mapError || mapCrashed
+            ? 'The map could not load. Check your connection.'
+            : myLocation
             ? 'Interactive map initializing...'
             : 'Acquiring GPS fix for live map...'}
         </Text>
@@ -1104,6 +1131,16 @@ function DriveMapComponent({
           accessibilityLabel="Open in Google Maps"
           style={{ marginTop: Spacing.md }}
         />
+        {MapLibreComponents && (mapError || mapCrashed) ? (
+          <AppButton
+            title="Try again"
+            size="md"
+            variant="secondary"
+            onPress={retryMap}
+            accessibilityLabel="Try loading the map again"
+            style={{ marginTop: Spacing.sm }}
+          />
+        ) : null}
       </View>
     </View>
   );
@@ -1120,7 +1157,7 @@ function DriveMapComponent({
 
   return (
     <View style={[styles.container, style]}>
-      <MapErrorBoundary fallback={renderFallback()}>
+      <MapErrorBoundary key={mapAttempt} fallback={renderFallback()} onError={handleMapCrash}>
         <Map
           style={styles.map}
           mapStyle={styleUrl}
@@ -1575,10 +1612,12 @@ function DriveMapComponent({
         {/* Map attribution — licence requirement, never remove.
             Colours follow the basemap style so it stays readable
             (and quiet) on Dark/Light/Mono/Bright alike. */}
-        {!isNavigating && (
-          <View
+        <View
             style={[
               styles.attributionContainer,
+              // Fullscreen guidance covers the bottom edge with its own
+              // bar; the credit sits just above it.
+              isNavigating && { bottom: insets.bottom + NAV_BAR_CLEARANCE },
               { backgroundColor: attributionColorsForStyle(resolvedStyleId).backgroundColor },
             ]}
             pointerEvents="none"
@@ -1592,7 +1631,6 @@ function DriveMapComponent({
               © OpenFreeMap • © OpenStreetMap
             </Text>
           </View>
-        )}
       </MapErrorBoundary>
     </View>
   );
