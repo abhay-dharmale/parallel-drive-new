@@ -71,15 +71,25 @@ vibe/message, recoveries), plus the existing low-importance
 
 | Kind | Trigger | Dedupe / cooldown |
 | --- | --- | --- |
-| partner_quiet | No partner fix for ≥ 2 min (disconnect timer + 15s episode check) | Once per episode |
-| partner_recovered | Fresh fix after a sent quiet alert | Once, dismisses quiet |
-| sync_lost | Own socket/heartbeat unhealthy > 30s continuously | Once per episode |
+| partner_quiet | A member's fix ≥ 2 min old (disconnect timer + 5s episode check over the whole roster) | Once per episode per member; ≥2 quiet at once collapse into ONE aggregated notice naming them (individual notices dismissed) |
+| partner_recovered | Fresh fix after a sent quiet alert | Once per member, dismisses their quiet (aggregate updates while ≥2 remain quiet; last-but-one recovery names who is still paused) |
+| participant_joined | Roster diff gains a member (any convergence path: broadcast, reconcile, heartbeat, postgres_changes) | Event dedupe per occurrence, 15s cooldown per member; first roster per session is baseline (recovery never spams) |
+| participant_left | Roster diff loses a member | Same; supersedes that member's quiet alert |
+| sync_lost | Own socket/heartbeat unhealthy > 30s continuously | Once per episode (session-level, any group size) |
 | sync_recovered | Health returns after a sent sync-lost alert | Once, dismisses sync-lost |
-| destination_changed | Partner set/cleared destination (broadcast or reconcile catch-up) | Event dedupe, 10s cooldown |
-| route_changed | Route proposal/decision, navigation start/stop/end/arrived | Event dedupe, 10s cooldown |
-| partner_ended | Partner ended / session ended (broadcast, reconcile, postgres, heartbeat) | Once per session |
-| vibe_message | Vibe or quick message received | 15s cooldown |
+| destination_changed | A driver set/cleared destination (broadcast; reconcile catch-up is honestly "A driver" in a group — no persisted author) | Event dedupe, 10s cooldown per actor, attributed to the actor |
+| route_changed | Route proposal/decision, navigation start/stop/end/arrived | Event dedupe, 10s cooldown per actor, attributed |
+| partner_ended | Host ended / session ended (broadcast, reconcile, postgres, heartbeat) | Once per session; host named in a group, expiry reasons named as themselves |
+| vibe_message | Vibe or quick message received (targeted vibes drop for non-targets; copy says "to everyone" vs sent-to-you in a group) | 15s cooldown per sender |
 | music_stopped | Playing → stopped while backgrounded, still stopped after 8s grace, not own shade pause | 60s cooldown |
+
+Group drives (3–5): identifiers and cooldowns are per participant
+(`pd-interruption-<kind>-<userId>`) so drivers' notices coexist
+instead of replacing/silencing each other; bodies carry the group
+summary ("4 drivers · nearest Ana 1.2 km · 2 live · 1 stale").
+2-driver copy/identifiers are unchanged. Every notice keeps the
+`drive-open` category + `screen: ActiveDrive` payload, so a tap
+(body or Open Drive action) lands on the drive.
 
 Rules: **none while foreground** (in-app toasts/state own the
 foreground; foreground episodes do not consume the once-flag, so
@@ -125,6 +135,17 @@ Emulator (two instances or one + a second device/account):
 6. Stop partner location updates (airplane mode) > 2 min while
    viewer minimised → one partner-quiet notice; restore → one
    partner-recovered notice.
+6b. Group (3+ devices/emulators): minimise viewer; one member
+   goes quiet > 2 min → one named quiet notice with group
+   summary. A second member goes quiet → the shade shows ONE
+   aggregated "2 drivers' locations paused" notice naming both
+   (no stack). First member recovers → recovery names the other
+   as still paused. While viewer minimised: a member joins and
+   another leaves → one joined + one left notice each, tap opens
+   ActiveDrive. Two members send vibes within 15s → both notify
+   (per-sender cooldown); a targeted vibe notifies only its
+   target. A non-legacy member changes destination/route → the
+   notice names that member, not the legacy partner.
 7. Foreground equivalents of 4–6 → in-app state/toasts only, no
    system notifications.
 8. Deny notification permission → drive works, no notices, no

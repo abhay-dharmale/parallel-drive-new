@@ -22,6 +22,8 @@ import {
   INTERRUPTION_CATEGORY_ID,
   INTERRUPTION_CHANNELS,
   INTERRUPTION_OPEN_ACTION_ID,
+  interruptionIdentifier,
+  type InterruptionKind,
   type InterruptionNotice,
 } from './interruptionNotifications';
 
@@ -32,8 +34,9 @@ export async function ensureInterruptionNotificationSetup(): Promise<void> {
   setupDone = true;
   try {
     if (Platform.OS === 'android') {
-      // Alerts: partner quiet / sync lost / drive ended / music
-      // stopped — worth a heads-up banner + sound while driving.
+      // Alerts: member quiet (individual or aggregated) / sync
+      // lost / drive ended / music stopped — worth a heads-up
+      // banner + sound while driving.
       await Notifications.setNotificationChannelAsync(
         INTERRUPTION_CHANNELS.alerts,
         {
@@ -45,8 +48,9 @@ export async function ensureInterruptionNotificationSetup(): Promise<void> {
           lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
         }
       );
-      // Updates: destination/route/vibe/recovery — visible in the
-      // shade and on the lock screen without interrupting.
+      // Updates: joined/left, destination/route, vibe, recovery —
+      // visible in the shade and on the lock screen without
+      // interrupting.
       await Notifications.setNotificationChannelAsync(
         INTERRUPTION_CHANNELS.updates,
         {
@@ -72,7 +76,11 @@ export async function ensureInterruptionNotificationSetup(): Promise<void> {
 }
 
 /**
- * Present one policy-approved notice. Permission was requested at
+ * Present one policy-approved notice. Notices the new one
+ * supersedes (recovery over its quiet alert, the quiet aggregate
+ * over the individual alerts it collapses) are dismissed first —
+ * the caller (AppContext) does that via dismissIdentifiers so the
+ * ordering is explicit at the call site. Permission was requested at
  * drive start (requestDriveNotificationPermission); a denial means
  * silent no-op here — the user is never re-nagged mid-drive, and
  * in-app state still shows everything on return.
@@ -86,15 +94,23 @@ export async function presentInterruptionNotice(
     const perm = await Notifications.getPermissionsAsync();
     if (!perm.granted) return;
     await Notifications.scheduleNotificationAsync({
-      // Stable per-kind identifier: a newer notice of the same kind
-      // replaces the older one instead of stacking in the shade.
+      // Stable identifier (per participant for per-driver kinds):
+      // a newer notice from the same driver replaces their older
+      // one instead of stacking, while other drivers' notices
+      // coexist in the shade.
       identifier: notice.identifier,
       content: {
         title: notice.title,
         body: notice.body,
         sound: 'default',
         categoryIdentifier: INTERRUPTION_CATEGORY_ID,
-        data: { pdKind: notice.kind, screen: 'ActiveDrive' },
+        data: {
+          pdKind: notice.kind,
+          screen: 'ActiveDrive',
+          ...(notice.participantId
+            ? { participantId: notice.participantId }
+            : null),
+        },
       },
       trigger:
         Platform.OS === 'android' ? { channelId: notice.channelId } : null,
@@ -104,31 +120,58 @@ export async function presentInterruptionNotice(
   }
 }
 
-/** Dismiss one notice by kind (recovery supersedes its alert). */
-export function dismissInterruptionNotice(kind: string): void {
-  Notifications.dismissNotificationAsync(`pd-interruption-${kind}`).catch(
-    () => {}
-  );
+/** Dismiss one notice by kind (+ driver for per-participant kinds). */
+export function dismissInterruptionNotice(
+  kind: InterruptionKind | string,
+  participantId?: string | null
+): void {
+  Notifications.dismissNotificationAsync(
+    interruptionIdentifier(kind as InterruptionKind, participantId)
+  ).catch(() => {});
 }
+
+/** Dismiss one notice by its exact shade identifier. */
+export function dismissInterruptionIdentifier(identifier: string): void {
+  Notifications.dismissNotificationAsync(identifier).catch(() => {});
+}
+
+const LEGACY_INTERRUPTION_KINDS: InterruptionKind[] = [
+  'partner_quiet',
+  'partner_recovered',
+  'participant_joined',
+  'participant_left',
+  'sync_lost',
+  'sync_recovered',
+  'destination_changed',
+  'route_changed',
+  'partner_ended',
+  'vibe_message',
+  'music_stopped',
+];
 
 /** Dismiss every interruption notice. Called at drive START to clear
  *  a previous drive's leftovers — never at drive end, where the
- *  partner_ended notice is exactly what the user must still see. */
+ *  partner_ended notice is exactly what the user must still see.
+ *  Per-participant identifiers carry driver ids this process may
+ *  not know (previous drive, previous process), so sweep the
+ *  presented list by prefix and also dismiss the known legacy
+ *  identifiers directly. */
 export function dismissInterruptionNotices(): void {
-  const kinds = [
-    'partner_quiet',
-    'partner_recovered',
-    'sync_lost',
-    'sync_recovered',
-    'destination_changed',
-    'route_changed',
-    'partner_ended',
-    'vibe_message',
-    'music_stopped',
-  ];
-  for (const kind of kinds) {
-    Notifications.dismissNotificationAsync(`pd-interruption-${kind}`).catch(
-      () => {}
-    );
+  for (const kind of LEGACY_INTERRUPTION_KINDS) {
+    Notifications.dismissNotificationAsync(
+      interruptionIdentifier(kind)
+    ).catch(() => {});
   }
+  Notifications.getPresentedNotificationsAsync()
+    .then((presented) => {
+      for (const notification of presented) {
+        const identifier = notification.request.identifier;
+        if (identifier.startsWith('pd-interruption-')) {
+          Notifications.dismissNotificationAsync(identifier).catch(
+            () => {}
+          );
+        }
+      }
+    })
+    .catch(() => {});
 }
