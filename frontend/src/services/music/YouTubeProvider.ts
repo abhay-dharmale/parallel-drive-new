@@ -234,6 +234,7 @@ export class YouTubeProvider implements IMusicProvider {
 
       if (this.isPollingQuerying) return;
       this.isPollingQuerying = true;
+      const pollStartedAtMs = Date.now();
       try {
         const [currSec, durSec] = await Promise.all([
           this.bridge.getCurrentTime(),
@@ -241,7 +242,9 @@ export class YouTubeProvider implements IMusicProvider {
         ]);
 
         this.lastPositionMs = Math.round(currSec * 1000);
-        this.lastPositionReadAtMs = Date.now();
+        // Sampled inside the WebView during the bridge round-trip;
+        // anchor projection at its midpoint, not at return time.
+        this.lastPositionReadAtMs = Math.round((pollStartedAtMs + Date.now()) / 2);
         const durationMs = Math.round(durSec * 1000);
 
         if (this.currentStatusCallback) {
@@ -566,10 +569,13 @@ export class YouTubeProvider implements IMusicProvider {
   async getPosition(): Promise<number> {
     if (this.bridge) {
       try {
+        const readStartedAtMs = Date.now();
         const sec = await this.bridge.getCurrentTime();
         this.lastPositionMs = Math.round(sec * 1000);
-        this.lastPositionReadAtMs = Date.now();
-        return this.lastPositionMs;
+        this.lastPositionReadAtMs = Math.round((readStartedAtMs + Date.now()) / 2);
+        // Return the position projected to now, not the raw sample:
+        // callers compare it against a target computed for "now".
+        return this.projectedPositionMs();
       } catch {
         // Read timed out / bridge busy: fall back to the projected
         // sample instead of the raw last value, which could be a

@@ -58,6 +58,11 @@ import {
   clockRefreshIntervalMs,
   ClockOffsetEstimator,
   driftCorrection,
+  scheduledFireDelayMs,
+  scheduledPlayPositionMs,
+  seekLeadMs,
+  startLeadMs,
+  SETTLING_WINDOW_MS,
   PlaybackPathKind,
 } from '../services/music/syncTiming';
 import {
@@ -1029,6 +1034,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastReceivedTickSeqRef = useRef<number>(0);
   const localTickSequenceRef = useRef<number>(0);
   const lastTickCorrectionAtRef = useRef<number>(0);
+  // When this device last (re)started playback, for the settling
+  // drift policy: the first SETTLING_WINDOW_MS converge hard.
+  const playbackStartedAtRef = useRef<number>(0);
   // PR #42: true while a rate nudge is applied, so it is reset to
   // 1.0 the moment drift resolves (never leave playback sped up).
   const rateNudgedRef = useRef<boolean>(false);
@@ -2682,15 +2690,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // check the start result — previously SET_PLAYING was dispatched
           // unconditionally, so a device whose start failed believed it was
           // playing (and became tick authority) while silent.
+          const senderPath = playbackPathKind(audioService.getActiveTrack());
           setTimeout(async () => {
-            const overshoot = Math.max(
-              0,
-              Date.now() + clockOffsetMsRef.current - startAtServerMs
-            );
+            // Fire early by this player's start lead so audible
+            // start lands on startAtServerMs (see startLeadMs);
+            // position advances only if we fire genuinely late.
             const started = await audioService.playPreparedAudio(
               songId,
-              targetPositionMs + Math.min(overshoot, 5000)
+              scheduledPlayPositionMs(
+                targetPositionMs,
+                startAtServerMs,
+                Date.now() + clockOffsetMsRef.current,
+                senderPath
+              )
             );
+            playbackStartedAtRef.current = Date.now();
             if (started) {
               dispatch({ type: 'SET_PLAYING', payload: true });
             } else {
@@ -2704,7 +2718,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 duration: 5000,
               });
             }
-          }, Math.max(0, startAtServerMs - (Date.now() + clockOffsetMsRef.current)));
+          }, scheduledFireDelayMs(
+            startAtServerMs,
+            Date.now() + clockOffsetMsRef.current,
+            senderPath
+          ));
 
           // Persist authoritative music state to backend
           persistAuthoritativeMusicState(sessionId, {
@@ -2775,12 +2793,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             scheduledStartTimerRef.current = null;
           }
 
+          const receiverOwnPath = playbackPathKind(activeTrack);
           let delay = 0;
           if (typeof startAtServerMs === 'number') {
             const currentServerMs = Date.now() + clockOffsetMsRef.current;
-            delay = Math.max(0, startAtServerMs - currentServerMs);
+            delay = scheduledFireDelayMs(startAtServerMs, currentServerMs, receiverOwnPath);
           } else if (typeof startAt === 'number') {
-            delay = Math.max(0, startAt - Date.now());
+            delay = Math.max(0, startAt - startLeadMs(receiverOwnPath) - Date.now());
           }
 
           const startSeq = typeof eventSeq === 'number' ? eventSeq : musicEventSeqRef.current;
@@ -2814,15 +2833,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               return;
             }
 
-            // Compensate timer overshoot: if we fire late, the song should
-            // already be this far in on the authority's device too.
+            // Firing early by our start lead: command the target
+            // position itself; advance only if genuinely late.
             let playPositionMs = targetPositionMs;
             if (typeof startAtServerMs === 'number') {
-              const overshoot = Math.max(
-                0,
-                Date.now() + clockOffsetMsRef.current - startAtServerMs
+              playPositionMs = scheduledPlayPositionMs(
+                targetPositionMs,
+                startAtServerMs,
+                Date.now() + clockOffsetMsRef.current,
+                receiverOwnPath
               );
-              playPositionMs = targetPositionMs + Math.min(overshoot, 5000);
             }
 
             const started = await audioService.playPreparedAudio(
@@ -2830,6 +2850,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               playPositionMs
             );
             if (started) {
+              playbackStartedAtRef.current = Date.now();
               // New playback instance: accept the authority's ticks from
               // sequence 0 (previously a stale high watermark could make
               // us drop a new authority's ticks for minutes).
@@ -2908,13 +2929,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
+        const currentLocalPos = await audioService.getPosition();
+        // Target computed AFTER the local read, for the same "now"
+        // the local position describes. Before, target was computed
+        // first and the awaited read (bridge/API latency) made the
+        // comparison — and any seek — stale by that latency.
         let elapsedSinceServerTick = 150;
         if (typeof p.serverTimestamp === 'number') {
           const currentServerMs = Date.now() + clockOffsetMsRef.current;
           elapsedSinceServerTick = Math.max(0, Math.min(2500, currentServerMs - p.serverTimestamp));
         }
         const target = p.positionMs + elapsedSinceServerTick;
-        const currentLocalPos = await audioService.getPosition();
         const drift = Math.abs(target - currentLocalPos);
 
         // Provider-aware correction threshold. The old single 1200ms
@@ -2936,22 +2961,33 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // bands (400/600ms) widening toward 1.5s as measured jitter
         // grows, so a jittery link is not chased with audible seeks.
         const signedDrift = target - currentLocalPos;
+        const driftSource = activeTrack.audioUrl ? 'audius' : activeTrack.source;
+        const settling =
+          playbackStartedAtRef.current > 0 &&
+          Date.now() - playbackStartedAtRef.current < SETTLING_WINDOW_MS;
         const action = driftCorrection({
           // Spotify tracks delegated to the native player (audioUrl
           // present) rate-nudge like Audius; Connect cannot.
-          source: activeTrack.audioUrl ? 'audius' : activeTrack.source,
+          source: driftSource,
           signedDriftMs: signedDrift,
           jitterMs: clockJitterMsRef.current,
+          settling,
         });
         const nowMs = Date.now();
+        // Corrections may repeat faster while settling (start
+        // residue), then back off so steady playback is not chased.
+        const correctionCooldownMs = settling ? 1000 : 2000;
+        // Aim the seek ahead by its own latency so it LANDS on the
+        // authority position instead of behind it (see seekLeadMs).
+        const seekTarget = target + seekLeadMs(driftSource);
         if (action.kind === 'nudge') {
           if (audioService.setRate(action.rate)) {
             rateNudgedRef.current = true;
-          } else if (drift > 250 && nowMs - lastTickCorrectionAtRef.current > 2000) {
+          } else if (drift > 250 && nowMs - lastTickCorrectionAtRef.current > correctionCooldownMs) {
             // Provider claimed native but cannot rate-nudge: fall
             // back to the pre-#42 native seek band.
             lastTickCorrectionAtRef.current = nowMs;
-            await audioService.seekAudio(target);
+            await audioService.seekAudio(seekTarget);
             dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
           }
         } else {
@@ -2959,9 +2995,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             audioService.setRate(1);
             rateNudgedRef.current = false;
           }
-          if (action.kind === 'seek' && nowMs - lastTickCorrectionAtRef.current > 2000) {
+          if (action.kind === 'seek' && nowMs - lastTickCorrectionAtRef.current > correctionCooldownMs) {
             lastTickCorrectionAtRef.current = nowMs;
-            await audioService.seekAudio(target);
+            await audioService.seekAudio(seekTarget);
             dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: target } });
           }
         }
@@ -3148,6 +3184,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               return;
             }
             await audioService.resumeAudio();
+            playbackStartedAtRef.current = Date.now();
             dispatch({ type: 'SET_PLAYING', payload: true });
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: authorityToSet });
             if (p.eventId) {
@@ -3156,9 +3193,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
           };
           if (typeof p.startAtServerMs === 'number') {
-            const resumeDelay = Math.max(
-              0,
-              p.startAtServerMs - (Date.now() + clockOffsetMsRef.current)
+            // Pre-fire by this player's start lead, same as start.
+            const resumeDelay = scheduledFireDelayMs(
+              p.startAtServerMs,
+              Date.now() + clockOffsetMsRef.current,
+              playbackPathKind(activeTrack)
             );
             if (resumeDelay > 30) {
               if (scheduledResumeTimerRef.current) {
@@ -5159,8 +5198,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       if (cancelled || !ch || !song || !eventId || authorityId !== userRef.current?.id) return;
 
       localTickSequenceRef.current += 1;
+      const readStartedAtMs = Date.now();
       const positionMs = await audioService.getPosition();
       if (cancelled) return;
+      // Stamp the position at the midpoint of its read, not after
+      // it: stamping at send time made the authority position lag
+      // reality by the read latency on every tick, so the receiver
+      // targeted a position the authority had already passed.
+      const positionServerTs =
+        Math.round((readStartedAtMs + Date.now()) / 2) + clockOffsetMsRef.current;
       ch.send({
         type: 'broadcast',
         event: 'music_tick',
@@ -5172,7 +5218,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           revision: musicRevisionRef.current,
           eventSeq: musicRevisionRef.current,
           tickSequence: localTickSequenceRef.current,
-          serverTimestamp: Date.now() + clockOffsetMsRef.current,
+          serverTimestamp: positionServerTs,
         },
       }).catch(() => {});
     };
@@ -5182,13 +5228,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // tickIntervalMs(connectionQualityRef.current) so cadence adapts as
     // connection quality shifts between 'live' and 'weak'.
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const tickEffectStartedAtMs = Date.now();
+    // Settling cadence: 500ms ticks for the first SETTLING_WINDOW_MS
+    // on a live link so start-latency residue is corrected within a
+    // second or two. Weak links keep their slower cadence.
     const scheduleNextTick = () => {
       if (cancelled) return;
+      const settlingTick =
+        connectionQualityRef.current === 'live' &&
+        Date.now() - tickEffectStartedAtMs < SETTLING_WINDOW_MS;
       timer = setTimeout(() => {
         void sendTick().finally(() => {
           scheduleNextTick();
         });
-      }, tickIntervalMs(connectionQualityRef.current));
+      }, settlingTick ? 500 : tickIntervalMs(connectionQualityRef.current));
     };
     void sendTick().finally(() => {
       scheduleNextTick();

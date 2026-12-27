@@ -50,6 +50,7 @@ import {
   ytPrepareBudgetMs,
 } from '../services/music/youtubeTimeouts';
 import { isValidYouTubeVideoId } from '../services/music/validation';
+import { playbackPathKind, startLeadMs } from '../services/music/syncTiming';
 import {
   dedupePool,
   initialPage,
@@ -1603,8 +1604,11 @@ function MusicTabInner({
           // player (PR #35): YouTube's bridge needs more than a
           // native/Connect resume; the old flat 600ms paid worst-case
           // on every resume.
-          const resumeMarginMs =
-            currentSong.source === 'youtube' || currentSong.youtubeVideoId ? 700 : 500;
+          // Margin must cover broadcast delivery PLUS the partner's
+          // start lead (unknown path → assume the slowest, YouTube
+          // 550ms), or their pre-fire instant is already past when
+          // the broadcast lands and resume skew returns.
+          const resumeMarginMs = 900;
           const eventId = newEventId('music-res');
           const clockOffset = getClockOffsetMs();
           const startAtServerMs = Date.now() + clockOffset + resumeMarginMs;
@@ -1637,7 +1641,10 @@ function MusicTabInner({
               return;
             }
             dispatch({ type: 'SET_PLAYING', payload: true });
-          }, resumeMarginMs);
+          }, Math.max(
+            0,
+            resumeMarginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
+          ));
         } else {
           const resumed = await audioService.resumeAudio();
           if (gen !== selectionGenerationRef.current) return;

@@ -56,6 +56,7 @@ import {
 import { sendSessionEnd } from '../services/sessionEnd';
 import * as locationService from '../services/locationService';
 import * as audioService from '../services/audioPlayerService';
+import { playbackPathKind, startLeadMs } from '../services/music/syncTiming';
 
 import DestinationModal from '../components/DestinationModal';
 import MusicTab, { prefetchTopHits } from '../components/MusicTab';
@@ -743,7 +744,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         const clockOffset = getClockOffsetMs();
 
         if (channel && appState.user && appState.partner?.isConnected) {
-          const startAtServerMs = Date.now() + clockOffset + 600;
+          // 900ms: broadcast delivery + partner start lead (see
+          // MusicTab resume margin); local timer pre-fires by ours.
+          const resumeMarginMs = 900;
+          const startAtServerMs = Date.now() + clockOffset + resumeMarginMs;
           dispatch({
             type: 'SET_TICK_AUTHORITY',
             payload: appState.music.tickAuthorityUserId || appState.user.id,
@@ -773,7 +777,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               return;
             }
             dispatch({ type: 'SET_PLAYING', payload: true });
-          }, 600);
+          }, Math.max(
+            0,
+            resumeMarginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
+          ));
         } else {
           const resumed = await audioService.resumeAudio();
           if (!resumed) {

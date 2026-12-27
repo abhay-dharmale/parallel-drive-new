@@ -208,12 +208,12 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     // 400 / Spotify 600 base dead-bands (jitter-widened), native
     // rate-nudges small drift and seeks past 900ms.
     const syncTiming = readSrc('frontend/src/services/music/syncTiming.ts');
-    assert.ok(syncTiming.includes("args.source === 'youtube' ? 400 : 600"), 'YouTube 400 / Spotify 600 base bands');
+    assert.ok(syncTiming.includes('? 400') && syncTiming.includes(': 600'), 'YouTube 400 / Spotify 600 steady base bands');
     assert.ok(syncTiming.includes('NATIVE_SEEK_MS = 900'), 'native seek threshold');
     assert.ok(ctx.includes('driftCorrection({'), 'tick handler uses the policy');
     assert.ok(
-      ctx.includes('nowMs - lastTickCorrectionAtRef.current > 2000'),
-      'correction cooldown is 2s'
+      ctx.includes('correctionCooldownMs = settling ? 1000 : 2000'),
+      'correction cooldown 1s settling / 2s steady'
     );
     // Spotify Connect position polling already sits at the 1.5s floor —
     // it must NOT be tightened further (API rate limits).
