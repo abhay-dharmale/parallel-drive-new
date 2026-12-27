@@ -156,3 +156,111 @@ export function transferUserIds(value: unknown): string[] {
   }
   return out;
 }
+
+// ── Group Pro (5-device Phase 3A) ─────────────────────────────────
+// One member's Pro covers the whole group (up to 5) while the
+// payer is present; when the payer leaves, the grant graces to
+// session end. Pure decision over the roster's entitlement rows
+// (one .in() query in proAccess) plus an optional persisted grace
+// record, so the rule is unit-tested without a database.
+
+export interface ProGraceRecord {
+  payerUserId: string;
+  expiresAtMs: number;
+}
+
+export type GroupProSource = 'self' | 'partner' | 'group' | 'grace' | 'none';
+
+export interface GroupProDecision {
+  granted: boolean;
+  expiresAtMs: number | null;
+  source: GroupProSource;
+  /** Member whose entitlement covers the group, when present. */
+  payerUserId: string | null;
+}
+
+/**
+ * Decide a session Pro grant for `requesterId` from the roster's
+ * entitlement rows. `legacyPartnerId` only labels the source for
+ * old clients ('partner' vs 'group'); coverage is identical.
+ * Grace applies only when no present member is Pro and the grace
+ * record (written while the payer was present / at their leave)
+ * is still inside its session-end bound.
+ */
+export function groupProGrant(input: {
+  rosterUserIds: readonly string[];
+  rowsByUserId: ReadonlyMap<string, ProEntitlementRow | null>;
+  requesterId: string;
+  legacyPartnerId?: string | null;
+  grace?: ProGraceRecord | null;
+  nowMs: number;
+}): GroupProDecision {
+  const { rosterUserIds, rowsByUserId, requesterId, nowMs } = input;
+  // Requester must be on the roster; a grace record never grants
+  // an outsider who learned the session id.
+  if (!rosterUserIds.includes(requesterId)) {
+    return { granted: false, expiresAtMs: null, source: 'none', payerUserId: null };
+  }
+  let best: { userId: string; expiresAtMs: number } | null = null;
+  for (const userId of rosterUserIds) {
+    const expiry = partnerGrantExpiresAtMs(rowsByUserId.get(userId), nowMs);
+    if (expiry !== null && (best === null || expiry > best.expiresAtMs)) {
+      best = { userId, expiresAtMs: expiry };
+    }
+  }
+  if (best) {
+    const source: GroupProSource =
+      best.userId === requesterId
+        ? 'self'
+        : best.userId === input.legacyPartnerId
+          ? 'partner'
+          : 'group';
+    return {
+      granted: true,
+      expiresAtMs: best.expiresAtMs,
+      source,
+      payerUserId: best.userId,
+    };
+  }
+  const grace = input.grace;
+  if (
+    grace &&
+    Number.isFinite(grace.expiresAtMs) &&
+    grace.expiresAtMs > nowMs &&
+    // Grace covers the remaining group, not the payer who left
+    // (their own entitlement row decides for them elsewhere).
+    grace.payerUserId !== requesterId
+  ) {
+    return {
+      granted: true,
+      expiresAtMs: Math.min(grace.expiresAtMs, nowMs + PARTNER_GRANT_MAX_MS),
+      source: 'grace',
+      payerUserId: grace.payerUserId,
+    };
+  }
+  return { granted: false, expiresAtMs: null, source: 'none', payerUserId: null };
+}
+
+/**
+ * Grace bound: session end, capped by the payer's own expiry and
+ * the 48h re-verification cap. Session end is the hard max expiry
+ * when known (extensions cannot pass it); otherwise the 48h cap.
+ */
+export function proGraceExpiresAtMs(input: {
+  payerExpiresAtMs: number;
+  sessionMaxExpiresAtMs?: number | null;
+  nowMs: number;
+}): number {
+  const caps = [
+    input.payerExpiresAtMs,
+    input.nowMs + PARTNER_GRANT_MAX_MS,
+  ];
+  if (
+    typeof input.sessionMaxExpiresAtMs === 'number' &&
+    Number.isFinite(input.sessionMaxExpiresAtMs) &&
+    input.sessionMaxExpiresAtMs > input.nowMs
+  ) {
+    caps.push(input.sessionMaxExpiresAtMs);
+  }
+  return Math.min(...caps);
+}

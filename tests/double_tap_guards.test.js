@@ -165,7 +165,7 @@ test('map: layers/external/recenter guarded, auto-fit never blocked', () => {
 test('idempotency: UUID eventIds on broadcasts, no Date.now ids', () => {
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
   for (const prefix of ['dest-set', 'dest-clr', 'nav-start', 'nav-stop', 'nav-ended',
-    'music-inv', 'music-play', 'music-mig', 'prop', 'route-decision',
+    'music-inv', 'music-play', 'prop', 'route-decision',
     'session-decision', 'vibe', 'msg']) {
     assert.ok(ctx.includes(`newEventId('${prefix}')`), `${prefix} UUID eventId`);
   }

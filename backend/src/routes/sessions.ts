@@ -9,7 +9,7 @@ import {
   joinLimiter,
   createLimiter,
 } from '../middleware/rateLimit';
-import { sessionProGrant } from '../services/proAccess';
+import { recordProGraceOnLeave, sessionProGrant } from '../services/proAccess';
 import {
   parseMaxParticipants,
   normalizeRoster,
@@ -606,7 +606,7 @@ router.get(
     try {
       const { data: session, error } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status')
+        .select('id, creator_id, partner_id, status, max_expires_at')
         .eq('id', id)
         .single();
       if (error || !session) {
@@ -617,7 +617,15 @@ router.get(
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
-      const grant = await sessionProGrant(session, userId);
+      // Group Pro (Phase 3A): any roster member's Pro covers the
+      // group; payer-leaves grace is decided inside sessionProGrant.
+      const roster = await fetchRoster(session);
+      const grant = await sessionProGrant(
+        session,
+        userId,
+        Date.now(),
+        roster.map((member) => member.userId)
+      );
       res.setHeader('Cache-Control', 'private, no-store');
       res.json({
         granted: grant.granted,
@@ -1012,6 +1020,22 @@ router.post(
         if (answerSessionRpcRefusal(res, rpcRes.code)) return;
         res.status(400).json({ error: 'Failed to leave session', code: rpcRes.code || 'LEAVE_FAILED' });
         return;
+      }
+      // Payer-leaves grace: if the leaver was the group's Pro
+      // payer, remaining members keep Pro to session end.
+      if (rpcRes.left && !rpcRes.ended) {
+        const { data: leavingSession } = await supabase
+          .from('sessions')
+          .select('max_expires_at')
+          .eq('id', id)
+          .maybeSingle();
+        await recordProGraceOnLeave({
+          sessionId: id as string,
+          leaverUserId: userId,
+          sessionMaxExpiresAtMs: leavingSession?.max_expires_at
+            ? new Date(leavingSession.max_expires_at).getTime()
+            : null,
+        });
       }
       console.log(
         `[sessions/leave] User ${userId} left session ${id}` +

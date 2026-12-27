@@ -916,6 +916,82 @@ async function main() {
       res.status === 200 && res.json?.participants?.length === 3,
       `HTTP ${res.status}`);
 
+    // ── Phase 3A: group music lease + group Pro ─────────────────
+    // Member 3 (C) selects: snapshot authority must be C (selector
+    // lease), readable by the group, invisible to outsider D.
+    res = await api('POST', `/api/sessions/${s3}/music-state`, C, {
+      eventId: 'idor-group-music-c1',
+      songId: 'idor-group-song',
+      positionMs: 2000,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 0,
+      playbackAuthorityUserId: C.id,
+      songMetadata: { id: 'idor-group-song', title: 'Group Song', artist: 'Idor', source: 'audius' },
+    });
+    setupCheck('C (member 3) posts music-state as selector/lease holder',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === C.id,
+      `HTTP ${res.status}, authority ${shortId(res.json?.state?.playbackAuthorityUserId)}`);
+    res = await api('GET', `/api/sessions/${s3}/music-state`, B);
+    check('B reads group music-state with C as lease holder',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === C.id,
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}/music-state`, D);
+    check('D (outsider) GET group music-state denied', res.status === 403,
+      `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/music-state`, D, {
+      eventId: 'idor-group-music-d1',
+      songId: 'pwned',
+      positionMs: 0,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 1,
+      playbackAuthorityUserId: D.id,
+      songMetadata: { id: 'pwned', title: 'Pwned', artist: 'D', source: 'audius' },
+    });
+    check('D (outsider) POST group music-state denied (no lease theft)',
+      res.status === 403, `HTTP ${res.status}`);
+    // Claiming an outsider as authority must not install them:
+    // backend resolves authority to a participant (the actor).
+    res = await api('POST', `/api/sessions/${s3}/music-state`, B, {
+      eventId: 'idor-group-music-b1',
+      songId: 'idor-group-song',
+      positionMs: 3000,
+      isPlaying: true,
+      startAtServerMs: null,
+      expectedRevision: 1,
+      playbackAuthorityUserId: D.id,
+      songMetadata: { id: 'idor-group-song', title: 'Group Song', artist: 'Idor', source: 'audius' },
+    });
+    check('B claiming outsider D as authority resolves to participant B',
+      res.status === 200 && res.json?.state?.playbackAuthorityUserId === B.id,
+      `HTTP ${res.status}, authority ${shortId(res.json?.state?.playbackAuthorityUserId)}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, C);
+    check('C (member 3) pro-grant answered for the group (shape, no leak)',
+      res.status === 200 && typeof res.json?.granted === 'boolean' &&
+        ['self', 'partner', 'group', 'grace', 'pre-launch', 'none'].includes(res.json?.source),
+      `HTTP ${res.status}, source ${res.json?.source}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, D);
+    check('D (outsider) pro-grant denied (grace never grants outsiders)',
+      res.status === 403 && !res.json?.granted, `HTTP ${res.status}`);
+    // Grace table is backend-only: no client read/write, member or not.
+    res = await client.pgSelect(config, C,
+      `session_pro_grace?session_id=eq.${s3}&select=payer_user_id,expires_at_ms`);
+    check('C direct select session_pro_grace empty/denied (fail-closed RLS)',
+      emptyOrDenied(res), `HTTP ${res.status}, rows ${rowsOf(res)?.length ?? '-'}`);
+    res = await client.pgInsert(config, D, 'session_pro_grace', {
+      session_id: s3, payer_user_id: D.id,
+      expires_at_ms: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    check('D direct insert session_pro_grace denied (cannot forge grace)',
+      writeDenied(res), `HTTP ${res.status}`);
+    res = await client.pgInsert(config, C, 'session_pro_grace', {
+      session_id: s3, payer_user_id: C.id,
+      expires_at_ms: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    check('C (member) direct insert session_pro_grace denied (backend-only)',
+      writeDenied(res), `HTTP ${res.status}`);
+
     // Member boundaries: lock/rotate/end-for-all are host-only.
     res = await api('POST', `/api/sessions/${s3}/join-lock`, B, { locked: true });
     check('B (member) join-lock denied NOT_HOST',
@@ -995,6 +1071,13 @@ async function main() {
     res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
     check('D leave retry denied NOT_PARTICIPANT (already left)',
       res.status === 403 && res.json?.code === 'NOT_PARTICIPANT', `HTTP ${res.status}`);
+
+    res = await api('GET', `/api/sessions/${s3}/music-state`, D);
+    check('D GET group music-state after leaving denied', res.status === 403,
+      `HTTP ${res.status}`);
+    res = await api('GET', `/api/sessions/${s3}/pro-grant`, D);
+    check('D pro-grant after leaving denied (ex-member, grace does not follow)',
+      res.status === 403, `HTTP ${res.status}`);
 
     // Host leave: transfer to longest-present member (B).
     res = await api('POST', `/api/sessions/${s3}/leave`, A, {});

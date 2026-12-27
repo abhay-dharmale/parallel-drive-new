@@ -27,13 +27,27 @@ const PATH_START_NEED_MS: Record<PlaybackPathKind, number> = {
 
 export function startMarginMs(
   senderPath: PlaybackPathKind,
-  receiverPath: PlaybackPathKind | null | undefined,
+  receiverPath:
+    | PlaybackPathKind
+    | readonly PlaybackPathKind[]
+    | null
+    | undefined,
   clockRttMs?: number | null,
   jitterMs?: number | null
 ): number {
+  // Group start (Phase 3A): the margin must cover the SLOWEST
+  // starter in the ready set, not the first receiver who readied.
+  // An empty/unknown set keeps the old worst-case (YouTube) need.
+  const receiverPaths: readonly PlaybackPathKind[] = Array.isArray(receiverPath)
+    ? receiverPath
+    : receiverPath
+      ? [receiverPath]
+      : [];
   const need = Math.max(
     PATH_START_NEED_MS[senderPath],
-    receiverPath ? PATH_START_NEED_MS[receiverPath] : PATH_START_NEED_MS.youtube
+    ...(receiverPaths.length > 0
+      ? receiverPaths.map((path) => PATH_START_NEED_MS[path])
+      : [PATH_START_NEED_MS.youtube])
   );
   // Half the measured RTT is the one-way broadcast allowance, capped
   // so a single bad sample cannot re-inflate the margin to seconds.

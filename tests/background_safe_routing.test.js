@@ -59,7 +59,7 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     // The position is captured from the fragile player BEFORE any
     // prepare replaces it — that position is the continuity.
     const posIdx = ctx.indexOf('const positionMs = await audioService.getPosition()');
-    const migrateIdx = ctx.indexOf('await initiatePairedMigration(song, positionMs)');
+    const migrateIdx = ctx.indexOf('await migrateSoloToSafePath(song, positionMs, capturedAtMs)');
     assert.ok(posIdx > 0 && migrateIdx > posIdx);
   });
 
@@ -141,8 +141,11 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     ]) {
       assert.ok(inviteFn.includes(field), `normal invite field intact: ${field}`);
     }
-    // The initiator actually sends the migration flags.
-    assert.ok(ctx.includes("{ pathSwitch: true, forcedSafePath: true }"));
+    // Phase 3A: migration is targeted/local — no group re-invite
+    // is sent anymore; the receiver path above remains only so an
+    // old build's paired migration still lands safely.
+    assert.ok(!ctx.includes('initiatePairedMigration'));
+    assert.ok(ctx.includes("event: 'music_authority_handover'"));
   });
 
   test('8. Receiver: pathSwitch auto-accepts with a strict song-identity guard', () => {
@@ -154,7 +157,7 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     assert.ok(ctx.includes('await executeAccept({ forcedSafePath: true });'));
     // The shortcut runs BEFORE Always-Allow and before any parking —
     // a migration never becomes a pending invite or a prompt.
-    const allowIdx = ctx.indexOf('if (alwaysAllowRef.current) {');
+    const allowIdx = ctx.indexOf('alwaysAllowForSender(');
     assert.ok(allowIdx > autoIdx, 'pathSwitch auto-accept precedes the alwaysAllow path');
   });
 
@@ -174,16 +177,17 @@ describe('Background-Safe Music Routing Contracts (PR #23)', () => {
     assert.ok(count(ctx, "event: 'music_ready'") >= 2);
   });
 
-  test('10. Continuity: the sender position survives via the migration stash', () => {
-    // Captured before the invite goes out…
-    assert.ok(ctx.includes('migrationStartRef.current = { eventId, positionMs };'));
-    // …and consumed by the music_ready handler instead of reading
-    // the freshly prepared safe player (which sits at 0).
+  test('10. Continuity: targeted migration rejoins at group position', () => {
+    // Position + capture instant taken before any prepare…
+    assert.ok(ctx.includes('const capturedAtMs = Date.now();'));
+    assert.ok(ctx.includes('await migrateSoloToSafePath(song, positionMs, capturedAtMs)'));
+    // …and elapsed prepare time is added so the safe copy starts
+    // where the group is now, not where it was at capture.
+    assert.ok(ctx.includes('positionMs + elapsedMs'));
+    // Legacy paired-migration stash consumption remains for old
+    // builds whose migration invite still arrives pathSwitch.
     assert.ok(ctx.includes('migrationStash.eventId === eventId'));
     assert.ok(ctx.includes('? migrationStash.positionMs'));
-    // A partner that never readies gets the solo-start fallback at
-    // the same stashed position, like the selection invite timeout.
-    assert.ok(ctx.includes('stash?.positionMs ?? positionMs'));
   });
 
   test('11. No switch-back; override clears on selection, track end, and session end', () => {

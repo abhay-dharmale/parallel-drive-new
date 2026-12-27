@@ -83,6 +83,14 @@ test('P2 mode isolation truth table', () => {
 function loadProAccess(rowFor, counter = { reads: 0 }) {
   const supabase = {
     from(table) {
+      if (table === 'session_participants' || table === 'session_pro_grace') {
+        const sq = {
+          select() { return sq; }, eq() { return sq; }, in() { return sq; },
+          async limit() { return { data: [], error: null }; },
+          async maybeSingle() { return { data: null, error: null }; },
+        };
+        return sq;
+      }
       if (table === 'sessions') {
         // No live drive grants Pro to this user.
         const sq = {
@@ -108,6 +116,12 @@ function loadProAccess(rowFor, counter = { reads: 0 }) {
     './supabaseClient': { __esModule: true, default: supabase },
     '../lib/proEntitlement': pe,
     '../lib/razorpay': rz,
+    './sessionParticipants': {
+      fetchRoster: async (session) => [
+        { userId: session.creator_id },
+        ...(session.partner_id ? [{ userId: session.partner_id }] : []),
+      ],
+    },
   });
 }
 

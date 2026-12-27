@@ -151,7 +151,7 @@ test('paywall + service contracts: honest unavailable, no fake unlock', () => {
   assert.ok(svc.includes('addCustomerInfoUpdateListener'), 'entitlement listener wired');
   assert.ok(svc.includes('hasProAccess'), 'partner-grant aware gate exported');
   const paywall = readSrc('frontend/src/components/ProPaywallModal.tsx');
-  assert.ok(paywall.includes('partner rides free'), 'partner-free messaging');
+  assert.ok(paywall.includes('everyone in the drive rides free'), 'group-free messaging');
   assert.ok(paywall.includes('7-day free trial'), 'trial wording');
   assert.ok(paywall.includes('Not available yet'), 'disabled buy state');
   assert.ok(!paywall.includes('#111827') && !paywall.includes('#1DB954'),

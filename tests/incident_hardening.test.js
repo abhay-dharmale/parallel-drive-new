@@ -137,7 +137,7 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     // The always-allow path must never park an invite.
     const inviteHandler = ctx.slice(ctx.indexOf("event: 'music_invite'"), ctx.indexOf("event: 'music_ready'"));
     const alwaysAllowBlock = inviteHandler.slice(
-      inviteHandler.indexOf('if (alwaysAllowRef.current)'),
+      inviteHandler.indexOf('alwaysAllowForSender('),
       inviteHandler.indexOf('pendingAcceptRef.current = executeAccept')
     );
     assert.ok(
