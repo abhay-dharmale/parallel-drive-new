@@ -23,6 +23,28 @@ export const SESSION_ACTION_RATE = {
   max: 120,
 } as const;
 
+/** Leave / end / lock / rotate, per member of a session. */
+export const SESSION_SAFETY_RATE = { windowMs: 60 * 1000, max: 30 } as const;
+
+/**
+ * Bucket key for the safety actions: per session AND user, so
+ * nobody — outsider or fellow member — can use up the attempts
+ * another member needs to leave or end the drive.
+ */
+export function sessionSafetyKey(input: {
+  sessionId?: unknown;
+  userId?: unknown;
+  ip?: unknown;
+}): string {
+  const userId = typeof input.userId === 'string' ? input.userId : '';
+  return `${sessionActionKey(input)}|${userId || 'anonymous'}`;
+}
+
+/** Refusals from non-members never count against the group's budget. */
+export function countsAgainstSession(statusCode: number): boolean {
+  return statusCode !== 403 && statusCode !== 404;
+}
+
 /**
  * Bucket key for the per-session limiter. Keyed by session id
  * alone (the group shares one budget); falls back to the user /

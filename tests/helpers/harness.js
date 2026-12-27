@@ -10,7 +10,13 @@ const ts = require(path.join(repoRoot, 'frontend/node_modules/typescript'));
 const readSrc = (rel) =>
   fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
+const transpiled = new Map();
 function transpile(rel) {
+  if (!transpiled.has(rel)) transpiled.set(rel, compile(rel));
+  return transpiled.get(rel);
+}
+
+function compile(rel) {
   return ts.transpileModule(readSrc(rel), {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,

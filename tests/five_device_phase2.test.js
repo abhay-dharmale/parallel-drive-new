@@ -141,9 +141,11 @@ test('per-session action bucket: 120/min keyed by session id', () => {
 
 test('sessionActionLimiter mounts on mutating routes, not heartbeat/reads', () => {
   const mounts = (sessionsTs.match(/sessionActionLimiter,/g) || []).length;
-  // decision, end, leave, join-lock, rotate, music-state POST,
-  // destination, route-proposal, proposal decision (+1 import).
-  assert.equal(mounts, 10);
+  // decision, music-state POST, destination, route-proposal,
+  // proposal decision (+1 import).
+  assert.equal(mounts, 6);
+  // end, leave, join-lock, rotate: per-member bucket (+1 import).
+  assert.equal((sessionsTs.match(/sessionSafetyLimiter,/g) || []).length, 5);
   const heartbeat = sessionsTs.slice(
     sessionsTs.indexOf("'/:id/heartbeat'"),
     sessionsTs.indexOf("'/:id/heartbeat'") + 200
@@ -285,8 +287,8 @@ test('backend: GET/heartbeat/create/join expose hostId + joinsLocked', () => {
   assert.match(sessionsTs, /max_participants, joins_locked, status/);
 });
 
-test('backend: unique codes checked across non-ended sessions', () => {
-  assert.match(sessionsTs, /\.eq\('code', code\)\s+\.neq\('status', 'ended'\)/);
+test('backend: unique codes checked across every session, ended included', () => {
+  assert.match(sessionsTs, /\.eq\('code', code\)\s+\.limit\(1\)/);
 });
 
 // ── IDOR harness coverage ─────────────────────────────────────

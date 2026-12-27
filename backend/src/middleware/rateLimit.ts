@@ -8,7 +8,10 @@ import {
 import {
   JOIN_ATTEMPTS_PER_MINUTE,
   SESSION_ACTION_RATE,
+  SESSION_SAFETY_RATE,
+  countsAgainstSession,
   sessionActionKey,
+  sessionSafetyKey,
 } from '../lib/sessionRateLimit';
 
 /**
@@ -102,8 +105,7 @@ export const sessionLimiter = rateLimit({
 });
 
 // Per-SESSION bucket for mutating group actions (destination,
-// route proposals, music-state, decision, leave/end, join lock,
-// code rotate). The whole roster shares one budget so shared
+// route proposals, music-state, decision). The whole roster shares one budget so shared
 // state cannot be churned by five clients acting together or a
 // modified client rotating accounts. Heartbeat/reads are not
 // mounted here. Constants/key in lib/sessionRateLimit.ts.
@@ -115,6 +117,22 @@ export const sessionActionLimiter = rateLimit({
   message: { error: 'Too many requests for this drive. Please slow down.', code: 'RATE_LIMITED' },
   keyGenerator: (req) =>
     sessionActionKey({ sessionId: req.params?.id, userId: req.userId, ip: req.ip }),
+  // This runs before the membership check, so an outsider who knows
+  // the session id must not be able to drain the group's budget.
+  skipFailedRequests: true,
+  requestWasSuccessful: (_req, res) => countsAgainstSession(res.statusCode),
+});
+
+// Leave / end / join lock / code rotate: the ways out of a drive and
+// the host's defences. Own bucket per member, never shared.
+export const sessionSafetyLimiter = rateLimit({
+  windowMs: SESSION_SAFETY_RATE.windowMs,
+  max: SESSION_SAFETY_RATE.max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests for this drive. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) =>
+    sessionSafetyKey({ sessionId: req.params?.id, userId: req.userId, ip: req.ip }),
 });
 
 // YouTube search specifically: each uncached query costs 100 units

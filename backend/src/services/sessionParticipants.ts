@@ -18,6 +18,7 @@ import {
   legacyRoster,
   mergeRoster,
 } from '../lib/participants';
+import { UpstreamUnavailableError } from '../lib/upstreamError';
 
 export interface SessionMembershipShape extends LegacySessionShape {
   id: string;
@@ -36,10 +37,10 @@ function embeddedDisplayName(embed: unknown): string | null {
 /**
  * Full roster in join order. DB rows win; a host/first-joiner
  * missing from the table (old-backend window) is synthesised
- * from the legacy columns. On a roster-query failure the legacy
- * roster is returned (correct for every 2-driver session) and
- * the failure is logged — a heartbeat must not die because the
- * roster read hiccuped.
+ * from the legacy columns. On a roster-query failure a 2-driver
+ * session falls back to the legacy roster (it is complete there).
+ * A group session throws instead: the legacy pair would tell every
+ * phone that members 3-5 are gone.
  */
 export async function fetchRoster(
   session: SessionMembershipShape & {
@@ -63,6 +64,9 @@ export async function fetchRoster(
     .order('color_index', { ascending: true });
 
   if (error) {
+    if ((session.max_participants ?? 2) > 2) {
+      throw new UpstreamUnavailableError('roster', error);
+    }
     console.warn(
       `[participants] roster fetch failed for session ${session.id}: ${error.message} (legacy roster fallback)`
     );
@@ -84,7 +88,8 @@ export async function fetchRoster(
  * Participant check with a legacy fast path: creator / mirrored
  * first joiner answer without a query; members 3-5 (and
  * outsiders, rate-limited upstream) hit the roster table.
- * Fails closed on a roster-query error.
+ * Fails closed on a roster-query error by throwing (503): access is
+ * refused without claiming the caller is not a member.
  */
 export async function isSessionParticipant(
   session: { id: string; creator_id: string; partner_id: string | null },
@@ -99,12 +104,7 @@ export async function isSessionParticipant(
     .eq('session_id', session.id)
     .eq('user_id', userId)
     .maybeSingle();
-  if (error) {
-    console.warn(
-      `[participants] membership check failed for session ${session.id}: ${error.message}`
-    );
-    return false;
-  }
+  if (error) throw new UpstreamUnavailableError('membership check', error);
   return Boolean(data);
 }
 
@@ -138,23 +138,15 @@ export async function touchParticipantLastSeen(
   const isPartner = session.partner_id === userId;
   if (!isCreator && !isPartner) return; // not a legacy member; nothing to heal
 
-  const { error: insertError } = await supabase
-    .from('session_participants')
-    .insert({
-      session_id: session.id,
-      user_id: userId,
-      role: isCreator ? 'host' : 'member',
-      color_index: isCreator ? 0 : 1,
-      joined_at: isCreator
-        ? session.created_at ?? nowIso
-        : session.activated_at ?? session.created_at ?? nowIso,
-      last_seen_at: nowIso,
-    });
-  if (insertError) {
-    // A concurrent heartbeat/join may have healed the row first
-    // (PK/colour conflict) — that is success, not an error.
+  // Healed from the CURRENT session row, never from this request's
+  // snapshot: the row may be missing because the caller just left,
+  // and inserting it back would resurrect them on every phone.
+  const { error: healError } = await supabase.rpc('heal_session_roster', {
+    p_session_id: session.id,
+  });
+  if (healError) {
     console.warn(
-      `[participants] last_seen heal insert for session ${session.id}: ${insertError.message}`
+      `[participants] roster heal for session ${session.id}: ${healError.message}`
     );
   }
 }

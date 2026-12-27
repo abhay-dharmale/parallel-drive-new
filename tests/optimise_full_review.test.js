@@ -314,7 +314,7 @@ test('M3 heartbeat: names ride embeds + one roster read, no users lookup', () =>
   assert.ok(block.includes('touchParticipantLastSeen(session, userId, nowIso)'));
   assert.ok(!block.includes(".from('users')"), 'no separate users lookup per heartbeat');
   // Legacy sessions-row last-seen update kept for old clients (1).
-  assert.equal(block.split("supabase.from('sessions').update(legacyUpdate)").length - 1, 1);
+  assert.equal(block.split('.update(legacyUpdate)').length - 1, 1);
 });
 
 test('M4 offline queue: a vibe whose flush send fails is requeued, still TTL-bounded', () => {
