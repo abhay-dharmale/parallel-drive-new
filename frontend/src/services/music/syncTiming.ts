@@ -55,6 +55,67 @@ export function startMarginMs(
 }
 
 /**
+ * Play-command → audible latency per path (device test 2026-12-27:
+ * ~2s apart). Both timers used to fire AT startAtServerMs and only
+ * then call playPreparedAudio, so the pair skew was simply the
+ * difference of the two players' start latencies: native play() is
+ * near-instant, Spotify Connect is a cloud PUT + device wake, and
+ * YouTube is a WebView bridge seek + play + buffer. The margin only
+ * guaranteed the broadcast arrived in time; nothing compensated the
+ * slow starter. Each device now fires its own play command this
+ * early so AUDIBLE start lands on the shared instant. Values are
+ * deliberately mid-range: over-leading starts a device early, which
+ * the settling drift policy then trims.
+ */
+const PATH_START_LEAD_MS: Record<PlaybackPathKind, number> = {
+  native: 60,
+  connect: 500,
+  youtube: 550,
+};
+
+export function startLeadMs(path: PlaybackPathKind): number {
+  return PATH_START_LEAD_MS[path];
+}
+
+/** Delay from now (server clock) until this device should FIRE play. */
+export function scheduledFireDelayMs(
+  startAtServerMs: number,
+  nowServerMs: number,
+  path: PlaybackPathKind
+): number {
+  return Math.max(0, startAtServerMs - startLeadMs(path) - nowServerMs);
+}
+
+/**
+ * Position to command when firing at fireNowServerMs: firing on time
+ * (startAt − lead) starts exactly at target; firing late advances
+ * the position by the lateness beyond the lead, capped like the old
+ * overshoot compensation.
+ */
+export function scheduledPlayPositionMs(
+  targetPositionMs: number,
+  startAtServerMs: number,
+  fireNowServerMs: number,
+  path: PlaybackPathKind
+): number {
+  const lateMs = Math.max(0, fireNowServerMs + startLeadMs(path) - startAtServerMs);
+  return targetPositionMs + Math.min(lateMs, 5000);
+}
+
+/**
+ * Seek-command → position-applied latency, for drift correction.
+ * Seeking to the authority's position *now* lands behind by the
+ * seek latency (YouTube bridge seek + rebuffer, Connect PUT +
+ * device), and that residue sat inside the dead-band forever.
+ * Aim ahead by the expected latency instead.
+ */
+export function seekLeadMs(source: string | null | undefined): number {
+  if (source === 'youtube') return 300;
+  if (source === 'spotify') return 400;
+  return 30;
+}
+
+/**
  * NTP-style clock offset estimator (PR #42, research item 3;
  * Jellyfin SyncPlay pattern). Keeps a sliding window of the last
  * 8 samples and picks the minimum-RTT one — the least-queued,
@@ -69,6 +130,7 @@ export interface ClockSample {
 }
 
 export const CLOCK_WINDOW_SIZE = 8;
+export const CLOCK_SAMPLE_MAX_AGE_MS = 6 * 60 * 1000;
 
 export class ClockOffsetEstimator {
   private samples: ClockSample[] = [];
@@ -76,6 +138,16 @@ export class ClockOffsetEstimator {
   add(sample: ClockSample): void {
     if (!Number.isFinite(sample.rttMs) || !Number.isFinite(sample.offsetMs)) return;
     this.samples.push(sample);
+    // Drop samples far behind the newest: at the 90s refresh cadence
+    // an 8-sample window spans ~12 minutes, and a lucky low-RTT
+    // sample from then carries a stale offset while its RTT spread
+    // inflates jitter (hence margins and drift dead-bands) long
+    // after the link calmed down.
+    if (Number.isFinite(sample.atMs)) {
+      this.samples = this.samples.filter(
+        (x) => !Number.isFinite(x.atMs) || sample.atMs - x.atMs <= CLOCK_SAMPLE_MAX_AGE_MS
+      );
+    }
     if (this.samples.length > CLOCK_WINDOW_SIZE) {
       this.samples.splice(0, this.samples.length - CLOCK_WINDOW_SIZE);
     }
@@ -102,10 +174,14 @@ export class ClockOffsetEstimator {
     return this.best()?.rttMs ?? null;
   }
 
-  /** RTT spread across the window; 0 with fewer than 3 samples. */
+  /** RTT spread across the most recent samples; 0 with fewer than 3. */
   jitterMs(): number {
-    if (this.samples.length < 3) return 0;
-    const sorted = [...this.samples].map((s) => s.rttMs).sort((a, b) => a - b);
+    // Recent 4 only: jitter must describe the link NOW (it sizes the
+    // start margin and drift dead-band), not the worst minute of the
+    // last twelve.
+    const recent = this.samples.slice(-4);
+    if (recent.length < 3) return 0;
+    const sorted = [...recent].map((s) => s.rttMs).sort((a, b) => a - b);
     const high = sorted[sorted.length - 2]; // second-worst: outlier-resistant
     return Math.max(0, high - sorted[0]);
   }
@@ -119,7 +195,7 @@ export class ClockOffsetEstimator {
  * drift — still pitch-corrected), large drift seeks.
  * YouTube/Spotify: no reliable rate control, so a dead-band then
  * seek. The dead-band starts at the device-verified bands
- * (400/600ms) and widens toward the research ceiling (~1.5s) only
+ * (400/600ms) and widens toward a 900ms cap only
  * as measured jitter grows — on a jittery link, chasing sub-second
  * offsets with seeks causes more audible damage than the offset.
  */
@@ -132,11 +208,21 @@ export const NATIVE_NUDGE_MIN_MS = 120;
 export const NATIVE_SEEK_MS = 900;
 export const MAX_NUDGE_RATE_DELTA = 0.02;
 
+export const SETTLING_WINDOW_MS = 12_000;
+
 export function driftCorrection(args: {
   source: string | null | undefined;
   /** Signed: target − local. Positive = local is behind. */
   signedDriftMs: number;
   jitterMs?: number | null;
+  /**
+   * True for the first SETTLING_WINDOW_MS after a start/resume, when
+   * the offset is mostly start-latency residue rather than steady
+   * drift: converge hard (seek >600ms native, tighter bands for
+   * YouTube/Spotify) instead of letting ~1-2s sit audible while a
+   * 2% nudge or a jitter-widened dead-band takes its time.
+   */
+  settling?: boolean;
 }): DriftAction {
   const drift = args.signedDriftMs;
   if (!Number.isFinite(drift)) return { kind: 'none' };
@@ -147,19 +233,34 @@ export function driftCorrection(args: {
       : 0;
 
   if (args.source === 'youtube' || args.source === 'spotify') {
-    const baseBand = args.source === 'youtube' ? 400 : 600;
-    const band = Math.min(1500, baseBand + Math.round(jitter * 0.75));
+    const baseBand = args.settling
+      ? args.source === 'youtube'
+        ? 250
+        : 350
+      : args.source === 'youtube'
+        ? 400
+        : 600;
+    // Jitter widening capped at 900ms (was 1.5s): with seek-lead
+    // compensation a correction now lands on target, so the old
+    // research ceiling mostly protected a ~1s+ audible offset from
+    // ever being fixed. Settling ignores jitter widening entirely —
+    // the first seconds are exactly when the offset is real.
+    const band = args.settling
+      ? baseBand
+      : Math.min(900, baseBand + Math.round(jitter * 0.75));
     return abs > band ? { kind: 'seek' } : { kind: 'none' };
   }
 
   // Native (Audius and Spotify tracks delegated to the native player).
-  if (abs > NATIVE_SEEK_MS) return { kind: 'seek' };
+  const seekMs = args.settling ? 600 : NATIVE_SEEK_MS;
+  if (abs > seekMs) return { kind: 'seek' };
   if (abs <= NATIVE_NUDGE_MIN_MS) return { kind: 'none' };
-  // Rate proportional to drift: close 900ms over ~45s at max delta,
-  // 150ms over ~50s at min delta — gentle, inaudible, convergent.
+  // Rate proportional to drift, converging in ~20s (was ~45s: a
+  // 900ms residue stayed clearly audible for most of a minute).
+  // Still capped at 2% and pitch-corrected.
   const delta = Math.min(
     MAX_NUDGE_RATE_DELTA,
-    Math.max(0.003, abs / 45_000)
+    Math.max(0.004, abs / 20_000)
   );
   return { kind: 'nudge', rate: drift > 0 ? 1 + delta : 1 - delta };
 }

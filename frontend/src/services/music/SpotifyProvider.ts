@@ -290,12 +290,20 @@ export class SpotifyProvider implements IMusicProvider {
         return;
       }
       try {
+        const pollStartedAtMs = Date.now();
         const res = await this.apiCall('/me/player', {}, 5000);
         if (!res || res.status !== 200) return;
         const data = await res.json();
         this.isPlayingState = data.is_playing ?? false;
         this.lastPositionMs = data.progress_ms ?? 0;
-        this.lastPollAtMs = Date.now();
+        // progress_ms was sampled on Spotify's side during the
+        // request, not when the response landed here. Anchoring
+        // extrapolation at response time made every Connect position
+        // read lag reality by the API round-trip (~0.3-1s) — the
+        // drift math then "corrected" toward a stale target and a
+        // real ~1s offset read as in-sync. Midpoint is the honest
+        // local estimate of the sample instant.
+        this.lastPollAtMs = Math.round((pollStartedAtMs + Date.now()) / 2);
         const durationMs = data.item?.duration_ms ?? 0;
         if (this.currentStatusCallback) {
           this.currentStatusCallback({
