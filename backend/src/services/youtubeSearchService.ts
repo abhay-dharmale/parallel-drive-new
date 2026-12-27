@@ -361,6 +361,17 @@ export async function searchYouTubeResult(
   const fresh = await readFresh(cacheKey);
   if (fresh) return { results: fresh, stale: false };
 
+  // Someone else's search for the same words may be running. If it fails
+  // on THEIR daily limit, that says nothing about this user's.
+  const shared = inFlight.get(cacheKey);
+  if (shared) {
+    try {
+      return await shared;
+    } catch (err) {
+      if (!(err instanceof MusicUpstreamError) || err.code !== 'USER_QUOTA_EXHAUSTED') throw err;
+    }
+  }
+
   return singleflight(cacheKey, async () => {
     const rechecked = await readFresh(cacheKey);
     if (rechecked) return { results: rechecked, stale: false };
