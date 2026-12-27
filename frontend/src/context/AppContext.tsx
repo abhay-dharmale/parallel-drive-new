@@ -151,6 +151,7 @@ import {
   type ParticipantRecord,
   type RosterEntry,
 } from '../utils/participants';
+import { admitFix, type FixGates } from '../utils/fixGate';
 import { sendSessionLeave } from '../services/sessionGroup';
 import {
   alwaysAllowForSender,
@@ -1472,6 +1473,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // is NEWER than this, so the two paths can never fight or rewind
   // the partner marker.
   const lastPartnerFixAtRef = useRef<number>(0);
+  // Per-sender clock/order gate for every incoming fix (fixGate.ts).
+  const fixGatesRef = useRef<FixGates>(new Map());
   // Local receipt time of the last accepted partner broadcast (gates
   // the heartbeat's persisted-location poll; see networkResilience).
   const partnerBroadcastRxAtRef = useRef<number>(0);
@@ -2320,16 +2323,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (!isFromPartner(senderUserId)) {
           return;
         }
-        partnerBroadcastRxAtRef.current = Date.now();
-
         const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
         const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
         const rawSpeed = (payload as { speed?: unknown }).speed;
         const rawHeading = (payload as { heading?: unknown }).heading;
-        const fixAt =
-          typeof fixTimestamp === 'number' && isFinite(fixTimestamp)
-            ? fixTimestamp
-            : Date.now();
+        // Late, duplicate or future-dated fixes never move the puck or
+        // the freshness clock — and never hold back the stored-row
+        // poll, which is why receipt is stamped only after this.
+        const fixAt = admitFix(
+          fixGatesRef.current,
+          senderUserId as string,
+          fixTimestamp,
+          Date.now(),
+          true
+        );
+        if (fixAt === null) return;
+        partnerBroadcastRxAtRef.current = Date.now();
         const speedMps =
           typeof rawSpeed === 'number' && isFinite(rawSpeed) && rawSpeed >= 0 && rawSpeed <= 70
             ? rawSpeed
@@ -2356,9 +2365,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // compares the persisted row against this and stays out of
         // the way while broadcasts are flowing. The helper also
         // mirrors the watermark into state for the staleness UI.
-        if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
-          advancePartnerFixWatermark(fixTimestamp);
-        }
+        advancePartnerFixWatermark(fixAt);
         if (fixAt > lastAnyMemberFixAtRef.current) {
           lastAnyMemberFixAtRef.current = fixAt;
         }
@@ -5006,7 +5013,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     const rowTs = row.updated_at
                       ? Date.parse(row.updated_at)
                       : NaN;
-                    const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+                    const fixAt = admitFix(
+                      fixGatesRef.current,
+                      String(row.user_id),
+                      rowTs,
+                      Date.now(),
+                      false
+                    );
+                    if (fixAt === null) continue;
                     if (row.user_id === partnerId) {
                       advancePartnerFixWatermark(fixAt);
                       dispatch({
@@ -5599,9 +5613,16 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   // An unparseable updated_at still proves a fix
                   // arrived just now — receipt time stands in for
                   // the row's timestamp in the watermark.
-                  const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+                  const fixAt = admitFix(
+                    fixGatesRef.current,
+                    String(locRow.user_id),
+                    rowTs,
+                    Date.now(),
+                    false
+                  );
+                  if (fixAt === null) continue;
                   if (locRow.user_id === pollPartnerId) {
-                    if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
+                    if (fixAt > lastPartnerFixAtRef.current) {
                       advancePartnerFixWatermark(fixAt);
                       applyPartnerFix(locRow.latitude, locRow.longitude, {
                         fixAt,
@@ -5882,6 +5903,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       myProximitySmootherRef.current?.reset();
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
+      fixGatesRef.current.clear();
       partnerBroadcastRxAtRef.current = 0;
       lastAnyMemberFixAtRef.current = 0;
       lastMinMemberGapRef.current = Infinity;
@@ -5998,7 +6020,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               const rowTs = row.updated_at
                 ? Date.parse(row.updated_at)
                 : NaN;
-              const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+              const fixAt = admitFix(
+                fixGatesRef.current,
+                String(row.user_id),
+                rowTs,
+                Date.now(),
+                false
+              );
+              if (fixAt === null) continue;
               if (row.user_id === seedPartnerId) {
                 if (fixAt <= lastPartnerFixAtRef.current) continue;
                 advancePartnerFixWatermark(fixAt);

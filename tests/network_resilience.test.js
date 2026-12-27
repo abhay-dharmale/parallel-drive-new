@@ -13,7 +13,7 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
     assert.ok(ctx.includes('SET_PARTNER_LAST_FIX_AT'), 'watermark mirror action exists');
     assert.ok(ctx.includes('advancePartnerFixWatermark'), 'single watermark helper exists');
     assert.ok(
-      ctx.includes('advancePartnerFixWatermark(fixTimestamp)'),
+      ctx.includes('if (fixAt === null) return;'),
       'live broadcast advances the watermark'
     );
     // Phase 2: catch-up/poll rows are parsed per member; the legacy

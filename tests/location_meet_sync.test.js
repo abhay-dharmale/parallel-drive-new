@@ -32,7 +32,7 @@ test('Location Sharing + Meet Nav + Sync Tightening Contracts (PR #21)', async (
     assert.ok(selects >= 2, 'session_locations is read by reconcile AND the heartbeat poll');
     assert.ok(ctx.includes('lastPartnerFixAtRef'), 'broadcast watermark ref exists');
     assert.ok(
-      ctx.includes('rowTs > lastPartnerFixAtRef.current'),
+      ctx.includes('fixAt > lastPartnerFixAtRef.current'),
       'poll only dispatches rows newer than the last broadcast fix'
     );
     assert.ok(ctx.includes('applyPartnerFix(locRow.latitude, locRow.longitude'), 'poll feeds the shared fix path');
