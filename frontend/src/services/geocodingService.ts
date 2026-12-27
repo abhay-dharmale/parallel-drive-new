@@ -16,26 +16,30 @@ let lastRequestTime = 0;
 const MIN_INTERVAL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 6000;
 
-async function throttledFetch(url: string, signal?: AbortSignal): Promise<Response> {
-  const now = Date.now();
-  const wait = MIN_INTERVAL_MS - (now - lastRequestTime);
-  if (wait > 0) {
-    await new Promise((resolve) => setTimeout(resolve, wait));
+// Each request reserves the next free slot, so requests started
+// together queue 1s apart instead of all waiting for the same moment.
+let throttleTail: Promise<void> = Promise.resolve();
+
+export async function nominatimFetch(url: string, signal?: AbortSignal): Promise<Response> {
+  const turn = throttleTail.then(async () => {
+    // A superseded search gives its slot up instead of using it.
+    if (signal?.aborted) return;
+    const wait = MIN_INTERVAL_MS - (Date.now() - lastRequestTime);
+    if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
+    if (!signal?.aborted) lastRequestTime = Date.now();
+  });
+  throttleTail = turn;
+  await turn;
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
   }
-  lastRequestTime = Date.now();
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
-
-  // If external signal aborts, forward to internal controller
-  if (signal) {
-    if (typeof signal.addEventListener === 'function') {
-      signal.addEventListener('abort', () => controller.abort());
-    } else {
-      (signal as any).onabort = () => controller.abort();
-    }
-  }
-
+  const onAbort = () => controller.abort();
+  signal?.addEventListener?.('abort', onAbort);
   try {
     return await fetch(url, {
       headers: {
@@ -44,11 +48,9 @@ async function throttledFetch(url: string, signal?: AbortSignal): Promise<Respon
       },
       signal: controller.signal,
     });
-  } catch (err) {
-    console.warn('[geocoding] throttledFetch error for url:', url, err);
-    throw err;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener?.('abort', onAbort);
   }
 }
 
@@ -63,11 +65,21 @@ export async function searchPlaces(
   const trimmed = query.trim().toLowerCase();
   if (trimmed.length < 2) return [];
 
-  // Cache is keyed without bias; biased and unbiased results for the same text can
-  // differ, so only use the cache when no bias is requested.
-  if (!bias && recentSearchCache.has(trimmed)) {
-    return recentSearchCache.get(trimmed)!;
-  }
+  // Bias rounded to ~2 decimals (~1.1 km grid, audit Low): exact GPS
+  // must not leave the phone for a place search; city-level bias is
+  // all ranking needs. The same grid keys the cache — "Station" near
+  // Pune is a different answer from "Station" near Delhi.
+  const coarseBias = bias
+    ? {
+        latitude: Math.round(bias.latitude * 100) / 100,
+        longitude: Math.round(bias.longitude * 100) / 100,
+      }
+    : null;
+  const cacheKey = coarseBias
+    ? `${trimmed}|${coarseBias.latitude},${coarseBias.longitude}`
+    : trimmed;
+  const cached = recentSearchCache.get(cacheKey);
+  if (cached) return cached;
 
   // 2. Cancel any pending search request
   if (activeSearchAbortController) {
@@ -82,7 +94,7 @@ export async function searchPlaces(
         const firstKey = recentSearchCache.keys().next().value;
         if (firstKey) recentSearchCache.delete(firstKey);
       }
-      recentSearchCache.set(trimmed, items);
+      recentSearchCache.set(cacheKey, items);
     }
     return items;
   };
@@ -100,15 +112,6 @@ export async function searchPlaces(
       try {
         // Location bias: without it, Photon can return a same-named place in another
       // city/state, and picking it silently routes the user to the wrong town.
-      // Round the bias to ~2 decimals (~1.1 km grid, audit Low):
-      // exact GPS must not leave the phone for a place search;
-      // city-level bias is all ranking needs.
-      const coarseBias = bias
-        ? {
-            latitude: Math.round(bias.latitude * 100) / 100,
-            longitude: Math.round(bias.longitude * 100) / 100,
-          }
-        : null;
       const biasParams = coarseBias ? `&lat=${coarseBias.latitude}&lon=${coarseBias.longitude}` : '';
       const photonUrl = `https://photon.komoot.io/api/?q=${encoded}&limit=6&lang=en${biasParams}`;
         const photonRes = await fetch(photonUrl, {
@@ -186,10 +189,8 @@ export async function searchPlaces(
     if (currentSignal.aborted) return [];
 
     // Fallback: Nominatim (OpenStreetMap)
-    const coarseLat = bias ? Math.round(bias.latitude * 100) / 100 : 0;
-    const coarseLng = bias ? Math.round(bias.longitude * 100) / 100 : 0;
-    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1${bias ? `&viewbox=${coarseLng - 1.5},${coarseLat + 1.5},${coarseLng + 1.5},${coarseLat - 1.5}` : ''}`;
-    const response = await throttledFetch(url, currentSignal);
+    const url = `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=5&addressdetails=1${coarseBias ? `&viewbox=${coarseBias.longitude - 1.5},${coarseBias.latitude + 1.5},${coarseBias.longitude + 1.5},${coarseBias.latitude - 1.5}` : ''}`;
+    const response = await nominatimFetch(url, currentSignal);
     if (!response.ok) throw new Error(`Nominatim ${response.status}`);
 
     const data: Array<{
@@ -210,36 +211,15 @@ export async function searchPlaces(
         lat: parseFloat(item.lat),
         lng: parseFloat(item.lon),
       };
-    });
+    }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
 
     return cacheAndReturn(results);
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       return [];
     }
-    console.warn('[geocoding] search failed:', (err as Error).message);
+    // Name only: messages can carry the URL, i.e. the query and area.
+    console.warn('[geocoding] search failed:', (err as Error).name);
     return [];
-  }
-}
-
-/**
- * Reverse geocode a coordinate to a human-readable place name.
- */
-export async function reverseGeocode(
-  lat: number,
-  lng: number
-): Promise<string | null> {
-  try {
-    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`;
-    const response = await throttledFetch(url);
-    if (!response.ok) return null;
-
-    const data: { display_name?: string } = await response.json();
-    if (!data.display_name) return null;
-
-    const parts = data.display_name.split(', ');
-    return parts.slice(0, 3).join(', ');
-  } catch {
-    return null;
   }
 }
