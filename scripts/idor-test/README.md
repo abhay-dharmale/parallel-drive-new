@@ -49,6 +49,7 @@ production project, never one holding real data). Then:
    12. `supabase/migrations/20261222_pro_entitlement_hardening.sql`
    13. `supabase/migrations/20261222_razorpay_payments.sql`
    14. `supabase/migrations/20261223_razorpay_env_isolation.sql`
+   15. `supabase/migrations/20261227_session_participants.sql`
 
    Do **not** run `supabase/local_test_setup.sql` (a plain-Postgres
    mock) on Supabase. The `v5_*`/`v6_*` files are production
@@ -136,10 +137,21 @@ script hints at this when it happens.
 - **Direct Supabase (PostgREST) as outsider / partner / anon-key:**
   select/insert/update/delete on `sessions`, `session_locations`,
   `session_music_state`, `session_music_events`,
-  `session_route_proposals`, `users`, `pro_entitlements` (including
-  self-granting Pro), with victim rows verified unchanged.
+  `session_route_proposals`, `session_participants` (outsider read,
+  outsider/member inserting others or themselves, roster edit/delete),
+  `users`, `pro_entitlements` (including
+  self-granting Pro), with victim rows and the roster verified unchanged.
+- **Join capacity/rejoin:** joining a full (2/2) session with the real
+  code is `409 SESSION_FULL` with no session id/destination leaked; a
+  member rejoining by code is idempotent (`rejoined: true`, roster
+  unchanged); the host cannot join their own session by code;
+  `maxParticipants` outside 2..5 is rejected at create. GET/heartbeat
+  roster + legacy `partner*` fields are positive-controlled, as is the
+  music snapshot authority being the selector, not the creator.
 - **RPCs as outsider:** `save_music_state`, `decide_route_proposal`,
-  `update_session_destination`, `apply_pro_entitlement`,
+  `update_session_destination`, `join_session_by_code` (also denied to
+  a legitimate member directly — service_role only),
+  `apply_pro_entitlement`,
   `cleanup_expired_sessions`, `cleanup_old_locations`,
   `cleanup_expired_route_proposals`, and `is_live_session_member`
   probing another user.

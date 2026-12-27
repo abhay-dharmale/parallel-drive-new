@@ -11,15 +11,23 @@ test('Authorization hardening (audit F4/F5/F7/F8) contracts', async (t) => {
   const sessions = readSrc('backend/src/routes/sessions.ts');
 
   await t.test('1. F4: join claim is atomic and the loser leaks nothing', () => {
-    assert.ok(sessions.includes(".eq('status', 'waiting')"), 'claim filters waiting status');
-    assert.ok(sessions.includes(".is('partner_id', null)"), 'claim filters unclaimed partner');
-    assert.ok(sessions.includes('claimed.length === 0'), 'rows-affected is checked');
-    const raceAt = sessions.indexOf('SESSION_FULL_RACE');
-    const successAt = sessions.indexOf('res.status(200).json({', raceAt);
-    assert.ok(raceAt > 0 && successAt > raceAt, 'race loser returns before any success payload');
-    const raceBlock = sessions.slice(raceAt, successAt);
-    assert.ok(!raceBlock.includes('sessionId: session.id'), 'loser response carries no session UUID');
-    assert.ok(!raceBlock.includes('destination'), 'loser response carries no destination');
+    // Phase 1: the conditional-update claim became the
+    // join_session_by_code RPC (row lock + capacity count in one
+    // transaction) so it scales past one joiner; same guarantee.
+    assert.ok(sessions.includes("'join_session_by_code'"), 'join goes through the atomic RPC');
+    assert.ok(!sessions.includes(".is('partner_id', null)"), 'no non-atomic claim fallback');
+    const migration = readSrc('supabase/migrations/20261227_session_participants.sql');
+    const rpcAt = migration.indexOf('create or replace function public.join_session_by_code');
+    const rpc = migration.slice(rpcAt, migration.indexOf('comment on function public.join_session_by_code'));
+    assert.ok(rpc.includes('for update'), 'RPC locks the session row');
+    assert.ok(rpc.includes('v_count >= v_session.max_participants'), 'capacity checked under the lock');
+    for (const m of rpc.matchAll(/return jsonb_build_object\('success', false[^;]*;/g)) {
+      assert.ok(!m[0].includes('sessionId'), 'refusal carries no session UUID');
+      assert.ok(!m[0].includes('destination'), 'refusal carries no destination');
+    }
+    const refusalAt = sessions.indexOf("rpcRes.success !== true");
+    const successAt = sessions.indexOf('res.status(200).json({', refusalAt);
+    assert.ok(refusalAt > 0 && successAt > refusalAt, 'refusal returns before any success payload');
   });
 
   await t.test('2. F7: isFromPartner fails closed while partner is unknown', () => {

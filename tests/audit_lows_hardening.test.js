@@ -6,8 +6,13 @@ const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8').repla
 
 test('refusal logs mask session codes like success logs', () => {
   const s = read('backend/src/routes/sessions.ts');
-  assert.ok(!s.includes('REFUSED code=${code.trim().toUpperCase()} user'));
-  assert.equal((s.match(/REFUSED code=\$\{code\.trim\(\)\.toUpperCase\(\)\.slice\(0, 2\)\}••/g) || []).length, 4);
+  // Join refusals now come from the atomic RPC as one masked log
+  // line (code is normalised before the RPC call); no log line may
+  // carry the full bearer code.
+  assert.ok(!s.includes('REFUSED code=${code}'));
+  assert.ok(!s.includes('REFUSED code=${code.trim()'));
+  assert.equal((s.match(/REFUSED code=\$\{code\.slice\(0, 2\)\}••/g) || []).length, 1);
+  assert.ok(s.includes('(code ${code.slice(0, 2)}••,'), 'join success log masked');
 });
 
 test('geocoding rounds GPS bias to 2 decimals for Photon and Nominatim', () => {

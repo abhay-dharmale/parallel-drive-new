@@ -5,6 +5,18 @@ import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
 import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
 import { sessionProGrant } from '../services/proAccess';
+import {
+  parseMaxParticipants,
+  normalizeRoster,
+  legacyPartnerFields,
+  resolveMusicAuthority,
+  isMigrationMissingError,
+} from '../lib/participants';
+import {
+  fetchRoster,
+  isSessionParticipant,
+  touchParticipantLastSeen,
+} from '../services/sessionParticipants';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
@@ -103,6 +115,16 @@ router.post(
     const rawName = bodyString((req.body as { displayName?: unknown } | undefined)?.displayName, 200);
     const displayName = sanitizeDisplayName(rawName);
     const userId = req.userId!;
+    // Capacity: absent = 2 (every old client, today's behaviour).
+    // 3-5 is accepted by the backend in Phase 1 but no UI exposes
+    // it yet; the roster/join machinery is what this phase proves.
+    const maxParticipants = parseMaxParticipants(
+      (req.body as { maxParticipants?: unknown } | undefined)?.maxParticipants
+    );
+    if (!maxParticipants.ok) {
+      res.status(400).json({ error: maxParticipants.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
 
     if (!displayName || displayName.length < 1) {
       res.status(400).json({ error: 'Display name is required', code: 'VALIDATION_ERROR' });
@@ -150,15 +172,49 @@ router.post(
           creator_id: userId,
           status: 'waiting',
           creator_last_seen_at: nowIso,
+          max_participants: maxParticipants.value,
         })
-        .select('id, code')
+        .select('id, code, max_participants')
         .single();
 
       if (sessionError || !session) {
         console.error(`[sessions/create][${reqId}] DB insert error:`, sessionError?.message, sessionError?.code);
+        if (isMigrationMissingError(sessionError)) {
+          // Phase 1 migration not applied yet (apply order is
+          // migration first, then backend deploy — see PR body).
+          res.status(503).json({
+            error: 'Session creation is temporarily unavailable',
+            code: 'MIGRATION_PENDING',
+          });
+          return;
+        }
         res.status(500).json({
           error: 'Failed to create session',
           code: sessionError?.code || 'DB_ERROR',
+        });
+        return;
+      }
+
+      // Host roster row. The code has not been returned yet, so
+      // on failure the session row is deleted rather than leaving
+      // a joinable drive with no host on the roster (the join RPC
+      // would self-heal it, but failing clean is better here).
+      const { error: hostError } = await supabase
+        .from('session_participants')
+        .insert({
+          session_id: session.id,
+          user_id: userId,
+          role: 'host',
+          color_index: 0,
+          joined_at: nowIso,
+          last_seen_at: nowIso,
+        });
+      if (hostError) {
+        console.error(`[sessions/create][${reqId}] host participant insert error:`, hostError.message, hostError.code);
+        await supabase.from('sessions').delete().eq('id', session.id);
+        res.status(isMigrationMissingError(hostError) ? 503 : 500).json({
+          error: 'Failed to create session',
+          code: isMigrationMissingError(hostError) ? 'MIGRATION_PENDING' : hostError.code || 'DB_ERROR',
         });
         return;
       }
@@ -171,10 +227,22 @@ router.post(
         sessionId: session.id,
         code: session.code,
         userId,
+        maxParticipants: session.max_participants,
+        participants: [
+          {
+            userId,
+            displayName: displayName.trim(),
+            role: 'host',
+            colorIndex: 0,
+            joinedAt: nowIso,
+            lastSeenAt: nowIso,
+          },
+        ],
         session: {
           id: session.id,
           code: session.code,
           status: 'waiting',
+          maxParticipants: session.max_participants,
         },
       });
     } catch (err) {
@@ -185,6 +253,12 @@ router.post(
 );
 
 // ─── POST /api/sessions/join ──────────────────────────────────────────────────
+// Atomic via the join_session_by_code RPC (session row lock ->
+// capacity check -> roster insert -> partner_id mirror -> first
+// activation). There is deliberately NO non-atomic fallback: if
+// the Phase 1 migration has not been applied, join answers an
+// honest 503 MIGRATION_PENDING instead of racing count-then-
+// insert. Apply order is migration first, then backend deploy.
 router.post(
   '/join',
   requireAuth,
@@ -196,144 +270,92 @@ router.post(
     const rawName = bodyString(joinBody?.displayName, 200);
     const rawCode = bodyString(joinBody?.code, 32);
     const displayName = sanitizeDisplayName(rawName);
-    const code = rawCode;
+    const code = rawCode.trim().toUpperCase();
     const userId = req.userId!;
 
     if (!displayName || displayName.length < 1) {
       res.status(400).json({ error: 'Display name is required', code: 'VALIDATION_ERROR' });
       return;
     }
-    if (!code || code.trim().length !== 6) {
+    if (!code || code.length !== 6) {
       res.status(400).json({ error: 'Invalid session code format', code: 'VALIDATION_ERROR' });
       return;
     }
 
     try {
-      // Find the session with eager-loaded creator profile (eliminates N+1 user roundtrip)
-      const { data: session, error: findError } = await supabase
-        .from('sessions')
-        .select(`
-          id, creator_id, partner_id, status, created_at,
-          destination_name, destination_lat, destination_lng, destination_version,
-          creator:users!sessions_creator_id_fkey(display_name)
-        `)
-        .eq('code', code.trim().toUpperCase())
-        .eq('status', 'waiting')
-        .maybeSingle();
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+        'join_session_by_code',
+        {
+          p_code: code,
+          p_user_id: userId,
+          p_display_name: displayName.trim(),
+        }
+      );
 
-      if (findError) {
-        console.error(`[sessions/join][${reqId}] find error:`, findError.message, findError.code);
-        res.status(500).json({ error: 'Database error', code: findError.code || 'DB_ERROR' });
+      if (rpcErr || !rpcRes) {
+        console.error(`[sessions/join][${reqId}] RPC error:`, rpcErr?.message, rpcErr?.code);
+        if (isMigrationMissingError(rpcErr)) {
+          res.status(503).json({
+            error: 'Session join is temporarily unavailable',
+            code: 'MIGRATION_PENDING',
+          });
+          return;
+        }
+        res.status(500).json({ error: 'Failed to join session', code: 'DB_ERROR' });
         return;
       }
 
-      if (!session) {
-        // Log every refusal: join failures used to be invisible in the
-        // backend logs, making "works on create, fails on join" cases
-        // undiagnosable after the fact.
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=NOT_FOUND_OR_NOT_WAITING`);
-        res.status(404).json({ error: 'Session not found or already started', code: 'SESSION_NOT_FOUND' });
-        return;
+      if (rpcRes.success !== true) {
+        // Refusals keep today's leak profile and log line shape:
+        // SESSION_FULL / SESSION_EXPIRED / own-session are
+        // distinguishable as before; not-found / ended /
+        // expired-active are one indistinguishable 404 with no
+        // session UUID or destination.
+        console.warn(
+          `[sessions/join][${reqId}] REFUSED code=${code.slice(0, 2)}•• user=${userId} reason=${rpcRes.code || 'UNKNOWN'}`
+        );
+        switch (rpcRes.code) {
+          case 'SESSION_FULL':
+            res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
+            return;
+          case 'SESSION_EXPIRED':
+            res.status(410).json({ error: 'Session expired — create a new session', code: 'SESSION_EXPIRED' });
+            return;
+          case 'CANNOT_JOIN_OWN_SESSION':
+            res.status(400).json({ error: 'Cannot join your own session', code: 'CANNOT_JOIN_OWN_SESSION' });
+            return;
+          default:
+            res.status(404).json({ error: 'Session not found or already started', code: 'SESSION_NOT_FOUND' });
+            return;
+        }
       }
 
-      // Check waiting-session expiry. Was 30 minutes — too short for
-      // real coordination (the other driver may need to install, update,
-      // or simply get to their phone), and a late join attempt used to
-      // surface as a misleading "no drive with that code". 2 hours is
-      // still bounded enough to retire abandoned codes.
-      const sessionCreatedAt = new Date(session.created_at).getTime();
-      const waitingWindowMs = 2 * 60 * 60 * 1000;
-      if (Date.now() - sessionCreatedAt > waitingWindowMs) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=SESSION_EXPIRED session=${session.id} created_at=${session.created_at}`);
-        // Expire session server-side
-        await supabase
-          .from('sessions')
-          .update({
-            status: 'ended',
-            ended_at: new Date().toISOString(),
-            termination_reason: 'waiting_timeout',
-          })
-          .eq('id', session.id);
+      const participants = normalizeRoster(rpcRes.participants);
+      const legacy = legacyPartnerFields(participants, userId, rpcRes.status);
 
-        res.status(410).json({ error: 'Session expired — create a new session', code: 'SESSION_EXPIRED' });
-        return;
-      }
-
-      if (session.partner_id) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=SESSION_FULL session=${session.id}`);
-        res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
-        return;
-      }
-
-      if (session.creator_id === userId) {
-        console.warn(`[sessions/join][${reqId}] REFUSED code=${code.trim().toUpperCase().slice(0, 2)}•• user=${userId} reason=CANNOT_JOIN_OWN_SESSION session=${session.id}`);
-        res.status(400).json({ error: 'Cannot join your own session', code: 'CANNOT_JOIN_OWN_SESSION' });
-        return;
-      }
-
-      await upsertUser(userId, displayName.trim());
-
-      const now = Date.now();
-      const activatedAt = new Date(now).toISOString();
-      const leaseExpiresAt = new Date(now + 6 * 60 * 60 * 1000).toISOString(); // 6-hour renewable lease
-      const maxExpiresAt = new Date(now + 24 * 60 * 60 * 1000).toISOString();   // 24-hour absolute maximum
-      const partnerLastSeenAt = activatedAt;
-
-      // Atomic claim (audit F4): the update only lands while the
-      // session is still waiting AND unclaimed, so two concurrent
-      // joiners cannot both succeed — the loser's update matches
-      // zero rows and gets a clean SESSION_FULL with no session UUID
-      // or destination leaked. Previously the update filtered only
-      // by id: both joiners got 200 + UUID + destination and the
-      // second silently overwrote partner_id, leaving the displaced
-      // joiner broadcasting into the channel.
-      const { data: claimed, error: updateError } = await supabase
-        .from('sessions')
-        .update({
-          partner_id: userId,
-          status: 'active',
-          activated_at: activatedAt,
-          lease_expires_at: leaseExpiresAt,
-          max_expires_at: maxExpiresAt,
-          partner_last_seen_at: partnerLastSeenAt,
-        })
-        .eq('id', session.id)
-        .eq('status', 'waiting')
-        .is('partner_id', null)
-        .select('id');
-
-      if (updateError) {
-        console.error(`[sessions/join][${reqId}] update error:`, updateError.message, updateError.code);
-        res.status(500).json({ error: 'Failed to join session', code: updateError.code || 'DB_ERROR' });
-        return;
-      }
-
-      if (!claimed || claimed.length === 0) {
-        console.warn(`[sessions/join][${reqId}] REFUSED user=${userId} reason=SESSION_FULL_RACE session=${session.id}`);
-        res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
-        return;
-      }
-
-      // Extract eager-loaded creator display name (no extra query)
-      const creatorDisplayName = embeddedDisplayName(session.creator) ?? 'Driver';
-
-      console.log(`[sessions/join][${reqId}] User ${userId} joined session ${session.id} (code ${code.slice(0, 2)}••)`);
+      console.log(
+        `[sessions/join][${reqId}] User ${userId} ${rpcRes.rejoined ? 'rejoined' : 'joined'} session ${rpcRes.sessionId} (code ${code.slice(0, 2)}••, ${participants.length}/${rpcRes.maxParticipants})`
+      );
 
       res.status(200).json({
-        sessionId: session.id,
+        sessionId: rpcRes.sessionId,
         userId,
-        creatorId: session.creator_id,
-        partnerName: creatorDisplayName,
-        activatedAt,
-        leaseExpiresAt,
-        maxExpiresAt,
-        // Authoritative destination (set by the creator before the joiner arrived, if any).
-        // Lets the joiner land directly on the shared destination instead of depending
-        // on a one-shot realtime broadcast that can race their channel subscription.
-        destinationName: (session as any).destination_name ?? null,
-        destinationLat: (session as any).destination_lat ?? null,
-        destinationLng: (session as any).destination_lng ?? null,
-        destinationVersion: Number((session as any).destination_version ?? 0),
+        creatorId: rpcRes.creatorId,
+        // Legacy field: first other member (the creator for the
+        // first joiner — exactly what old clients expect).
+        partnerName: legacy.partnerName ?? 'Driver',
+        status: rpcRes.status,
+        rejoined: Boolean(rpcRes.rejoined),
+        maxParticipants: rpcRes.maxParticipants,
+        participants,
+        activatedAt: rpcRes.activatedAt,
+        leaseExpiresAt: rpcRes.leaseExpiresAt,
+        maxExpiresAt: rpcRes.maxExpiresAt,
+        // Authoritative destination (set before the joiner arrived, if any).
+        destinationName: rpcRes.destinationName ?? null,
+        destinationLat: rpcRes.destinationLat ?? null,
+        destinationLng: rpcRes.destinationLng ?? null,
+        destinationVersion: Number(rpcRes.destinationVersion ?? 0),
       });
     } catch (err) {
       console.error(`[sessions/join][${reqId}] unexpected error:`, (err as Error).message);
@@ -355,7 +377,7 @@ router.get(
       const { data: session, error } = await supabase
         .from('sessions')
         .select(
-          `id, code, status, creator_id, partner_id, created_at,
+          `id, code, status, creator_id, partner_id, max_participants, created_at,
            activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
            checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
            destination_version, destination_name, destination_lat, destination_lng,
@@ -370,7 +392,7 @@ router.get(
         return;
       }
 
-      if (session.creator_id !== userId && session.partner_id !== userId) {
+      if (!(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -436,6 +458,11 @@ router.get(
         return;
       }
 
+      // Roster for new clients. Legacy partnerId/partnerName keep
+      // their exact old meaning here (the mirrored first joiner —
+      // the old app derives "my partner" from creatorId/partnerId
+      // itself); heartbeat/join legacy fields are first-other.
+      const participants = await fetchRoster(session);
       res.json({
         id: session.id,
         code: session.code,
@@ -444,6 +471,8 @@ router.get(
         partnerId: session.partner_id,
         creatorName: embeddedDisplayName(session.creator) ?? 'Driver',
         partnerName: embeddedDisplayName(session.partner),
+        maxParticipants: session.max_participants ?? 2,
+        participants,
         destinationVersion: Number(session.destination_version ?? 0),
         destinationName: session.destination_name ?? null,
         destinationLat: (session as any).destination_lat ?? null,
@@ -479,14 +508,14 @@ router.get(
     try {
       const { data: session, error } = await supabase
         .from('sessions')
-        .select('creator_id, partner_id, status')
+        .select('id, creator_id, partner_id, status')
         .eq('id', id)
         .single();
       if (error || !session) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
-      if (session.creator_id !== userId && session.partner_id !== userId) {
+      if (!(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -522,7 +551,7 @@ router.post(
         // (was a separate users lookup on every heartbeat: 3 → 2 DB
         // calls per heartbeat, the app's highest-volume request).
         .select(
-          `id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason,
+          `id, creator_id, partner_id, max_participants, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
            creator:users!sessions_creator_id_fkey(display_name),
            partner:users!sessions_partner_id_fkey(display_name)`
         )
@@ -537,7 +566,7 @@ router.post(
       const isCreator = session.creator_id === userId;
       const isPartner = session.partner_id === userId;
 
-      if (!isCreator && !isPartner) {
+      if (!isCreator && !isPartner && !(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -589,26 +618,28 @@ router.post(
         }
       }
 
-      // Update participant heartbeat timestamp (only while active)
-      const updateData: Record<string, string> = {};
-      if (isCreator) {
-        updateData.creator_last_seen_at = nowIso;
-      } else {
-        updateData.partner_last_seen_at = nowIso;
-      }
+      // Participant last-seen is the roster truth (waiting or
+      // active). The legacy sessions-row fields keep updating for
+      // old clients, active-only as before, and only for the two
+      // mirrored roles — a member 3-5 heartbeat must not stamp
+      // someone else's legacy field.
+      const legacyUpdate: Record<string, string> = {};
+      if (isCreator) legacyUpdate.creator_last_seen_at = nowIso;
+      else if (isPartner) legacyUpdate.partner_last_seen_at = nowIso;
 
-      await supabase.from('sessions').update(updateData).eq('id', id).eq('status', 'active');
+      await Promise.all([
+        touchParticipantLastSeen(session, userId, nowIso),
+        Object.keys(legacyUpdate).length > 0
+          ? supabase.from('sessions').update(legacyUpdate).eq('id', id).eq('status', 'active')
+          : Promise.resolve(),
+      ]);
 
-      // Partner presence rides the heartbeat: presence otherwise
-      // depends entirely on the realtime PARTNER_JOINED broadcast,
-      // and if that channel never subscribes (or the broadcast is
-      // missed), the other driver's UI sits on "Waiting for partner"
-      // forever even though the server knows the partner is there.
-      // The 20s heartbeat now converges the UI to the server's truth.
-      const otherId = isCreator ? session.partner_id : session.creator_id;
-      const partnerName: string | null = session.partner_id
-        ? embeddedDisplayName(isCreator ? session.partner : session.creator)
-        : null;
+      // Presence rides the heartbeat (see git history: broadcast
+      // alone left UIs on "Waiting for partner" forever). The
+      // roster is the generalisation; legacy partner* fields are
+      // the first other member, exactly the old 2-driver values.
+      const participants = await fetchRoster(session);
+      const legacy = legacyPartnerFields(participants, userId, session.status);
 
       res.json({
         status: session.status,
@@ -616,9 +647,11 @@ router.post(
         maxExpiresAt: session.max_expires_at,
         scheduledEndAt: session.scheduled_end_at,
         checkinId: session.checkin_id,
-        partnerId: session.partner_id ? otherId : null,
-        partnerName: session.partner_id ? partnerName : null,
-        partnerConnected: Boolean(session.partner_id) && session.status === 'active',
+        partnerId: legacy.partnerId,
+        partnerName: legacy.partnerName,
+        partnerConnected: legacy.partnerConnected,
+        maxParticipants: session.max_participants ?? 2,
+        participants,
       });
     } catch (err) {
       console.error('[sessions/heartbeat] error:', (err as Error).message);
@@ -657,7 +690,7 @@ router.post(
         return;
       }
 
-      if (session.creator_id !== userId && session.partner_id !== userId) {
+      if (!(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -803,7 +836,7 @@ router.patch(
         return;
       }
 
-      if (session.creator_id !== userId && session.partner_id !== userId) {
+      if (!(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -848,7 +881,8 @@ async function getActiveSessionParticipant(
   const { data: session, error } = await supabase
     .from('sessions')
     .select(
-      `id, creator_id, partner_id, status, destination_version, destination_name,
+      `id, creator_id, partner_id, max_participants, status, created_at, activated_at,
+       creator_last_seen_at, partner_last_seen_at, destination_version, destination_name,
        creator:users!sessions_creator_id_fkey(display_name),
        partner:users!sessions_partner_id_fkey(display_name)`
     )
@@ -856,8 +890,20 @@ async function getActiveSessionParticipant(
     .maybeSingle();
 
   if (error || !session) return { isParticipant: false };
-  const isParticipant = session.creator_id === userId || session.partner_id === userId;
+  const isParticipant = await isSessionParticipant(session, userId);
   return { isParticipant, session };
+}
+
+/** Display name for any roster member (legacy embeds first). */
+async function displayNameForMember(session: any, memberId: string): Promise<string> {
+  if (session.creator_id === memberId) {
+    return embeddedDisplayName(session.creator) ?? 'Driver';
+  }
+  if (session.partner_id === memberId) {
+    return embeddedDisplayName(session.partner) ?? 'Driver';
+  }
+  const roster = await fetchRoster(session);
+  return roster.find((p) => p.userId === memberId)?.displayName ?? 'Driver';
 }
 
 // ─── GET /api/sessions/:id/time ──────────────────────────────────────────────
@@ -882,10 +928,10 @@ router.get(
       // Membership only: no user-name joins on the clock path.
       const { data: session } = await supabase
         .from('sessions')
-        .select('creator_id, partner_id')
+        .select('id, creator_id, partner_id')
         .eq('id', id)
         .maybeSingle();
-      if (!session || (session.creator_id !== userId && session.partner_id !== userId)) {
+      if (!session || !(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Not a participant of this session' });
         return;
       }
@@ -1414,7 +1460,11 @@ export function validateRouteProposalBody(body: unknown): {
 
 // ─── POST /api/sessions/:id/music-state ──────────────────────────────────────
 // Persists authoritative playback state snapshot with atomic revision enforcement.
-// Creator is ALWAYS the playback authority; partners can request playback changes.
+// Playback authority is the selector/lease holder (the client's
+// tick authority), validated as a participant — NOT forced to the
+// creator. Forcing the creator split the snapshot from the live
+// tick protocol: a partner-selected track reconnected with the
+// creator as authority and real ticks were rejected.
 router.post(
   '/:id/music-state',
   requireAuth,
@@ -1445,8 +1495,19 @@ router.post(
 
       const expectedRevision = parsed.expectedRevision;
 
-      const playbackAuthorityUserId = session.creator_id; // Creator is ALWAYS authoritative
-      const lastRequestedByUserId = userId; // Requesting actor
+      const claimedAuthority = (
+        req.body as { playbackAuthorityUserId?: unknown } | undefined
+      )?.playbackAuthorityUserId;
+      const claimedIsParticipant =
+        typeof claimedAuthority === 'string' &&
+        UUID_REGEX.test(claimedAuthority) &&
+        (await isSessionParticipant(session, claimedAuthority));
+      const playbackAuthorityUserId = resolveMusicAuthority({
+        claimed: claimedAuthority,
+        actorId: userId,
+        isParticipant: () => claimedIsParticipant,
+      });
+      const lastRequestedByUserId = userId; // Requesting actor (authenticated)
       const positionMs = parsed.positionMs;
       const isPlaying = parsed.isPlaying;
       const startAtServerMs = parsed.startAtServerMs;
@@ -1651,7 +1712,7 @@ router.post(
         res.status(404).json({ error: 'Session not found' });
         return;
       }
-      if (session.creator_id !== userId && session.partner_id !== userId) {
+      if (!(await isSessionParticipant(session, userId))) {
         res.status(403).json({ error: 'Active session membership required' });
         return;
       }
@@ -1751,10 +1812,7 @@ router.post(
       const expiresAtMs = now + 120_000; // 2-minute decision window
 
       // Determine proposer display name securely from session membership
-      const proposerName =
-        session.creator_id === userId
-          ? embeddedDisplayName(session.creator) ?? 'Driver'
-          : embeddedDisplayName(session.partner) ?? 'Driver';
+      const proposerName = await displayNameForMember(session, userId);
 
       const proposal: RouteProposal = {
         id: proposalId,
@@ -1955,10 +2013,7 @@ router.get(
       }
 
       if (dbProp) {
-        const proposerName =
-          dbProp.created_by === session.creator_id
-            ? embeddedDisplayName(session.creator) ?? 'Driver'
-            : embeddedDisplayName(session.partner) ?? 'Driver';
+        const proposerName = await displayNameForMember(session, dbProp.created_by);
         const proposal = mapDbRowToRouteProposal(dbProp, proposerName);
         await redisService.set(
           `session:${id}:active_route_proposal`,
