@@ -334,9 +334,9 @@ test('Background-hours wiring contracts', async (t) => {
     assert.ok(ctx.includes('checkInterruptionEpisodes'), 'episode timer');
     assert.ok(ctx.includes('setInterval(checkInterruptionEpisodes, 5_000)'), '5s local check, no network');
     assert.ok(ctx.includes('lastSyncSuccessAtRef'), 'sync-lost clock anchors at last success');
-    assert.ok(ctx.includes('checkPartnerQuiet'), 'partner quiet wired');
+    assert.ok(ctx.includes('checkMembersQuiet'), 'per-member quiet wired');
     assert.ok(ctx.includes('observeSync'), 'sync lost wired');
-    assert.ok(ctx.includes('observePartnerFix'), 'partner recovery wired');
+    assert.ok(ctx.includes('observeMemberFix'), 'per-member recovery wired');
     assert.ok(ctx.includes('lastDriveTransportActionAtMs'), 'own shade pause suppresses music alert');
     assert.ok(ctx.includes('interruptionPolicyRef.current.reset()'), 'policy reset per drive');
   });
