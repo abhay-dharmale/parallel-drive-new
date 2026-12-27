@@ -172,11 +172,48 @@ function resolveChannel(): RealtimeChannel | null {
 // write follows within 15s anyway.
 const WRITE_RETRY_DELAY_MS = 3000;
 
+// A pending retry belongs to the drive that scheduled it: a full
+// stop cancels it, so an ended/left drive never gets one last GPS
+// write 3s later. It also never outlives a newer write, whose row
+// it would otherwise rewind to the older position.
+let writeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let writeSeq = 0;
+let shareEpoch = 0;
+
+function cancelPendingLocationWrites(): void {
+  shareEpoch += 1;
+  if (writeRetryTimer) {
+    clearTimeout(writeRetryTimer);
+    writeRetryTimer = null;
+  }
+}
+
+// When the OS actually took this fix. Deferred/batched background
+// deliveries can arrive minutes late, and stamping them "now" showed
+// an old position as live. A missing, future or absurdly old clock
+// (mock providers report 0) falls back to receipt time.
+const MAX_FIX_AGE_MS = 24 * 60 * 60 * 1000;
+export function fixTakenAtMs(timestamp: unknown, nowMs: number = Date.now()): number {
+  if (typeof timestamp !== 'number' || !isFinite(timestamp)) return nowMs;
+  const age = nowMs - timestamp;
+  return age >= 0 && age <= MAX_FIX_AGE_MS ? timestamp : nowMs;
+}
+
+function validCoords(latitude: unknown, longitude: unknown): boolean {
+  return (
+    typeof latitude === 'number' &&
+    typeof longitude === 'number' &&
+    Math.abs(latitude) <= 90 &&
+    Math.abs(longitude) <= 180
+  );
+}
+
 async function upsertSessionLocationOnce(
   sessionId: string,
   userId: string,
   latitude: number,
-  longitude: number
+  longitude: number,
+  takenAtMs: number
 ): Promise<boolean> {
   try {
     const { error } = await supabase.from('session_locations').upsert(
@@ -185,7 +222,7 @@ async function upsertSessionLocationOnce(
         user_id: userId,
         latitude,
         longitude,
-        updated_at: new Date().toISOString(),
+        updated_at: new Date(takenAtMs).toISOString(),
       },
       { onConflict: 'session_id,user_id' }
     );
@@ -199,11 +236,18 @@ export async function persistSessionLocation(
   sessionId: string,
   userId: string,
   latitude: number,
-  longitude: number
+  longitude: number,
+  takenAtMs: number = Date.now()
 ): Promise<void> {
-  if (await upsertSessionLocationOnce(sessionId, userId, latitude, longitude)) return;
-  setTimeout(() => {
-    void upsertSessionLocationOnce(sessionId, userId, latitude, longitude);
+  const seq = ++writeSeq;
+  const epoch = shareEpoch;
+  if (await upsertSessionLocationOnce(sessionId, userId, latitude, longitude, takenAtMs)) return;
+  if (epoch !== shareEpoch || seq !== writeSeq) return;
+  if (writeRetryTimer) clearTimeout(writeRetryTimer);
+  writeRetryTimer = setTimeout(() => {
+    writeRetryTimer = null;
+    if (epoch !== shareEpoch || seq !== writeSeq) return;
+    void upsertSessionLocationOnce(sessionId, userId, latitude, longitude, takenAtMs);
   }, WRITE_RETRY_DELAY_MS);
 }
 
@@ -318,7 +362,37 @@ async function clearMissingSessionReads(): Promise<void> {
   await AsyncStorage.removeItem(BG_MISSING_KEY).catch(() => {});
 }
 
-async function selfHealDeadSession(): Promise<void> {
+/**
+ * True while `sessionId`/`userId` is still the drive this device is
+ * sharing for. Checked after every await in the background path: the
+ * drive may have been ended, left or replaced meanwhile. Headless
+ * contexts have no module state, so the persisted identity answers.
+ */
+async function isCurrentShareTarget(sessionId: string, userId: string): Promise<boolean> {
+  if (activeTrackingArgs) {
+    return (
+      isTrackingActive &&
+      activeTrackingArgs.sharing &&
+      activeTrackingArgs.sessionId === sessionId &&
+      activeTrackingArgs.userId === userId
+    );
+  }
+  try {
+    const [storedSession, storedUser] = await Promise.all([
+      AsyncStorage.getItem(BG_SESSION_KEY),
+      AsyncStorage.getItem(BG_USER_KEY),
+    ]);
+    return storedSession === sessionId && storedUser === userId;
+  } catch {
+    return false; // cannot confirm → fail closed
+  }
+}
+
+async function selfHealDeadSession(sessionId: string, userId: string): Promise<void> {
+  // A slow verdict about an OLD drive must not stop the one that
+  // replaced it.
+  if (!(await isCurrentShareTarget(sessionId, userId))) return;
+  cancelPendingLocationWrites();
   bgTrackingGen++;
   isTrackingActive = false;
   activeTrackingArgs = null;
@@ -343,13 +417,25 @@ async function verifySessionStillShareable(
       // Missing/invisible row: pre-migration this meant deleted;
       // post-migration it is also how ended/expired presents (R2-4).
       if (await noteMissingSessionRead(sessionId)) {
-        await selfHealDeadSession();
+        await selfHealDeadSession(sessionId, userId);
       }
       return false;
     }
     await clearMissingSessionReads();
 
-    const isParticipant = data.creator_id === userId || data.partner_id === userId;
+    let isParticipant = data.creator_id === userId || data.partner_id === userId;
+    if (!isParticipant) {
+      // Group drives: members 3-5 exist only on the roster. The
+      // legacy pair answers without this extra read.
+      const { data: member, error: memberError } = await supabase
+        .from('session_participants')
+        .select('user_id')
+        .eq('session_id', sessionId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (memberError) return false; // transient: skip this fix only
+      isParticipant = !!member;
+    }
     const now = Date.now();
     const expired = (ts: string | null | undefined): boolean =>
       !!ts && Date.parse(ts) <= now;
@@ -366,7 +452,7 @@ async function verifySessionStillShareable(
     if (!live) {
       // Confirmed dead (ended / expired / no longer a participant):
       // stop the background service and forget the drive identity.
-      await selfHealDeadSession();
+      await selfHealDeadSession(sessionId, userId);
       return false;
     }
     return true;
@@ -383,6 +469,8 @@ try {
       if (!locations || locations.length === 0) return;
       const latest = locations[locations.length - 1];
       const { latitude, longitude } = latest.coords;
+      if (!validCoords(latitude, longitude)) return;
+      const takenAtMs = fixTakenAtMs(latest.timestamp);
 
       const sessionId =
         activeTrackingArgs?.sessionId ?? (await AsyncStorage.getItem(BG_SESSION_KEY));
@@ -455,6 +543,9 @@ try {
       // F3: never share from the background unless the session is
       // verifiably still live (see verifySessionStillShareable).
       if (!(await verifySessionStillShareable(sessionId, userId))) return;
+      // ...and that this device did not end/leave/replace the drive
+      // while the verification was in flight.
+      if (!(await isCurrentShareTarget(sessionId, userId))) return;
 
       if (wantBroadcast && liveChannel) {
         await Promise.resolve(
@@ -465,7 +556,7 @@ try {
               userId,
               latitude,
               longitude,
-              timestamp: Date.now(),
+              timestamp: takenAtMs,
               mocked: latest.mocked === true,
               accuracy: latest.coords.accuracy ?? null,
               // PR #42: speed/heading ride the same message (no extra
@@ -481,12 +572,13 @@ try {
       }
 
       if (wantPersist) {
+        if (!(await isCurrentShareTarget(sessionId, userId))) return;
         lastBackgroundPersistAt = Date.now();
         await AsyncStorage.setItem(
           BG_LAST_PERSIST_KEY,
           String(lastBackgroundPersistAt)
         ).catch(() => {});
-        await persistSessionLocation(sessionId, userId, latitude, longitude);
+        await persistSessionLocation(sessionId, userId, latitude, longitude, takenAtMs);
       }
     } catch {
       // Background writes are best-effort; the foreground watcher and
@@ -725,6 +817,7 @@ export function startLocationTracking(
   if (sharing) {
     void ensureBackgroundUpdates(sessionId, userId);
   } else {
+    cancelPendingLocationWrites();
     void stopBackgroundUpdates();
   }
 
@@ -745,6 +838,7 @@ export function startLocationTracking(
       if (!isTrackingActive || generation !== watcherGeneration) return;
       noteOwnFixDelivered();
       const { latitude, longitude, heading, speed, accuracy } = location.coords;
+      const takenAtMs = fixTakenAtMs(location.timestamp);
 
       if (currentLocationCallback) {
         try {
@@ -790,7 +884,7 @@ export function startLocationTracking(
                 userId,
                 latitude,
                 longitude,
-                timestamp: Date.now(),
+                timestamp: takenAtMs,
                 mocked: location.mocked === true,
                 // Accuracy travels with the fix so the receiver can
                 // weight it in its proximity smoothing — a 5m GPS fix
@@ -814,7 +908,7 @@ export function startLocationTracking(
         // Durable write goes through the shared writer (one retry
         // on failure) and is NOT part of the broadcast batch: a
         // slow database must never delay the realtime send.
-        void persistSessionLocation(sessionId, userId, latitude, longitude);
+        void persistSessionLocation(sessionId, userId, latitude, longitude, takenAtMs);
       }
 
       await Promise.allSettled(writes);
@@ -893,7 +987,7 @@ export function startLocationTracking(
                 userId,
                 latitude,
                 longitude,
-                timestamp: Date.now(),
+                timestamp: fixTakenAtMs(loc.timestamp),
                 mocked: loc.mocked === true,
                 accuracy: accuracy ?? null,
               },
@@ -941,6 +1035,7 @@ export async function stopLocationTracking(clearCallback = true): Promise<void> 
   }
   if (clearCallback) {
     const stopGen = ++bgTrackingGen;
+    cancelPendingLocationWrites();
     lastBackgroundPersistAt = 0;
     // Full stop: background updates end with the drive, and the stop
     // is AWAITED (audit F3) — an unawaited stop raced drive-end
@@ -1017,7 +1112,7 @@ export function refreshLocationSharingOnForeground(): void {
               userId,
               latitude,
               longitude,
-              timestamp: Date.now(),
+              timestamp: fixTakenAtMs(loc.timestamp),
               mocked: loc.mocked === true,
               accuracy: accuracy ?? null,
               speed: speed != null && speed >= 0 ? speed : null,
@@ -1027,7 +1122,13 @@ export function refreshLocationSharingOnForeground(): void {
         ).catch(() => {});
       }
       lastPersistedAt = Date.now();
-      void persistSessionLocation(sessionId, userId, latitude, longitude);
+      void persistSessionLocation(
+        sessionId,
+        userId,
+        latitude,
+        longitude,
+        fixTakenAtMs(loc.timestamp)
+      );
     })
     .catch(() => {
       // No one-shot fix; watcher + background task ticks follow.

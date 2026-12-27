@@ -27,7 +27,7 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
     );
     assert.ok(fn.includes('if (error) return false'), 'query error = no share (transient)');
     assert.ok(fn.includes('noteMissingSessionRead(sessionId)'), 'missing row counted toward R2-4 self-heal');
-    assert.ok(fn.includes('await selfHealDeadSession()'), 'confirmed-dead self-heals');
+    assert.ok(fn.includes('await selfHealDeadSession(sessionId, userId)'), 'confirmed-dead self-heals');
     assert.ok(fn.includes("data.status === 'waiting'"), 'waiting inside join window may share');
     assert.ok(fn.includes('WAITING_WINDOW_MS'), 'waiting window is bounded');
     assert.ok(fn.includes("data.status === 'active'"), 'active may share');

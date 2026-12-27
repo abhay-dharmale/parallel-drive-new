@@ -133,7 +133,7 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
     const loc = readSrc('frontend/src/services/locationService.ts');
     assert.ok(loc.includes('MISSING_READS_CONFIRM_DEAD = 3'), 'N consecutive missing = dead');
     assert.ok(loc.includes('BG_MISSING_KEY'), 'count persisted across headless contexts');
-    assert.ok(loc.includes('await selfHealDeadSession()'), 'self-heal stops FGS/identity');
+    assert.ok(loc.includes('await selfHealDeadSession(sessionId, userId)'), 'self-heal stops FGS/identity');
     assert.ok(loc.includes('if (bgTrackingGen !== stopGen || isTrackingActive) return;'),
       'awaited stop cannot clobber a newer drive');
   });
