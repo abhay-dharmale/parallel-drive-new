@@ -186,6 +186,78 @@ export async function clearPendingEnd(sessionId: string): Promise<void> {
   } catch {}
 }
 
+// ── Pending leave (group drives, Phase 2) ───────────────────────────
+// Leaving a group drive returns Home on the tap frame and POSTs
+// /leave in the background, exactly like end-drive. If the app is
+// killed in that window the marker is honoured on next launch:
+// recovery re-sends the leave and refuses to restore a drive the
+// user already left, instead of leaving a ghost member (with a
+// stale location row) on everyone else's roster until expiry.
+export const PENDING_LEAVE_STORAGE_KEY = '@parallel_drive_pending_leave_v1';
+
+export interface PendingLeave {
+  sessionId: string;
+  leftAt: string;
+}
+
+/** Pure: parse a stored leave marker; null if absent/malformed/stale. */
+export function parsePendingLeave(
+  raw: string | null,
+  nowMs: number
+): PendingLeave | null {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw) as Partial<PendingLeave>;
+    if (typeof p?.sessionId !== 'string' || !p.sessionId) return null;
+    if (typeof p.leftAt !== 'string') return null;
+    const at = Date.parse(p.leftAt);
+    if (
+      !Number.isFinite(at) ||
+      at - nowMs > 5 * 60 * 1000 ||
+      nowMs - at > PENDING_END_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    return { sessionId: p.sessionId, leftAt: p.leftAt };
+  } catch {
+    return null;
+  }
+}
+
+export async function markPendingLeave(marker: PendingLeave): Promise<void> {
+  try {
+    await AsyncStorage.setItem(
+      PENDING_LEAVE_STORAGE_KEY,
+      JSON.stringify(marker)
+    );
+  } catch {
+    // Best-effort: without the marker the roster row expires server-side.
+  }
+}
+
+export async function getPendingLeave(): Promise<PendingLeave | null> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_LEAVE_STORAGE_KEY);
+    const marker = parsePendingLeave(raw, Date.now());
+    if (raw && !marker) {
+      await AsyncStorage.removeItem(PENDING_LEAVE_STORAGE_KEY);
+    }
+    return marker;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears the marker only if it is still the one for `sessionId`. */
+export async function clearPendingLeave(sessionId: string): Promise<void> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_LEAVE_STORAGE_KEY);
+    const marker = parsePendingLeave(raw, Date.now());
+    if (!raw || (marker && marker.sessionId !== sessionId)) return;
+    await AsyncStorage.removeItem(PENDING_LEAVE_STORAGE_KEY);
+  } catch {}
+}
+
 // ── Journey intent (PR #33, audit D14) ──────────────────────────────
 // Meet/their-route mode + navigation state used to be screen-local
 // useState only: process death silently dropped a mid-meet journey.

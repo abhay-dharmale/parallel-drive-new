@@ -33,6 +33,7 @@ import {
   getActiveSession,
   clearActiveSession,
   getPendingEnd,
+  getPendingLeave,
   PersistedSessionContext,
 } from '../services/sessionStorage';
 import { sendSessionEnd } from '../services/sessionEnd';
@@ -124,6 +125,21 @@ import {
   routeDecisionApplyAction,
   type RouteIdentity,
 } from '../utils/routeProposalMatch';
+import {
+  applyParticipantFix,
+  clampMaxParticipants,
+  isRosterSender,
+  legacyRosterEntries,
+  mergeRosterRecords,
+  normalizeRosterEntries,
+  otherParticipants,
+  rosterSenderSet,
+  type ParticipantRecord,
+  type RosterEntry,
+} from '../utils/participants';
+import { sendSessionLeave } from '../services/sessionGroup';
+
+export type { ParticipantRecord, RosterEntry };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -215,6 +231,11 @@ export interface AppState {
     scheduledEndAt?: string | null;
     checkinId?: string | null;
     terminationReason?: string | null;
+    // Group drives (Phase 2): capacity chosen at create (2 = the
+    // classic pair) and whether the host has locked further joins.
+    maxParticipants?: number;
+    codeLocked?: boolean;
+    hostId?: string;
   } | null;
   partner: {
     id: string;
@@ -252,6 +273,15 @@ export interface AppState {
   // the map puck dims, instead of the partner looking perfectly live
   // until the 2-minute marker hide removes them without a word.
   partnerLastFixAt: number | null;
+  // Group roster (Phase 2): every member in join order, including
+  // me, each with their own live fix/freshness. The legacy partner
+  // fields above remain the first other member, so 2-device UI is
+  // untouched; group UI reads this. Records are identity-stable:
+  // an unchanged member keeps their object across merges/fixes.
+  participants: ParticipantRecord[];
+  // Member the UI is focused on (meet/theirs target, partner card).
+  // Null = legacy partner. A selection that leaves falls back.
+  selectedParticipantId: string | null;
   // Connection quality derived from the realtime channel status and
   // the heartbeat's failure streak (see deriveConnectionQuality).
   // Drives the drive screen's status pill; 'live' renders nothing.
@@ -365,6 +395,24 @@ export type AppAction =
       };
     }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
+  | {
+      type: 'SET_PARTICIPANTS';
+      payload: { entries: RosterEntry[]; maxParticipants?: number };
+    }
+  | {
+      type: 'SET_PARTICIPANT_LOCATION';
+      payload: {
+        userId: string;
+        latitude: number;
+        longitude: number;
+        fixAt: number;
+        proximity?: ProximityData | null;
+        mocked?: boolean;
+        speedMps?: number | null;
+        headingDeg?: number | null;
+      };
+    }
+  | { type: 'SELECT_PARTICIPANT'; payload: string | null }
   // Proximity recomputed from MY movement against the partner's
   // last known point. Freshness fields are deliberately untouched:
   // my moving must never make a quiet partner look live.
@@ -441,6 +489,8 @@ const initialState: AppState = {
   partner: null,
   partnerLocation: null,
   partnerLastFixAt: null,
+  participants: [],
+  selectedParticipantId: null,
   connectionQuality: 'live',
   gpsWeak: false,
   myLocation: null,
@@ -525,6 +575,8 @@ function reducer(state: AppState, action: AppAction): AppState {
         partner: null,
         partnerLocation: null,
         partnerLastFixAt: null,
+        participants: [],
+        selectedParticipantId: null,
         connectionQuality: 'live',
         gpsWeak: false,
         myLocation: null,
@@ -542,30 +594,71 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'SET_PARTNER':
       return { ...state, partner: action.payload };
 
-    case 'PARTNER_CONNECTED':
+    case 'PARTNER_CONNECTED': {
+      const known = state.participants.some(
+        (r) => r.userId === action.payload.id
+      );
+      const participants = known
+        ? state.participants
+        : mergeRosterRecords(state.participants, [
+            ...state.participants,
+            {
+              userId: action.payload.id,
+              displayName: action.payload.displayName,
+              role: 'member' as const,
+              colorIndex: 1,
+              joinedAt: null,
+              lastSeenAt: null,
+            },
+          ]);
+      // Same partner reconnecting: adopt the buffered standalone
+      // fix (received before the partner record existed) so the
+      // marker and distance are already correct the moment they
+      // "connect". A DIFFERENT partner (group: first joiner left,
+      // next member becomes legacy partner) must never inherit the
+      // previous person's position — adopt their roster record's
+      // fix instead, or nothing until their next broadcast.
+      const samePartner =
+        !state.partner || state.partner.id === action.payload.id;
+      const rosterRecord = participants.find(
+        (r) => r.userId === action.payload.id
+      );
       return {
         ...state,
+        participants,
         partner: {
           id: action.payload.id,
           displayName: action.payload.displayName,
           isConnected: true,
-          // Adopt the buffered standalone fix (received before the
-          // partner record existed) so the marker and distance are
-          // already correct the moment the partner "connects".
-          proximity: state.partner?.proximity ?? state.partnerLocation?.proximity ?? null,
-          lastSeen: state.partnerLocation?.updatedAt ?? null,
-          location:
-            state.partner?.location ??
-            (state.partnerLocation
-              ? {
-                  latitude: state.partnerLocation.latitude,
-                  longitude: state.partnerLocation.longitude,
-                }
-              : null),
-          locationMocked: state.partnerLocation?.mocked ?? state.partner?.locationMocked,
+          proximity: samePartner
+            ? state.partner?.proximity ??
+              state.partnerLocation?.proximity ??
+              rosterRecord?.proximity ??
+              null
+            : rosterRecord?.proximity ?? null,
+          lastSeen: samePartner
+            ? state.partnerLocation?.updatedAt ??
+              rosterRecord?.lastFixAt ??
+              null
+            : rosterRecord?.lastFixAt ?? null,
+          location: samePartner
+            ? state.partner?.location ??
+              (state.partnerLocation
+                ? {
+                    latitude: state.partnerLocation.latitude,
+                    longitude: state.partnerLocation.longitude,
+                  }
+                : rosterRecord?.location ?? null)
+            : rosterRecord?.location ?? null,
+          locationMocked: samePartner
+            ? state.partnerLocation?.mocked ??
+              state.partner?.locationMocked ??
+              rosterRecord?.locationMocked
+            : rosterRecord?.locationMocked,
         },
         session: state.session ? { ...state.session, status: 'active' } : null,
       };
+    }
 
     case 'PARTNER_DISCONNECTED':
       return {
@@ -603,6 +696,19 @@ function reducer(state: AppState, action: AppAction): AppState {
       };
       return {
         ...state,
+        participants: state.partner
+          ? applyParticipantFix(state.participants, state.partner.id, {
+              latitude: action.payload.latitude,
+              longitude: action.payload.longitude,
+              fixAt,
+              proximity: action.payload.proximity ?? null,
+              ...(typeof action.payload.mocked === 'boolean'
+                ? { mocked: action.payload.mocked }
+                : null),
+              speedMps: action.payload.speedMps ?? null,
+              headingDeg: action.payload.headingDeg ?? null,
+            })
+          : state.participants,
         partnerLocation: buffered,
         partner: state.partner
           ? {
@@ -632,6 +738,56 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_PARTNER_LAST_FIX_AT':
       return { ...state, partnerLastFixAt: action.payload };
+
+    case 'SET_PARTICIPANTS': {
+      const participants = mergeRosterRecords(
+        state.participants,
+        action.payload.entries
+      );
+      // Selection falls back to the legacy partner when the
+      // selected member leaves (or turns out to be me).
+      const selectedParticipantId =
+        state.selectedParticipantId &&
+        state.selectedParticipantId !== state.user?.id &&
+        participants.some((r) => r.userId === state.selectedParticipantId)
+          ? state.selectedParticipantId
+          : null;
+      const maxParticipants =
+        action.payload.maxParticipants != null
+          ? clampMaxParticipants(action.payload.maxParticipants)
+          : state.session?.maxParticipants;
+      if (
+        participants === state.participants &&
+        selectedParticipantId === state.selectedParticipantId &&
+        maxParticipants === state.session?.maxParticipants
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        participants,
+        selectedParticipantId,
+        session:
+          state.session && maxParticipants != null
+            ? { ...state.session, maxParticipants }
+            : state.session,
+      };
+    }
+
+    case 'SET_PARTICIPANT_LOCATION': {
+      const participants = applyParticipantFix(
+        state.participants,
+        action.payload.userId,
+        action.payload
+      );
+      return participants === state.participants
+        ? state
+        : { ...state, participants };
+    }
+
+    case 'SELECT_PARTICIPANT':
+      if (action.payload === state.selectedParticipantId) return state;
+      return { ...state, selectedParticipantId: action.payload };
 
     case 'SET_PARTNER_PROXIMITY': {
       if (!state.partner && !state.partnerLocation) return state;
@@ -932,6 +1088,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   userRef.current = state.user;
   const partnerRef = useRef(state.partner);
   partnerRef.current = state.partner;
+  // Group roster mirror + sender-binding set. The set rebuilds only
+  // when the roster array identity changes (merge/fix), and fix
+  // dispatches keep membership identical, so handlers always read
+  // current membership without subscribing to state.
+  const sessionRef = useRef(state.session);
+  sessionRef.current = state.session;
+  const participantsRef = useRef(state.participants);
+  participantsRef.current = state.participants;
+  const rosterSenderSetRef = useRef<Set<string>>(new Set());
+  const rosterSenderSetSourceRef = useRef<ParticipantRecord[] | null>(null);
+  if (rosterSenderSetSourceRef.current !== state.participants) {
+    rosterSenderSetSourceRef.current = state.participants;
+    rosterSenderSetRef.current = rosterSenderSet(
+      state.participants,
+      state.user?.id
+    );
+  }
   const musicRef = useRef(state.music);
   musicRef.current = state.music;
   const myLocationRef = useRef(state.myLocation);
@@ -1010,7 +1183,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // so they are only comparable within that sender's sequence —
   // never against the server destination_version (small int) or a
   // locally-set version. Reset per session in setupChannel.
-  const lastPartnerDestinationVersionRef = useRef(0);
+  // Group drives: destination versions are per-sender sequences, so
+  // the watermark is a map keyed by sender id (a single scalar made
+  // one member's fresh change look stale against another's clock).
+  const lastPartnerDestinationVersionRef = useRef<Map<string, number>>(
+    new Map()
+  );
   const routeProposalRef = useRef(state.routeProposal);
   routeProposalRef.current = state.routeProposal;
   const outgoingRouteProposalRef = useRef(state.outgoingRouteProposal);
@@ -1043,7 +1221,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state.session?.id || null;
   // R3-6: receive-side vibe/quick-message throttle (burst 3, 1/2s).
+  // Group drives: one bucket per sender PLUS the global bucket, so
+  // four members vibing at once cannot stack four bursts on the
+  // driver, and one spammer cannot starve the others' first vibe.
   const vibeThrottleRef = useRef(createVibeThrottle());
+  const vibeThrottleBySenderRef = useRef(
+    new Map<string, ReturnType<typeof createVibeThrottle>>()
+  );
+  const vibeAllowed = useCallback((senderId: string): boolean => {
+    let bucket = vibeThrottleBySenderRef.current.get(senderId);
+    if (!bucket) {
+      bucket = createVibeThrottle();
+      vibeThrottleBySenderRef.current.set(senderId, bucket);
+    }
+    return bucket.allow(Date.now()) && vibeThrottleRef.current.allow(Date.now());
+  }, []);
 
   // Structured sanitized logging for music sync diagnostics
   const logMusicSync = useCallback((event: string, meta: Record<string, unknown>) => {
@@ -1061,6 +1253,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Local receipt time of the last accepted partner broadcast (gates
   // the heartbeat's persisted-location poll; see networkResilience).
   const partnerBroadcastRxAtRef = useRef<number>(0);
+  // Newest fix from ANY member (group drives): connection quality
+  // reads "no fix from anyone" as the half-dead-socket signal, so
+  // one quiet member never marks a healthy group link weak.
+  const lastAnyMemberFixAtRef = useRef<number>(0);
 
   // Advance the partner-fix watermark and mirror it into state
   // (partnerLastFixAt) wherever the watermark moves — live broadcast,
@@ -1116,7 +1312,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     } else if (
       partnerRef.current &&
       lastPartnerFixAtRef.current > 0 &&
-      Date.now() - lastPartnerFixAtRef.current > 30_000
+      Date.now() - Math.max(lastPartnerFixAtRef.current, lastAnyMemberFixAtRef.current) > 30_000
     ) {
       quality = 'weak';
     }
@@ -1200,6 +1396,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Last proximity dispatched from either fix path, so my-fix
   // recomputation only dispatches on a material change.
   const lastProximityRef = useRef<ProximityData | null>(null);
+  // Last min-gap-to-any-member pushed into the cadence context.
+  const lastMinMemberGapRef = useRef<number>(Infinity);
 
   // Own fixes feed the proximity smoother on their way into state.
   // The map/navigation keep consuming the raw state value; only the
@@ -1265,6 +1463,35 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         locationService.setLocationCadenceContext({
           partnerGapM: proximity.distanceMeters,
         });
+      }
+    }
+    // Group drives: broadcast cadence follows the NEAREST member,
+    // not only the legacy partner — approaching member 3 must tighten
+    // my cadence exactly like approaching the partner does. Local
+    // math over at most four records, pushed only on a material
+    // change so the 1Hz fix rate stays cheap.
+    const others = otherParticipants(
+      participantsRef.current,
+      userRef.current?.id
+    );
+    if (others.length > 1) {
+      let minGap = Infinity;
+      for (const member of others) {
+        if (!member.location) continue;
+        const gap = calculateProximity(
+          coords.latitude,
+          coords.longitude,
+          member.location.latitude,
+          member.location.longitude
+        ).distanceMeters;
+        if (gap < minGap) minGap = gap;
+      }
+      if (
+        Number.isFinite(minGap) &&
+        Math.abs(minGap - lastMinMemberGapRef.current) >= 5
+      ) {
+        lastMinMemberGapRef.current = minGap;
+        locationService.setLocationCadenceContext({ partnerGapM: minGap });
       }
     }
   }, []);
@@ -1337,6 +1564,66 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
     },
     [deriveConnectionQuality, presentInterruption]
+  );
+
+  // Group drives: a fix from a non-legacy member lands on their own
+  // roster record only — it must never touch the partner slot (four
+  // streams writing one slot is what made the puck teleport in the
+  // plan audit). Proximity is computed against my smoothed point;
+  // the reducer's per-member watermark drops stale catch-up rows.
+  const applyMemberFix = useCallback(
+    (
+      userId: string,
+      latitude: number,
+      longitude: number,
+      opts?: {
+        mocked?: boolean;
+        fixAt?: number;
+        speedMps?: number | null;
+        headingDeg?: number | null;
+      }
+    ) => {
+      const fixAt = typeof opts?.fixAt === 'number' ? opts.fixAt : Date.now();
+      if (fixAt > lastAnyMemberFixAtRef.current) {
+        lastAnyMemberFixAtRef.current = fixAt;
+      }
+      const smoothedMine = myProximitySmootherRef.current?.current();
+      const myPoint = smoothedMine ?? myLocationRef.current;
+      const proximity = myPoint
+        ? calculateProximity(
+            myPoint.latitude,
+            myPoint.longitude,
+            latitude,
+            longitude
+          )
+        : null;
+      dispatch({
+        type: 'SET_PARTICIPANT_LOCATION',
+        payload: {
+          userId,
+          latitude,
+          longitude,
+          fixAt,
+          proximity,
+          ...(typeof opts?.mocked === 'boolean'
+            ? { mocked: opts.mocked }
+            : null),
+          speedMps: opts?.speedMps ?? null,
+          headingDeg: opts?.headingDeg ?? null,
+        },
+      });
+      if (
+        proximity &&
+        proximity.distanceMeters < lastMinMemberGapRef.current
+      ) {
+        lastMinMemberGapRef.current = proximity.distanceMeters;
+        locationService.setLocationCadenceContext({
+          partnerGapM: proximity.distanceMeters,
+        });
+      }
+      deriveConnectionQuality();
+    },
+    [deriveConnectionQuality]
   );
 
   // Expose the pending invite's accept/dismiss to components. Accept is
@@ -1730,7 +2017,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       pendingInviteRef.current = null;
       pendingAcceptRef.current = null;
-      lastPartnerDestinationVersionRef.current = 0;
+      lastPartnerDestinationVersionRef.current = new Map();
       dispatch({ type: 'SET_PENDING_INVITE', payload: null });
 
       const channel = supabase.channel(`session:${sessionId}`, {
@@ -1758,23 +2045,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         return false;
       };
 
-      // ── Partner sender binding (audit F7) ─────────────────────
+      // ── Partner sender binding (audit F7, group roster Phase 2) ──
       // Every broadcast handler verifies the payload's sender id is
-      // the paired partner — not merely "not me". Payload sender ids
+      // a roster member — not merely "not me". Payload sender ids
       // are self-asserted, so this is defence-in-depth behind the
       // realtime.messages RLS (which restricts the channel to the
-      // two participants): it stops a participant forging events
-      // that claim to come from the OTHER participant (e.g. the
-      // proposer forging route_decision acceptance), and it fails
-      // CLOSED while the partner is not yet known — previously
+      // session's participants): it stops a participant forging
+      // events that claim to come from ANOTHER participant (e.g.
+      // the proposer forging route_decision acceptance), and it
+      // fails CLOSED while membership is not yet known — previously
       // location_update adopted any non-self fix as the partner's
-      // in exactly that window. partner_joined is the one exception
-      // (the partner is by definition not known yet; reconcile
-      // verifies against server truth).
+      // in exactly that window. The legacy partner id is honoured
+      // during the pre-roster window (join broadcast lands before
+      // the first participants[] payload); a non-legacy member's
+      // events wait for the roster, which converges via reconcile/
+      // heartbeat. partner_joined is the one exception (the joiner
+      // is by definition not known yet; reconcile verifies against
+      // server truth).
       const isFromPartner = (senderId: unknown): boolean => {
+        if (isRosterSender(rosterSenderSetRef.current, senderId, userRef.current?.id)) {
+          return true;
+        }
         const partnerId = partnerRef.current?.id;
         return !!partnerId && typeof senderId === 'string' && senderId === partnerId;
       };
+      const isFromParticipant = isFromPartner;
 
       // Announce my Pro expiry so a free partner gets Pro features
       // for this drive. No-op when I am not Pro (nothing to grant);
@@ -1837,7 +2132,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
 
-        // Sender must be the paired partner. Broadcast channels are not
+        // Sender must be a roster member. Broadcast channels are not
         // access-controlled by the backend alone, so a payload from any
         // other user id (forged or stray) is dropped here — previously
         // any non-self id was rendered as the partner's live position.
@@ -1846,14 +2141,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
         partnerBroadcastRxAtRef.current = Date.now();
 
-        // Advance the broadcast watermark first: the heartbeat poll
-        // compares the persisted row against this and stays out of
-        // the way while broadcasts are flowing. The helper also
-        // mirrors the watermark into state for the staleness UI.
         const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
-        if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
-          advancePartnerFixWatermark(fixTimestamp);
-        }
         const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
         const rawSpeed = (payload as { speed?: unknown }).speed;
         const rawHeading = (payload as { heading?: unknown }).heading;
@@ -1861,18 +2149,44 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           typeof fixTimestamp === 'number' && isFinite(fixTimestamp)
             ? fixTimestamp
             : Date.now();
+        const speedMps =
+          typeof rawSpeed === 'number' && isFinite(rawSpeed) && rawSpeed >= 0 && rawSpeed <= 70
+            ? rawSpeed
+            : null;
+        const headingDeg =
+          typeof rawHeading === 'number' && isFinite(rawHeading)
+            ? ((rawHeading % 360) + 360) % 360
+            : null;
+
+        // The legacy partner keeps the exact 2-driver path (smoother,
+        // watermark, disconnect timer, interruption policy). Any
+        // other member's fix lands on their own roster record only.
+        if (senderUserId !== partnerRef.current?.id) {
+          applyMemberFix(senderUserId as string, partLat, partLng, {
+            mocked: partnerMocked,
+            fixAt,
+            speedMps,
+            headingDeg,
+          });
+          return;
+        }
+
+        // Advance the broadcast watermark first: the heartbeat poll
+        // compares the persisted row against this and stays out of
+        // the way while broadcasts are flowing. The helper also
+        // mirrors the watermark into state for the staleness UI.
+        if (typeof fixTimestamp === 'number' && isFinite(fixTimestamp)) {
+          advancePartnerFixWatermark(fixTimestamp);
+        }
+        if (fixAt > lastAnyMemberFixAtRef.current) {
+          lastAnyMemberFixAtRef.current = fixAt;
+        }
         applyPartnerFix(partLat, partLng, {
           mocked: partnerMocked,
           accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
           fixAt,
-          speedMps:
-            typeof rawSpeed === 'number' && isFinite(rawSpeed) && rawSpeed >= 0 && rawSpeed <= 70
-              ? rawSpeed
-              : null,
-          headingDeg:
-            typeof rawHeading === 'number' && isFinite(rawHeading)
-              ? ((rawHeading % 360) + 360) % 360
-              : null,
+          speedMps,
+          headingDeg,
         });
         schedulePartnerDisconnectCheck(fixAt);
       });
@@ -1894,14 +2208,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (
             isStaleDestinationVersion(
               payload.version,
-              lastPartnerDestinationVersionRef.current
+              lastPartnerDestinationVersionRef.current.get(sourceUserId) ?? 0
             )
           ) {
             return;
           }
-          lastPartnerDestinationVersionRef.current = advanceDestinationVersion(
-            lastPartnerDestinationVersionRef.current,
-            payload.version
+          lastPartnerDestinationVersionRef.current.set(
+            sourceUserId,
+            advanceDestinationVersion(
+              lastPartnerDestinationVersionRef.current.get(sourceUserId) ?? 0,
+              payload.version
+            )
           );
 
           // Shared-drive semantics: a destination set by either driver applies to BOTH.
@@ -1952,14 +2269,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (
             isStaleDestinationVersion(
               payload.version,
-              lastPartnerDestinationVersionRef.current
+              lastPartnerDestinationVersionRef.current.get(sourceUserId) ?? 0
             )
           ) {
             return;
           }
-          lastPartnerDestinationVersionRef.current = advanceDestinationVersion(
-            lastPartnerDestinationVersionRef.current,
-            payload.version
+          lastPartnerDestinationVersionRef.current.set(
+            sourceUserId,
+            advanceDestinationVersion(
+              lastPartnerDestinationVersionRef.current.get(sourceUserId) ?? 0,
+              payload.version
+            )
           );
           if (!myDestinationRef.current) return;
 
@@ -3018,12 +3338,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         };
 
         if (!p.songId || !p.requestingUserId) return;
-        const expectedPartnerId = partnerRef.current?.id;
-        if (
-          p.requestingUserId === userRef.current?.id ||
-          !expectedPartnerId ||
-          p.requestingUserId !== expectedPartnerId
-        ) {
+        if (!isFromParticipant(p.requestingUserId)) {
           return;
         }
 
@@ -3117,12 +3432,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         };
 
         if (!p.songId || !p.requestingUserId) return;
-        const expectedPartnerId = partnerRef.current?.id;
-        if (
-          p.requestingUserId === userRef.current?.id ||
-          !expectedPartnerId ||
-          p.requestingUserId !== expectedPartnerId
-        ) {
+        if (!isFromParticipant(p.requestingUserId)) {
           return;
         }
 
@@ -3252,12 +3562,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         };
 
         if (!p.songId || !p.requestingUserId) return;
-        const expectedPartnerId = partnerRef.current?.id;
-        if (
-          p.requestingUserId === userRef.current?.id ||
-          !expectedPartnerId ||
-          p.requestingUserId !== expectedPartnerId
-        ) {
+        if (!isFromParticipant(p.requestingUserId)) {
           return;
         }
 
@@ -3547,15 +3852,63 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // location tracking (via the reactive lifecycle) and seeds the
       // partner state in ~a second instead. Idempotent: reconcile is
       // the same convergence the subscribe callback already runs.
+      // Join/leave wake-ups converge through reconcile (server
+      // truth), debounced so a join storm or a spamming member
+      // cannot turn broadcasts into a reconcile flood.
+      let lastMembershipReconcileAt = 0;
+      const reconcileMembership = () => {
+        const now = Date.now();
+        if (now - lastMembershipReconcileAt < 2000) return;
+        lastMembershipReconcileAt = now;
+        reconcileSession().catch(console.warn);
+      };
       channel.on('broadcast', { event: 'partner_joined' }, ({ payload }: { payload: any }) => {
         if (!payload) return;
         if (payload.sourceUserId === userRef.current?.id) return;
-        reconcileSession().catch(console.warn);
+        reconcileMembership();
         announceProStatus(channel, { force: true });
         // Partner may already be Pro without a fresh broadcast.
         if (activeSessionIdRef.current) {
           verifyPartnerProGrant(activeSessionIdRef.current, { force: true });
         }
+      });
+
+      // A member left the group drive; the rest continue. Sender
+      // must be that member (roster-bound) — reconcile then shrinks
+      // the roster, drops their puck, and re-derives the legacy
+      // partner/selection. The heartbeat is the backstop if this
+      // broadcast is missed.
+      channel.on('broadcast', { event: 'participant_left' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        if (!isFromParticipant(payload.sourceUserId)) return;
+        reconcileMembership();
+      });
+
+      // Host code controls, mirrored to the group so every phone
+      // shows the current code/lock state. Only the roster host may
+      // move these; reconcile/heartbeat carry the same truth.
+      const isFromHost = (senderId: unknown): boolean =>
+        typeof senderId === 'string' &&
+        participantsRef.current.some(
+          (r) => r.userId === senderId && r.role === 'host'
+        );
+      channel.on('broadcast', { event: 'code_rotated' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        if (!isFromHost(payload.sourceUserId)) return;
+        if (typeof payload.code !== 'string' || payload.code.length !== 6) return;
+        dispatch({
+          type: 'UPDATE_SESSION_LIFECYCLE',
+          payload: { code: payload.code },
+        });
+      });
+      channel.on('broadcast', { event: 'code_lock_changed' }, ({ payload }: { payload: any }) => {
+        if (!payload || isDuplicate(payload.eventId)) return;
+        if (!isFromHost(payload.sourceUserId)) return;
+        if (typeof payload.locked !== 'boolean') return;
+        dispatch({
+          type: 'UPDATE_SESSION_LIFECYCLE',
+          payload: { codeLocked: payload.locked },
+        });
       });
 
       // ── Host Pro grant (host pays, partner free) ─────────────
@@ -3620,7 +3973,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // Partner text is untrusted input into <Text> (sanitizePartnerVibe).
         const vibe = sanitizePartnerVibe(payload, 'vibeEmoji');
         if (!vibe) return;
-        if (!vibeThrottleRef.current.allow(Date.now())) return;
+        if (!vibeAllowed((payload as { sourceUserId?: string } | null)?.sourceUserId ?? '')) return;
         playVibeSound(categorizeVibe(vibe.emoji || undefined, vibe.message || undefined));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -3645,7 +3998,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (isDuplicate((payload as { eventId?: string } | null)?.eventId)) return;
         const note = sanitizePartnerVibe(payload, 'emoji');
         if (!note || !note.message) return;
-        if (!vibeThrottleRef.current.allow(Date.now())) return;
+        if (!vibeAllowed((payload as { sourceUserId?: string } | null)?.sourceUserId ?? '')) return;
         playVibeSound(categorizeVibe(note.emoji || undefined, note.message));
         dispatch({
           type: 'SET_LAST_VIBE',
@@ -3815,6 +4168,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             destinationLat?: number | null;
             destinationLng?: number | null;
             destinationVersion?: number;
+            participants?: unknown;
+            maxParticipants?: number;
+            codeLocked?: boolean;
+            joinsLocked?: boolean;
+            hostId?: string;
           };
 
           if (channelRef.current !== channel) return;
@@ -3863,12 +4221,76 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
 
           const isCreator = serverSession.creatorId === userId;
-          const partnerId = isCreator
-            ? serverSession.partnerId
-            : serverSession.creatorId;
-          const partnerName = isCreator
-            ? serverSession.partnerName ?? 'Driver'
-            : serverSession.creatorName;
+
+          // Roster convergence (group drives): participants[] is
+          // membership truth. A backend without it yet synthesises
+          // the legacy pair, so sender binding and chips work the
+          // same either way. Code/lock/capacity ride along.
+          const rosterEntries = normalizeRosterEntries(
+            serverSession.participants
+          );
+          const effectiveEntries =
+            rosterEntries.length > 0
+              ? rosterEntries
+              : legacyRosterEntries({
+                  creatorId: serverSession.creatorId,
+                  creatorName: serverSession.creatorName,
+                  partnerId: serverSession.partnerId,
+                  partnerName: serverSession.partnerName,
+                });
+          if (effectiveEntries.length > 0) {
+            dispatch({
+              type: 'SET_PARTICIPANTS',
+              payload: {
+                entries: effectiveEntries,
+                maxParticipants: serverSession.maxParticipants,
+              },
+            });
+          }
+          // Only dispatch on a real change: session identity churn
+          // re-runs every session-keyed effect for nothing.
+          const hostChanged =
+            !!serverSession.hostId &&
+            sessionRef.current?.hostId !== serverSession.hostId;
+          const codeChanged =
+            !!serverSession.code &&
+            sessionRef.current?.code !== serverSession.code;
+          const serverJoinsLocked =
+            serverSession.joinsLocked ?? serverSession.codeLocked;
+          const lockChanged =
+            typeof serverJoinsLocked === 'boolean' &&
+            sessionRef.current?.codeLocked !== serverJoinsLocked;
+          if (codeChanged || lockChanged || hostChanged) {
+            dispatch({
+              type: 'UPDATE_SESSION_LIFECYCLE',
+              payload: {
+                ...(codeChanged ? { code: serverSession.code } : null),
+                ...(lockChanged ? { codeLocked: serverJoinsLocked } : null),
+                ...(hostChanged ? { hostId: serverSession.hostId } : null),
+              },
+            });
+          }
+
+          // Legacy partner = first other member. From the roster
+          // when present (correct after the first joiner leaves a
+          // group); the mirrored creator/partner fields otherwise.
+          const rosterPartner =
+            effectiveEntries.find((e) => e.userId !== userId) ?? null;
+          const partnerId = rosterPartner
+            ? rosterPartner.userId
+            : isCreator
+              ? serverSession.partnerId
+              : serverSession.creatorId;
+          const partnerName = rosterPartner
+            ? rosterPartner.displayName
+            : isCreator
+              ? serverSession.partnerName ?? 'Driver'
+              : serverSession.creatorName;
+          // Everyone left: converge the partner slot down instead of
+          // showing a departed driver as live forever.
+          if (!partnerId && partnerRef.current) {
+            dispatch({ type: 'SET_PARTNER', payload: null });
+          }
 
           // Authoritative destination catch-up: the server row is the source of truth.
           // This is what guarantees a joiner (or a reconnected driver) ends up with the
@@ -3934,38 +4356,51 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 channelRef.current,
                 handleMyLocationUpdate
               );
-              // Catch-up: partner location used to depend entirely on live
-              // broadcasts arriving while subscribed — miss that window and
-              // the partner marker never appeared. The persisted
-              // session_locations row (written every 15s by the partner's
-              // own device) seeds the marker until live ticks take over.
+              // Catch-up: member locations used to depend entirely on
+              // live broadcasts arriving while subscribed — miss that
+              // window and the marker never appeared. The persisted
+              // session_locations rows (written every 15s by each
+              // member's own device) seed every puck until live ticks
+              // take over: ONE .in() query for the whole roster.
+              const otherIds = effectiveEntries
+                .map((e) => e.userId)
+                .filter((id) => id !== userId);
               supabase
                 .from('session_locations')
-                .select('latitude, longitude, updated_at')
+                .select('user_id, latitude, longitude, updated_at')
                 .eq('session_id', sessionId)
-                .eq('user_id', partnerId)
-                .maybeSingle()
+                .in('user_id', otherIds.length > 0 ? otherIds : [partnerId])
                 .then(({ data }) => {
-                  if (
-                    data &&
-                    typeof data.latitude === 'number' &&
-                    typeof data.longitude === 'number'
-                  ) {
-                    // This seeded fix counts for staleness too —
-                    // advance the watermark from the row's age so
-                    // "Last seen" starts from the truth, not from 0.
-                    const rowTs = data.updated_at ? Date.parse(data.updated_at) : NaN;
-                    advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
-                    dispatch({
-                      type: 'SET_PARTNER_LOCATION',
-                      payload: {
-                        latitude: data.latitude,
-                        longitude: data.longitude,
-                        // Row time, not receipt time (D3).
-                        fixAt: isFinite(rowTs) ? rowTs : Date.now(),
-                      },
-                    });
-                    schedulePartnerDisconnectCheck(isFinite(rowTs) ? rowTs : Date.now());
+                  if (!Array.isArray(data)) return;
+                  for (const row of data) {
+                    if (
+                      typeof row.latitude !== 'number' ||
+                      typeof row.longitude !== 'number'
+                    ) {
+                      continue;
+                    }
+                    // Row time, not receipt time (D3): staleness
+                    // starts from the truth, not from 0.
+                    const rowTs = row.updated_at
+                      ? Date.parse(row.updated_at)
+                      : NaN;
+                    const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+                    if (row.user_id === partnerId) {
+                      advancePartnerFixWatermark(fixAt);
+                      dispatch({
+                        type: 'SET_PARTNER_LOCATION',
+                        payload: {
+                          latitude: row.latitude,
+                          longitude: row.longitude,
+                          fixAt,
+                        },
+                      });
+                      schedulePartnerDisconnectCheck(fixAt);
+                    } else if (typeof row.user_id === 'string') {
+                      applyMemberFix(row.user_id, row.latitude, row.longitude, {
+                        fixAt,
+                      });
+                    }
                   }
                 })
                 .then(undefined, () => {
@@ -4268,6 +4703,26 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         }
       );
+      // Group membership changes (members 3-5 joining/leaving) do
+      // not move sessions.partner_id, so the sessions listener above
+      // cannot see them. Watch the roster table itself; reconcile
+      // remains the convergence path, and if the table is not in
+      // the realtime publication this simply never fires — the
+      // partner_joined/participant_left broadcasts and the 20s
+      // heartbeat still converge membership.
+      channel.on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'session_participants',
+          filter: `session_id=eq.${sessionId}`,
+        },
+        () => {
+          if (channelRef.current !== channel) return;
+          reconcileSession().catch(console.warn);
+        }
+      );
       } catch (err) {
         channelPoisoned = true;
         console.warn('[setupChannel] postgres_changes registration failed:', err);
@@ -4381,7 +4836,54 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             partnerId?: string | null;
             partnerName?: string | null;
             partnerConnected?: boolean;
+            participants?: unknown;
+            maxParticipants?: number;
+            codeLocked?: boolean;
+            joinsLocked?: boolean;
+            hostId?: string;
           };
+
+          // Roster convergence (group drives): the heartbeat is the
+          // membership backstop when join/leave broadcasts and
+          // postgres_changes are both missed. Identity-stable merge
+          // makes an unchanged roster a no-op dispatch.
+          const heartbeatEntries = normalizeRosterEntries(data.participants);
+          if (heartbeatEntries.length > 0) {
+            dispatch({
+              type: 'SET_PARTICIPANTS',
+              payload: {
+                entries: heartbeatEntries,
+                maxParticipants: data.maxParticipants,
+              },
+            });
+          }
+          const heartbeatJoinsLocked = data.joinsLocked ?? data.codeLocked;
+          const heartbeatLockChanged =
+            typeof heartbeatJoinsLocked === 'boolean' &&
+            sessionRef.current?.codeLocked !== heartbeatJoinsLocked;
+          const heartbeatHostChanged =
+            !!data.hostId && sessionRef.current?.hostId !== data.hostId;
+          if (heartbeatLockChanged || heartbeatHostChanged) {
+            dispatch({
+              type: 'UPDATE_SESSION_LIFECYCLE',
+              payload: {
+                ...(heartbeatLockChanged
+                  ? { codeLocked: heartbeatJoinsLocked }
+                  : null),
+                ...(heartbeatHostChanged ? { hostId: data.hostId } : null),
+              },
+            });
+          }
+          const heartbeatPartner =
+            heartbeatEntries.find((e) => e.userId !== userId) ?? null;
+          if (heartbeatPartner) {
+            data.partnerId = heartbeatPartner.userId;
+            data.partnerName = heartbeatPartner.displayName;
+            if (data.status === 'active') data.partnerConnected = true;
+          } else if (heartbeatEntries.length > 0 && partnerRef.current) {
+            // Roster says I am alone now: the legacy partner left.
+            dispatch({ type: 'SET_PARTNER', payload: null });
+          }
 
           // Presence self-heal: partner connection normally arrives
           // via the realtime PARTNER_JOINED broadcast. If the channel
@@ -4430,33 +4932,63 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // newer than the last broadcast fix — while broadcasts flow,
           // this is a single cheap SELECT that changes nothing.
           const pollPartnerId = data.partnerId ?? partnerRef.current?.id;
+          const pollMemberIds = (
+            heartbeatEntries.length > 0
+              ? heartbeatEntries
+              : participantsRef.current
+          )
+            .map((r) => r.userId)
+            .filter((id) => id !== userId);
           if (
             data.status === 'active' &&
-            pollPartnerId &&
+            (pollPartnerId || pollMemberIds.length > 0) &&
             shouldPollPersistedPartnerLocation(Date.now(), partnerBroadcastRxAtRef.current)
           ) {
             try {
-              const { data: locRow } = await supabase
+              // One .in() SELECT for the whole roster; per-member
+              // watermarks (legacy scalar + roster records) keep
+              // stale rows from rewinding any puck.
+              const { data: locRows } = await supabase
                 .from('session_locations')
-                .select('latitude, longitude, updated_at')
+                .select('user_id, latitude, longitude, updated_at')
                 .eq('session_id', sessionId)
-                .eq('user_id', pollPartnerId)
-                .maybeSingle();
-              if (
-                locRow &&
-                typeof locRow.latitude === 'number' &&
-                typeof locRow.longitude === 'number'
-              ) {
-                const rowTs = locRow.updated_at ? Date.parse(locRow.updated_at) : NaN;
-                if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
+                .in(
+                  'user_id',
+                  pollMemberIds.length > 0
+                    ? pollMemberIds
+                    : [pollPartnerId as string]
+                );
+              if (Array.isArray(locRows)) {
+                for (const locRow of locRows) {
+                  if (
+                    typeof locRow.latitude !== 'number' ||
+                    typeof locRow.longitude !== 'number'
+                  ) {
+                    continue;
+                  }
+                  const rowTs = locRow.updated_at
+                    ? Date.parse(locRow.updated_at)
+                    : NaN;
                   // An unparseable updated_at still proves a fix
                   // arrived just now — receipt time stands in for
                   // the row's timestamp in the watermark.
-                  advancePartnerFixWatermark(isFinite(rowTs) ? rowTs : Date.now());
-                  applyPartnerFix(locRow.latitude, locRow.longitude, {
-                    fixAt: isFinite(rowTs) ? rowTs : Date.now(),
-                  });
-                  schedulePartnerDisconnectCheck(isFinite(rowTs) ? rowTs : Date.now());
+                  const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+                  if (locRow.user_id === pollPartnerId) {
+                    if (!isFinite(rowTs) || rowTs > lastPartnerFixAtRef.current) {
+                      advancePartnerFixWatermark(fixAt);
+                      applyPartnerFix(locRow.latitude, locRow.longitude, {
+                        fixAt,
+                      });
+                      schedulePartnerDisconnectCheck(fixAt);
+                    }
+                  } else if (typeof locRow.user_id === 'string') {
+                    applyMemberFix(
+                      locRow.user_id,
+                      locRow.latitude,
+                      locRow.longitude,
+                      { fixAt }
+                    );
+                  }
                 }
               }
             } catch {
@@ -4675,6 +5207,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // session in LOCAL-ONLY mode (callback only — no broadcast, no
   // durable write, no background service, zero network) and
   // upgrades to sharing the moment a partner lands in state.
+  const hasOtherMembers = state.participants.some(
+    (r) => r.userId !== state.user?.id
+  );
   useEffect(() => {
     const session = state.session;
     const userId = state.user?.id;
@@ -4683,7 +5218,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       !!session &&
       !!userId &&
       (session.status === 'active' || session.status === 'waiting');
-    const sharing = !!partnerId;
+    // Sharing starts when ANY other member is present (group
+    // drives); solo-waiting stays local-only, zero network.
+    const sharing = !!partnerId || hasOtherMembers;
 
     if (inDrive && session && userId) {
       const needsStart =
@@ -4714,6 +5251,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
       partnerBroadcastRxAtRef.current = 0;
+      lastAnyMemberFixAtRef.current = 0;
+      lastMinMemberGapRef.current = Infinity;
+      vibeThrottleBySenderRef.current.clear();
       // Freshness/quality bookkeeping resets with the drive, so a
       // stale "Last seen" or a dead-zone 'offline' can never leak
       // into the next session. (CLEAR_SESSION also resets the state
@@ -4739,6 +5279,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     state.session,
     state.partner?.id,
     state.user?.id,
+    hasOtherMembers,
     activeChannel,
     handleMyLocationUpdate,
   ]);
@@ -4797,28 +5338,46 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // the resync and rebuild paths; never rewinds the watermark.
       locationService.refreshLocationSharingOnForeground();
       const seedPartnerId = partnerRef.current?.id;
-      if (seedPartnerId) {
+      const seedMemberIds = otherParticipants(
+        participantsRef.current,
+        userId
+      ).map((r) => r.userId);
+      if (seedPartnerId || seedMemberIds.length > 0) {
         supabase
           .from('session_locations')
-          .select('latitude, longitude, updated_at')
+          .select('user_id, latitude, longitude, updated_at')
           .eq('session_id', sessionId)
-          .eq('user_id', seedPartnerId)
-          .maybeSingle()
+          .in(
+            'user_id',
+            seedMemberIds.length > 0
+              ? seedMemberIds
+              : [seedPartnerId as string]
+          )
           .then(({ data }) => {
-            if (
-              activeSessionIdRef.current !== sessionId ||
-              !data ||
-              typeof data.latitude !== 'number' ||
-              typeof data.longitude !== 'number'
-            ) {
-              return;
+            if (activeSessionIdRef.current !== sessionId) return;
+            if (!Array.isArray(data)) return;
+            for (const row of data) {
+              if (
+                typeof row.latitude !== 'number' ||
+                typeof row.longitude !== 'number'
+              ) {
+                continue;
+              }
+              const rowTs = row.updated_at
+                ? Date.parse(row.updated_at)
+                : NaN;
+              const fixAt = isFinite(rowTs) ? rowTs : Date.now();
+              if (row.user_id === seedPartnerId) {
+                if (fixAt <= lastPartnerFixAtRef.current) continue;
+                advancePartnerFixWatermark(fixAt);
+                applyPartnerFix(row.latitude, row.longitude, { fixAt });
+                schedulePartnerDisconnectCheck(fixAt);
+              } else if (typeof row.user_id === 'string') {
+                applyMemberFix(row.user_id, row.latitude, row.longitude, {
+                  fixAt,
+                });
+              }
             }
-            const rowTs = data.updated_at ? Date.parse(data.updated_at) : NaN;
-            const fixAt = isFinite(rowTs) ? rowTs : Date.now();
-            if (fixAt <= lastPartnerFixAtRef.current) return;
-            advancePartnerFixWatermark(fixAt);
-            applyPartnerFix(data.latitude, data.longitude, { fixAt });
-            schedulePartnerDisconnectCheck(fixAt);
           })
           .then(undefined, () => {
             // Best-effort: heartbeat poll + reconcile remain.
@@ -5299,12 +5858,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // the tap): re-send it, and never resurrect that drive.
         const pendingEnd = await getPendingEnd();
         if (pendingEnd) void sendSessionEnd(pendingEnd.sessionId);
+        // Same for a group-drive leave whose POST never landed:
+        // re-send it and never resurrect a drive the user left.
+        const pendingLeave = await getPendingLeave();
+        if (pendingLeave) void sendSessionLeave(pendingLeave.sessionId);
         if (!stored) {
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
         if (pendingEnd && pendingEnd.sessionId === stored.sessionId) {
           console.log('[SessionRecovery] Drive was ended locally before shutdown. Not restoring.');
+          await locationService.stopLocationTracking().catch(() => {});
+          await clearActiveSession(stored.sessionId);
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
+          return;
+        }
+        if (pendingLeave && pendingLeave.sessionId === stored.sessionId) {
+          console.log('[SessionRecovery] Drive was left locally before shutdown. Not restoring.');
           await locationService.stopLocationTracking().catch(() => {});
           await clearActiveSession(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
@@ -5379,6 +5949,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           scheduledEndAt?: string | null;
           checkinId?: string | null;
           terminationReason?: string | null;
+          participants?: unknown;
+          maxParticipants?: number;
+          codeLocked?: boolean;
+          joinsLocked?: boolean;
+          hostId?: string;
         };
 
         if (serverSession.status === 'ended') {
@@ -5390,8 +5965,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
         const isCreator = serverSession.creatorId === currentUserId;
         const isPartner = serverSession.partnerId === currentUserId;
-        if (!isCreator && !isPartner) {
-          console.warn('[SessionRecovery] User is neither creator nor partner. Purging storage.');
+        // Group drives: members 3-5 are neither creator nor the
+        // mirrored partner — roster membership is the check, or
+        // their drive would be purged on every cold start.
+        const recoveryEntries = normalizeRosterEntries(
+          serverSession.participants
+        );
+        const isRosterMember = recoveryEntries.some(
+          (e) => e.userId === currentUserId
+        );
+        if (!isCreator && !isPartner && !isRosterMember) {
+          console.warn('[SessionRecovery] User is not a session participant. Purging storage.');
           await clearActiveSession();
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
@@ -5404,9 +5988,30 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             id: serverSession.id,
             code: serverSession.code,
             status: serverSession.status,
+            maxParticipants: serverSession.maxParticipants,
+            codeLocked: serverSession.joinsLocked ?? serverSession.codeLocked,
+            hostId: serverSession.hostId,
           },
         });
         restored = true;
+        const effectiveRecoveryEntries =
+          recoveryEntries.length > 0
+            ? recoveryEntries
+            : legacyRosterEntries({
+                creatorId: serverSession.creatorId,
+                creatorName: serverSession.creatorName,
+                partnerId: serverSession.partnerId,
+                partnerName: serverSession.partnerName,
+              });
+        if (effectiveRecoveryEntries.length > 0) {
+          dispatch({
+            type: 'SET_PARTICIPANTS',
+            payload: {
+              entries: effectiveRecoveryEntries,
+              maxParticipants: serverSession.maxParticipants,
+            },
+          });
+        }
 
         if (serverSession.leaseExpiresAt) {
           dispatch({
@@ -5462,8 +6067,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         }
 
-        const partnerId = isCreator ? serverSession.partnerId : serverSession.creatorId;
-        const partnerName = isCreator ? serverSession.partnerName ?? 'Driver' : serverSession.creatorName;
+        const recoveryPartner =
+          effectiveRecoveryEntries.find((e) => e.userId !== currentUserId) ??
+          null;
+        const partnerId = recoveryPartner
+          ? recoveryPartner.userId
+          : isCreator
+            ? serverSession.partnerId
+            : serverSession.creatorId;
+        const partnerName = recoveryPartner
+          ? recoveryPartner.displayName
+          : isCreator
+            ? serverSession.partnerName ?? 'Driver'
+            : serverSession.creatorName;
         if (partnerId && serverSession.status === 'active') {
           dispatch({
             type: 'PARTNER_CONNECTED',
@@ -5912,6 +6528,55 @@ export function broadcastMusicInvite(
       ...(options?.forcedSafePath ? { forcedSafePath: true } : null),
     },
   });
+}
+
+/**
+ * Group drives: tell the roster I left (they continue without me).
+ * Best-effort wake-up only — the POST /leave is the truth and every
+ * member's heartbeat converges membership within 20s regardless.
+ */
+export function broadcastParticipantLeft(
+  channel: RealtimeChannel,
+  sourceUserId?: string,
+  userName?: string
+): void {
+  void sendCriticalOrQueue(
+    channel,
+    'participant_left',
+    {
+      eventId: newEventId('participant-left'),
+      sourceUserId,
+      userName,
+    },
+    criticalQueueKey.sessionDecision
+  );
+}
+
+/** Host code controls mirrored to the group (see code_rotated handler). */
+export function broadcastCodeRotated(
+  channel: RealtimeChannel,
+  code: string,
+  sourceUserId?: string
+): void {
+  void sendCriticalOrQueue(
+    channel,
+    'code_rotated',
+    { eventId: newEventId('code-rotated'), code, sourceUserId },
+    criticalQueueKey.sessionDecision
+  );
+}
+
+export function broadcastCodeLockChanged(
+  channel: RealtimeChannel,
+  locked: boolean,
+  sourceUserId?: string
+): void {
+  void sendCriticalOrQueue(
+    channel,
+    'code_lock_changed',
+    { eventId: newEventId('code-lock'), locked, sourceUserId },
+    criticalQueueKey.sessionDecision
+  );
 }
 
 export function broadcastSessionDecision(

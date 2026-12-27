@@ -124,10 +124,10 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
             </Pressable>
           </View>
 
-          {/* Center: "Your partner will see" + Dominant Name Input */}
+          {/* Center: "Others in your drive will see" + Dominant Name Input */}
           <View style={styles.inputArea}>
             <Text style={[Typography.secondary2027, { color: colors.textSecondary, marginBottom: Spacing.sm }]}>
-              Your partner will see
+              Others in your drive will see
             </Text>
 
             <TextInput

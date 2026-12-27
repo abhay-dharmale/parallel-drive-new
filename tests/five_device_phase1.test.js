@@ -291,7 +291,9 @@ test('backend: GET + heartbeat return roster and preserve legacy fields', () => 
 
 test('backend: participant checks centralised through isSessionParticipant', () => {
   const uses = (sessionsTs.match(/isSessionParticipant\(/g) || []).length;
-  assert.ok(uses >= 9, `expected >=9 centralised checks, found ${uses}`);
+  // Phase 2: end/leave/lock/rotate participant checks moved into
+  // their atomic RPCs, so one backend call site fewer.
+  assert.ok(uses >= 8, `expected >=8 centralised checks, found ${uses}`);
   assert.doesNotMatch(sessionsTs, /session\.creator_id !== userId && session\.partner_id !== userId/);
   assert.match(participantsSvc, /export async function fetchRoster/);
   assert.match(participantsSvc, /export async function isSessionParticipant/);

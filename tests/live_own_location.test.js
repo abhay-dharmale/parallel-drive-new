@@ -290,7 +290,8 @@ test('own dead reckoning caps at 2s and tracks near-constant speed', () => {
 test('wiring contracts: lifecycle, proximity, camera, puck', () => {
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
   // Tracking starts with the session; partner only controls sharing.
-  assert.ok(ctx.includes('const sharing = !!partnerId;'), 'sharing keyed on partner');
+  // Phase 2: sharing keyed on ANY other member; solo-waiting stays local.
+  assert.ok(ctx.includes('const sharing = !!partnerId || hasOtherMembers;'), 'sharing keyed on partner/group');
   assert.ok(
     !ctx.includes('!!partnerId &&\n      (session.status'),
     'partner no longer gates the watcher'

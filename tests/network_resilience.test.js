@@ -16,7 +16,9 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
       ctx.includes('advancePartnerFixWatermark(fixTimestamp)'),
       'live broadcast advances the watermark'
     );
-    const rowAdvances = ctx.split('advancePartnerFixWatermark(isFinite(rowTs)').length - 1;
+    // Phase 2: catch-up/poll rows are parsed per member; the legacy
+    // partner row still advances the partner watermark in both paths.
+    const rowAdvances = ctx.split('advancePartnerFixWatermark(fixAt)').length - 1;
     assert.ok(rowAdvances >= 2, 'reconcile catch-up AND heartbeat poll advance the watermark');
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
@@ -71,8 +73,8 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
     );
     assert.ok(ctx.includes("quality = 'offline'"), 'offline is derivable');
     assert.ok(
-      ctx.includes('lastPartnerFixAtRef.current > 30_000'),
-      'partner fix age >30s while subscribed reads as one-way trouble (weak)'
+      ctx.includes('Math.max(lastPartnerFixAtRef.current, lastAnyMemberFixAtRef.current) > 30_000'),
+      'no fix from ANY member >30s while subscribed reads as one-way trouble (weak); group-generalised, identical for 2 drivers'
     );
 
     const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');

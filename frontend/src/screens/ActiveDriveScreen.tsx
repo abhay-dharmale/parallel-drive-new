@@ -43,8 +43,31 @@ import {
   broadcastMessage,
   broadcastMusicPause,
   broadcastMusicResume,
+  broadcastParticipantLeft,
+  broadcastCodeRotated,
+  broadcastCodeLockChanged,
   getClockOffsetMs,
 } from '../context/AppContext';
+import {
+  GROUP_LOCATION_CONSENT_SHORT,
+  formatParticipantDistance,
+  isHostParticipant,
+  otherParticipants,
+  participantColor,
+  participantFreshness,
+  participantLastSeenLabel,
+  participantPuckVisible as rosterPuckVisible,
+  resolveSelectedParticipant,
+  rosterSummary,
+  distanceMetersBetween,
+} from '../utils/participants';
+import { calculateProximity } from '../utils/proximity';
+import {
+  rotateSessionCode,
+  sendSessionLeave,
+  setCodeLocked,
+} from '../services/sessionGroup';
+import type { PuckData } from '../components/DriveMap';
 import { supabase, authFetch } from '../services/supabaseClient';
 import {
   clearActiveSession,
@@ -52,6 +75,7 @@ import {
   getJourneyIntent,
   clearJourneyIntent,
   markPendingEnd,
+  markPendingLeave,
 } from '../services/sessionStorage';
 import { sendSessionEnd } from '../services/sessionEnd';
 import * as locationService from '../services/locationService';
@@ -311,6 +335,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const musicSlice = useAppSelector((state) => state.music, musicSliceEqual);
   const sessionSlice = useAppSelector((state) => state.session);
   const partnerSlice = useAppSelector((state) => state.partner);
+  const participantsSlice = useAppSelector((state) => state.participants);
+  const selectedParticipantIdSlice = useAppSelector(
+    (state) => state.selectedParticipantId
+  );
   const partnerLocationSlice = useAppSelector((state) => state.partnerLocation);
   const partnerLastFixAtSlice = useAppSelector((state) => state.partnerLastFixAt);
   const connectionQualitySlice = useAppSelector((state) => state.connectionQuality);
@@ -331,6 +359,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     music: musicSlice,
     session: sessionSlice,
     partner: partnerSlice,
+    participants: participantsSlice,
+    selectedParticipantId: selectedParticipantIdSlice,
     partnerLocation: partnerLocationSlice,
     partnerLastFixAt: partnerLastFixAtSlice,
     connectionQuality: connectionQualitySlice,
@@ -583,10 +613,65 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // it ticks inside its own tiny component so the 1s clock no longer
   // re-renders this entire screen every second.
 
+  // ── Group roster (Phase 2) ────────────────────────────────────
+  // The selected member becomes the effective "partner" for the
+  // card, meet-one and their-route journeys; everyone else renders
+  // as roster chips/rows/pucks. With no selection (or the legacy
+  // partner selected) this is exactly the 2-driver behaviour.
+  const myUserId = appState.user?.id ?? null;
+  const rosterOthers = useMemo(
+    () => otherParticipants(appState.participants, myUserId),
+    [appState.participants, myUserId]
+  );
+  const isGroupDrive =
+    (appState.session?.maxParticipants ?? 2) > 2 || rosterOthers.length > 1;
+  const isHost =
+    !!myUserId &&
+    (isHostParticipant(appState.participants, myUserId) ||
+      appState.session?.hostId === myUserId);
+  const selectedRecord = resolveSelectedParticipant(
+    appState.participants,
+    appState.selectedParticipantId,
+    myUserId
+  );
+  const selectedIsLegacyPartner =
+    !selectedRecord || selectedRecord.userId === partnerSlice?.id;
+  const effectivePartner = useMemo(
+    () =>
+      selectedIsLegacyPartner || !selectedRecord
+        ? partnerSlice
+        : {
+            id: selectedRecord.userId,
+            displayName: selectedRecord.displayName,
+            isConnected:
+              participantFreshness(selectedRecord, Date.now()) !== 'offline' &&
+              participantFreshness(selectedRecord, Date.now()) !== 'none',
+            proximity:
+              appState.myLocation && selectedRecord.location
+                ? calculateProximity(
+                    appState.myLocation.latitude,
+                    appState.myLocation.longitude,
+                    selectedRecord.location.latitude,
+                    selectedRecord.location.longitude
+                  )
+                : selectedRecord.proximity,
+            lastSeen: selectedRecord.lastFixAt,
+            location: selectedRecord.location,
+            locationMocked: selectedRecord.locationMocked,
+          },
+    [selectedIsLegacyPartner, selectedRecord, partnerSlice, appState.myLocation]
+  );
+  const selectedColor = selectedRecord
+    ? participantColor(selectedRecord, {
+        isLegacyPartner: selectedIsLegacyPartner,
+        isDark,
+      })
+    : undefined;
+
   // Partner distance comes from AppContext's accuracy-aware smoothed
   // positions — the screen used to 3-sample-average it AGAIN (two
   // smoothers in series, audit redundancy #8). One smoother now.
-  const rawDistance = appState.partner?.proximity?.distanceMeters ?? null;
+  const rawDistance = effectivePartner?.proximity?.distanceMeters ?? null;
 
   // Auto-switch to midnight dark theme ONCE when partner connects (Spec 3.6)
   const hasAutoSwitchedDarkRef = useRef(false);
@@ -743,7 +828,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         const eventId = newEventId('music-res');
         const clockOffset = getClockOffsetMs();
 
-        if (channel && appState.user && appState.partner?.isConnected) {
+        if (
+          channel &&
+          appState.user &&
+          (appState.partner?.isConnected || rosterOthers.length > 0)
+        ) {
           // 900ms: broadcast delivery + partner start lead (see
           // MusicTab resume margin); local timer pre-fires by ours.
           const resumeMarginMs = 900;
@@ -917,11 +1006,56 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     });
   }, [channel, appState.session?.id, appState.user?.displayName, appState.user?.id, dispatch, navigation]);
 
+  // Leave a group drive — others continue. Same instant-Home shape
+  // as end-drive: durable pending-leave marker first, broadcast
+  // wake-up, local cleanup, then POST /leave in the background
+  // (single-flight in sessionGroup; marker cleared on a terminal
+  // reply, re-sent on next launch if the app dies first).
+  const handleLeaveDrive = useCallback(() => {
+    if (endingRef.current) return;
+    endingRef.current = true;
+    setEnding(true);
+    setEndConfirmOpen(false);
+    const leavingChannel = channel;
+    const leavingSessionId = appState.session?.id;
+    const leavingName = appState.user?.displayName || 'Driver';
+    const leavingUserId = appState.user?.id;
+    cancelPendingRouteRequest();
+    Speech.stop();
+    void clearJourneyIntent();
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+    dismissDriveNotification();
+    const pendingLeaveMarked = leavingSessionId
+      ? markPendingLeave({
+          sessionId: leavingSessionId,
+          leftAt: new Date().toISOString(),
+        })
+      : Promise.resolve();
+    void (async () => {
+      if (leavingChannel) {
+        broadcastParticipantLeft(leavingChannel, leavingUserId, leavingName);
+      }
+      await locationService.stopLocationTracking().catch(() => {});
+      await clearActiveSession(leavingSessionId).catch(() => {});
+      await audioService.unloadAudio().catch(() => {});
+      if (leavingSessionId) {
+        await pendingLeaveMarked;
+        await sendSessionLeave(leavingSessionId);
+      }
+    })();
+    dispatch({ type: 'CLEAR_SESSION' });
+    navigation.reset({
+      index: 0,
+      routes: [{ name: 'Home' }],
+    });
+  }, [channel, appState.session?.id, appState.user?.displayName, appState.user?.id, dispatch, navigation]);
+
   // ── One journey (PR #33, audit §4) ────────────────────────────────
   // Direct (my route to destination), meet (my route to/via partner)
   // or theirs (partner's route overlay) — derived once, consumed by
   // chip, map line, camera, HUD, voice and arrival alike.
-  const { myLocation, myDestination, partner } = appState;
+  const { myLocation, myDestination } = appState;
+  const partner = effectivePartner;
   const [myRoute, setMyRoute] = useState<RouteResult | null>(null);
   // Destination myRoute was fetched FOR. Numbers/geometry from a
   // route whose tag no longer matches are never presented as the
@@ -1036,14 +1170,20 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [myLocation, myDestination, isNavigating, fetchRouteNow]);
 
   // ── Partner freshness: ONE truth (partnerLastFixAt + tick) ───────
-  const isConnected = previewOverrides?.forceConnected ?? (partner?.isConnected ?? false);
+  const isConnected =
+    previewOverrides?.forceConnected ??
+    (isGroupDrive
+      ? rosterOthers.length > 0
+      : partner?.isConnected ?? false);
   const activePartnerName = previewOverrides?.partnerName ?? partner?.displayName ?? 'Partner';
   // Preview (VisualReview) has no real partner fix: synthesise a
   // live one from the fixture distance/bearing so meet is reachable
   // in previews instead of permanently gated (L9).
   const partnerLastFixAt = previewOverrides?.forceConnected
     ? nowTick
-    : appState.partnerLastFixAt;
+    : selectedIsLegacyPartner
+      ? appState.partnerLastFixAt
+      : selectedRecord?.lastFixAt ?? null;
   const freshness = partnerFreshness(partnerLastFixAt, nowTick);
   const partnerStale = freshness !== 'live';
   const partnerOffline = freshness === 'offline';
@@ -1222,6 +1362,118 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // start-nav, meet/theirs flip, route proposal, proposal/nav-invite
   // decisions, destination change, drive transport.
   const tapGuard = useTapGuard();
+
+  // Host code controls (group drives): lock/unlock joins, rotate
+  // the code. Tap-guarded + single-flight in the service, so a
+  // double-tap can never rotate twice and strand the group with a
+  // code nobody saw. Success mirrors to the group by broadcast;
+  // heartbeat/reconcile carry the same truth as backstop.
+  const [codeActionBusy, setCodeActionBusy] = useState<
+    'lock' | 'rotate' | null
+  >(null);
+  const handleToggleCodeLock = useCallback(async () => {
+    const sessionId = appState.session?.id;
+    if (!sessionId || codeActionBusy) return;
+    if (!tapGuard.tryAcquire('code-lock', 700)) return;
+    const nextLocked = !appState.session?.codeLocked;
+    setCodeActionBusy('lock');
+    try {
+      const result = await setCodeLocked(sessionId, nextLocked);
+      if (result.ok) {
+        const locked = result.locked ?? nextLocked;
+        dispatch({
+          type: 'UPDATE_SESSION_LIFECYCLE',
+          payload: { codeLocked: locked },
+        });
+        if (channel) {
+          broadcastCodeLockChanged(channel, locked, appState.user?.id);
+        }
+        notify({
+          id: `code-lock-${Date.now()}`,
+          type: 'session',
+          priority: 'normal',
+          title: locked ? 'Joins locked' : 'Joins unlocked',
+          message: locked
+            ? 'No one else can join with the current code.'
+            : 'Anyone with the code can join again.',
+          duration: 3500,
+        });
+      } else {
+        notify({
+          id: `code-lock-failed-${Date.now()}`,
+          type: 'session',
+          priority: 'high',
+          title: 'Could not update joins',
+          message:
+            result.code === 'NOT_HOST'
+              ? 'Only the host can lock or unlock joins.'
+              : 'Check your connection and try again.',
+          duration: 4000,
+        });
+      }
+    } finally {
+      setCodeActionBusy(null);
+    }
+  }, [
+    appState.session?.id,
+    appState.session?.codeLocked,
+    appState.user?.id,
+    codeActionBusy,
+    tapGuard,
+    dispatch,
+    channel,
+    notify,
+  ]);
+
+  const handleRotateCode = useCallback(async () => {
+    const sessionId = appState.session?.id;
+    if (!sessionId || codeActionBusy) return;
+    if (!tapGuard.tryAcquire('code-rotate', 700)) return;
+    setCodeActionBusy('rotate');
+    try {
+      const result = await rotateSessionCode(sessionId);
+      if (result.ok && result.codeValue) {
+        dispatch({
+          type: 'UPDATE_SESSION_LIFECYCLE',
+          payload: { code: result.codeValue },
+        });
+        if (channel) {
+          broadcastCodeRotated(channel, result.codeValue, appState.user?.id);
+        }
+        notify({
+          id: `code-rotated-${Date.now()}`,
+          type: 'session',
+          priority: 'normal',
+          title: 'New drive code',
+          message: `Share ${result.codeValue} — the old code no longer works.`,
+          duration: 5000,
+        });
+      } else {
+        notify({
+          id: `code-rotate-failed-${Date.now()}`,
+          type: 'session',
+          priority: 'high',
+          title: 'Could not make a new code',
+          message:
+            result.code === 'NOT_HOST'
+              ? 'Only the host can change the drive code.'
+              : 'Check your connection and try again.',
+          duration: 4000,
+        });
+      }
+    } finally {
+      setCodeActionBusy(null);
+    }
+  }, [
+    appState.session?.id,
+    appState.user?.id,
+    codeActionBusy,
+    tapGuard,
+    dispatch,
+    channel,
+    notify,
+  ]);
+
   const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
     // View-only theirs: never start (mine or theirs) straight out
@@ -1504,6 +1756,41 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setPartnerSheetOpen(true);
   }, [partnerMapLocation, activePartnerName, notify]);
 
+  // Group drives: tapping a chip/row/puck selects that member; the
+  // partner card, meet-one and their-route retarget to them. A
+  // selection change mid-journey exits the journey first — the
+  // route on screen must never silently change whose it is.
+  const handleSelectParticipant = useCallback(
+    (participantId: string) => {
+      if (participantId === selectedRecord?.userId) return;
+      if (partnerMapMode !== 'none') exitPartnerMode();
+      dispatch({ type: 'SELECT_PARTICIPANT', payload: participantId });
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    },
+    [selectedRecord?.userId, partnerMapMode, exitPartnerMode, dispatch]
+  );
+
+  const handlePuckPress = useCallback(
+    (participantId: string) => {
+      const record = rosterOthers.find((r) => r.userId === participantId);
+      if (!record) return;
+      handleSelectParticipant(participantId);
+      if (!record.location) {
+        notify({
+          id: `member-noloc-${Date.now()}`,
+          type: 'route',
+          priority: 'normal',
+          title: 'No Location Yet',
+          message: `Waiting for ${record.displayName}'s first location fix before showing route options.`,
+          duration: 4000,
+        });
+        return;
+      }
+      setPartnerSheetOpen(true);
+    },
+    [rosterOthers, handleSelectParticipant, notify]
+  );
+
   const handleShowPartnerRoute = useCallback(() => {
     if (!tapGuard.tryAcquire('partner-mode', 700)) return;
     if (partnerMapMode === 'theirs') {
@@ -1607,6 +1894,42 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     !!myDestination && !!partnerMapLocation &&
     freshness !== 'offline' && freshness !== 'none';
 
+  // Group pucks for DriveMap (offline members hide, chips remain).
+  // Identity changes only when the roster/fixes/tick change.
+  const groupPucks: PuckData[] | undefined = useMemo(() => {
+    if (!isGroupDrive) return undefined;
+    return rosterOthers
+      .filter((record) => rosterPuckVisible(record, nowTick))
+      .map((record) => ({
+        id: record.userId,
+        name: record.displayName,
+        color: participantColor(record, {
+          isLegacyPartner: record.userId === partnerSlice?.id,
+          isDark,
+        }),
+        latitude: record.location!.latitude,
+        longitude: record.location!.longitude,
+        stale: participantFreshness(record, nowTick) !== 'live',
+        speedMps: record.speedMps,
+        headingDeg: record.headingDeg,
+        fixAtMs: record.lastFixAt,
+        isMeetStop:
+          partnerMapMode === 'meet' &&
+          record.userId === selectedRecord?.userId &&
+          !!myDestination,
+        selected: record.userId === selectedRecord?.userId,
+      }));
+  }, [
+    isGroupDrive,
+    rosterOthers,
+    nowTick,
+    partnerSlice?.id,
+    isDark,
+    partnerMapMode,
+    selectedRecord?.userId,
+    myDestination,
+  ]);
+
   // Android back unwinds layers before the end-drive confirm (D9):
   // partner sheet → meet/theirs → minimise nav → music tab → end confirm.
   useEffect(() => {
@@ -1666,6 +1989,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         intent.mode === 'theirs' && !routeFetchInputsRef.current.myDestination
           ? 'none'
           : intent.mode;
+      if (intent.targetParticipantId) {
+        dispatch({
+          type: 'SELECT_PARTICIPANT',
+          payload: intent.targetParticipantId,
+        });
+      }
       if (mode !== 'none') setPartnerMapMode(mode);
       if (intent.isNavigating) {
         navStartGuardRef.current = true;
@@ -1674,18 +2003,27 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         locationService.setNavigationMode(true);
       }
     });
-  }, [sessionId, previewOverrides]);
+  }, [sessionId, previewOverrides, dispatch]);
   useEffect(() => {
     if (!sessionId || previewOverrides || !intentLoaded) return;
     void saveJourneyIntent({
-      version: 1,
+      version: 2,
       sessionId,
       mode: partnerMapMode,
       isNavigating,
       navMinimized,
       savedAt: Date.now(),
+      targetParticipantId: selectedRecord?.userId ?? null,
     });
-  }, [sessionId, previewOverrides, intentLoaded, partnerMapMode, isNavigating, navMinimized]);
+  }, [
+    sessionId,
+    previewOverrides,
+    intentLoaded,
+    partnerMapMode,
+    isNavigating,
+    navMinimized,
+    selectedRecord?.userId,
+  ]);
 
   // ── Map style (layers button cycles; pick persists) ──────────────
   const { activeMapStyle, activeMapStyleUrl, selectMapStyle, cycleMapStyle } = useMapStyle(isDark);
@@ -2205,14 +2543,25 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               // Puck hides after 2 min without a fix (freshness tick).
               partnerLocation={partnerMapLocation}
               partnerFixMotion={
-                partnerLocationSlice
-                  ? {
-                      speedMps: partnerLocationSlice.speedMps,
-                      headingDeg: partnerLocationSlice.headingDeg,
-                      fixAtMs: partnerLocationSlice.updatedAt,
-                    }
-                  : null
+                selectedIsLegacyPartner
+                  ? partnerLocationSlice
+                    ? {
+                        speedMps: partnerLocationSlice.speedMps,
+                        headingDeg: partnerLocationSlice.headingDeg,
+                        fixAtMs: partnerLocationSlice.updatedAt,
+                      }
+                    : null
+                  : selectedRecord
+                    ? {
+                        speedMps: selectedRecord.speedMps,
+                        headingDeg: selectedRecord.headingDeg,
+                        fixAtMs: selectedRecord.lastFixAt ?? Date.now(),
+                      }
+                    : null
               }
+              pucks={groupPucks}
+              onPuckPress={handlePuckPress}
+              partnerRouteColor={selectedColor}
               partnerProximity={partner?.proximity}
               partnerName={activePartnerName}
               destination={myDestination}
@@ -2777,6 +3126,94 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 </TouchableOpacity>
               )}
 
+              {/* Group roster chips (Phase 2): join order, tap to
+                  select the member the card/meet/theirs target. */}
+              {isGroupDrive && rosterOthers.length > 0 && (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.rosterChipsScroll}
+                  contentContainerStyle={styles.rosterChipsRow}
+                >
+                  {rosterOthers.map((record) => {
+                    const memberFreshness = participantFreshness(record, nowTick);
+                    const memberColor = participantColor(record, {
+                      isLegacyPartner: record.userId === partnerSlice?.id,
+                      isDark,
+                    });
+                    const isSelected = record.userId === selectedRecord?.userId;
+                    const distance =
+                      myLocation && record.location
+                        ? formatParticipantDistance(
+                            distanceMetersBetween(myLocation, record.location)
+                          )
+                        : null;
+                    return (
+                      <TouchableOpacity
+                        key={record.userId}
+                        onPress={() => handleSelectParticipant(record.userId)}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.rosterChip,
+                          {
+                            backgroundColor: colors.surface,
+                            borderColor: isSelected ? memberColor : colors.line,
+                            borderWidth: isSelected ? 2 : 1,
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: isSelected }}
+                        accessibilityLabel={`Select ${record.displayName}`}
+                      >
+                        <View
+                          style={[
+                            styles.rosterChipAvatar,
+                            { backgroundColor: memberColor },
+                          ]}
+                        >
+                          <Text style={styles.rosterChipAvatarText}>
+                            {(record.displayName.trim().charAt(0) || 'D').toUpperCase()}
+                          </Text>
+                        </View>
+                        <View>
+                          <Text
+                            style={[styles.rosterChipName, { color: colors.onBackground }]}
+                            numberOfLines={1}
+                          >
+                            {record.displayName}
+                            {record.role === 'host' ? ' · host' : ''}
+                          </Text>
+                          <Text
+                            style={[styles.rosterChipSub, { color: colors.onSurfaceVariant }]}
+                            numberOfLines={1}
+                          >
+                            {memberFreshness === 'live'
+                              ? distance
+                                ? `${distance} away`
+                                : 'live'
+                              : participantLastSeenLabel(record, nowTick)}
+                          </Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.rosterDot,
+                            {
+                              backgroundColor:
+                                memberFreshness === 'live'
+                                  ? '#22C55E'
+                                  : memberFreshness === 'offline' ||
+                                      memberFreshness === 'none'
+                                    ? '#94A3B8'
+                                    : '#F59E0B',
+                            },
+                          ]}
+                        />
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              )}
+
               {/* Partner card (PR #39 approved layout) */}
               {isConnected ? (
                 <View
@@ -2789,7 +3226,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     accessibilityRole="button"
                     accessibilityLabel={`${activePartnerName} ${partnerStale ? 'last seen' : 'is live'}. Tap for route options.`}
                   >
-                    <View style={styles.partnerAvatar}>
+                    <View
+                      style={[
+                        styles.partnerAvatar,
+                        isGroupDrive && selectedColor
+                          ? { backgroundColor: selectedColor }
+                          : null,
+                      ]}
+                    >
                       <Text style={styles.partnerAvatarText}>
                         {(activePartnerName?.trim()?.charAt(0) || 'P').toUpperCase()}
                       </Text>
@@ -2912,10 +3356,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <AppIcon name="partner" size={20} color={colors.cobalt} style={{ marginRight: 10 }} />
                     <View style={{ flex: 1 }}>
                       <Text style={[styles.waitingHeroTitle, { color: colors.onBackground }]}>
-                        Waiting for partner to join
+                        {isGroupDrive
+                          ? 'Waiting for drivers to join'
+                          : 'Waiting for partner to join'}
                       </Text>
                       <Text style={[styles.waitingHeroSubtitle, { color: colors.onSurfaceVariant }]}>
                         Drive code: {appState.session?.code || '------'}
+                        {isGroupDrive
+                          ? ` · ${appState.participants.length} of ${appState.session?.maxParticipants ?? 2} joined`
+                          : ''}
                       </Text>
                     </View>
                   </View>
@@ -2928,6 +3377,177 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <AppIcon name="share" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
                     <Text style={styles.sharePillText}>Share</Text>
                   </TouchableOpacity>
+                </View>
+              )}
+
+              {/* Group roster rows + host code controls (Phase 2) */}
+              {isGroupDrive && (
+                <View
+                  style={[styles.rosterCard, { backgroundColor: colors.surface, borderColor: colors.line }]}
+                >
+                  <Text style={[styles.rosterCardTitle, { color: colors.onBackground }]}>
+                    {rosterSummary(
+                      appState.participants,
+                      myUserId,
+                      nowTick,
+                      myLocation
+                    )}
+                  </Text>
+                  {appState.participants.map((record) => {
+                    const isMe = record.userId === myUserId;
+                    const memberFreshness = participantFreshness(record, nowTick);
+                    const memberColor = participantColor(record, {
+                      isLegacyPartner: record.userId === partnerSlice?.id,
+                      isDark,
+                    });
+                    const isSelected = record.userId === selectedRecord?.userId;
+                    const distance =
+                      !isMe && myLocation && record.location
+                        ? formatParticipantDistance(
+                            distanceMetersBetween(myLocation, record.location)
+                          )
+                        : null;
+                    return (
+                      <TouchableOpacity
+                        key={record.userId}
+                        onPress={() => {
+                          if (!isMe) handleSelectParticipant(record.userId);
+                        }}
+                        disabled={isMe}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.rosterRow,
+                          isSelected && !isMe
+                            ? { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(10,18,48,0.05)' }
+                            : null,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: isSelected }}
+                        accessibilityLabel={
+                          isMe
+                            ? `${record.displayName}, you`
+                            : `Select ${record.displayName}`
+                        }
+                      >
+                        <View
+                          style={[
+                            styles.rosterChipAvatar,
+                            { backgroundColor: isMe ? colors.cobalt : memberColor },
+                          ]}
+                        >
+                          <Text style={styles.rosterChipAvatarText}>
+                            {(record.displayName.trim().charAt(0) || 'D').toUpperCase()}
+                          </Text>
+                        </View>
+                        <View style={{ flex: 1, marginLeft: 10 }}>
+                          <Text
+                            style={[styles.rosterChipName, { color: colors.onBackground }]}
+                            numberOfLines={1}
+                          >
+                            {record.displayName}
+                            {isMe ? ' (you)' : ''}
+                            {record.role === 'host' ? ' · host' : ''}
+                            {partnerMapMode === 'meet' && isSelected && !isMe
+                              ? ' · meeting'
+                              : ''}
+                          </Text>
+                          <Text
+                            style={[styles.rosterChipSub, { color: colors.onSurfaceVariant }]}
+                            numberOfLines={1}
+                          >
+                            {isMe
+                              ? 'Sharing your location with the group'
+                              : memberFreshness === 'live'
+                                ? distance
+                                  ? `${distance} away · live`
+                                  : 'live'
+                                : participantLastSeenLabel(record, nowTick)}
+                          </Text>
+                        </View>
+                        {!isMe && (
+                          <View
+                            style={[
+                              styles.rosterDot,
+                              {
+                                backgroundColor:
+                                  memberFreshness === 'live'
+                                    ? '#22C55E'
+                                    : memberFreshness === 'offline' ||
+                                        memberFreshness === 'none'
+                                      ? '#94A3B8'
+                                      : '#F59E0B',
+                              },
+                            ]}
+                          />
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                  <Text
+                    style={[styles.rosterConsent, { color: colors.onSurfaceVariant }]}
+                  >
+                    {GROUP_LOCATION_CONSENT_SHORT}
+                  </Text>
+                  {isHost && (
+                    <View style={styles.hostCodeRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.rosterChipName, { color: colors.onBackground }]}>
+                          Code {appState.session?.code || '------'}
+                          {appState.session?.codeLocked ? ' · joins locked' : ''}
+                        </Text>
+                        <Text style={[styles.rosterChipSub, { color: colors.onSurfaceVariant }]}>
+                          {appState.participants.length} of{' '}
+                          {appState.session?.maxParticipants ?? 2} joined
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        onPress={handleToggleCodeLock}
+                        disabled={codeActionBusy !== null}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.hostCodeBtn,
+                          {
+                            backgroundColor: ghostBtn.backgroundColor,
+                            borderColor: ghostBtn.borderColor,
+                            opacity: codeActionBusy ? 0.55 : 1,
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          appState.session?.codeLocked
+                            ? 'Unlock joins'
+                            : 'Lock joins'
+                        }
+                      >
+                        <Text style={[styles.hostCodeBtnText, { color: ghostBtn.color }]}>
+                          {codeActionBusy === 'lock'
+                            ? 'Working…'
+                            : appState.session?.codeLocked
+                              ? 'Unlock joins'
+                              : 'Lock joins'}
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={handleRotateCode}
+                        disabled={codeActionBusy !== null}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.hostCodeBtn,
+                          {
+                            backgroundColor: ghostBtn.backgroundColor,
+                            borderColor: ghostBtn.borderColor,
+                            opacity: codeActionBusy ? 0.55 : 1,
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel="Make a new drive code"
+                      >
+                        <Text style={[styles.hostCodeBtnText, { color: ghostBtn.color }]}>
+                          {codeActionBusy === 'rotate' ? 'Working…' : 'New code'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
               )}
 
@@ -3257,24 +3877,49 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             ]}
           >
             <Text style={[styles.confirmTitle, { color: colors.onBackground }]}>
-              End this drive for both of you?
+              {isGroupDrive
+                ? isHost
+                  ? 'End this drive for everyone?'
+                  : 'Leave this drive?'
+                : 'End this drive for both of you?'}
             </Text>
             <Text style={[styles.confirmSubtitle, { color: colors.onSurfaceVariant }]}>
-              Location sharing and synchronized music will stop immediately.
+              {isGroupDrive
+                ? isHost
+                  ? 'Location sharing and synchronized music will stop for the whole group. Or leave and let the others continue.'
+                  : 'You will stop sharing your location. The others keep driving.'
+                : 'Location sharing and synchronized music will stop immediately.'}
             </Text>
 
             <View style={styles.confirmActions}>
-              <AppButton
-                title="End drive"
-                size="md"
-                variant="destructive"
-                fullWidth
-                loading={ending}
-                disabled={ending}
-                onPress={handleConfirmEndDrive}
-                accessibilityLabel="End drive for both"
-                style={{ marginBottom: Spacing.sm }}
-              />
+              {(!isGroupDrive || isHost) && (
+                <AppButton
+                  title={isGroupDrive ? 'End for everyone' : 'End drive'}
+                  size="md"
+                  variant="destructive"
+                  fullWidth
+                  loading={ending}
+                  disabled={ending}
+                  onPress={handleConfirmEndDrive}
+                  accessibilityLabel={
+                    isGroupDrive ? 'End drive for everyone' : 'End drive for both'
+                  }
+                  style={{ marginBottom: Spacing.sm }}
+                />
+              )}
+              {isGroupDrive && rosterOthers.length > 0 && (
+                <AppButton
+                  title="Leave drive"
+                  size="md"
+                  variant={isHost ? 'secondary' : 'destructive'}
+                  fullWidth
+                  loading={ending}
+                  disabled={ending}
+                  onPress={handleLeaveDrive}
+                  accessibilityLabel="Leave drive, others continue"
+                  style={{ marginBottom: Spacing.sm }}
+                />
+              )}
 
               <AppButton
                 title="Keep driving"
@@ -4199,6 +4844,91 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     minHeight: 44,
+  },
+  rosterChipsScroll: {
+    marginHorizontal: 20,
+    marginBottom: Spacing.sm,
+  },
+  rosterChipsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingRight: 4,
+  },
+  rosterChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: BorderRadius.pill,
+  },
+  rosterChipAvatar: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rosterChipAvatarText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  rosterChipName: {
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+  },
+  rosterChipSub: {
+    fontSize: 11,
+    marginTop: 1,
+  },
+  rosterDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  rosterCard: {
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderRadius: BorderRadius.lg,
+    borderWidth: 1,
+    marginHorizontal: 20,
+    marginBottom: Spacing.sm,
+  },
+  rosterCardTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+    marginBottom: 8,
+  },
+  rosterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 7,
+    paddingHorizontal: 8,
+    borderRadius: BorderRadius.md,
+  },
+  rosterConsent: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 8,
+  },
+  hostCodeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 12,
+  },
+  hostCodeBtn: {
+    borderWidth: 1,
+    borderRadius: BorderRadius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  hostCodeBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   partnerAvatar: {
     width: 44,

@@ -100,6 +100,30 @@ class MapErrorBoundary extends React.Component<MapErrorBoundaryProps, MapErrorBo
 
 export type MapFocusTarget = 'destination' | 'partner' | 'user';
 
+/**
+ * One group member's map puck (Phase 2). The screen builds these
+ * from the roster (offline members already filtered out); DriveMap
+ * dead-reckons all of them on ONE shared tick. When `pucks` is
+ * absent/empty the legacy singular partner puck renders exactly as
+ * before — 2-device drives are pixel-identical.
+ */
+export interface PuckData {
+  id: string;
+  name: string;
+  /** Member colour (disc + sonar ring). */
+  color: string;
+  latitude: number;
+  longitude: number;
+  /** Fix gone quiet (>15s): dimmed, grey ring. */
+  stale?: boolean;
+  speedMps?: number | null;
+  headingDeg?: number | null;
+  fixAtMs?: number | null;
+  /** Meet target wearing the amber stop badge. */
+  isMeetStop?: boolean;
+  selected?: boolean;
+}
+
 export interface DriveMapProps {
   myLocation: {
     latitude: number;
@@ -171,6 +195,12 @@ export interface DriveMapProps {
   onPartnerRoutePress?: () => void;
   onNavigateToPartner?: () => void;
   onTheirRoute?: () => void;
+  // Group drives: every member's puck. Tap selects that member
+  // (the screen then opens the same partner action sheet, retargeted).
+  pucks?: PuckData[];
+  onPuckPress?: (participantId: string) => void;
+  // Their-route dashed line colour = selected member's colour.
+  partnerRouteColor?: string;
 }
 
 /**
@@ -184,11 +214,16 @@ function PartnerPuck({
   isDark,
   isMeetStop = false,
   stale = false,
+  color,
+  selected = false,
 }: {
   name?: string;
   isDark: boolean;
   isMeetStop?: boolean;
   stale?: boolean;
+  /** Group member colour; absent = legacy mint partner look. */
+  color?: string;
+  selected?: boolean;
 }): React.ReactElement {
   const pulse = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -209,15 +244,23 @@ function PartnerPuck({
   const ringOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.45, 0] });
 
   return (
-    <View style={[styles.partnerPuckWrap, stale && { opacity: 0.55 }]}>
+    <View
+      style={[
+        styles.partnerPuckWrap,
+        stale && { opacity: 0.55 },
+        selected && { transform: [{ scale: 1.18 }] },
+      ]}
+    >
       <Animated.View
         style={[
           styles.partnerPuckRing,
           {
             // Stale feed: the sonar ring goes grey — the puck is
-            // still where the partner was last seen, but it no
-            // longer pulses with the "live" mint.
-            backgroundColor: stale ? '#9CA3AF' : isDark ? '#5CE0A8' : '#10B981',
+            // still where the member was last seen, but it no
+            // longer pulses with their "live" colour.
+            backgroundColor: stale
+              ? '#9CA3AF'
+              : color ?? (isDark ? '#5CE0A8' : '#10B981'),
             transform: [{ scale: ringScale }],
             opacity: ringOpacity,
           },
@@ -226,8 +269,11 @@ function PartnerPuck({
       <View
         style={[
           styles.partnerPuckDisc,
-          { backgroundColor: isDark ? '#0F4D38' : '#0B3D2C' },
-          // Meet mode: an amber ring marks the partner as the added
+          {
+            backgroundColor: color ?? (isDark ? '#0F4D38' : '#0B3D2C'),
+          },
+          selected && { borderWidth: 3.5 },
+          // Meet mode: an amber ring marks the member as the added
           // stop on the user's route (matching the amber meet line).
           isMeetStop && styles.partnerPuckDiscMeetStop,
         ]}
@@ -276,6 +322,9 @@ function DriveMapComponent({
   onTheirRoute,
   meetAvailable,
   theirsAvailable,
+  pucks,
+  onPuckPress,
+  partnerRouteColor,
 }: DriveMapProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
@@ -358,6 +407,88 @@ function DriveMapComponent({
     partnerFixMotion?.fixAtMs,
   ]);
   const partnerMarkerPos = partnerDisplayPos ?? partnerLocation;
+
+  // ── Group puck dead reckoning (Phase 2) ───────────────────────
+  // ONE shared 4Hz tick computes every member's display position —
+  // never an interval per puck. Same caps/easing as the legacy
+  // partner puck; members without motion data render at their fix.
+  // Local state inside DriveMap only, so gliding pucks never
+  // re-render the drive screen.
+  const [puckDisplayPos, setPuckDisplayPos] = useState<
+    Record<string, { latitude: number; longitude: number }>
+  >({});
+  const puckDisplayRef = useRef(puckDisplayPos);
+  puckDisplayRef.current = puckDisplayPos;
+  const pucksKey = (pucks ?? [])
+    .map(
+      (puck) =>
+        `${puck.id}:${puck.latitude},${puck.longitude},${puck.fixAtMs ?? ''},${puck.speedMps ?? ''},${puck.headingDeg ?? ''}`
+    )
+    .join('|');
+  useEffect(() => {
+    if (!pucks || pucks.length === 0) {
+      setPuckDisplayPos({});
+      return;
+    }
+    const fixes = pucks.map((puck) => ({
+      id: puck.id,
+      latitude: puck.latitude,
+      longitude: puck.longitude,
+      speedMps: puck.speedMps ?? null,
+      headingDeg: puck.headingDeg ?? null,
+      fixAtMs: puck.fixAtMs ?? Date.now(),
+    }));
+    const extrapolatable = fixes.filter(
+      (fix) =>
+        fix.speedMps !== null &&
+        Number.isFinite(fix.speedMps) &&
+        fix.speedMps >= MIN_EXTRAPOLATE_SPEED_MPS &&
+        fix.headingDeg !== null &&
+        Number.isFinite(fix.headingDeg)
+    );
+    if (extrapolatable.length === 0) {
+      const raw: Record<string, { latitude: number; longitude: number }> = {};
+      for (const fix of fixes) {
+        raw[fix.id] = { latitude: fix.latitude, longitude: fix.longitude };
+      }
+      setPuckDisplayPos(raw);
+      return;
+    }
+    let lastFrameAt = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const current = puckDisplayRef.current;
+      const next: Record<string, { latitude: number; longitude: number }> = {};
+      let settled = true;
+      for (const fix of fixes) {
+        const canExtrapolate = extrapolatable.some((f) => f.id === fix.id);
+        if (!canExtrapolate) {
+          next[fix.id] = { latitude: fix.latitude, longitude: fix.longitude };
+          continue;
+        }
+        const target = deadReckonedPosition(fix, now);
+        const prev = current[fix.id];
+        const pos = prev
+          ? easeTowardFix(prev, target, now - lastFrameAt)
+          : target;
+        next[fix.id] = pos;
+        if (
+          now - fix.fixAtMs <= MAX_EXTRAPOLATE_MS + 1000 ||
+          Math.abs(pos.latitude - target.latitude) >= 1e-5 ||
+          Math.abs(pos.longitude - target.longitude) >= 1e-5
+        ) {
+          settled = false;
+        }
+      }
+      lastFrameAt = now;
+      setPuckDisplayPos(next);
+      if (settled) clearInterval(timer);
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pucksKey]);
 
   // ── Own puck dead reckoning (navigation only) ─────────────────
   // Navigation fixes land at 1Hz; rendering the puck only at fix
@@ -551,6 +682,11 @@ function DriveMapComponent({
     } else {
       if (destination) points.push([destination.lng, destination.lat]);
       if (partnerLocation) points.push([partnerLocation.longitude, partnerLocation.latitude]);
+      // Group overview fits everyone (recenter/initial only — the
+      // camera never chases pucks per tick).
+      for (const puck of pucks ?? []) {
+        points.push([puck.longitude, puck.latitude]);
+      }
     }
 
     // Include sampled route coordinates so curved routes stay inside
@@ -610,7 +746,7 @@ function DriveMapComponent({
         duration: 800,
       });
     }
-  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry, partnerMapMode, meetRouteGeometry, partnerRouteGeometry]);
+  }, [myLocation, partnerLocation, destination, focusedTarget, isNavigating, effectiveHeading, routeGeometry, partnerMapMode, meetRouteGeometry, partnerRouteGeometry, pucks]);
 
   // Tap entry point: cooldown-guarded. Internal auto-fit effects
   // call recenterCamera directly — a tap guard must never block a
@@ -1063,24 +1199,59 @@ function DriveMapComponent({
             </Marker>
           )}
 
-          {/* Partner Location Marker — avatar puck with sonar pulse.
-              Tappable: opens the partner action sheet. */}
-          {partnerLocation && partnerMarkerPos && (
-            <Marker
-              id="partner-location-marker"
-              lngLat={[partnerMarkerPos.longitude, partnerMarkerPos.latitude]}
-            >
-              <TouchableOpacity
-                onPress={onPartnerPress}
-                activeOpacity={0.85}
-                hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
-                accessibilityRole="button"
-                accessibilityLabel={`Options for ${partnerName || 'partner'}: their route, or navigate to them`}
-              >
-                <PartnerPuck name={partnerName} isDark={isDark} isMeetStop={partnerIsMeetStop} stale={partnerStale} />
-              </TouchableOpacity>
-            </Marker>
-          )}
+          {/* Group member pucks (Phase 2): one coloured avatar puck
+              per member, selected drawn last (on top when members
+              overlap). Tap selects that member and opens their
+              action sheet. */}
+          {pucks && pucks.length > 0
+            ? [...pucks]
+                .sort(
+                  (a, b) =>
+                    Number(a.selected ?? false) - Number(b.selected ?? false)
+                )
+                .map((puck) => {
+                  const pos = puckDisplayPos[puck.id] ?? puck;
+                  return (
+                    <Marker
+                      key={`puck-${puck.id}`}
+                      id={`puck-${puck.id}`}
+                      lngLat={[pos.longitude, pos.latitude]}
+                    >
+                      <TouchableOpacity
+                        onPress={() => onPuckPress?.(puck.id)}
+                        activeOpacity={0.85}
+                        hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Options for ${puck.name}: their route, or navigate to them`}
+                      >
+                        <PartnerPuck
+                          name={puck.name}
+                          isDark={isDark}
+                          isMeetStop={puck.isMeetStop}
+                          stale={puck.stale}
+                          color={puck.color}
+                          selected={puck.selected}
+                        />
+                      </TouchableOpacity>
+                    </Marker>
+                  );
+                })
+            : partnerLocation && partnerMarkerPos && (
+                <Marker
+                  id="partner-location-marker"
+                  lngLat={[partnerMarkerPos.longitude, partnerMarkerPos.latitude]}
+                >
+                  <TouchableOpacity
+                    onPress={onPartnerPress}
+                    activeOpacity={0.85}
+                    hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Options for ${partnerName || 'partner'}: their route, or navigate to them`}
+                  >
+                    <PartnerPuck name={partnerName} isDark={isDark} isMeetStop={partnerIsMeetStop} stale={partnerStale} />
+                  </TouchableOpacity>
+                </Marker>
+              )}
 
           {/* Destination Marker */}
           {destination && (
@@ -1186,7 +1357,7 @@ function DriveMapComponent({
                 id="partner-route-line"
                 type="line"
                 paint={{
-                  'line-color': '#2DD4A7',
+                  'line-color': partnerRouteColor ?? '#2DD4A7',
                   'line-width': 5,
                   'line-opacity': 1.0,
                   'line-dasharray': [1.5, 1.5],

@@ -116,7 +116,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
               { color: colors.textSecondary, maxWidth: 320, lineHeight: 26 },
             ]}
           >
-            See how far and which way. Never exactly where.
+            See how far and which way — together, live.
           </Text>
         </View>
 
@@ -149,7 +149,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
             hitSlop={8}
             style={styles.privacyLink}
             accessibilityRole="button"
-            accessibilityLabel="Your exact location is never shown to your partner. View privacy terms."
+            accessibilityLabel="Your exact live location is shared with everyone in your drive. View privacy terms."
           >
             <AppIcon
               name="privacy"
@@ -158,7 +158,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
               style={{ marginRight: Spacing.xs }}
             />
             <Text style={[Typography.bodySm, { color: colors.textSecondary }]}>
-              Exact location is never shared with partner ·{' '}
+              Exact location shared only with your drive group ·{' '}
               <Text style={styles.privacyUnderline}>Privacy</Text>
             </Text>
           </Pressable>

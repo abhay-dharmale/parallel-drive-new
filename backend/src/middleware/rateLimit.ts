@@ -5,6 +5,11 @@ import {
   RAZORPAY_ORDER_RATE,
   RAZORPAY_STATUS_RATE,
 } from '../lib/razorpay';
+import {
+  JOIN_ATTEMPTS_PER_MINUTE,
+  SESSION_ACTION_RATE,
+  sessionActionKey,
+} from '../lib/sessionRateLimit';
 
 /**
  * Rate-limit key for an IP. IPv6 addresses are bucketed by their /64
@@ -47,12 +52,14 @@ export const playLimiter = rateLimit({
 // Session-join attempts, capped per IP. The per-user sessionLimiter
 // alone cannot slow session-code guessing: anonymous accounts are free
 // to mint, so an attacker rotating accounts would reset their budget
-// every time. 15 attempts/min/IP is far above any human retry pattern
-// (a person mistyping a code) and far below brute force against a
-// ~1-billion-code space. Legitimate joins are unaffected.
+// every time. 30 attempts/min/IP (raised from 15 for 5-device groups:
+// four joiners behind one Wi-Fi NAT plus retries must fit) is still
+// far below brute force against a ~1-billion-code space, and the
+// code can now be locked/rotated by the host. Legitimate joins are
+// unaffected.
 export const joinLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 15,
+  max: JOIN_ATTEMPTS_PER_MINUTE,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many join attempts. Please wait a moment.', code: 'RATE_LIMITED' },
@@ -92,6 +99,22 @@ export const sessionLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many requests. Please slow down.' },
   keyGenerator: (req) => req.userId || req.ip || 'unknown',
+});
+
+// Per-SESSION bucket for mutating group actions (destination,
+// route proposals, music-state, decision, leave/end, join lock,
+// code rotate). The whole roster shares one budget so shared
+// state cannot be churned by five clients acting together or a
+// modified client rotating accounts. Heartbeat/reads are not
+// mounted here. Constants/key in lib/sessionRateLimit.ts.
+export const sessionActionLimiter = rateLimit({
+  windowMs: SESSION_ACTION_RATE.windowMs,
+  max: SESSION_ACTION_RATE.max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests for this drive. Please slow down.', code: 'RATE_LIMITED' },
+  keyGenerator: (req) =>
+    sessionActionKey({ sessionId: req.params?.id, userId: req.userId, ip: req.ip }),
 });
 
 // YouTube search specifically: each uncached query costs 100 units

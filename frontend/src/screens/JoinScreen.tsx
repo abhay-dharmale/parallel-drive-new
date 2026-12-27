@@ -6,7 +6,9 @@ import {
   Pressable,
   KeyboardAvoidingView,
   Platform,
+  Linking,
 } from 'react-native';
+import Constants from 'expo-constants';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -21,6 +23,12 @@ import { useAppDispatch, useAppState, useSetupChannel } from '../context/AppCont
 import SessionCodeInput from '../components/SessionCodeInput';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+import {
+  GROUP_LOCATION_CONSENT_SHORT,
+  isUpdateRequiredResponse,
+  normalizeRosterEntries,
+} from '../utils/participants';
+import { clientCapabilityFields } from '../services/sessionGroup';
 
 const JOIN_ACTION_LABEL = 'Join drive';
 
@@ -41,6 +49,10 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
   const [code, setCode] = useState(initialCode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Group drive + old app: the backend refuses with UPDATE_REQUIRED
+  // rather than silently sharing exact location with members this
+  // build cannot show. Rendered as an update prompt, not an error.
+  const [updateRequired, setUpdateRequired] = useState(false);
   const [clipboardCode, setClipboardCode] = useState<string | null>(initialClip);
   const isJoiningRef = useRef(false);
 
@@ -99,7 +111,11 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       const response = await authFetch('/api/sessions/join', {
         timeoutMs: 12000,
         method: 'POST',
-        body: JSON.stringify({ displayName, code: cleanCode }),
+        body: JSON.stringify({
+          displayName,
+          code: cleanCode,
+          ...clientCapabilityFields(),
+        }),
       });
 
       const data = (await response.json().catch(() => ({}))) as {
@@ -111,21 +127,35 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         destinationLat?: number | null;
         destinationLng?: number | null;
         destinationVersion?: number;
+        participants?: unknown;
+        maxParticipants?: number;
+        codeLocked?: boolean;
+        joinsLocked?: boolean;
+        hostId?: string;
         error?: string;
         code?: string;
       };
 
       if (!response.ok) {
+        if (isUpdateRequiredResponse(data)) {
+          setUpdateRequired(true);
+          setLoading(false);
+          isJoiningRef.current = false;
+          return;
+        }
         // The backend distinguishes WHY a join failed — surface the real
         // reason instead of blaming the code for everything (an expired
         // code, a full session, and joining your own session all used to
         // show "No drive with that code").
         switch (data.code) {
+          case 'JOINS_LOCKED':
+            setError('The host locked this drive, so no one else can join right now. Ask them to unlock it.');
+            break;
           case 'SESSION_EXPIRED':
             setError('That drive code expired — codes are valid for 2 hours. Ask your partner to create a new drive and share the fresh code.');
             break;
           case 'SESSION_FULL':
-            setError('That drive already has two drivers connected.');
+            setError('That drive is full.');
             break;
           case 'CANNOT_JOIN_OWN_SESSION':
             setError("That's your own drive code — enter it on the other phone to join.");
@@ -152,8 +182,25 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       });
       dispatch({
         type: 'SET_SESSION',
-        payload: { id: data.sessionId ?? '', code: cleanCode, status: 'active' },
+        payload: {
+          id: data.sessionId ?? '',
+          code: cleanCode,
+          status: 'active',
+          maxParticipants: data.maxParticipants,
+          codeLocked: data.joinsLocked ?? data.codeLocked,
+          hostId: data.hostId,
+        },
       });
+      const joinedEntries = normalizeRosterEntries(data.participants);
+      if (joinedEntries.length > 0) {
+        dispatch({
+          type: 'SET_PARTICIPANTS',
+          payload: {
+            entries: joinedEntries,
+            maxParticipants: data.maxParticipants,
+          },
+        });
+      }
 
       // Persist active session context for process-death recovery
       await saveActiveSession({
@@ -163,9 +210,13 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
         userId: myUserId,
         createdAt: new Date().toISOString(),
       });
+      const firstOther = joinedEntries.find((e) => e.userId !== myUserId);
       dispatch({
         type: 'PARTNER_CONNECTED',
-        payload: { id: data.creatorId ?? '', displayName: data.partnerName ?? 'Driver' },
+        payload: {
+          id: firstOther?.userId ?? data.creatorId ?? '',
+          displayName: firstOther?.displayName ?? data.partnerName ?? 'Driver',
+        },
       });
 
       const channel = setupChannel(data.sessionId ?? '', myUserId);
@@ -293,6 +344,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
               onChange={(newVal) => {
                 setCode(newVal);
                 if (error) setError(null);
+                if (updateRequired) setUpdateRequired(false);
               }}
               onComplete={handleJoin}
               isError={!!error}
@@ -332,6 +384,48 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
                 </Text>
               </View>
             )}
+
+            {/* Update-required prompt (group drive, old build) */}
+            {updateRequired && (
+              <View style={styles.errorContainer}>
+                <Text
+                  style={[
+                    Typography.bodySm,
+                    { color: colors.textPrimary, textAlign: 'center', marginBottom: Spacing.sm },
+                  ]}
+                >
+                  This is a group drive. Update Parallel Drive to join — your
+                  exact live location is shared with everyone in the drive,
+                  and this version cannot show you the whole group.
+                </Text>
+                <AppButton
+                  title="Update the app"
+                  size="md"
+                  variant="primary"
+                  onPress={() => {
+                    const pkg = Constants.expoConfig?.android?.package;
+                    const url = pkg
+                      ? `https://play.google.com/store/apps/details?id=${pkg}`
+                      : 'https://play.google.com/store';
+                    Linking.openURL(url).catch(() => {});
+                  }}
+                  accessibilityLabel="Update Parallel Drive"
+                />
+              </View>
+            )}
+
+            <Text
+              style={[
+                Typography.bodySm,
+                {
+                  color: colors.textSecondary,
+                  textAlign: 'center',
+                  marginTop: Spacing.lg,
+                },
+              ]}
+            >
+              {GROUP_LOCATION_CONSENT_SHORT}
+            </Text>
           </View>
 
           {/* Bottom Action: Join Drive */}

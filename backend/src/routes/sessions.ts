@@ -3,7 +3,12 @@ import { withAsyncErrors, bodyString } from '../lib/asyncRoutes';
 import { sanitizeSongMetadata, snapshotIdentity, parseMusicStateBody } from '../lib/musicMetadata';
 import supabase from '../services/supabaseClient';
 import { requireAuth } from '../middleware/auth';
-import { sessionLimiter, joinLimiter, createLimiter } from '../middleware/rateLimit';
+import {
+  sessionLimiter,
+  sessionActionLimiter,
+  joinLimiter,
+  createLimiter,
+} from '../middleware/rateLimit';
 import { sessionProGrant } from '../services/proAccess';
 import {
   parseMaxParticipants,
@@ -11,6 +16,9 @@ import {
   legacyPartnerFields,
   resolveMusicAuthority,
   isMigrationMissingError,
+  supportsGroupSessions,
+  groupCapabilityRefusal,
+  parseJoinLockBody,
 } from '../lib/participants';
 import {
   fetchRoster,
@@ -68,15 +76,64 @@ function generateCode(): string {
 async function getUniqueCode(): Promise<string> {
   for (let attempt = 0; attempt < 10; attempt++) {
     const code = generateCode();
+    // Unique across every non-ended session: join looks codes up
+    // across waiting AND active (members 3-5 join mid-drive), so
+    // a waiting-only check could mint a code an active group
+    // already holds.
     const { data } = await supabase
       .from('sessions')
       .select('id')
       .eq('code', code)
-      .eq('status', 'waiting')
+      .neq('status', 'ended')
+      .limit(1)
       .maybeSingle();
     if (!data) return code;
   }
   throw new Error('Could not generate unique session code');
+}
+
+/**
+ * Shared refusal mapping for the Phase 2 session RPCs
+ * (leave/end/lock/rotate). Returns true when the refusal was
+ * answered. NOT_HOST is distinct so the client can offer Leave
+ * instead of End; nothing here leaks roster/destination data.
+ */
+function answerSessionRpcRefusal(res: Response, code: unknown): boolean {
+  switch (code) {
+    case 'NOT_FOUND':
+      res.status(404).json({ error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+      return true;
+    case 'NOT_PARTICIPANT':
+      res.status(403).json({ error: 'Not a participant of this session', code: 'NOT_PARTICIPANT' });
+      return true;
+    case 'NOT_HOST':
+      res.status(403).json({
+        error: 'Only the host can do that. You can leave the drive instead.',
+        code: 'NOT_HOST',
+      });
+      return true;
+    case 'SESSION_ENDED':
+      res.status(410).json({ error: 'Session has ended', code: 'SESSION_ENDED' });
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** 503 when a Phase 1/2 migration object is missing, else 500. */
+function answerRpcFailure(
+  res: Response,
+  rpcErr: { message?: string; code?: string } | null,
+  label: string
+): void {
+  if (isMigrationMissingError(rpcErr)) {
+    res.status(503).json({
+      error: `${label} is temporarily unavailable`,
+      code: 'MIGRATION_PENDING',
+    });
+    return;
+  }
+  res.status(500).json({ error: `${label} failed`, code: 'DB_ERROR' });
 }
 
 /**
@@ -123,6 +180,22 @@ router.post(
     );
     if (!maxParticipants.ok) {
       res.status(400).json({ error: maxParticipants.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
+    // Old-app group gate (host side): a client that cannot show
+    // the full roster must not create a >2 drive. Old apps never
+    // send maxParticipants, so this only fires for a client that
+    // asks for a group without declaring the capability.
+    if (
+      groupCapabilityRefusal({
+        maxParticipants: maxParticipants.value,
+        supportsGroup: supportsGroupSessions(req.body),
+      })
+    ) {
+      res.status(426).json({
+        error: 'Update the app to start a group drive',
+        code: 'UPDATE_REQUIRED',
+      });
       return;
     }
 
@@ -227,6 +300,8 @@ router.post(
         sessionId: session.id,
         code: session.code,
         userId,
+        hostId: userId,
+        joinsLocked: false,
         maxParticipants: session.max_participants,
         participants: [
           {
@@ -254,11 +329,15 @@ router.post(
 
 // ─── POST /api/sessions/join ──────────────────────────────────────────────────
 // Atomic via the join_session_by_code RPC (session row lock ->
-// capacity check -> roster insert -> partner_id mirror -> first
+// old-app group gate -> rejoin -> join-lock gate -> capacity
+// check -> roster insert -> partner_id mirror -> first
 // activation). There is deliberately NO non-atomic fallback: if
-// the Phase 1 migration has not been applied, join answers an
-// honest 503 MIGRATION_PENDING instead of racing count-then-
-// insert. Apply order is migration first, then backend deploy.
+// the Phase 1/2 migrations have not been applied, join answers
+// an honest 503 MIGRATION_PENDING instead of racing count-then-
+// insert. Apply order is migrations first, then backend deploy.
+// Body: { displayName, code, clientCapabilities?: string[],
+// supportsGroupSessions?: boolean } — a >2 session requires the
+// 'group_sessions_v1' capability (old apps send neither field).
 router.post(
   '/join',
   requireAuth,
@@ -289,6 +368,7 @@ router.post(
           p_code: code,
           p_user_id: userId,
           p_display_name: displayName.trim(),
+          p_supports_group: supportsGroupSessions(req.body),
         }
       );
 
@@ -315,6 +395,20 @@ router.post(
           `[sessions/join][${reqId}] REFUSED code=${code.slice(0, 2)}•• user=${userId} reason=${rpcRes.code || 'UNKNOWN'}`
         );
         switch (rpcRes.code) {
+          case 'UPDATE_REQUIRED':
+            // No-leak: no session id, roster, destination, or
+            // capacity — only that this drive needs a newer app.
+            res.status(426).json({
+              error: 'Update the app to join this group drive',
+              code: 'UPDATE_REQUIRED',
+            });
+            return;
+          case 'JOINS_LOCKED':
+            res.status(403).json({
+              error: 'The host has locked new joins for this drive',
+              code: 'JOINS_LOCKED',
+            });
+            return;
           case 'SESSION_FULL':
             res.status(409).json({ error: 'Session is already full', code: 'SESSION_FULL' });
             return;
@@ -341,6 +435,8 @@ router.post(
         sessionId: rpcRes.sessionId,
         userId,
         creatorId: rpcRes.creatorId,
+        hostId: rpcRes.hostId ?? rpcRes.creatorId,
+        joinsLocked: Boolean(rpcRes.joinsLocked),
         // Legacy field: first other member (the creator for the
         // first joiner — exactly what old clients expect).
         partnerName: legacy.partnerName ?? 'Driver',
@@ -377,7 +473,7 @@ router.get(
       const { data: session, error } = await supabase
         .from('sessions')
         .select(
-          `id, code, status, creator_id, partner_id, max_participants, created_at,
+          `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
            activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
            checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
            destination_version, destination_name, destination_lat, destination_lng,
@@ -471,6 +567,8 @@ router.get(
         partnerId: session.partner_id,
         creatorName: embeddedDisplayName(session.creator) ?? 'Driver',
         partnerName: embeddedDisplayName(session.partner),
+        hostId: session.creator_id,
+        joinsLocked: Boolean((session as any).joins_locked),
         maxParticipants: session.max_participants ?? 2,
         participants,
         destinationVersion: Number(session.destination_version ?? 0),
@@ -551,7 +649,7 @@ router.post(
         // (was a separate users lookup on every heartbeat: 3 → 2 DB
         // calls per heartbeat, the app's highest-volume request).
         .select(
-          `id, creator_id, partner_id, max_participants, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
+          `id, creator_id, partner_id, max_participants, joins_locked, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
            creator:users!sessions_creator_id_fkey(display_name),
            partner:users!sessions_partner_id_fkey(display_name)`
         )
@@ -650,6 +748,8 @@ router.post(
         partnerId: legacy.partnerId,
         partnerName: legacy.partnerName,
         partnerConnected: legacy.partnerConnected,
+        hostId: session.creator_id,
+        joinsLocked: Boolean((session as any).joins_locked),
         maxParticipants: session.max_participants ?? 2,
         participants,
       });
@@ -661,11 +761,15 @@ router.post(
 );
 
 // ─── POST /api/sessions/:id/decision ──────────────────────────────────────────
-// Handles global continuation/termination decision (either participant can act)
+// Handles global continuation decision (either participant can
+// extend/schedule). end_now is end-for-all and follows the same
+// rights as PATCH /end: host only in a group session, either
+// participant in a legacy 2-driver session.
 router.post(
   '/:id/decision',
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
@@ -708,17 +812,30 @@ router.post(
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
 
-      // Explicit "End now" always wins and immediately ends the session
+      // Explicit "End now" ends the session for everyone, via
+      // the same atomic RPC (and host rights) as PATCH /end —
+      // a group member must not bypass host-only end here.
       if (action === 'end_now') {
-        await Promise.all([
-          supabase
-            .from('sessions')
-            .update({ status: 'ended', ended_at: nowIso, termination_reason: 'user_ended' })
-            .eq('id', id),
-          supabase.from('session_locations').delete().eq('session_id', id),
-        ]);
-
-        res.json({ status: 'ended', terminationReason: 'user_ended' });
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+          'end_session_for_all',
+          { p_session_id: id, p_actor_id: userId }
+        );
+        if (rpcErr || !rpcRes) {
+          console.error('[sessions/decision] end RPC error:', rpcErr?.message, rpcErr?.code);
+          answerRpcFailure(res, rpcErr, 'Session end');
+          return;
+        }
+        if (rpcRes.success !== true) {
+          if (answerSessionRpcRefusal(res, rpcRes.code)) return;
+          res.status(400).json({ error: 'Failed to end session', code: rpcRes.code || 'END_FAILED' });
+          return;
+        }
+        res.json({
+          status: 'ended',
+          terminationReason: 'user_ended',
+          hostId: rpcRes.hostId,
+          participants: normalizeRoster(rpcRes.participants),
+        });
         return;
       }
 
@@ -815,60 +932,218 @@ router.post(
 );
 
 // ─── PATCH /api/sessions/:id/end ─────────────────────────────────────────────
+// End the drive for EVERYONE. Group (>2): host only — members
+// get 403 NOT_HOST and should POST /leave instead. Legacy
+// 2-driver: either participant may end (old apps have no leave
+// action). Atomic via end_session_for_all (deletes all location
+// rows). Legacy { message } field preserved for old clients.
 router.patch(
   '/:id/end',
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { id } = req.params;
     const userId = req.userId!;
-    const nowIso = new Date().toISOString();
 
     try {
-      const { data: session, error: findError } = await supabase
-        .from('sessions')
-        .select('id, creator_id, partner_id, status, destination_version, destination_name')
-        .eq('id', id)
-        .single();
-
-      if (findError || !session) {
-        res.status(404).json({ error: 'Session not found' });
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+        'end_session_for_all',
+        { p_session_id: id, p_actor_id: userId }
+      );
+      if (rpcErr || !rpcRes) {
+        console.error('[sessions/end] RPC error:', rpcErr?.message, rpcErr?.code);
+        answerRpcFailure(res, rpcErr, 'Session end');
         return;
       }
-
-      if (!(await isSessionParticipant(session, userId))) {
-        res.status(403).json({ error: 'Not a participant of this session' });
+      if (rpcRes.success !== true) {
+        if (answerSessionRpcRefusal(res, rpcRes.code)) return;
+        res.status(400).json({ error: 'Failed to end session', code: rpcRes.code || 'END_FAILED' });
         return;
       }
-
-      if (session.status === 'ended') {
-        res.json({ message: 'Session already ended' });
-        return;
-      }
-
-      // End session + delete location data immediately (privacy cleanup)
-      const [{ error: sessionErr }, { error: locationErr }] = await Promise.all([
-        supabase
-          .from('sessions')
-          .update({ status: 'ended', ended_at: nowIso, termination_reason: 'user_ended' })
-          .eq('id', id),
-        supabase.from('session_locations').delete().eq('session_id', id),
-      ]);
-
-      if (sessionErr) {
-        console.error('[sessions/end] error:', sessionErr);
-        res.status(500).json({ error: 'Failed to end session' });
-        return;
-      }
-
-      if (locationErr) {
-        console.warn('[sessions/end] location cleanup error:', locationErr.message);
-      }
-
-      res.json({ message: 'Session ended' });
+      res.json({
+        message: rpcRes.alreadyEnded ? 'Session already ended' : 'Session ended',
+        success: true,
+        sessionId: rpcRes.sessionId,
+        status: 'ended',
+        ended: true,
+        alreadyEnded: Boolean(rpcRes.alreadyEnded),
+        hostId: rpcRes.hostId,
+        joinsLocked: Boolean(rpcRes.joinsLocked),
+        maxParticipants: rpcRes.maxParticipants,
+        participants: normalizeRoster(rpcRes.participants),
+      });
     } catch (err) {
       console.error('[sessions/end] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to end session' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/leave ────────────────────────────────────────────
+// Leave the drive; everyone else continues. Deletes the caller's
+// participant + location rows atomically (leave_session RPC).
+// Host leaving transfers host to the longest-present remaining
+// member; last member leaving ends the session. The response
+// carries the remaining roster + host ids so the client can
+// broadcast participant_left with authoritative state (broadcasts
+// are client-side). A retry after a successful leave answers
+// 403 NOT_PARTICIPANT — clients treat that as already-left.
+router.post(
+  '/:id/leave',
+  requireAuth,
+  sessionLimiter,
+  sessionActionLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+
+    try {
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('leave_session', {
+        p_session_id: id,
+        p_user_id: userId,
+      });
+      if (rpcErr || !rpcRes) {
+        console.error('[sessions/leave] RPC error:', rpcErr?.message, rpcErr?.code);
+        answerRpcFailure(res, rpcErr, 'Session leave');
+        return;
+      }
+      if (rpcRes.success !== true) {
+        if (answerSessionRpcRefusal(res, rpcRes.code)) return;
+        res.status(400).json({ error: 'Failed to leave session', code: rpcRes.code || 'LEAVE_FAILED' });
+        return;
+      }
+      console.log(
+        `[sessions/leave] User ${userId} left session ${id}` +
+          (rpcRes.hostTransferred ? ` (host -> ${rpcRes.newHostId})` : '') +
+          (rpcRes.ended ? ' (session ended)' : '')
+      );
+      res.json({
+        success: true,
+        sessionId: rpcRes.sessionId,
+        status: rpcRes.status,
+        left: Boolean(rpcRes.left),
+        alreadyEnded: Boolean(rpcRes.alreadyEnded),
+        ended: Boolean(rpcRes.ended),
+        wasHost: Boolean(rpcRes.wasHost),
+        hostTransferred: Boolean(rpcRes.hostTransferred),
+        previousHostId: rpcRes.previousHostId ?? null,
+        newHostId: rpcRes.newHostId ?? null,
+        hostId: rpcRes.hostId,
+        leftUserId: rpcRes.leftUserId,
+        joinsLocked: Boolean(rpcRes.joinsLocked),
+        maxParticipants: rpcRes.maxParticipants,
+        participants: normalizeRoster(rpcRes.participants),
+      });
+    } catch (err) {
+      console.error('[sessions/leave] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to leave session' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/join-lock ────────────────────────────────────────
+// Host only. Body { locked: boolean }. While locked, new code
+// joins are refused JOINS_LOCKED; existing members still rejoin.
+// Response carries roster + joinsLocked for the client broadcast.
+router.post(
+  '/:id/join-lock',
+  requireAuth,
+  sessionLimiter,
+  sessionActionLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+    const parsed = parseJoinLockBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    try {
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('set_joins_locked', {
+        p_session_id: id,
+        p_actor_id: userId,
+        p_locked: parsed.locked,
+      });
+      if (rpcErr || !rpcRes) {
+        console.error('[sessions/join-lock] RPC error:', rpcErr?.message, rpcErr?.code);
+        answerRpcFailure(res, rpcErr, 'Join lock');
+        return;
+      }
+      if (rpcRes.success !== true) {
+        if (answerSessionRpcRefusal(res, rpcRes.code)) return;
+        res.status(400).json({ error: 'Failed to update join lock', code: rpcRes.code || 'LOCK_FAILED' });
+        return;
+      }
+      res.json({
+        success: true,
+        sessionId: rpcRes.sessionId,
+        status: rpcRes.status,
+        hostId: rpcRes.hostId,
+        joinsLocked: Boolean(rpcRes.joinsLocked),
+        maxParticipants: rpcRes.maxParticipants,
+        participants: normalizeRoster(rpcRes.participants),
+      });
+    } catch (err) {
+      console.error('[sessions/join-lock] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to update join lock' });
+    }
+  }
+);
+
+// ─── POST /api/sessions/:id/code/rotate ──────────────────────────────────────
+// Host only. Mints a fresh join code; the old code stops working
+// immediately. Lock state is unchanged (rotate while locked stays
+// locked until the host unlocks). Candidate codes are generated
+// here (CSPRNG) and claimed atomically by rotate_session_code,
+// retrying on CODE_TAKEN.
+router.post(
+  '/:id/code/rotate',
+  requireAuth,
+  sessionLimiter,
+  sessionActionLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const { id } = req.params;
+    const userId = req.userId!;
+
+    try {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const candidate = generateCode();
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+          'rotate_session_code',
+          { p_session_id: id, p_actor_id: userId, p_new_code: candidate }
+        );
+        if (rpcErr || !rpcRes) {
+          console.error('[sessions/code-rotate] RPC error:', rpcErr?.message, rpcErr?.code);
+          answerRpcFailure(res, rpcErr, 'Code rotation');
+          return;
+        }
+        if (rpcRes.success === true) {
+          console.log(
+            `[sessions/code-rotate] Session ${id} code rotated (code ${candidate.slice(0, 2)}••) by host ${userId}`
+          );
+          res.json({
+            success: true,
+            sessionId: rpcRes.sessionId,
+            status: rpcRes.status,
+            hostId: rpcRes.hostId,
+            code: rpcRes.code,
+            joinsLocked: Boolean(rpcRes.joinsLocked),
+            maxParticipants: rpcRes.maxParticipants,
+            participants: normalizeRoster(rpcRes.participants),
+          });
+          return;
+        }
+        if (rpcRes.code === 'CODE_TAKEN') continue;
+        if (answerSessionRpcRefusal(res, rpcRes.code)) return;
+        res.status(400).json({ error: 'Failed to rotate code', code: rpcRes.code || 'ROTATE_FAILED' });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to rotate code', code: 'CODE_GENERATION_FAILED' });
+    } catch (err) {
+      console.error('[sessions/code-rotate] error:', (err as Error).message);
+      res.status(500).json({ error: 'Failed to rotate code' });
     }
   }
 );
@@ -1469,6 +1744,7 @@ router.post(
   '/:id/music-state',
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1662,6 +1938,7 @@ router.post(
   '/:id/destination',
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1770,6 +2047,7 @@ router.post(
   ['/:id/route-proposal', '/:id/route-proposals'],
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const userId = req.userId!;
@@ -1893,6 +2171,7 @@ router.post(
   ['/:id/route-proposal/:proposalId/decision', '/:id/route-proposals/:proposalId/decision'],
   requireAuth,
   sessionLimiter,
+  sessionActionLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const id = req.params.id as string;
     const proposalId = req.params.proposalId as string;

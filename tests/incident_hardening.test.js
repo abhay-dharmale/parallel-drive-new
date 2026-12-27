@@ -88,7 +88,8 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     assert.ok(map.includes('mapStyleUrl ??'), 'style falls back to the theme default');
     assert.ok(map.includes('id="partner-route-source"'), 'partner route source is rendered');
     assert.ok(map.includes("'line-dasharray': [1.5, 1.5]"), 'partner route is dashed');
-    assert.ok(map.includes("'line-color': '#2DD4A7'"), 'partner route is mint');
+    // Phase 2: their-route takes the selected member's colour; mint default keeps 2-driver identical.
+    assert.ok(map.includes("'line-color': partnerRouteColor ?? '#2DD4A7'"), 'partner route is mint by default');
     assert.ok(
       map.indexOf('partner-route-source') < map.indexOf('road-route-source'),
       'partner route renders before the main road route'
