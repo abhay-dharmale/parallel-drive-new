@@ -25,6 +25,13 @@ import {
   isSessionParticipant,
   touchParticipantLastSeen,
 } from '../services/sessionParticipants';
+import {
+  destinationCooldown,
+  isMissingGroupSemanticsColumn,
+  normalizeVoteTally,
+  tallyProposalVotes,
+  type ProposalVoteTally,
+} from '../lib/groupSemantics';
 import { randomInt } from 'crypto';
 import redisService from '../services/redisService';
 
@@ -470,18 +477,35 @@ router.get(
     const userId = req.userId!;
 
     try {
-      const { data: session, error } = await supabase
-        .from('sessions')
-        .select(
-          `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
-           activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
-           checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
-           destination_version, destination_name, destination_lat, destination_lng,
-           creator:users!sessions_creator_id_fkey(display_name),
-           partner:users!sessions_partner_id_fkey(display_name)`
-        )
-        .eq('id', id)
-        .single();
+      const sessionSelect = async (withAttribution: boolean): Promise<any> =>
+        supabase
+          .from('sessions')
+          .select(
+            (withAttribution
+              ? `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
+                 activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
+                 checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
+                 destination_version, destination_name, destination_lat, destination_lng,
+                 destination_set_by, destination_set_at,
+                 creator:users!sessions_creator_id_fkey(display_name),
+                 partner:users!sessions_partner_id_fkey(display_name)`
+              : `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
+                 activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
+                 checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
+                 destination_version, destination_name, destination_lat, destination_lng,
+                 creator:users!sessions_creator_id_fkey(display_name),
+                 partner:users!sessions_partner_id_fkey(display_name)`
+            // Union of two select strings defeats supabase-js's
+            // type-level parser; runtime shape is checked below.
+            ) as any
+          )
+          .eq('id', id)
+          .single();
+      let { data: session, error } = await sessionSelect(true);
+      if (error && isMissingGroupSemanticsColumn(error)) {
+        // Phase 3B migration not applied yet: legacy shape.
+        ({ data: session, error } = await sessionSelect(false));
+      }
 
       if (error || !session) {
         res.status(404).json({ error: 'Session not found' });
@@ -575,6 +599,8 @@ router.get(
         destinationName: session.destination_name ?? null,
         destinationLat: (session as any).destination_lat ?? null,
         destinationLng: (session as any).destination_lng ?? null,
+        destinationSetBy: (session as any).destination_set_by ?? null,
+        destinationSetAt: (session as any).destination_set_at ?? null,
         activatedAt: session.activated_at,
         leaseExpiresAt: session.lease_expires_at,
         maxExpiresAt: session.max_expires_at,
@@ -1290,6 +1316,8 @@ export interface RouteProposal {
   deltaDistanceMeters: number;
   deltaDurationSeconds: number;
   status: 'pending' | 'accepted' | 'rejected' | 'expired';
+  /** Local-decide tally (counts only, never who voted how). */
+  tally?: ProposalVoteTally;
   respondedBy?: string | null;
   respondedAt?: string | null;
   expiresAt: string;
@@ -1504,6 +1532,7 @@ export function normalizeRouteProposal(cached: any): RouteProposal {
     deltaDistanceMeters: deltaDist,
     deltaDurationSeconds: deltaDur,
     status: cached.status || 'pending',
+    tally: cached.tally ? normalizeVoteTally(cached.tally) : undefined,
     respondedBy: cached.respondedBy ?? null,
     respondedAt: cached.respondedAt ? new Date(cached.respondedAt).toISOString() : null,
     expiresAt: new Date(cached.expiresAt).toISOString(),
@@ -1932,8 +1961,9 @@ router.get(
 );
 
 // ─── POST /api/sessions/:id/destination ─────────────────────────────────────
-// Authoritatively updates session destination and atomically increments destination_version
-// via the authoritative PostgreSQL RPC update_session_destination.
+// Anyone in the drive may set/change/clear the shared destination.
+// Attribution (authenticated actor) + other-person cooldown +
+// destination_version CAS. See lib/groupSemantics.
 router.post(
   '/:id/destination',
   requireAuth,
@@ -1978,19 +2008,35 @@ router.post(
     }
 
     try {
-      // Verify membership and read the current version in one roundtrip.
-      const { data: session, error: findErr } = await supabase
-        .from('sessions')
-        .select('id, creator_id, partner_id, status, destination_version')
-        .eq('id', id)
-        .maybeSingle();
+      // Anyone in the drive may change the shared destination.
+      // Membership first (IDOR: outsiders learn nothing), then
+      // the other-person cooldown, then a version CAS so two
+      // simultaneous changes cannot both land. Attribution is
+      // always the authenticated actor — body fields naming a
+      // setter are ignored.
+      const sessionSelect = async (withAttribution: boolean): Promise<any> =>
+        supabase
+          .from('sessions')
+          .select(
+            (withAttribution
+              ? 'id, creator_id, partner_id, status, destination_version, destination_set_by, destination_set_at'
+              : 'id, creator_id, partner_id, status, destination_version') as any
+          )
+          .eq('id', id)
+          .maybeSingle();
+      let { data: session, error: findErr } = await sessionSelect(true);
+      let attributionAvailable = true;
+      if (findErr && isMissingGroupSemanticsColumn(findErr)) {
+        attributionAvailable = false;
+        ({ data: session, error: findErr } = await sessionSelect(false));
+      }
 
       if (findErr || !session) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
       if (!(await isSessionParticipant(session, userId))) {
-        res.status(403).json({ error: 'Active session membership required' });
+        res.status(403).json({ error: 'Active session membership required', code: 'NOT_PARTICIPANT' });
         return;
       }
       if (session.status === 'ended') {
@@ -1998,19 +2044,54 @@ router.post(
         return;
       }
 
+      const nowMs = Date.now();
+      if (attributionAvailable) {
+        const lastChangedAtMs = (session as any).destination_set_at
+          ? new Date((session as any).destination_set_at).getTime()
+          : null;
+        const cooldown = destinationCooldown({
+          lastChangedBy: (session as any).destination_set_by ?? null,
+          lastChangedAtMs,
+          actorId: userId,
+          nowMs,
+        });
+        if (!cooldown.allowed) {
+          res.status(429).json({
+            error: 'Destination was just changed by another driver; please wait.',
+            code: 'DESTINATION_COOLDOWN',
+            retryAfterMs: cooldown.retryAfterMs,
+          });
+          return;
+        }
+      }
+
       const currentVersion = Number(session.destination_version ?? 0);
       const nextVersion = currentVersion + 1;
-      const { data: updatedDest, error: updateErr } = await supabase
-        .from('sessions')
-        .update(
-          clearing
-            ? { destination_name: null, destination_lat: null, destination_lng: null, destination_version: nextVersion }
-            : { destination_name: destinationName, destination_lat: destinationLat, destination_lng: destinationLng, destination_version: nextVersion }
-        )
-        .eq('id', id)
-        .eq('destination_version', currentVersion)
-        .select('destination_version')
-        .maybeSingle();
+      const baseUpdate = clearing
+        ? { destination_name: null, destination_lat: null, destination_lng: null, destination_version: nextVersion }
+        : { destination_name: destinationName, destination_lat: destinationLat, destination_lng: destinationLng, destination_version: nextVersion };
+      const runUpdate = (update: Record<string, unknown>) =>
+        supabase
+          .from('sessions')
+          .update(update)
+          .eq('id', id)
+          .eq('destination_version', currentVersion)
+          .select('destination_version')
+          .maybeSingle();
+
+      let { data: updatedDest, error: updateErr } = await runUpdate(
+        attributionAvailable
+          ? {
+              ...baseUpdate,
+              destination_set_by: userId,
+              destination_set_at: new Date(nowMs).toISOString(),
+            }
+          : baseUpdate
+      );
+      if (updateErr && attributionAvailable && isMissingGroupSemanticsColumn(updateErr)) {
+        attributionAvailable = false;
+        ({ data: updatedDest, error: updateErr } = await runUpdate(baseUpdate));
+      }
 
       if (updateErr) {
         console.error('[sessions/destination] update error:', updateErr.message);
@@ -2032,6 +2113,10 @@ router.post(
         destinationLat: clearing ? null : destinationLat,
         destinationLng: clearing ? null : destinationLng,
         destinationVersion: nextVersion,
+        destinationSetBy: attributionAvailable ? userId : null,
+        destinationSetAt: attributionAvailable
+          ? new Date(nowMs).toISOString()
+          : null,
       });
     } catch (err) {
       console.error('[sessions/destination] error:', (err as Error).message);
@@ -2166,7 +2251,10 @@ router.post(
 );
 
 // ─── POST /api/sessions/:id/route-proposal/:proposalId/decision ─────────────
-// Records partner decision on a route proposal with atomic verification via decide_route_proposal RPC.
+// Records ONE member's local vote via decide_route_proposal RPC.
+// Local-decide + tally: the vote never binds the group, never
+// flips the proposal globally, never touches the destination.
+// First vote per member wins; repeats return the recorded vote.
 router.post(
   ['/:id/route-proposal/:proposalId/decision', '/:id/route-proposals/:proposalId/decision'],
   requireAuth,
@@ -2204,7 +2292,14 @@ router.post(
             res.status(404).json({ error: 'Route proposal not found' });
             return;
           case 'SELF_DECISION':
-            res.status(403).json({ error: 'Proposer cannot decide on their own route proposal' });
+            res.status(403).json({ error: 'Proposer cannot decide on their own route proposal', code: 'SELF_DECISION' });
+            return;
+          case 'UNAUTHORIZED':
+            // Non-participant (or cross-session): no proposal data.
+            res.status(403).json({ error: 'Not a participant of this session', code: 'NOT_PARTICIPANT' });
+            return;
+          case 'SESSION_NOT_ACTIVE':
+            res.status(410).json({ error: 'Session is not active', code: 'SESSION_NOT_ACTIVE' });
             return;
           case 'EXPIRED':
             res.status(410).json({ error: 'Route proposal has expired' });
@@ -2226,9 +2321,19 @@ router.post(
         }
       }
 
-      const decidedProposal = normalizeRouteProposal(rpcRes.proposal);
+      const tally = normalizeVoteTally(rpcRes.tally, rpcRes.decision ?? decision);
+      const recordedDecision =
+        rpcRes.decision === 'accepted' || rpcRes.decision === 'rejected'
+          ? rpcRes.decision
+          : decision;
+      const decidedProposal = {
+        ...normalizeRouteProposal(rpcRes.proposal),
+        tally,
+      };
 
-      // Best-effort cache update in Redis; Redis failure must NOT fail the committed decision
+      // Best-effort cache update in Redis; Redis failure must NOT
+      // fail the committed vote. The proposal stays pending for
+      // members who have not voted yet.
       try {
         await redisService.set(
           `session:${id}:active_route_proposal`,
@@ -2239,7 +2344,14 @@ router.post(
         console.warn('[route-proposal:decision] Redis cache update failed after committed RPC:', (redisErr as Error).message);
       }
 
-      res.json({ success: true, proposalId, decision, proposal: decidedProposal });
+      res.json({
+        success: true,
+        proposalId,
+        decision: recordedDecision,
+        duplicate: Boolean(rpcRes.duplicate),
+        tally,
+        proposal: decidedProposal,
+      });
     } catch (err) {
       console.error('[sessions/route-proposal:decision] error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to record route decision' });
@@ -2264,43 +2376,92 @@ router.get(
         return;
       }
 
+      // A proposal is "active for me" only if someone else made
+      // it and I have not voted yet. Votes/tally come from the
+      // votes table (counts only); pre-migration, the table is
+      // absent and this degrades to the legacy pending check.
+      const voteStateFor = async (
+        proposalIds: string[]
+      ): Promise<{ votedIds: Set<string>; tallies: Map<string, ProposalVoteTally> }> => {
+        const votedIds = new Set<string>();
+        const tallies = new Map<string, ProposalVoteTally>();
+        if (proposalIds.length === 0) return { votedIds, tallies };
+        const { data: voteRows, error: voteErr } = await supabase
+          .from('session_route_proposal_votes')
+          .select('proposal_id, voter_id, decision')
+          .eq('session_id', id)
+          .in('proposal_id', proposalIds);
+        if (voteErr || !voteRows) return { votedIds, tallies };
+        const byProposal = new Map<string, { decision: unknown }[]>();
+        for (const row of voteRows as any[]) {
+          if (row.voter_id === userId) votedIds.add(row.proposal_id);
+          const list = byProposal.get(row.proposal_id) ?? [];
+          list.push({ decision: row.decision });
+          byProposal.set(row.proposal_id, list);
+        }
+        for (const [pid, rows] of byProposal) {
+          tallies.set(pid, tallyProposalVotes(rows));
+        }
+        return { votedIds, tallies };
+      };
+
       // Check Redis cache first (< 0.1ms)
       const cached = await redisService.get(`session:${id}:active_route_proposal`);
       if (cached) {
         const proposal = normalizeRouteProposal(typeof cached === 'string' ? JSON.parse(cached) : cached);
         const isExpired = new Date(proposal.expiresAt).getTime() <= Date.now();
-        if (!isExpired && proposal.status === 'pending') {
-          res.json({ proposal });
-          return;
+        if (
+          !isExpired &&
+          proposal.status === 'pending' &&
+          proposal.createdBy !== userId
+        ) {
+          const { votedIds, tallies } = await voteStateFor([proposal.id]);
+          if (!votedIds.has(proposal.id)) {
+            res.json({
+              proposal: { ...proposal, tally: tallies.get(proposal.id) ?? proposal.tally },
+            });
+            return;
+          }
         }
       }
 
-      // Fallback to Supabase database
+      // Fallback to Supabase database: newest few pending, first
+      // one that is not mine and not already voted on by me.
       const nowIso = new Date().toISOString();
-      const { data: dbProp, error: dbErr } = await supabase
+      const { data: dbProps, error: dbErr } = await supabase
         .from('session_route_proposals')
         .select('*')
         .eq('session_id', id)
         .eq('status', 'pending')
+        .neq('created_by', userId)
         .gt('expires_at', nowIso)
         .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+        .limit(5);
 
       if (dbErr) {
         console.warn('[route-proposals:active] DB fetch error:', dbErr.message);
       }
 
-      if (dbProp) {
-        const proposerName = await displayNameForMember(session, dbProp.created_by);
-        const proposal = mapDbRowToRouteProposal(dbProp, proposerName);
-        await redisService.set(
-          `session:${id}:active_route_proposal`,
-          JSON.stringify(proposal),
-          120
+      const candidates = (dbProps ?? []) as any[];
+      if (candidates.length > 0) {
+        const { votedIds, tallies } = await voteStateFor(
+          candidates.map((c) => c.id)
         );
-        res.json({ proposal });
-        return;
+        const dbProp = candidates.find((c) => !votedIds.has(c.id));
+        if (dbProp) {
+          const proposerName = await displayNameForMember(session, dbProp.created_by);
+          const proposal = {
+            ...mapDbRowToRouteProposal(dbProp, proposerName),
+            tally: tallies.get(dbProp.id),
+          };
+          await redisService.set(
+            `session:${id}:active_route_proposal`,
+            JSON.stringify(proposal),
+            120
+          );
+          res.json({ proposal });
+          return;
+        }
       }
 
       res.json({ proposal: null });

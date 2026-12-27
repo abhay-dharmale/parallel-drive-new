@@ -160,10 +160,12 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
     // PROPOSER's phone (self:false), so it must name the live
     // OUTGOING proposal — matching the incoming slot dropped every
     // decision. Unknown/stale/duplicate ids are ignored by the gate.
-    assert.ok(ctx.includes('outgoingProposalId: outgoing?.proposalId'),
+    // Phase 3B tally: vote must name the live outgoing proposal
+    // and the voter must be eligible; first vote per voter wins.
+    assert.ok(ctx.includes('outgoing.proposalId !== proposalId'),
       'route_decision must name the outgoing proposal');
-    assert.ok(ctx.includes('alreadyDecidedProposalIds: decidedRouteProposalIdsRef.current'),
-      'duplicate decisions are ignored');
+    assert.ok(ctx.includes('if (outgoing.votes[decisionUserId]) return;'),
+      'duplicate votes are ignored');
     assert.ok(ctx.includes('end_now not confirmed by server; ignoring'),
       'unconfirmed end_now ignored');
     assert.ok(!ctx.includes("console.log('[destination_set] broadcasting to channel:'"),

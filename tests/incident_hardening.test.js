@@ -66,7 +66,7 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     assert.ok(!sheet.includes('sentToast'), 'subtitle sent-confirmation is gone (PR #34)');
     assert.ok(!sheet.includes('setTimeout'), 'no delayed close after send (PR #34)');
     assert.ok(sheet.includes("NOTE_EMOJI = '💬'"), 'custom notes send with the fixed balloon emoji');
-    assert.ok(sheet.includes('onSendVibe(item.emoji, item.label)'), 'vibe send semantics preserved');
+    assert.ok(sheet.includes('onSendVibe(item.emoji, item.label, targetUserId)'), 'vibe send semantics preserved (Phase 3B target)');
     assert.ok(sheet.includes('paddingBottom: keyboardHeight'), 'measured keyboard lift preserved');
     assert.ok(sheet.includes('useKeyboardHeight'), 'keyboard height hook preserved');
     assert.ok(sheet.includes('hardwareBackPress'), 'Android back dismiss preserved');

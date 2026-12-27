@@ -20,6 +20,10 @@ import { DestinationData } from '../context/AppContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import AppIcon from './AppIcon';
 import { useTapGuard } from '../hooks/useTapGuard';
+import {
+  SHARED_DESTINATION_CLEAR_COPY,
+  SHARED_DESTINATION_COPY,
+} from '../utils/groupSemantics';
 
 interface DestinationModalProps {
   isOpen: boolean;
@@ -49,6 +53,9 @@ export default function DestinationModal({
   // each time the sheet opens.
   const intentGuard = useTapGuard();
   const [query, setQuery] = useState('');
+  // Clear is a group action: inline confirm inside this sheet,
+  // never a second stacked modal.
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const [results, setResults] = useState<GeocodingResult[]>([]);
   const [searching, setSearching] = useState(false);
 
@@ -82,6 +89,7 @@ export default function DestinationModal({
       setQuery('');
       setResults([]);
       setSearching(false);
+      setConfirmingClear(false);
       return;
     }
 
@@ -162,6 +170,7 @@ export default function DestinationModal({
   }, [onClear, onClose, intentGuard]);
 
   const handleClose = useCallback(() => {
+    setConfirmingClear(false);
     Keyboard.dismiss();
     onClose();
   }, [onClose]);
@@ -200,7 +209,7 @@ export default function DestinationModal({
                 Set Destination
               </Text>
               <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-                Synchronized with your driving partner
+                {SHARED_DESTINATION_COPY}
               </Text>
             </View>
             <TouchableOpacity
@@ -288,7 +297,7 @@ export default function DestinationModal({
                 </Text>
               </View>
               <TouchableOpacity
-                onPress={handleClear}
+                onPress={() => setConfirmingClear(true)}
                 disabled={intentGuard.isBusy('destination-intent')}
                 style={[styles.clearMiniBtn, intentGuard.isBusy('destination-intent') && { opacity: 0.55 }]}
                 accessibilityRole="button"
@@ -300,6 +309,56 @@ export default function DestinationModal({
               </TouchableOpacity>
             </View>
           )}
+
+          {confirmingClear && currentDestination ? (
+            <View
+              style={[
+                styles.confirmClearBox,
+                {
+                  backgroundColor: isDark
+                    ? 'rgba(239, 68, 68, 0.12)'
+                    : 'rgba(239, 68, 68, 0.08)',
+                  borderColor: colors.error,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.confirmClearText, { color: colors.onSurface }]}
+              >
+                {SHARED_DESTINATION_CLEAR_COPY}
+              </Text>
+              <View style={styles.confirmClearActions}>
+                <TouchableOpacity
+                  onPress={() => setConfirmingClear(false)}
+                  style={styles.confirmKeepBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Keep destination"
+                >
+                  <Text
+                    style={[
+                      styles.confirmKeepText,
+                      { color: colors.onSurface },
+                    ]}
+                  >
+                    Keep it
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={handleClear}
+                  style={[
+                    styles.confirmClearBtn,
+                    { backgroundColor: colors.error },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear destination for everyone"
+                >
+                  <Text style={styles.confirmClearBtnText}>
+                    Clear for everyone
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
 
           {/* Results List */}
           {results.length > 0 ? (
@@ -528,5 +587,42 @@ const styles = StyleSheet.create({
   },
   emptyText: {
     ...Typography.bodySm,
+  },
+  confirmClearBox: {
+    borderWidth: 1,
+    borderRadius: BorderRadius.md,
+    padding: Spacing.md,
+    marginTop: Spacing.sm,
+  },
+  confirmClearText: {
+    ...Typography.bodyMd,
+    fontSize: 14,
+    fontWeight: '700',
+    marginBottom: Spacing.sm,
+  },
+  confirmClearActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: Spacing.sm,
+  },
+  confirmKeepBtn: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: 8,
+  },
+  confirmKeepText: {
+    ...Typography.bodyMd,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  confirmClearBtn: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: 8,
+    borderRadius: BorderRadius.md,
+  },
+  confirmClearBtnText: {
+    ...Typography.bodyMd,
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
 });

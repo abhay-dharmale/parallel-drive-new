@@ -1,10 +1,15 @@
-import React, { memo } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData } from '../context/AppContext';
 import { formatDistance, formatEta } from '../utils/proximity';
 import { RouteOption } from '../services/routingService';
+import {
+  SHARED_DESTINATION_CLEAR_COPY,
+  destinationAttributionLabel,
+  type DestinationLastChange,
+} from '../utils/groupSemantics';
 import AppIcon from './AppIcon';
 
 export interface DestinationCardProps {
@@ -23,6 +28,9 @@ export interface DestinationCardProps {
   onFocusPress?: () => void;
   onChangePress: () => void;
   onClearPress: () => void;
+  /** Who last set/cleared it (shared-destination attribution). */
+  lastChange?: DestinationLastChange | null;
+  myUserId?: string | null;
   style?: object;
 }
 
@@ -39,9 +47,16 @@ function DestinationCard({
   onFocusPress,
   onChangePress,
   onClearPress,
+  lastChange,
+  myUserId,
   style,
 }: DestinationCardProps): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  // A new destination never inherits a stale clear confirmation.
+  useEffect(() => {
+    setConfirmingClear(false);
+  }, [destination?.name, destination?.lat, destination?.lng]);
 
   if (!destination) {
     return (
@@ -67,7 +82,7 @@ function DestinationCard({
           No destination
         </Text>
         <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]} numberOfLines={2}>
-          Choose a shared destination for road ETA
+          Shared with everyone in this drive — anyone can change it.
         </Text>
 
         <TouchableOpacity
@@ -100,7 +115,7 @@ function DestinationCard({
       <View style={styles.headerRow}>
         <Text style={[styles.cardTag, { color: colors.onSurfaceVariant }]}>DESTINATION</Text>
         <TouchableOpacity
-          onPress={onClearPress}
+          onPress={() => setConfirmingClear(true)}
           style={[styles.miniActionBtn, { backgroundColor: colors.errorContainer }]}
           accessibilityRole="button"
           accessibilityLabel="Clear destination"
@@ -156,10 +171,47 @@ function DestinationCard({
         </View>
       </TouchableOpacity>
 
-      {/* Footer: Status and Change Destination Button */}
+      {confirmingClear ? (
+        <View style={styles.confirmClearRow}>
+          <Text
+            style={[styles.confirmClearText, { color: colors.onSurface }]}
+            numberOfLines={2}
+          >
+            {SHARED_DESTINATION_CLEAR_COPY}
+          </Text>
+          <TouchableOpacity
+            onPress={() => setConfirmingClear(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Keep destination"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={[styles.changeBtnText, { color: colors.primary }]}>
+              Keep
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              setConfirmingClear(false);
+              onClearPress();
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Clear destination for everyone"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={[styles.changeBtnText, { color: colors.error }]}>
+              Clear
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {/* Footer: shared attribution + Change Destination Button */}
       <View style={styles.footerRow}>
-        <Text style={[styles.routeStatusText, { color: colors.outline }]}>
-          {roadRoute ? 'Road active' : 'Live'}
+        <Text
+          style={[styles.routeStatusText, { color: colors.outline }]}
+          numberOfLines={1}
+        >
+          {destinationAttributionLabel(lastChange, myUserId)}
         </Text>
 
         <TouchableOpacity
@@ -350,5 +402,17 @@ const styles = StyleSheet.create({
     ...Typography.labelLg,
     fontSize: 12,
     fontWeight: '700',
+  },
+  confirmClearRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    marginTop: 8,
+  },
+  confirmClearText: {
+    ...Typography.bodySm,
+    fontSize: 12,
+    fontWeight: '700',
+    flex: 1,
   },
 });
