@@ -108,7 +108,6 @@ import {
   handshakeWatchdogMs,
   positionUpdateIsNoop,
   locationUpdateIsNoop,
-  OfflineQueue,
   shouldPollPersistedPartnerLocation,
 } from '../services/networkResilience';
 import { createSelectorStore } from '../utils/selectorStore';
@@ -120,13 +119,15 @@ import {
 } from '../utils/tapGuard';
 import {
   foregroundResyncDecision,
-  heartbeatWatchdogDue,
   CHANNEL_PROBE_TIMEOUT_MS,
   CRITICAL_QUEUE_TTL_MS,
   CRITICAL_QUEUE_MAX,
   CRITICAL_SEND_TIMEOUT_MS,
   criticalQueueKey,
 } from '../services/syncRecovery';
+import { BroadcastOutbox } from '../services/broadcastOutbox';
+import { createHeartbeatLoop } from '../services/heartbeatLoop';
+import { retireStoredDrive } from '../services/storedDrive';
 import {
   isProposalExpired,
   isProposalObsolete,
@@ -1570,7 +1571,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const heartbeatControlRef = useRef<{
     sessionId: string;
     kick: () => void;
-    lastTickAt: () => number;
   } | null>(null);
   const heartbeatGenerationRef = useRef(0);
   const reconcileRef = useRef<{ sessionId: string; run: () => Promise<void> } | null>(null);
@@ -4761,13 +4761,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             actorId: sourceUserId,
             actorName: userName,
           });
-          await locationService.stopLocationTracking();
-          audioService.unloadAudio();
-          if (channelRef.current) {
-            supabase.removeChannel(channelRef.current);
-            channelRef.current = null;
-          }
-          dispatch({ type: 'CLEAR_SESSION' });
+          await closeEndedDrive();
           return;
         }
 
@@ -4879,14 +4873,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
-            await locationService.stopLocationTracking();
-            audioService.unloadAudio();
-            if (channelRef.current) {
-              supabase.removeChannel(channelRef.current);
-              channelRef.current = null;
-              setActiveChannel(null);
-            }
-            dispatch({ type: 'CLEAR_SESSION' });
+            await closeEndedDrive();
             return;
           }
 
@@ -5395,13 +5382,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
-            await locationService.stopLocationTracking();
-            audioService.unloadAudio();
-            if (channelRef.current) {
-              supabase.removeChannel(channelRef.current);
-              channelRef.current = null;
-            }
-            dispatch({ type: 'CLEAR_SESSION' });
+            await closeEndedDrive();
             return;
           }
 
@@ -5514,90 +5495,66 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // authFetch's 30s default stacked overlapping heartbeats on a
       // dead link — each one also paying token/keystore work — and
       // competed with music/search traffic for the same weak pipe.
-      let heartbeatStopped = false;
-      let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-      let heartbeatInFlight = false;
-      let heartbeatLastTickAt = 0;
       // Generation guard: a rebuilt channel's heartbeat supersedes
-      // the old closure (which stops), but the CURRENT generation
-      // never stops just because channelRef moved — heartbeat is
+      // the old one (which stops), but the CURRENT generation never
+      // stops just because channelRef moved — heartbeat is
       // session-scoped REST, independent of the socket (PR-2).
       const heartbeatGeneration = ++heartbeatGenerationRef.current;
-      const stopHeartbeat = () => {
-        heartbeatStopped = true;
-        if (heartbeatTimer) clearTimeout(heartbeatTimer);
-        heartbeatTimer = null;
-      };
-      const scheduleHeartbeat = (delayMs: number) => {
-        if (heartbeatStopped) return;
-        if (heartbeatTimer) clearTimeout(heartbeatTimer);
-        heartbeatTimer = setTimeout(() => {
-          heartbeatTimer = null;
-          void runHeartbeat();
-        }, delayMs);
-      };
-      const runHeartbeat = async () => {
-        if (
-          heartbeatStopped ||
-          heartbeatGeneration !== heartbeatGenerationRef.current ||
-          activeSessionIdRef.current !== sessionId
-        ) {
-          stopHeartbeat();
-          return;
+      // The drive ended on the server. Stopping sharing takes a
+      // moment; a drive started meanwhile must not be torn down.
+      const closeEndedDrive = async () => {
+        await locationService.stopLocationTracking();
+        if (activeSessionIdRef.current !== sessionId) return;
+        audioService.unloadAudio();
+        if (channelRef.current) {
+          supabase.removeChannel(channelRef.current);
+          channelRef.current = null;
+          setActiveChannel(null);
         }
-        heartbeatLastTickAt = Date.now();
-        if (heartbeatInFlight) {
-          scheduleHeartbeat(heartbeatDelayMs(heartbeatFailuresRef.current));
-          return;
-        }
-        heartbeatInFlight = true;
-        try {
-          const res = await authFetch(`/api/sessions/${sessionId}/heartbeat`, {
+        dispatch({ type: 'CLEAR_SESSION' });
+      };
+      const heartbeat = createHeartbeatLoop<{
+        status: string;
+        terminationReason?: string;
+        leaseExpiresAt?: string;
+        maxExpiresAt?: string;
+        scheduledEndAt?: string | null;
+        checkinId?: string;
+        partnerId?: string | null;
+        partnerName?: string | null;
+        partnerConnected?: boolean;
+        participants?: unknown;
+        maxParticipants?: number;
+        codeLocked?: boolean;
+        joinsLocked?: boolean;
+        hostId?: string;
+      }>({
+        beat: () =>
+          authFetch(`/api/sessions/${sessionId}/heartbeat`, {
             method: 'POST',
             timeoutMs: TIMEOUT_BUDGETS_MS.heartbeat,
-          });
-          if (!res.ok) {
-            if (res.status === 404 || res.status === 410) {
-              stopHeartbeat();
-              await locationService.stopLocationTracking();
-              audioService.unloadAudio();
-              if (channelRef.current) {
-                supabase.removeChannel(channelRef.current);
-                channelRef.current = null;
-                setActiveChannel(null);
-              }
-              dispatch({ type: 'CLEAR_SESSION' });
-              return;
-            }
-            // A answered-but-failed heartbeat still counts toward
-            // the connection-quality failure streak (PR #22).
-            heartbeatFailuresRef.current += 1;
-            deriveConnectionQuality();
-            return;
-          }
-          // Success clears the failure streak (PR #22).
+          }),
+        isCurrent: () =>
+          heartbeatGeneration === heartbeatGenerationRef.current &&
+          activeSessionIdRef.current === sessionId,
+        delayMs: () => heartbeatDelayMs(heartbeatFailuresRef.current),
+        // An answered-but-failed heartbeat counts toward the failure
+        // streak too: two in a row with a dead socket is exactly the
+        // 'offline' the status pill exists to say out loud (PR #22).
+        onFailure: () => {
+          heartbeatFailuresRef.current += 1;
+          deriveConnectionQuality();
+        },
+        onHealthy: () => {
           heartbeatFailuresRef.current = 0;
           lastSyncSuccessAtRef.current = Date.now();
           deriveConnectionQuality();
           if (channelSubscribedRef.current && channelRef.current) {
             flushQueuedBroadcasts(channelRef.current);
           }
-          const data = (await res.json()) as {
-            status: string;
-            terminationReason?: string;
-            leaseExpiresAt?: string;
-            maxExpiresAt?: string;
-            scheduledEndAt?: string | null;
-            checkinId?: string;
-            partnerId?: string | null;
-            partnerName?: string | null;
-            partnerConnected?: boolean;
-            participants?: unknown;
-            maxParticipants?: number;
-            codeLocked?: boolean;
-            joinsLocked?: boolean;
-            hostId?: string;
-          };
+        },
+        onGone: closeEndedDrive,
+        onAnswer: async (data, live) => {
 
           // Roster convergence (group drives): the heartbeat is the
           // membership backstop when join/leave broadcasts and
@@ -5759,8 +5716,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             }
           }
 
+          // The position poll above took time: still this drive?
+          if (!live()) return;
           if (data.status === 'ended') {
-            stopHeartbeat();
+            heartbeat.stop();
             notify({
               id: `session-ended-${Date.now()}`,
               type: 'session',
@@ -5783,14 +5742,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
-            await locationService.stopLocationTracking();
-            audioService.unloadAudio();
-            if (channelRef.current) {
-              supabase.removeChannel(channelRef.current);
-              channelRef.current = null;
-              setActiveChannel(null);
-            }
-            dispatch({ type: 'CLEAR_SESSION' });
+            await closeEndedDrive();
             return;
           }
 
@@ -5805,29 +5757,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               },
             });
           }
-        } catch {
-          // Safe ignore transient heartbeat network error — but do
-          // count it: two in a row with a dead socket is exactly
-          // the 'offline' the status pill exists to say out loud.
-          heartbeatFailuresRef.current += 1;
-          deriveConnectionQuality();
-        } finally {
-          heartbeatInFlight = false;
-          if (!heartbeatStopped) {
-            scheduleHeartbeat(heartbeatDelayMs(heartbeatFailuresRef.current));
-          }
-        }
-      };
-      heartbeatControlRef.current = {
-        sessionId,
-        kick: () => {
-          if (heartbeatTimer) clearTimeout(heartbeatTimer);
-          heartbeatTimer = null;
-          void runHeartbeat();
         },
-        lastTickAt: () => heartbeatLastTickAt,
-      };
-      scheduleHeartbeat(20_000);
+      });
+      heartbeatControlRef.current = { sessionId, kick: heartbeat.kick };
+      heartbeat.start(20_000);
 
       // ── Realtime presence / connection monitoring ─────────────
       channel.subscribe((status) => {
@@ -6174,10 +6107,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       partnerBroadcastRxAtRef.current = 0;
       const control = heartbeatControlRef.current;
       if (control && control.sessionId === sessionId) {
-        // Immediate heartbeat on every return; the watchdog case
-        // (no tick >45s, timer frozen/killed in background) is
-        // exactly why this cannot wait for the next schedule.
-        void heartbeatWatchdogDue(Date.now(), control.lastTickAt());
+        // Immediate heartbeat on every return: timers freeze in the
+        // background. A request frozen for >45s is replaced by a
+        // fresh one (heartbeatLoop watchdog), not waited for.
         control.kick();
       }
       if (reconcileRef.current?.sessionId === sessionId) {
@@ -6721,6 +6653,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // ONLY case that may block the app with a connection error) from
       // a local failure after a successful restore, which must not.
       let restored = false;
+      const retire = (sessionId: string) =>
+        retireStoredDrive(sessionId, {
+          liveSessionId: () => activeSessionIdRef.current,
+          stopSharing: () => locationService.stopLocationTracking(),
+          clearStored: clearActiveSession,
+        });
       try {
         const stored = await getActiveSession();
         // An End Drive whose PATCH never landed (app killed right after
@@ -6737,15 +6675,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
         if (pendingEnd && pendingEnd.sessionId === stored.sessionId) {
           console.log('[SessionRecovery] Drive was ended locally before shutdown. Not restoring.');
-          await locationService.stopLocationTracking().catch(() => {});
-          await clearActiveSession(stored.sessionId);
+          await retire(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
         if (pendingLeave && pendingLeave.sessionId === stored.sessionId) {
           console.log('[SessionRecovery] Drive was left locally before shutdown. Not restoring.');
-          await locationService.stopLocationTracking().catch(() => {});
-          await clearActiveSession(stored.sessionId);
+          await retire(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
@@ -6753,8 +6689,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // Security check: verify authenticated user matches stored participant identity
         if (stored.userId !== currentUserId) {
           console.warn('[SessionRecovery] User mismatch. Stored:', stored.userId, 'Current:', currentUserId);
-          await locationService.stopLocationTracking().catch(() => {});
-          await clearActiveSession();
+          await retire(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
@@ -6784,12 +6719,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           });
           return;
         }
+        // A slow answer: the user may have started or joined another
+        // drive from Home meanwhile. That one stays.
+        const movedOn = () =>
+          !!activeSessionIdRef.current && activeSessionIdRef.current !== stored.sessionId;
+        if (movedOn()) {
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: true } });
+          return;
+        }
         if (!res.ok) {
           // If session expired, deleted, or access denied -> purge storage and proceed to Home
           if (res.status === 403 || res.status === 404 || res.status === 410) {
             console.log(`[SessionRecovery] Session returned ${res.status}. Purging active session.`);
-            await locationService.stopLocationTracking().catch(() => {});
-            await clearActiveSession();
+            await retire(stored.sessionId);
             dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
             return;
           }
@@ -6827,10 +6769,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           hostId?: string;
         };
 
+        if (movedOn()) {
+          dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: true } });
+          return;
+        }
+
         if (serverSession.status === 'ended') {
           console.log('[SessionRecovery] Session ended on server. Purging active session.');
-          await locationService.stopLocationTracking().catch(() => {});
-          await clearActiveSession();
+          await retire(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
@@ -6848,8 +6794,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         );
         if (!isCreator && !isPartner && !isRosterMember) {
           console.warn('[SessionRecovery] User is not a session participant. Purging storage.');
-          await locationService.stopLocationTracking().catch(() => {});
-          await clearActiveSession();
+          await retire(stored.sessionId);
           dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
           return;
         }
@@ -7001,10 +6946,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     }
   }, [state.authReady, state.user?.id, runSessionRecovery]);
 
+  const retryInFlightRef = useRef(false);
   const retrySessionRecovery = useCallback(async () => {
+    if (retryInFlightRef.current) return; // double tap on Retry
     dispatch({ type: 'CLEAR_RECOVERY_ERROR' });
     if (state.user?.id) {
-      await runSessionRecovery(state.user.id);
+      retryInFlightRef.current = true;
+      try {
+        await runSessionRecovery(state.user.id);
+      } finally {
+        retryInFlightRef.current = false;
+      }
     } else {
       dispatch({ type: 'SESSION_RECOVERY_COMPLETE', payload: { recovered: false } });
     }
@@ -7062,7 +7014,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // exemption ask (once per install) and the notification
       // permission ask both belong to this moment — the user just
       // started (or rejoined) a drive and expects system prompts.
-      void maybeRequestBatteryExemption();
+      void maybeRequestBatteryExemption(() => driveSurfaceSessionIdRef.current !== null);
       void (async () => {
         const granted = await requestDriveNotificationPermission();
         if (granted) {
@@ -7137,71 +7089,28 @@ export type BroadcastSendResult = 'ok' | 'timed out' | 'error';
 // because delivery is now the queue's job — the sheet closing is
 // the honest optimistic state; an expired queue entry drops
 // silently rather than buzzing the partner minutes late.
-const queuedBroadcasts = new OfflineQueue<{
-  event: string;
-  payload: Record<string, unknown>;
-}>(8, 60_000);
+const queuedBroadcasts = new BroadcastOutbox(8, 60_000, CRITICAL_SEND_TIMEOUT_MS);
 
 // PR-2 critical queue: destination/route/nav/session decisions must
 // not vanish into a zombie socket or a backgrounded partner. Same
 // bounded/deduped queue, longer TTL; latest intent wins per surface.
-const criticalQueuedBroadcasts = new OfflineQueue<{
-  event: string;
-  payload: Record<string, unknown>;
-}>(CRITICAL_QUEUE_MAX, CRITICAL_QUEUE_TTL_MS);
+const criticalQueuedBroadcasts = new BroadcastOutbox(
+  CRITICAL_QUEUE_MAX,
+  CRITICAL_QUEUE_TTL_MS,
+  CRITICAL_SEND_TIMEOUT_MS
+);
 
 export function flushQueuedBroadcasts(channel: RealtimeChannel): void {
-  // A flush usually runs mid-reconnect, exactly when a send is most
-  // likely to fail; a failed send used to be dropped (drain had
-  // already removed it), losing the vibe the queue existed to save.
-  // Failures are requeued with their original timestamp, so the 60s
-  // TTL still bounds how late a vibe can land.
-  // A clear (session end) between drain and the send settling must
-  // not resurrect the item into the next drive: generation check.
-  const generation = queuedBroadcastsGeneration;
-  const requeue = (item: Parameters<typeof queuedBroadcasts.requeue>[0]) => {
-    if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());
-  };
-  const requeueCritical = (item: Parameters<typeof criticalQueuedBroadcasts.requeue>[0]) => {
-    if (generation === queuedBroadcastsGeneration) {
-      criticalQueuedBroadcasts.requeue(item, Date.now());
-    }
-  };
-  for (const item of criticalQueuedBroadcasts.drain(Date.now())) {
-    channel
-      .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
-      .then(
-        (result) => {
-          if (result !== 'ok') requeueCritical(item);
-        },
-        () => requeueCritical(item)
-      );
-  }
-  for (const item of queuedBroadcasts.drain(Date.now())) {
-    channel
-      .send({ type: 'broadcast', event: item.payload.event as string, payload: item.payload.payload })
-      .then(
-        (result) => {
-          if (result !== 'ok') requeue(item);
-        },
-        () => requeue(item)
-      );
-  }
+  void criticalQueuedBroadcasts.flush(channel);
+  void queuedBroadcasts.flush(channel);
 }
 
-let queuedBroadcastsGeneration = 0;
-
 export function clearQueuedBroadcasts(): void {
-  queuedBroadcastsGeneration += 1;
   queuedBroadcasts.clear();
   criticalQueuedBroadcasts.clear();
 }
 
 /**
- * Critical broadcast with zombie protection: race the send against
- * a hard cap — a half-open socket can leave channel.send pending
- * forever, which read as "accepted just like that" on device.
- * Failure/timeout queues for flush on resubscribe/foreground.
  * Returns true when delivered OR queued (delivery is the queue's
  * job); callers must not claim partner receipt from this alone.
  */
@@ -7211,18 +7120,7 @@ async function sendCriticalOrQueue(
   payload: Record<string, unknown>,
   queueKey: string
 ): Promise<boolean> {
-  try {
-    const result: unknown = await Promise.race([
-      channel.send({ type: 'broadcast', event, payload }),
-      new Promise<string>((resolve) =>
-        setTimeout(() => resolve('cap'), CRITICAL_SEND_TIMEOUT_MS)
-      ),
-    ]);
-    if (result === 'ok') return true;
-  } catch {
-    // fall through to queue
-  }
-  criticalQueuedBroadcasts.enqueue(queueKey, { event, payload }, Date.now());
+  await criticalQueuedBroadcasts.send(channel, event, payload, queueKey);
   return true;
 }
 
@@ -7232,13 +7130,7 @@ async function sendOrQueue(
   payload: Record<string, unknown>,
   queueKey: string
 ): Promise<BroadcastSendResult> {
-  try {
-    const result = await channel.send({ type: 'broadcast', event, payload });
-    if (result === 'ok') return result;
-  } catch {
-    // fall through to queue
-  }
-  queuedBroadcasts.enqueue(queueKey, { event, payload }, Date.now());
+  await queuedBroadcasts.send(channel, event, payload, queueKey);
   return 'ok';
 }
 

@@ -80,3 +80,36 @@ Risks / behaviour changes:
 - **Migration order.** `20261227_group_semantics_phase3.sql` must run after both `session_participants` files, but its name sorts before them. In filename order, or if Phase 1 is re-run later, the database goes back to "the first answer to a route suggestion decides for everyone". Read-only check for the live database; it should return `true`:
   `select pg_get_functiondef(oid) ilike '%session_route_proposal_votes%' from pg_proc where proname = 'decide_route_proposal';`
   If it returns `false`, run `20261227_group_semantics_phase3.sql` again.
+
+## Phase 3 — sync, notifications, resume
+
+Tests: before 747/747 → after 770/770 with the local database (new: 23) · tsc FE/BE clean
+
+Confirmed breaks fixed:
+- T-066 (S9): a queued destination, navigation or end message was lost if its resend hit a dead socket (reproduced on the old code). Resends now have a time limit and go back in the queue; repeats are dropped by the receiver.
+- T-066 (found here): a timed-out "navigation started" could be delivered after "stopped".
+- T-079: a message that timed out after the drive ended was queued for the next drive (reproduced).
+- T-063 (S29): a heartbeat frozen in the background is replaced on return instead of waited for.
+- T-064 (found here): a late answer for an old drive could close the new one. Same for all five ways a drive can end.
+- T-065: a reply that is not a heartbeat (hotel wifi login page) counted as healthy.
+- T-083/T-084: a saved drive that cannot be restored stops sharing before it is forgotten, without touching a drive started meanwhile. A double tap on Retry runs once.
+- T-086 (S10): a notification tap during a cold start was lost; it is now kept until the drive is restored. The music buttons never open the drive screen.
+- T-087 (S11): Settings (sound, vibration, categories) now apply to system notifications. "Drive ended" is always shown. Damaged saved settings fall back to defaults.
+- T-076/T-085: the drive notification could come back after the drive ended.
+- T-077: notification setup that failed once was never retried.
+- T-078: "went quiet" could stay up after the driver was back.
+- T-080: the battery prompt could open after the drive had ended, or never again after a wrong clock.
+
+Suspects disproven (tests kept):
+- T-067: queue limits, expiry and "latest wins" are correct.
+- T-078: the drive-start sweep does not remove the new drive's notices.
+- T-082: end/leave markers never touch another drive and expire correctly.
+
+Not separately tested: T-060–T-062, T-069–T-075, T-081, T-089. These depend on the whole app context or the operating system; existing tests cover parts of them.
+
+Needs a phone: T-069, T-076, T-084, T-085, T-086, T-088, T-090 (see the device script).
+
+Migrations written: none.
+
+Risks / behaviour changes:
+- Android fixes a channel's sound when it is created, so turning sound or vibration off adds channels such as "Drive Alerts (no sound)" in the phone's settings.

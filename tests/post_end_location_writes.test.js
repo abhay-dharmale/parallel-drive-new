@@ -55,8 +55,15 @@ test('Post-end location writes (audit F3) contracts', async (t) => {
 
   await t.test('4. Every drive-end path awaits the stop; unmount stops tracking', () => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
-    const awaits = ctx.match(/await locationService\.stopLocationTracking\(\)/g) || [];
-    assert.ok(awaits.length >= 5, `AppContext end paths await stop (found ${awaits.length})`);
+    // One shared teardown for every way the server or partner ends it.
+    assert.match(ctx, /const closeEndedDrive = async \(\) => \{\s*await locationService\.stopLocationTracking\(\);/);
+    assert.equal((ctx.match(/await closeEndedDrive\(\);/g) || []).length, 4);
+    assert.ok(ctx.includes('onGone: closeEndedDrive'));
+    // Every other stop is awaited too, except unmount and the reactive
+    // clear, which run where nothing can wait for them.
+    const stops = ctx.match(/^.*locationService\.stopLocationTracking\(\).*$/gm) || [];
+    const loose = stops.filter((l) => !/await |stopSharing: \(\) =>/.test(l));
+    assert.deepEqual(loose.map((l) => l.trim()), Array(2).fill('void locationService.stopLocationTracking();'));
     assert.ok(ctx.includes('void locationService.stopLocationTracking();'),
       'provider unmount / reactive clear stops tracking');
     const ads = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');

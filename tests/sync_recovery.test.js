@@ -43,7 +43,7 @@ test('Sync recovery (PR-2 zombie channel)', async (t) => {
     assert.ok((ctx.match(/sendCriticalOrQueue/g) || []).length >= 9, 'all critical senders use queue');
     assert.ok(ctx.includes('criticalQueueKey.destination'), 'destination latest-wins key');
     assert.ok(ctx.includes('criticalQueuedBroadcasts.clear()'), 'cleared on session end');
-    assert.ok(ctx.includes('criticalQueuedBroadcasts.drain'), 'flushed on resubscribe/foreground');
+    assert.ok(ctx.includes('criticalQueuedBroadcasts.flush(channel)'), 'flushed on resubscribe/foreground');
   });
 
   await t.test('probe ack sender-bound (F7 preserved)', () => {

@@ -36,7 +36,10 @@ import * as Battery from 'expo-battery';
 const BATTERY_EXEMPTION_ASKED_KEY = 'pd.batteryExemptionAsked.v1';
 const ASK_THROTTLE_MS = 24 * 60 * 60 * 1000;
 
-export async function maybeRequestBatteryExemption(): Promise<void> {
+/** `stillDriving`: checked right before opening system settings. */
+export async function maybeRequestBatteryExemption(
+  stillDriving: () => boolean
+): Promise<void> {
   try {
     if (Platform.OS !== 'android') return;
 
@@ -48,7 +51,9 @@ export async function maybeRequestBatteryExemption(): Promise<void> {
 
     const lastAskedRaw = await AsyncStorage.getItem(BATTERY_EXEMPTION_ASKED_KEY);
     const lastAskedAt = lastAskedRaw ? Number(lastAskedRaw) : NaN;
-    if (isFinite(lastAskedAt) && Date.now() - lastAskedAt < ASK_THROTTLE_MS) {
+    // A time in the future (the clock was wrong then) does not count.
+    const sinceAsked = Date.now() - lastAskedAt;
+    if (sinceAsked >= 0 && sinceAsked < ASK_THROTTLE_MS) {
       return;
     }
 
@@ -65,7 +70,7 @@ export async function maybeRequestBatteryExemption(): Promise<void> {
     // system settings over whatever app they switched to. The
     // timestamp is already written, so this attempt counts against
     // the 24h budget and the ask retries at a later drive start.
-    if (AppState.currentState !== 'active') return;
+    if (AppState.currentState !== 'active' || !stillDriving()) return;
     // The user may have granted the exemption from settings during
     // the wait (or a permission prompt flow) — re-check the real
     // state before firing the intent.

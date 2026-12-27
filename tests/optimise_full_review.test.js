@@ -338,10 +338,9 @@ test('M4 offline queue: a vibe whose flush send fails is requeued, still TTL-bou
   assert.equal(drained[0].payload.n, 2);
 
   const ctx = readSrc('frontend/src/context/AppContext.tsx');
-  assert.ok(ctx.includes("if (result !== 'ok') requeue(item);"));
-  assert.ok(ctx.includes('if (generation === queuedBroadcastsGeneration) queuedBroadcasts.requeue(item, Date.now());'),
-    'a session-end clear cannot be undone by a late requeue');
-  assert.ok(ctx.includes('queuedBroadcastsGeneration += 1;'));
+  // Requeue on failure and the session-end clear: T-066/T-079 in
+  // hardening_phase3_sync run the outbox itself.
+  assert.ok(ctx.includes('const queuedBroadcasts = new BroadcastOutbox(8, 60_000,'));
 });
 
 test('M5 touch targets: no Pressable/Touchable with a <44dp static style lacks hitSlop', () => {

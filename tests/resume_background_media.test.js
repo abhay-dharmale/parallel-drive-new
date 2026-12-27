@@ -61,8 +61,8 @@ test('Resume Restore + Background Media Contracts (PR #20)', async (t) => {
     );
 
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
-    assert.ok(ctx.includes('maybeRequestBatteryExemption()'), 'asked from the drive-start path in AppContext');
-    assert.ok(ctx.includes('void maybeRequestBatteryExemption()'), 'fire-and-forget: never blocks drive start');
+    assert.ok(ctx.includes('maybeRequestBatteryExemption('), 'asked from the drive-start path in AppContext');
+    assert.ok(ctx.includes('void maybeRequestBatteryExemption('), 'fire-and-forget: never blocks drive start');
   });
 
   await t.test('4. App config: battery permission + notifications plugin + dependency', () => {

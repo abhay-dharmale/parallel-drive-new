@@ -186,9 +186,10 @@ test('Integrity & Hardening Contracts (PR #16)', async (t) => {
     const ctx = readSrc('frontend/src/context/AppContext.tsx');
     // PR #40: self-scheduling heartbeat — 20s healthy cadence,
     // failure backoff via heartbeatDelayMs, in-flight guard.
-    assert.ok(ctx.includes('scheduleHeartbeat(20_000)'), 'healthy heartbeat cadence is 20s');
+    assert.ok(ctx.includes('heartbeat.start(20_000)'), 'healthy heartbeat cadence is 20s');
     assert.ok(ctx.includes('heartbeatDelayMs(heartbeatFailuresRef.current)'), 'failure backoff wired');
-    assert.ok(ctx.includes('heartbeatInFlight'), 'overlapping heartbeats impossible');
+    // No overlap: T-063 in hardening_phase3_sync runs the loop.
+    assert.ok(ctx.includes('createHeartbeatLoop<'));
     assert.ok(!ctx.includes('}, 45000);'), 'old 45s interval is gone');
   });
 });

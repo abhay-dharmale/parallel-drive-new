@@ -64,8 +64,9 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
       ctx.includes("channelSubscribedRef.current = status === 'SUBSCRIBED'"),
       'subscribe callback feeds the channel input'
     );
-    const failureCounts = ctx.split('heartbeatFailuresRef.current += 1').length - 1;
-    assert.ok(failureCounts >= 2, 'both heartbeat failure paths count toward the streak');
+    // Refused, malformed and unreachable all count: T-065 in
+    // hardening_phase3_sync runs the loop that reports them here.
+    assert.match(ctx, /onFailure: \(\) => \{\s*heartbeatFailuresRef\.current \+= 1;\s*deriveConnectionQuality\(\);/);
     assert.ok(ctx.includes('heartbeatFailuresRef.current = 0'), 'heartbeat success resets the streak');
     assert.ok(
       ctx.includes('!subscribed && failures >= 2'),
