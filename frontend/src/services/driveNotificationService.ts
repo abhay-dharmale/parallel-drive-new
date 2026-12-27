@@ -21,6 +21,7 @@
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 import { INTERRUPTION_OPEN_ACTION_ID } from './interruptionNotifications';
+import { getNotificationPreferences } from './notificationSettingsService';
 
 // Fixed identifier: re-presenting under the same identifier replaces
 // the visible notification, which is how song/transport updates land
@@ -90,13 +91,49 @@ export function lastDriveTransportActionAtMs(): number {
 // action route here. The sticky drive notification's body tap does
 // too — opening the app should land on the drive, not wherever the
 // stack was left.
-let openDriveHandler: (() => void) | null = null;
-export function registerOpenDriveHandler(handler: (() => void) | null): void {
+// Returns false when no drive is live yet (it is still being
+// restored after a cold start): the tap is kept until it is.
+let openDriveHandler: (() => boolean) | null = null;
+let openDrivePending = false;
+export function registerOpenDriveHandler(handler: (() => boolean) | null): void {
   openDriveHandler = handler;
+}
+
+export function requestOpenDrive(): void {
+  openDrivePending = !(openDriveHandler?.() ?? false);
+}
+
+/** Once a drive is live (or known not to be), settle a kept tap. */
+export function replayPendingOpenDrive(): void {
+  if (!openDrivePending) return;
+  openDrivePending = false;
+  openDriveHandler?.();
+}
+
+/** Body taps and "Open Drive"; the music buttons never navigate. */
+export function responseOpensDrive(
+  response: Notifications.NotificationResponse | null | undefined
+): boolean {
+  if (!response) return false;
+  const action = response.actionIdentifier;
+  if (action === INTERRUPTION_OPEN_ACTION_ID) return true;
+  if (
+    action === DRIVE_ACTION_PREVIOUS ||
+    action === DRIVE_ACTION_TOGGLE ||
+    action === DRIVE_ACTION_NEXT
+  ) {
+    return false;
+  }
+  const { identifier, content } = response.notification.request;
+  const data = content.data as { screen?: unknown } | undefined;
+  return data?.screen === 'ActiveDrive' || identifier === DRIVE_NOTIFICATION_ID;
 }
 
 let setupDone = false;
 let lastPresentedSignature: string | null = null;
+// Bumped on dismiss: an update still in flight must not put the
+// notification back after the drive ended.
+let dismissals = 0;
 
 export async function ensureDriveNotificationSetup(): Promise<void> {
   if (setupDone) return;
@@ -118,7 +155,7 @@ export async function ensureDriveNotificationSetup(): Promise<void> {
         return {
           shouldShowBanner: true,
           shouldShowList: true,
-          shouldPlaySound: true,
+          shouldPlaySound: (await getNotificationPreferences()).soundEnabled,
           shouldSetBadge: false,
         };
       }
@@ -188,6 +225,7 @@ export async function requestDriveNotificationPermission(): Promise<boolean> {
 export async function showOrUpdateDriveNotification(
   content: DriveNotificationContent
 ): Promise<void> {
+  const startedAt = dismissals;
   try {
     await ensureDriveNotificationSetup();
 
@@ -195,7 +233,7 @@ export async function showOrUpdateDriveNotification(
     // the drive-start permission request: they no-op, and the
     // drive-start flow presents once permission lands).
     const perm = await Notifications.getPermissionsAsync();
-    if (!perm.granted) return;
+    if (!perm.granted || startedAt !== dismissals) return;
 
     const body = content.songTitle
       ? content.songArtist
@@ -218,16 +256,23 @@ export async function showOrUpdateDriveNotification(
         sticky: true,
         categoryIdentifier: DRIVE_MUSIC_CATEGORY_ID,
         sound: false,
+        data: { screen: 'ActiveDrive' },
       },
       trigger: Platform.OS === 'android' ? { channelId: DRIVE_NOTIFICATION_CHANNEL_ID } : null,
     });
+    if (startedAt !== dismissals) {
+      await Notifications.dismissNotificationAsync(DRIVE_NOTIFICATION_ID);
+    }
   } catch {
+    // Not shown: identical content must be allowed to try again.
+    if (startedAt === dismissals) lastPresentedSignature = null;
     // Best-effort surface: a notification failure must never break
     // the drive or the music.
   }
 }
 
 export function dismissDriveNotification(): void {
+  dismissals += 1;
   lastPresentedSignature = null;
   Notifications.dismissNotificationAsync(DRIVE_NOTIFICATION_ID).catch(() => {});
   Notifications.cancelScheduledNotificationAsync(DRIVE_NOTIFICATION_ID).catch(() => {});
@@ -256,23 +301,10 @@ export function registerDriveNotificationResponseListener(): Notifications.Subsc
           lastTransportActionAtMs = Date.now();
           transportHandlers?.previous();
           break;
-        case INTERRUPTION_OPEN_ACTION_ID:
-          openDriveHandler?.();
+        default:
+          // The OS brings the app forward; land on the drive screen.
+          if (responseOpensDrive(response)) requestOpenDrive();
           break;
-        default: {
-          // Body tap (DEFAULT_ACTION_IDENTIFIER): the OS brings the
-          // app forward; land on the drive screen.
-          const data = response.notification.request.content.data as
-            | { screen?: unknown }
-            | undefined;
-          if (
-            data?.screen === 'ActiveDrive' ||
-            response.notification.request.identifier === DRIVE_NOTIFICATION_ID
-          ) {
-            openDriveHandler?.();
-          }
-          break;
-        }
       }
     } catch {
       // A stale handler (tab unmounted mid-tap) must never crash the

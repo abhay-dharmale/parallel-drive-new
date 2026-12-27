@@ -26,12 +26,79 @@ import {
   type InterruptionKind,
   type InterruptionNotice,
 } from './interruptionNotifications';
+import {
+  getNotificationPreferences,
+  type NotificationCategory,
+} from './notificationSettingsService';
+
+// Which in-app setting governs each notice (Settings > Notifications).
+const KIND_CATEGORY: Record<InterruptionKind, NotificationCategory> = {
+  partner_quiet: 'session',
+  partner_recovered: 'session',
+  participant_joined: 'session',
+  participant_left: 'session',
+  partner_ended: 'session',
+  sync_lost: 'network',
+  sync_recovered: 'network',
+  destination_changed: 'route',
+  route_changed: 'route',
+  vibe_message: 'vibe',
+  music_stopped: 'music',
+};
+/** Shown whatever the category switches say, as in the app. */
+const ALWAYS_SHOWN: InterruptionKind = 'partner_ended';
+
+// Shows and dismissals run in the order they were asked for: showing
+// takes several native calls, and a dismissal used to overtake it,
+// leaving "went quiet" up after the driver was back.
+let shadeQueue: Promise<unknown> = Promise.resolve();
+const STEP_LIMIT_MS = 5_000;
+function inOrder(step: () => Promise<unknown>): Promise<void> {
+  const run = shadeQueue.then(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      step().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, STEP_LIMIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  });
+  shadeQueue = run;
+  return run;
+}
+
+/**
+ * Android fixes a channel's sound and vibration when it is created,
+ * so switching them off needs a channel of its own (made on first
+ * use). The default channels keep their ids and settings.
+ */
+async function channelForPreferences(
+  channelId: string,
+  prefs: { soundEnabled: boolean; vibrationEnabled: boolean }
+): Promise<string> {
+  const { soundEnabled, vibrationEnabled } = prefs;
+  if (soundEnabled && vibrationEnabled) return channelId;
+  const off = [!soundEnabled && 'sound', !vibrationEnabled && 'vibration'].filter(Boolean);
+  const id = `${channelId}-no-${off.join('-')}`;
+  const alerts = channelId === INTERRUPTION_CHANNELS.alerts;
+  await Notifications.setNotificationChannelAsync(id, {
+    name: `${alerts ? 'Drive Alerts' : 'Drive Updates'} (no ${off.join(' or ')})`,
+    importance: alerts
+      ? Notifications.AndroidImportance.HIGH
+      : Notifications.AndroidImportance.DEFAULT,
+    sound: soundEnabled ? 'default' : null,
+    enableVibrate: vibrationEnabled,
+    showBadge: false,
+    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+  });
+  return id;
+}
 
 let setupDone = false;
 
 export async function ensureInterruptionNotificationSetup(): Promise<void> {
   if (setupDone) return;
-  setupDone = true;
   try {
     if (Platform.OS === 'android') {
       // Alerts: member quiet (individual or aggregated) / sync
@@ -70,8 +137,10 @@ export async function ensureInterruptionNotificationSetup(): Promise<void> {
         options: { opensAppToForeground: true },
       },
     ]);
+    setupDone = true;
   } catch {
-    // Best-effort: default channel/category still delivers.
+    // Best-effort: default channel/category still delivers. Not
+    // marked done, so the next notice tries again.
   }
 }
 
@@ -89,10 +158,22 @@ export async function presentInterruptionNotice(
   notice: InterruptionNotice | null
 ): Promise<void> {
   if (!notice) return;
+  await inOrder(() => showNotice(notice));
+}
+
+async function showNotice(notice: InterruptionNotice): Promise<void> {
   try {
+    const prefs = await getNotificationPreferences();
+    if (notice.kind !== ALWAYS_SHOWN && !prefs.categories[KIND_CATEGORY[notice.kind]]) {
+      return;
+    }
     await ensureInterruptionNotificationSetup();
     const perm = await Notifications.getPermissionsAsync();
     if (!perm.granted) return;
+    const channelId =
+      Platform.OS === 'android'
+        ? await channelForPreferences(notice.channelId, prefs)
+        : null;
     await Notifications.scheduleNotificationAsync({
       // Stable identifier (per participant for per-driver kinds):
       // a newer notice from the same driver replaces their older
@@ -102,7 +183,7 @@ export async function presentInterruptionNotice(
       content: {
         title: notice.title,
         body: notice.body,
-        sound: 'default',
+        sound: prefs.soundEnabled ? 'default' : false,
         categoryIdentifier: INTERRUPTION_CATEGORY_ID,
         data: {
           pdKind: notice.kind,
@@ -113,7 +194,7 @@ export async function presentInterruptionNotice(
         },
       },
       trigger:
-        Platform.OS === 'android' ? { channelId: notice.channelId } : null,
+        channelId ? { channelId } : null,
     });
   } catch {
     // A notification failure must never break the drive.
@@ -125,14 +206,14 @@ export function dismissInterruptionNotice(
   kind: InterruptionKind | string,
   participantId?: string | null
 ): void {
-  Notifications.dismissNotificationAsync(
+  dismissInterruptionIdentifier(
     interruptionIdentifier(kind as InterruptionKind, participantId)
-  ).catch(() => {});
+  );
 }
 
 /** Dismiss one notice by its exact shade identifier. */
 export function dismissInterruptionIdentifier(identifier: string): void {
-  Notifications.dismissNotificationAsync(identifier).catch(() => {});
+  void inOrder(() => Notifications.dismissNotificationAsync(identifier));
 }
 
 const LEGACY_INTERRUPTION_KINDS: InterruptionKind[] = [
@@ -157,21 +238,16 @@ const LEGACY_INTERRUPTION_KINDS: InterruptionKind[] = [
  *  presented list by prefix and also dismiss the known legacy
  *  identifiers directly. */
 export function dismissInterruptionNotices(): void {
-  for (const kind of LEGACY_INTERRUPTION_KINDS) {
-    Notifications.dismissNotificationAsync(
-      interruptionIdentifier(kind)
-    ).catch(() => {});
-  }
-  Notifications.getPresentedNotificationsAsync()
-    .then((presented) => {
-      for (const notification of presented) {
-        const identifier = notification.request.identifier;
-        if (identifier.startsWith('pd-interruption-')) {
-          Notifications.dismissNotificationAsync(identifier).catch(
-            () => {}
-          );
-        }
-      }
-    })
-    .catch(() => {});
+  for (const kind of LEGACY_INTERRUPTION_KINDS) dismissInterruptionNotice(kind);
+  void inOrder(async () => {
+    const presented = await Notifications.getPresentedNotificationsAsync();
+    await Promise.all(
+      presented
+        .map((notification) => notification.request.identifier)
+        .filter((identifier) => identifier.startsWith('pd-interruption-'))
+        .map((identifier) =>
+          Notifications.dismissNotificationAsync(identifier).catch(() => {})
+        )
+    );
+  });
 }

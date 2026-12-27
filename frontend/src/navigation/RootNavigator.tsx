@@ -32,7 +32,12 @@ import { useNotification } from '../context/NotificationContext';
 import { clearActiveSession } from '../services/sessionStorage';
 import { refreshServerProEntitlement } from '../services/purchaseService';
 import * as locationService from '../services/locationService';
-import { registerOpenDriveHandler } from '../services/driveNotificationService';
+import {
+  registerOpenDriveHandler,
+  replayPendingOpenDrive,
+  requestOpenDrive,
+  responseOpensDrive,
+} from '../services/driveNotificationService';
 import * as Notifications from 'expo-notifications';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 
@@ -163,23 +168,23 @@ export default function RootNavigator(): React.ReactElement {
   const sessionRef = useRef(session);
   sessionRef.current = session;
   useEffect(() => {
-    const openDrive = () => {
+    const openDrive = (): boolean => {
       const live = sessionRef.current;
-      if (!live || (live.status !== 'active' && live.status !== 'waiting')) return;
-      if (!navigationRef.isReady()) return;
+      if (!live || (live.status !== 'active' && live.status !== 'waiting')) return false;
+      if (!navigationRef.isReady()) return false;
       if (navigationRef.getCurrentRoute()?.name !== 'ActiveDrive') {
         navigationRef.navigate('ActiveDrive');
       }
+      return true;
     };
     registerOpenDriveHandler(openDrive);
     let cancelled = false;
     Notifications.getLastNotificationResponseAsync()
       .then((response) => {
-        if (cancelled || !response) return;
-        const data = response.notification.request.content.data as
-          | { screen?: unknown }
-          | undefined;
-        if (data?.screen === 'ActiveDrive') openDrive();
+        if (cancelled || !responseOpensDrive(response)) return;
+        // Used once: a later mount must not act on the same tap.
+        Notifications.clearLastNotificationResponse();
+        requestOpenDrive();
       })
       .catch(() => {});
     return () => {
@@ -187,6 +192,12 @@ export default function RootNavigator(): React.ReactElement {
       registerOpenDriveHandler(null);
     };
   }, []);
+
+  // A tap that came before the drive was restored.
+  const driveLive = session?.status === 'active' || session?.status === 'waiting';
+  useEffect(() => {
+    if (sessionRecoveryReady) replayPendingOpenDrive();
+  }, [sessionRecoveryReady, driveLive]);
 
   // Handle incoming deep link URLs (cold start and warm/background state)
   useEffect(() => {

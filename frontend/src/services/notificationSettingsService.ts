@@ -42,37 +42,52 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
 let cachedPreferences: NotificationPreferences | null = null;
 const preferenceListeners = new Set<(prefs: NotificationPreferences) => void>();
 
+const copyPreferences = (prefs: NotificationPreferences): NotificationPreferences => ({
+  ...prefs,
+  categories: { ...prefs.categories },
+});
+
+/** Stored preferences; anything missing or damaged is its default. */
+function sanitizePreferences(stored: unknown): NotificationPreferences {
+  const raw = (stored ?? {}) as Partial<Record<keyof NotificationPreferences, unknown>>;
+  const categories = (raw.categories ?? {}) as Partial<Record<NotificationCategory, unknown>>;
+  const flag = (value: unknown) => (typeof value === 'boolean' ? value : true);
+  const strength = raw.vibrationStrength;
+  return {
+    inAppNotificationsEnabled: flag(raw.inAppNotificationsEnabled),
+    soundEnabled: flag(raw.soundEnabled),
+    vibrationEnabled: flag(raw.vibrationEnabled),
+    vibrationStrength:
+      strength === 'light' || strength === 'medium' || strength === 'strong'
+        ? strength
+        : DEFAULT_NOTIFICATION_PREFERENCES.vibrationStrength,
+    categories: {
+      session: flag(categories.session),
+      route: flag(categories.route),
+      music: flag(categories.music),
+      vibe: flag(categories.vibe),
+      network: flag(categories.network),
+    },
+  };
+}
+
 /**
  * Loads stored notification preferences with migration fallback
  */
 export async function getNotificationPreferences(): Promise<NotificationPreferences> {
-  if (cachedPreferences) return { ...cachedPreferences };
+  if (cachedPreferences) return copyPreferences(cachedPreferences);
 
   try {
     const raw = await AsyncStorage.getItem(NOTIFICATION_PREFERENCES_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      cachedPreferences = {
-        inAppNotificationsEnabled: parsed.inAppNotificationsEnabled ?? true,
-        soundEnabled: parsed.soundEnabled ?? true,
-        vibrationEnabled: parsed.vibrationEnabled ?? true,
-        vibrationStrength: parsed.vibrationStrength ?? 'medium',
-        categories: {
-          session: parsed.categories?.session ?? true,
-          route: parsed.categories?.route ?? true,
-          music: parsed.categories?.music ?? true,
-          vibe: parsed.categories?.vibe ?? true,
-          network: parsed.categories?.network ?? true,
-        },
-      };
-      return { ...cachedPreferences };
-    }
+    // A choice saved while this read was pending is newer.
+    cachedPreferences = cachedPreferences ?? sanitizePreferences(raw ? JSON.parse(raw) : null);
+    return copyPreferences(cachedPreferences);
   } catch (err) {
     console.warn('[notificationSettings] Failed to load preferences from storage:', err);
   }
 
-  cachedPreferences = { ...DEFAULT_NOTIFICATION_PREFERENCES };
-  return { ...cachedPreferences };
+  cachedPreferences = cachedPreferences ?? copyPreferences(DEFAULT_NOTIFICATION_PREFERENCES);
+  return copyPreferences(cachedPreferences);
 }
 
 /**
@@ -81,7 +96,7 @@ export async function getNotificationPreferences(): Promise<NotificationPreferen
 export async function saveNotificationPreferences(
   prefs: NotificationPreferences
 ): Promise<void> {
-  cachedPreferences = { ...prefs };
+  cachedPreferences = copyPreferences(prefs);
   try {
     await AsyncStorage.setItem(NOTIFICATION_PREFERENCES_KEY, JSON.stringify(prefs));
   } catch (err) {
