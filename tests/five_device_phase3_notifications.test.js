@@ -496,4 +496,28 @@ test('Phase 3C wiring contracts', async (t) => {
       'foreground derived from AppState'
     );
   });
+
+  await t.test('participant_left dismisses quiet aggregate when aggregated member leaves', () => {
+    const p = new policy.InterruptionNotificationPolicy();
+    const now = 10_000_000;
+    const agg = p.checkMembersQuiet({
+      nowMs: now,
+      foreground: false,
+      members: [
+        { userId: 'ana', displayName: 'Ana', lastFixAtMs: now - policy.PARTNER_QUIET_MS },
+        { userId: 'ben', displayName: 'Ben', lastFixAtMs: now - policy.PARTNER_QUIET_MS },
+      ],
+    });
+    assert.equal(agg[0].identifier, policy.QUIET_GROUP_IDENTIFIER);
+    const left = p.event({
+      kind: 'participant_left',
+      foreground: false,
+      nowMs: now + 1000,
+      actorId: 'ana',
+      actorName: 'Ana',
+      dedupeKey: 'left:s1:ana',
+    });
+    assert.ok(left.dismissIdentifiers.includes(policy.QUIET_GROUP_IDENTIFIER));
+    assert.ok(left.dismissIdentifiers.includes('pd-interruption-partner_quiet-ana'));
+  });
 });

@@ -161,6 +161,15 @@ export default function StatusSheet({
   const [targetUserId, setTargetUserId] = useState<string | null>(null);
   const targetName =
     targets?.find((t) => t.userId === targetUserId)?.displayName ?? null;
+
+  useEffect(() => {
+    if (
+      targetUserId !== null &&
+      (!targets || targets.length <= 1 || !targets.some((t) => t.userId === targetUserId))
+    ) {
+      setTargetUserId(null);
+    }
+  }, [targets, targetUserId]);
   const [customText, setCustomText] = useState('');
   // A send is in flight: tiles/send disable and repeat taps are
   // ignored (double-tap protection). The ref guards synchronously,

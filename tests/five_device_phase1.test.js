@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
-const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 const ts = require(path.join(repoRoot, 'frontend/node_modules/typescript'));
 
 function loadTsModule(relPath) {

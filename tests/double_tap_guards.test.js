@@ -174,12 +174,23 @@ test('idempotency: UUID eventIds on broadcasts, no Date.now ids', () => {
     assert.ok(ctx.includes(`newEventId('${prefix}')`), `${prefix} UUID eventId`);
   }
   // No broadcast identity minted from the clock anywhere in src.
-  const { execSync } = require('node:child_process');
-  const hits = execSync(
-    "grep -rnE \"(eventId|proposalId)[:=] *\\`[a-z-]+-\\$\\{Date\\.now\\(\\)\\}\" frontend/src || true",
-    { cwd: repoRoot, encoding: 'utf8' }
-  );
-  assert.equal(hits.trim(), '', `Date.now broadcast ids remain:\n${hits}`);
+  const srcRoot = path.join(repoRoot, 'frontend/src');
+  const hits = [];
+  const pattern = /(eventId|proposalId)[:=] *`[a-z-]+-\$\{Date\.now\(\)\}`/;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name)) {
+        const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+        lines.forEach((line, idx) => {
+          if (pattern.test(line)) hits.push(`${path.relative(repoRoot, full)}:${idx + 1}: ${line.trim()}`);
+        });
+      }
+    }
+  };
+  walk(srcRoot);
+  assert.equal(hits.join('\n'), '', `Date.now broadcast ids remain:\n${hits.join('\n')}`);
   const eventIdUtil = readSrc('frontend/src/utils/eventId.ts');
   assert.ok(eventIdUtil.includes('Crypto.randomUUID()'), 'UUID source is expo-crypto');
 });

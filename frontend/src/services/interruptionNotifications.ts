@@ -685,10 +685,15 @@ export class InterruptionNotificationPolicy {
       }
     );
     if (input.kind === 'participant_left' && input.actorId) {
-      const hadQuiet = this.quietEpisodes.delete(input.actorId);
-      if (hadQuiet) {
+      const episode = this.quietEpisodes.get(input.actorId);
+      const notifiedCountBefore = Array.from(
+        this.quietEpisodes.values()
+      ).filter((e) => e.notified).length;
+      this.quietEpisodes.delete(input.actorId);
+      if (episode?.notified) {
         notice.dismissIdentifiers = [
           interruptionIdentifier('partner_quiet', input.actorId),
+          ...(notifiedCountBefore >= 2 ? [QUIET_GROUP_IDENTIFIER] : []),
         ];
       }
     }

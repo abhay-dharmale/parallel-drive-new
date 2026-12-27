@@ -477,34 +477,45 @@ router.get(
     const userId = req.userId!;
 
     try {
-      const sessionSelect = async (withAttribution: boolean): Promise<any> =>
+      const sessionSelect = async (withAttribution: boolean, withGroupCols = true): Promise<any> =>
         supabase
           .from('sessions')
           .select(
-            (withAttribution
-              ? `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
+            (withGroupCols
+              ? withAttribution
+                ? `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
+                   activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
+                   checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
+                   destination_version, destination_name, destination_lat, destination_lng,
+                   destination_set_by, destination_set_at,
+                   creator:users!sessions_creator_id_fkey(display_name),
+                   partner:users!sessions_partner_id_fkey(display_name)`
+                : `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
+                   activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
+                   checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
+                   destination_version, destination_name, destination_lat, destination_lng,
+                   creator:users!sessions_creator_id_fkey(display_name),
+                   partner:users!sessions_partner_id_fkey(display_name)`
+              : `id, code, status, creator_id, partner_id, created_at,
                  activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
                  checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
                  destination_version, destination_name, destination_lat, destination_lng,
-                 destination_set_by, destination_set_at,
                  creator:users!sessions_creator_id_fkey(display_name),
                  partner:users!sessions_partner_id_fkey(display_name)`
-              : `id, code, status, creator_id, partner_id, max_participants, joins_locked, created_at,
-                 activated_at, lease_expires_at, max_expires_at, scheduled_end_at,
-                 checkin_id, creator_last_seen_at, partner_last_seen_at, termination_reason,
-                 destination_version, destination_name, destination_lat, destination_lng,
-                 creator:users!sessions_creator_id_fkey(display_name),
-                 partner:users!sessions_partner_id_fkey(display_name)`
-            // Union of two select strings defeats supabase-js's
+            // Union of select strings defeats supabase-js's
             // type-level parser; runtime shape is checked below.
             ) as any
           )
           .eq('id', id)
           .single();
-      let { data: session, error } = await sessionSelect(true);
+      let { data: session, error } = await sessionSelect(true, true);
       if (error && isMissingGroupSemanticsColumn(error)) {
-        // Phase 3B migration not applied yet: legacy shape.
-        ({ data: session, error } = await sessionSelect(false));
+        // Phase 3B migration not applied yet: drop attribution cols.
+        ({ data: session, error } = await sessionSelect(false, true));
+      }
+      if (error && isMigrationMissingError(error)) {
+        // Phase 1/2 migration not applied yet: legacy 2-driver shape.
+        ({ data: session, error } = await sessionSelect(false, false));
       }
 
       if (error || !session) {
@@ -677,18 +688,27 @@ router.post(
     const userId = req.userId!;
 
     try {
-      const { data: session, error: findErr } = await supabase
-        .from('sessions')
-        // Both display names ride the same round-trip as an embed
-        // (was a separate users lookup on every heartbeat: 3 → 2 DB
-        // calls per heartbeat, the app's highest-volume request).
-        .select(
-          `id, creator_id, partner_id, max_participants, joins_locked, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
-           creator:users!sessions_creator_id_fkey(display_name),
-           partner:users!sessions_partner_id_fkey(display_name)`
-        )
-        .eq('id', id)
-        .single();
+      const heartbeatSelect = async (withGroupCols: boolean): Promise<any> =>
+        supabase
+          .from('sessions')
+          // Both display names ride the same round-trip as an embed
+          // (was a separate users lookup on every heartbeat: 3 → 2 DB
+          // calls per heartbeat, the app's highest-volume request).
+          .select(
+            (withGroupCols
+              ? `id, creator_id, partner_id, max_participants, joins_locked, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
+                 creator:users!sessions_creator_id_fkey(display_name),
+                 partner:users!sessions_partner_id_fkey(display_name)`
+              : `id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, termination_reason, creator_last_seen_at, partner_last_seen_at,
+                 creator:users!sessions_creator_id_fkey(display_name),
+                 partner:users!sessions_partner_id_fkey(display_name)`) as any
+          )
+          .eq('id', id)
+          .single();
+      let { data: session, error: findErr } = await heartbeatSelect(true);
+      if (findErr && isMigrationMissingError(findErr)) {
+        ({ data: session, error: findErr } = await heartbeatSelect(false));
+      }
 
       if (findErr || !session) {
         res.status(404).json({ error: 'Session not found' });
@@ -1203,16 +1223,27 @@ async function getActiveSessionParticipant(
   sessionId: string,
   userId: string
 ): Promise<{ isParticipant: boolean; session?: any }> {
-  const { data: session, error } = await supabase
-    .from('sessions')
-    .select(
-      `id, creator_id, partner_id, max_participants, status, created_at, activated_at,
-       creator_last_seen_at, partner_last_seen_at, destination_version, destination_name,
-       creator:users!sessions_creator_id_fkey(display_name),
-       partner:users!sessions_partner_id_fkey(display_name)`
-    )
-    .eq('id', sessionId)
-    .maybeSingle();
+  const selectParticipantSession = async (withGroupCols: boolean): Promise<any> =>
+    supabase
+      .from('sessions')
+      .select(
+        (withGroupCols
+          ? `id, creator_id, partner_id, max_participants, status, created_at, activated_at,
+             creator_last_seen_at, partner_last_seen_at, destination_version, destination_name,
+             creator:users!sessions_creator_id_fkey(display_name),
+             partner:users!sessions_partner_id_fkey(display_name)`
+          : `id, creator_id, partner_id, status, created_at, activated_at,
+             creator_last_seen_at, partner_last_seen_at, destination_version, destination_name,
+             creator:users!sessions_creator_id_fkey(display_name),
+             partner:users!sessions_partner_id_fkey(display_name)`) as any
+      )
+      .eq('id', sessionId)
+      .maybeSingle();
+
+  let { data: session, error } = await selectParticipantSession(true);
+  if (error && isMigrationMissingError(error)) {
+    ({ data: session, error } = await selectParticipantSession(false));
+  }
 
   if (error || !session) return { isParticipant: false };
   const isParticipant = await isSessionParticipant(session, userId);
