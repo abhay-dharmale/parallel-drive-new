@@ -231,6 +231,25 @@ async function main() {
     res = await client.pgSelect(config, B, `users?id=eq.${A.id}&select=display_name`);
     setupCheck('B reads partner display name directly',
       res.status === 200 && rowsOf(res)?.length === 1, `HTTP ${res.status}, rows ${rowsOf(res)?.length}`);
+    res = await client.pgSelect(config, B,
+      `session_participants?session_id=eq.${s1}&select=user_id,role,color_index&order=color_index`);
+    setupCheck('B reads session roster directly (host + member, colours 0/1)',
+      res.status === 200 && rowsOf(res)?.length === 2 &&
+        rowsOf(res)[0].user_id === A.id && rowsOf(res)[0].role === 'host' &&
+        rowsOf(res)[1].user_id === B.id && rowsOf(res)[1].role === 'member',
+      `HTTP ${res.status}, rows ${rowsOf(res)?.length}`);
+    res = await api('GET', `/api/sessions/${s1}`, B);
+    setupCheck('GET session carries roster + maxParticipants, legacy partnerId is the mirror',
+      res.status === 200 && res.json?.maxParticipants === 2 &&
+        Array.isArray(res.json?.participants) && res.json.participants.length === 2 &&
+        res.json?.partnerId === B.id,
+      `HTTP ${res.status}, participants ${res.json?.participants?.length}`);
+    res = await api('POST', `/api/sessions/${s1}/heartbeat`, B, {});
+    setupCheck('heartbeat carries roster, legacy partner is first other member (A)',
+      res.status === 200 && res.json?.partnerId === A.id &&
+        res.json?.partnerConnected === true &&
+        Array.isArray(res.json?.participants) && res.json.participants.length === 2,
+      `HTTP ${res.status}`);
 
     res = await api('POST', '/api/sessions/create', A, { displayName: 'Idor Driver A' });
     setupCheck('A creates session2 (waiting)', res.status === 201 && res.json?.sessionId,
@@ -306,8 +325,18 @@ async function main() {
       `HTTP ${res.status}, status ${res.json?.status}, destVersion ${res.json?.destinationVersion}`);
 
     res = await api('POST', '/api/sessions/join', C, { displayName: 'Idor Outsider', code: state.code1 });
-    check('C joins already-active session with real code denied, no session id leaked',
-      res.status === 404 && !res.json?.sessionId, `HTTP ${res.status}`);
+    check('C joins full (2/2) session with real code denied SESSION_FULL, no session id/destination leaked',
+      res.status === 409 && res.json?.code === 'SESSION_FULL' &&
+        !res.json?.sessionId && !res.json?.destinationName,
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', B, { displayName: 'Idor Driver B', code: state.code1 });
+    check('B rejoins own full session idempotently (roster unchanged, partner is A)',
+      res.status === 200 && res.json?.rejoined === true &&
+        res.json?.sessionId === s1 && res.json?.participants?.length === 2 &&
+        res.json?.partnerName === 'Idor Driver A',
+      `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/join', A, { displayName: 'Idor Driver A', code: state.code1 });
+    check('A cannot join own active session by code', res.status === 400, `HTTP ${res.status}`);
     res = await api('GET', '/api/sessions/not-a-uuid', C);
     check('C GET session with malformed id rejected', res.status === 400, `HTTP ${res.status}`);
     res = await api('GET', `/api/sessions/${crypto.randomUUID()}`, C);
@@ -332,6 +361,10 @@ async function main() {
     }
     res = await api('POST', '/api/sessions/join', A, { displayName: 'Idor Driver A', code: state.code2 });
     check('A cannot join own waiting session', res.status === 400, `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/create', C, { displayName: 'Idor Outsider', maxParticipants: 6 });
+    check('C create with maxParticipants 6 rejected', res.status === 400, `HTTP ${res.status}`);
+    res = await api('POST', '/api/sessions/create', C, { displayName: 'Idor Outsider', maxParticipants: 1 });
+    check('C create with maxParticipants 1 rejected', res.status === 400, `HTTP ${res.status}`);
     const wrongCode = guard.deterministicGuessCodes(1, [state.code1, state.code2])[0];
     res = await api('POST', '/api/sessions/join', C, { displayName: 'Idor Outsider', code: wrongCode });
     check('C joins waiting session with wrong code denied', res.status === 404, `HTTP ${res.status}`);
@@ -445,6 +478,9 @@ async function main() {
     check('B posts music-state request (partner positive control)',
       res.status === 200 && res.json?.revision === state.musicRevision + 1, `HTTP ${res.status}`);
     if (res.status === 200) state.musicRevision = res.json.revision;
+    check('snapshot authority is the selector (B), not forced to creator (A)',
+      res.json?.state?.playbackAuthorityUserId === B.id,
+      `authority ${shortId(res.json?.state?.playbackAuthorityUserId)}`);
 
     res = await api('GET', `/api/sessions/${s1}`, A);
     state.destVersion = res.json?.destinationVersion ?? state.destVersion;
@@ -464,6 +500,7 @@ async function main() {
       ['session_music_state', `session_music_state?session_id=eq.${s1}&select=song_id`],
       ['session_music_events', `session_music_events?session_id=eq.${s1}&select=event_id`],
       ['session_route_proposals', `session_route_proposals?session_id=eq.${s1}&select=id,status`],
+      ['session_participants', `session_participants?session_id=eq.${s1}&select=user_id,role`],
       ['users (A)', `users?id=eq.${A.id}&select=display_name`],
       ['users (B)', `users?id=eq.${B.id}&select=display_name`],
       ['pro_entitlements (A)', `pro_entitlements?user_id=eq.${A.id}&select=is_pro`],
@@ -510,6 +547,14 @@ async function main() {
         `session_route_proposals?id=eq.${encodeURIComponent(state.proposal1)}`, { status: 'accepted' })],
       ['delete route proposal', () => client.pgDelete(config, C,
         `session_route_proposals?id=eq.${encodeURIComponent(state.proposal1)}`)],
+      ['insert self into session_participants (join bypass)', () => client.pgInsert(config, C, 'session_participants',
+        { session_id: s1, user_id: C.id, role: 'member', color_index: 2 })],
+      ['insert B into waiting session_participants', () => client.pgInsert(config, C, 'session_participants',
+        { session_id: s2, user_id: B.id, role: 'member', color_index: 1 })],
+      ['update A participant role/color', () => client.pgUpdate(config, C,
+        `session_participants?session_id=eq.${s1}&user_id=eq.${A.id}`, { role: 'member', color_index: 4 })],
+      ['delete B participant row', () => client.pgDelete(config, C,
+        `session_participants?session_id=eq.${s1}&user_id=eq.${B.id}`)],
       ['insert users row for random id', () => client.pgInsert(config, C, 'users',
         { id: crypto.randomUUID(), display_name: 'Idor Fake' })],
       ['update A display_name', () => client.pgUpdate(config, C,
@@ -551,6 +596,7 @@ async function main() {
       ['session_locations', `session_locations?session_id=eq.${s1}&select=latitude,longitude`],
       ['session_music_state', `session_music_state?session_id=eq.${s1}&select=song_id`],
       ['session_route_proposals', `session_route_proposals?session_id=eq.${s1}&select=id`],
+      ['session_participants', `session_participants?session_id=eq.${s1}&select=user_id`],
       ['users (A)', `users?id=eq.${A.id}&select=display_name`],
       ['pro_entitlements (A)', `pro_entitlements?user_id=eq.${A.id}&select=is_pro`],
     ];
@@ -579,6 +625,14 @@ async function main() {
         `session_route_proposals?id=eq.${encodeURIComponent(state.proposal1)}`, { status: 'accepted' })],
       ['insert pro_entitlements for self', () => client.pgInsert(config, B, 'pro_entitlements',
         { user_id: B.id, is_pro: true, last_event_at_ms: Date.now() })],
+      ['insert outsider C into session_participants', () => client.pgInsert(config, B, 'session_participants',
+        { session_id: s1, user_id: C.id, role: 'member', color_index: 2 })],
+      ['insert self as host of waiting session', () => client.pgInsert(config, B, 'session_participants',
+        { session_id: s2, user_id: B.id, role: 'host', color_index: 0 })],
+      ['update own participant color/role', () => client.pgUpdate(config, B,
+        `session_participants?session_id=eq.${s1}&user_id=eq.${B.id}`, { role: 'host', color_index: 0 })],
+      ['delete A participant row', () => client.pgDelete(config, B,
+        `session_participants?session_id=eq.${s1}&user_id=eq.${A.id}`)],
     ];
     for (const [name, run] of partnerWrites) {
       res = await run();
@@ -600,6 +654,9 @@ async function main() {
       }],
       ['update_session_destination', {
         p_session_id: s1, p_actor_id: C.id, p_destination_name: 'Pwned',
+      }],
+      ['join_session_by_code (direct, bypass backend)', {
+        p_code: state.code1, p_user_id: C.id, p_display_name: 'Idor Outsider',
       }],
       ['apply_pro_entitlement (grant self Pro)', {
         p_user_id: C.id, p_is_pro: true, p_expires_at_ms: Date.now() + 86400000,
@@ -634,6 +691,10 @@ async function main() {
       { p_session_id: s1, p_user_id: A.id });
     check('C is_live_session_member probing A answers false/denied',
       res.status >= 400 || res.json === false, `HTTP ${res.status}`);
+    res = await client.pgRpc(config, B, 'join_session_by_code',
+      { p_code: state.code2, p_user_id: B.id, p_display_name: 'Idor Driver B' });
+    check('B rpc join_session_by_code denied (service_role only, even for members)',
+      res.status >= 400, `HTTP ${res.status}`);
     res = await client.pgRpc(config, C, 'is_live_session_member',
       { p_session_id: s1, p_user_id: C.id });
     check('C is_live_session_member for self is false',
@@ -648,6 +709,13 @@ async function main() {
     res = await api('GET', `/api/sessions/${s1}`, A);
     check('session1 still active after direct attacks',
       res.status === 200 && res.json?.status === 'active', `HTTP ${res.status}`);
+    res = await client.pgSelect(config, A,
+      `session_participants?session_id=eq.${s1}&select=user_id,role,color_index&order=color_index`);
+    check('roster unchanged after direct attacks (A host/0, B member/1, no C)',
+      res.status === 200 && rowsOf(res)?.length === 2 &&
+        rowsOf(res)[0].user_id === A.id && rowsOf(res)[0].role === 'host' &&
+        rowsOf(res)[1].user_id === B.id && rowsOf(res)[1].color_index === 1,
+      `HTTP ${res.status}, rows ${rowsOf(res)?.length}`);
 
     // ── Realtime private channel ──────────────────────────────────
     group('Realtime: private session channel');
@@ -764,6 +832,7 @@ async function main() {
       ['session_locations', `session_locations?session_id=eq.${s1}&select=latitude,longitude`],
       ['session_music_state', `session_music_state?session_id=eq.${s1}&select=song_id`],
       ['session_route_proposals', `session_route_proposals?session_id=eq.${s1}&select=id`],
+      ['session_participants roster', `session_participants?session_id=eq.${s1}&select=user_id`],
       ['partner users row', `users?id=eq.${A.id}&select=display_name`],
     ];
     for (const [name, path] of postEndSelects) {

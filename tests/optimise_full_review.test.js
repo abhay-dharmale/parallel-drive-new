@@ -301,15 +301,20 @@ test('M2 wiring: /time stamps receipt before auth; client single-flights syncs',
   assert.ok(ctx.includes('serverReceivedAtMs: data.serverReceivedAt,'));
 });
 
-test('M3 heartbeat: partner name rides the session read (3 → 2 DB calls)', () => {
+test('M3 heartbeat: names ride embeds + one roster read, no users lookup', () => {
   const sessions = readSrc('backend/src/routes/sessions.ts');
   const start = sessions.indexOf("'/:id/heartbeat'");
   const block = sessions.slice(start, sessions.indexOf('// ─── POST /api/sessions/:id/decision'));
   assert.ok(block.includes('partner:users!sessions_partner_id_fkey(display_name)'));
-  assert.ok(block.includes('embeddedDisplayName(isCreator ? session.partner : session.creator)'));
+  // Phase 1: presence is the roster; legacy partner* fields are
+  // derived from it (first other member), names embedded in the
+  // roster query — still no separate users lookup per heartbeat.
+  assert.ok(block.includes('fetchRoster(session)'));
+  assert.ok(block.includes('legacyPartnerFields(participants, userId, session.status)'));
+  assert.ok(block.includes('touchParticipantLastSeen(session, userId, nowIso)'));
   assert.ok(!block.includes(".from('users')"), 'no separate users lookup per heartbeat');
-  // Calls: 1 select + 1 last-seen update (expiry path aside).
-  assert.equal(block.split("await supabase.from('sessions').update(").length - 1, 1);
+  // Legacy sessions-row last-seen update kept for old clients (1).
+  assert.equal(block.split("supabase.from('sessions').update(legacyUpdate)").length - 1, 1);
 });
 
 test('M4 offline queue: a vibe whose flush send fails is requeued, still TTL-bounded', () => {
