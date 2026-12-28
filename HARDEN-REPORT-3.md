@@ -150,3 +150,75 @@ Risks / behaviour changes:
 - Some Spotify picks will now say "not available" where a wrong recording used to play.
 - YouTube search results carry no length, so a cover with the same title and no version word can still be chosen when nothing better is found.
 - MusicSearchScreen.tsx and MusicCard.tsx are now unused. I did not delete them.
+
+## Phase 5 — money
+
+Tests: before 802/802 → after 851/851 with the local database, counted together with Phases 6 and 7 (new: 49) · tsc FE/BE clean
+
+**Critical (reported before fixing, approved 2026-12-28): a free test payment could become paid Pro that survives launch.**
+Test or live was read from the payment's notes, which the payer's browser can set. Reproduced through the real webhook and database functions. The environment now comes only from the order row our server writes; an unmarked order never counts as live. An older test had required the unsafe behaviour and was corrected.
+
+Confirmed breaks fixed:
+- T-185/T-186 (S16): all purchases shared one row. A late test payment hid paid days, a test refund removed paid days, a Play event erased Razorpay days, and refunding an old used-up pass shortened a newer one. Each payment now keeps its own unused days.
+- T-185 (found here): any refund arriving before its payment cancelled the whole purchase, even a small partial one.
+- T-192 (found here): a Play event was dropped when a newer Razorpay event existed. A transfer failing half way lost the purchase. Transfers without an entitlement list were ignored.
+- T-180: an order made with test keys opened a live checkout, and the reverse; now refused with "Nothing was charged".
+- T-176 (found here): a plan name such as `constructor` passed the plan check. No price existed, so nothing could be bought.
+- T-188 (S18): someone no longer on the roster was still counted as a member.
+- T-188 (found here): a refunded payer still covered the group for up to 48 h; a new payer could not replace the saved one; every check wrote to the database.
+- T-189 (found here): ten old drives could hide the live one, so a covered driver saw the paywall.
+- T-190 (S17): without signal a Razorpay buyer lost Pro. Play saying "free" also wiped it.
+- T-190 (found here): with Play keys, a refunded buyer kept Pro from the saved copy; someone already Pro who cancelled a top-up was told "Pro unlocked".
+- T-193 (found here): a saved Pro without an account was accepted for any account.
+
+Suspects disproven (tests kept): T-177, T-178, T-179, T-181, T-182, T-183, T-184, T-187, T-191, T-194, T-195.
+
+Migration written, NOT applied: `20261228_razorpay_rails.sql`. Rollback in its header. It contains the Critical fix and S16 together. The first run marks all existing orders and Razorpay grants as test, which is right only while no live key has been used.
+
+Risks / behaviour changes:
+- The new backend cannot start a checkout or process payments until this migration is applied. It answers with an error and Razorpay retries; no money is taken.
+- Refunds take back only that payment's unused days.
+
+## Phase 6 — vibes, UI, accessibility
+
+Confirmed breaks fixed:
+- T-124 (S20): in a group the quick vibe bar now says "To everyone", also to TalkBack. Pairs see no change.
+- T-125 (S20): a quick vibe that could not be sent now says so.
+- T-138 (found by reading): TalkBack could reach the hidden Music tab from Drive. Pinned in source only; needs a phone.
+
+Disproven earlier: T-128.
+
+Known and unchanged: a second vibe within 2 seconds is dropped without a message, even to another driver (T-125).
+
+Not separately tested in this pass: T-126, T-127, T-129 to T-137, T-139, T-140. Existing tests cover parts of them; the visible parts are in the device script.
+
+## Phase 7 — release gates
+
+Confirmed breaks fixed:
+- T-196 (S19): version numbers are now compared by a test and by the release gate. Bumped to 1.0.39 (62).
+- T-197 (S19): a local `assembleRelease` accepted the free-Pro test switch. It now stops; checked with a Gradle dry run. A private test APK needs `-PallowTestUnlock=true`. EAS production refuses example Play keys.
+- T-204: with a server that has no group drives, the app showed the size the host picked; it now shows a pair and says so.
+- T-201, T-209: a missing setting and outdated release notes documented.
+
+Already correct: T-198 (no debug signing fallback), T-199 (file checked in the code and live), T-206 (covered by the Phase 1 and 3 tests), T-204 old app joining a pair or group.
+
+Not separately tested: T-202, T-203, T-207, T-208. T-205 is in the device script.
+
+## Phase 8 — device script
+
+`docs/device-test-script.md`. Nothing in it has been run.
+
+## Apply order
+
+1. Check that these are applied, in this order: `20261227_session_participants.sql`, `20261227_session_participants_phase2.sql`, `20261227_group_semantics_phase3.sql`, `20261227_session_pro_grace_phase3.sql`. File-name order is wrong for them.
+2. `20261228_heal_roster_lock.sql`
+3. `20261222_razorpay_payments.sql` and `20261223_razorpay_env_isolation.sql` if missing, then `20261228_razorpay_rails.sql`. Never run the first two again afterwards.
+4. Deploy the backend.
+5. Build the app.
+
+## Decisions for Abhay
+
+- APK size: the build contains 32-bit and 64-bit ARM plus x86. ARM only would be smaller; 64-bit only drops old phones.
+- Who may change the destination in a group (S28).
+- Should a group move to the next song by itself? That needs a shared queue.
+- Delete the unused `MusicSearchScreen.tsx` and `MusicCard.tsx`?

@@ -28,7 +28,10 @@ if (process.env.EAS_BUILD_PROFILE === 'production') {
             'EXPO_PUBLIC_REVENUECAT_GOOGLE_KEY',
           ];
   const missing = required.filter(
-    (name) => !process.env[name] || process.env[name].includes('demo')
+    (name) =>
+      // Real public keys start goog_ / appl_; example values do not.
+      !(process.env[name] || '').startsWith(name.includes('APPLE') ? 'appl_' : 'goog_') ||
+      process.env[name].includes('demo')
   );
   if (missing.length > 0) {
     throw new Error(
@@ -45,7 +48,7 @@ if (process.env.EAS_BUILD_PROFILE === 'production') {
 module.exports = {
   name: 'Parallel Drive',
   slug: 'parallel-drive',
-  version: '1.0.38',
+  version: '1.0.39',
   orientation: 'portrait',
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
@@ -68,7 +71,7 @@ module.exports = {
     },
   },
   android: {
-    versionCode: 61,
+    versionCode: 62,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#FAF8FF',

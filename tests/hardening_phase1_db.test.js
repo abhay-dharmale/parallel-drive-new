@@ -54,6 +54,15 @@ test('Phase 1 database contracts', { skip }, async (t) => {
       assert.equal(await roster(), '0,1,2');
     });
 
+    await t.test('T-204: an old app still pairs up, and is refused only by a group drive', async () => {
+      const old = (n) => join(n).replace('p_supports_group => true', 'p_supports_group => false');
+      await seed(2, 1);
+      assert.equal((await j(old(1))).success, true);
+      await seed(5, 1);
+      assert.equal((await j(old(1))).code, 'UPDATE_REQUIRED');
+      assert.equal(await roster(), '0');
+    });
+
     await t.test('T-031: host and a member leaving together leave one consistent host', async () => {
       for (let i = 0; i < 5; i++) {
         await seed(5, 4);

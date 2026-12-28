@@ -12,7 +12,7 @@ Route: signed APK on GitHub Releases first; Play Store later. Same signing key f
 ## Every release
 
 - [ ] Bump version: `frontend/app.config.js` (`version`, `android.versionCode`), `frontend/android/app/build.gradle` (`versionName`, `versionCode`), `frontend/package.json` (+ lockfile). versionCode must increase every release.
-- [ ] **Test-unlock absent:** `EXPO_PUBLIC_PRO_TEST_UNLOCK` is not set to `true` in `frontend/.env` or the build environment. Production-profile builds refuse it; local Gradle builds rely on this check.
+- [ ] **Release gate:** `node frontend/scripts/release-gate.js` passes. `assembleRelease` runs it too and stops on version drift, example settings, or `EXPO_PUBLIC_PRO_TEST_UNLOCK=true`. For a private test APK only: `-PallowTestUnlock=true`; never publish that file.
 - [ ] Pull latest main, `cd frontend && npm install` if dependencies changed.
 - [ ] Build signed release APK on your machine:
 
@@ -61,5 +61,5 @@ SHA-256: `<checksum>`
 ### Known limits
 - No live-traffic ETAs (OpenStreetMap routing).
 - Pro (Spotify/YouTube sync) web checkout coming; free core + Audius music work now.
-- Android only, two drivers.
+- Android only, up to 5 cars. No shared song queue: someone picks the next song.
 ```
