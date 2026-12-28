@@ -46,7 +46,6 @@ export type RootStackParamList = {
   Join: { displayName?: string; initialCode?: string; code?: string };
   Destination: { displayName: string; sessionId: string; mode: 'start' | 'join'; partnerName?: string };
   ActiveDrive: undefined;
-  MusicSearch: undefined;
   VisualReview?: { screenId?: string; screen?: string; themeMode?: 'light' | 'dark' };
 };
 
@@ -365,7 +364,7 @@ export default function RootNavigator(): React.ReactElement {
       : 'Home';
 
   // R2-5/R2-6: deep links may reach ONLY the join flow (plus the
-  // empty Home path). Destination/ActiveDrive/MusicSearch/Preview
+  // empty Home path). Destination/ActiveDrive/Preview
   // were linkable with attacker-chosen params — mid-drive, a crafted
   // destination link broadcast to the real partner under a fake
   // displayName. Internal navigation is unaffected.

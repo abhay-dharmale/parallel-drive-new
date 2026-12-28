@@ -22,6 +22,7 @@ cd frontend/android
 # APK: app/build/outputs/apk/release/app-release.apk
 ```
 
+- [ ] ARM only: `unzip -l app-release.apk | grep lib/x86` prints nothing.
 - [ ] Rename to `parallel-drive-vX.Y.Z.apk` (Obtainium-friendly, version in filename).
 - [ ] SHA-256 checksum:
 

@@ -3322,7 +3322,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           }
         }
         if (musicRef.current.activeEventId !== eventId) return;
-        // Already playing this event (solo fallback / MusicSearch
+        // Already playing this event (solo fallback
         // pre-start): late members catch up targeted, no restart.
         if (musicRef.current.isPlaying) {
           if (markStarted(hs, Date.now(), null, null)) {
@@ -3513,7 +3513,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           if (musicRef.current.tickAuthorityUserId !== userRef.current?.id) return;
 
           // Selector already playing (solo fallback beat the ready,
-          // or MusicSearch pre-started): this ready is late.
+          // pre-started): this ready is late.
           if (musicRef.current.isPlaying && !hs.started) {
             markStarted(hs, Date.now(), null, null);
           }

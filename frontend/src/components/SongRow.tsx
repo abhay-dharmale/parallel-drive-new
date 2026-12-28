@@ -14,7 +14,7 @@ interface SongRowProps {
   onPress: (song: Song) => void;
 }
 
-/** Fixed row height — must match getItemLayout in MusicSearchScreen */
+/** Fixed row height — must match getItemLayout in MusicTab */
 export const SONG_ROW_HEIGHT = 68;
 
 import { useTheme } from '../utils/theme';

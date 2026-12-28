@@ -89,4 +89,4 @@ Write pass or fail next to each line, with the time if it fails.
 - [ ] T-197: `node frontend/scripts/release-gate.js` passes; the APK was built without `-PallowTestUnlock`.
 - [ ] T-198: installs over 1.0.38 without uninstalling (same signing key).
 - [ ] T-210: SHA-256 of the downloaded APK matches the release notes.
-- [ ] T-200: installs on a 64-bit phone and, if 32-bit stays supported, a 32-bit one.
+- [ ] T-200: installs on a 64-bit phone and, if you have one, a 32-bit phone.

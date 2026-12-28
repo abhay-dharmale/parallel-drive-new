@@ -158,3 +158,8 @@ test('T-204: a server without group drives gives a pair, never a pretend group',
   assert.deepEqual(createdDriveSize(2, undefined), { size: 2, reduced: false });
   assert.ok(readSrc('frontend/src/screens/DestinationScreen.tsx').includes('maxParticipants: created.size'));
 });
+
+test('T-200: release packages leave out the emulator-only x86 libraries', () => {
+  const gradle = readSrc('frontend/android/app/build.gradle');
+  assert.match(gradle, /withBuildType\('release'\)[\s\S]{0,80}jniLibs\.excludes\.addAll\('\*\*\/x86\/\*\*', '\*\*\/x86_64\/\*\*'\)/);
+});

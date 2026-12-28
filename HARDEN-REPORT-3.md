@@ -216,9 +216,13 @@ Not separately tested: T-202, T-203, T-207, T-208. T-205 is in the device script
 4. Deploy the backend.
 5. Build the app.
 
-## Decisions for Abhay
+## Decisions (Abhay, 2026-12-28)
 
-- APK size: the build contains 32-bit and 64-bit ARM plus x86. ARM only would be smaller; 64-bit only drops old phones.
-- Who may change the destination in a group (S28).
-- Should a group move to the next song by itself? That needs a shared queue.
-- Delete the unused `MusicSearchScreen.tsx` and `MusicCard.tsx`?
+- APK: 32-bit and 64-bit ARM; x86 left out of release packages.
+- Destination: anyone in the group may change it, with name shown, cooldown and confirm-clear. No code change.
+- Shared queue: after the release (`docs/roadmap.md`).
+- `MusicSearchScreen.tsx` and `MusicCard.tsx` deleted.
+
+## Still open
+
+- S28: any member, not only the host, can extend a group drive or schedule its end. (An earlier version of this report wrongly described S28 as being about the destination.)

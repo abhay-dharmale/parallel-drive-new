@@ -149,9 +149,6 @@ test('music: song select keyed, transport in-flight, UUID event ids', () => {
   assert.ok(tab.includes('tryAcquire(`song:${song.id}`)'), 'song select keyed guard');
   assert.ok(tab.includes("tryAcquire('transport')"), 'transport in-flight');
   assert.ok(tab.includes("disabled={tapGuard.isBusy('transport')}"), 'transport disabled visual');
-  const search = readSrc('frontend/src/screens/MusicSearchScreen.tsx');
-  assert.ok(search.includes('tryAcquire(`song:${song.id}`)'), 'search song guard');
-  assert.ok(search.includes('isLoading={selectingSongId === item.id}'), 'search row spinner');
 });
 
 test('map: layers/external/recenter guarded, auto-fit never blocked', () => {

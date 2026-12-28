@@ -36,7 +36,6 @@ test('PR #43 ProPaywallModal and screens: dark-mode contrast, timer cleanup, unm
 
   for (const rel of [
     'frontend/src/components/MusicTab.tsx',
-    'frontend/src/screens/MusicSearchScreen.tsx',
   ]) {
     const src = readSrc(rel);
     assert.match(src, /let active = true;/);

@@ -200,6 +200,16 @@ dependencies {
 
 apply plugin: 'com.google.gms.google-services'
 
+// Phones are ARM; x86 exists only in emulators and nearly doubles the
+// APK. React Native adds every architecture to defaultConfig last, so an
+// abiFilters block cannot remove it: leave it out of the package instead.
+// Debug builds keep x86 for emulators.
+androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        variant.packaging.jniLibs.excludes.addAll('**/x86/**', '**/x86_64/**')
+    }
+}
+
 // Release gate (scripts/release-gate.js): version numbers agree, no
 // free-Pro test switch, no example settings. EAS has its own checks in
 // app.config.js. Private test APK: -PallowTestUnlock=true

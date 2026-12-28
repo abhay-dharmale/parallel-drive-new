@@ -206,12 +206,14 @@ test('PR #35 music reliability + latency', async (t) => {
 
   await t.test('cross-match: parallel race, audius preference window, cache', async () => {
     crossMatch.clearCrossMatchCache();
+    // Wide gaps: a busy machine must not decide who answers first.
+    let audiusMs = 3000;
     const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
     let audiusCalls = 0;
     const searchers = {
       searchAudius: async () => {
         audiusCalls++;
-        return delay(120, [{ id: 'aud1', title: 'Song', artist: 'Artist', duration: 200 }]);
+        return delay(audiusMs, [{ id: 'aud1', title: 'Song', artist: 'Artist', duration: 200 }]);
       },
       searchYouTube: async () => delay(10, [{ id: 'dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ', title: 'Artist - Song' }]),
     };
@@ -224,7 +226,8 @@ test('PR #35 music reliability + latency', async (t) => {
 
     crossMatch.clearCrossMatchCache();
     // Long grace: Audius (native/background-safe) preferred.
-    result = await crossMatch.resolveCrossMatch('Song', 'Artist', searchers, { graceMs: 500 });
+    audiusMs = 60;
+    result = await crossMatch.resolveCrossMatch('Song', 'Artist', searchers, { graceMs: 5000 });
     assert.equal(result.kind, 'audius');
     assert.match(result.audioUrl, /api\.audius\.co\/v1\/tracks\/aud1\/stream/);
   });
