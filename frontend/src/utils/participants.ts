@@ -482,3 +482,15 @@ export function isUpdateRequiredResponse(data: unknown): boolean {
     (data as { code?: unknown }).code === 'UPDATE_REQUIRED'
   );
 }
+
+/**
+ * Size of a drive the server just created. A server from before group
+ * drives ignores the wish and names no size: that drive holds two.
+ */
+export function createdDriveSize(
+  wanted: number,
+  answered: unknown
+): { size: number; reduced: boolean } {
+  const size = clampMaxParticipants(answered);
+  return { size, reduced: size < wanted };
+}

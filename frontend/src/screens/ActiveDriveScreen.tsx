@@ -797,6 +797,18 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     [channel, appState.user?.displayName, appState.user?.id, rosterOthers, enqueueVibe]
   );
 
+  // The quick bar has no sheet to reopen, so a refused send says so.
+  const handleQuickVibeFailed = useCallback(() => {
+    notify({
+      id: `vibe-send-failed-${Date.now()}`,
+      title: "Couldn't send",
+      message: "Your vibe didn't go out. Check the connection and tap again.",
+      type: 'network',
+      priority: 'high',
+      duration: 4000,
+    });
+  }, [notify]);
+
   // Custom text message send handler (same PR #34 contract).
   const handleSendCustomMessage = useCallback(
     async (
@@ -3818,6 +3830,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 cobaltColor={colors.cobalt}
                 textColor={colors.textPrimary}
                 onSendVibe={handleSendDriverVibe}
+                sendsToEveryone={rosterOthers.length > 1}
+                onSendFailed={handleQuickVibeFailed}
                 onMore={openStatusSheet}
                 style={styles.driveVibeBarSpacing}
               />
@@ -3834,6 +3848,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         <View
           collapsable={false}
           pointerEvents={activeTab === 'music' ? 'auto' : 'none'}
+          importantForAccessibility={activeTab === 'music' ? 'auto' : 'no-hide-descendants'}
           style={[
             styles.musicLayer,
             activeTab !== 'music' && styles.hiddenTabContent,
@@ -3864,6 +3879,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           cobaltColor={colors.cobalt}
           textColor={colors.textPrimary}
           onSendVibe={handleSendDriverVibe}
+          sendsToEveryone={rosterOthers.length > 1}
+          onSendFailed={handleQuickVibeFailed}
           onMore={openStatusSheet}
           style={musicVibeBarStyle}
         />

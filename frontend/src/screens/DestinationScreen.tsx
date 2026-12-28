@@ -47,6 +47,7 @@ import { useTapGuard } from '../hooks/useTapGuard';
 import {
   GROUP_LOCATION_CONSENT,
   MAX_PARTICIPANT_OPTIONS,
+  createdDriveSize,
   normalizeRosterEntries,
 } from '../utils/participants';
 import { clientCapabilityFields } from '../services/sessionGroup';
@@ -253,6 +254,17 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           }
 
           activeSessionId = newSessionId;
+          const created = createdDriveSize(maxParticipants, data.maxParticipants);
+          if (created.reduced) {
+            notify({
+              id: 'drive-size-reduced',
+              title: `This drive is for ${created.size} cars`,
+              message: 'Bigger group drives are not available right now.',
+              type: 'info',
+              priority: 'high',
+              duration: 6000,
+            });
+          }
           const myUserId = appState.user?.id ?? data.userId ?? '';
 
           dispatch({
@@ -265,10 +277,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               id: activeSessionId,
               code: newCode,
               status: newStatus,
-              maxParticipants:
-                typeof data.maxParticipants === 'number'
-                  ? data.maxParticipants
-                  : maxParticipants,
+              maxParticipants: created.size,
               codeLocked: false,
               hostId: data.hostId,
             },

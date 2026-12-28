@@ -138,7 +138,12 @@ export interface DriverVibeBarProps {
   cobaltColor: string;
   textColor: string;
   /** The screen's handleSendDriverVibe — shared, cooldown-guarded. */
-  onSendVibe: (emoji: string, label: string) => void;
+  onSendVibe: (emoji: string, label: string) => void | Promise<boolean>;
+  /** Group drive: say on the bar that a tap reaches every car.
+   *  One driver only is picked in the StatusSheet ("More"). */
+  sendsToEveryone?: boolean;
+  /** The vibe could not be sent at all (no drive connection). */
+  onSendFailed?: () => void;
   /** Opens the screen-level StatusSheet (all vibes + custom note). */
   onMore: () => void;
   style?: ViewStyle;
@@ -151,10 +156,21 @@ function DriverVibeBarInner({
   cobaltColor,
   textColor,
   onSendVibe,
+  sendsToEveryone = false,
+  onSendFailed,
   onMore,
   style,
   testID,
 }: DriverVibeBarProps): React.ReactElement {
+  const send = async (vibe: QuickVibe): Promise<void> => {
+    let sent: void | boolean = false;
+    try {
+      sent = await onSendVibe(vibe.emoji, vibe.sendLabel);
+    } catch {
+      // reported below
+    }
+    if (sent === false) onSendFailed?.();
+  };
   return (
     <View
       testID={testID}
@@ -169,13 +185,37 @@ function DriverVibeBarInner({
         style,
       ]}
     >
+      {sendsToEveryone && (
+        // On the top edge, so the pinned bar height stays exact. The
+        // buttons already say it to TalkBack.
+        <View
+          pointerEvents="none"
+          importantForAccessibility="no-hide-descendants"
+          style={styles.audienceWrap}
+        >
+          <Text
+            style={[
+              styles.audience,
+              {
+                color: textColor,
+                backgroundColor: isDark ? '#0F1631' : '#FFFFFF',
+                borderColor: lineColor,
+              },
+            ]}
+          >
+            To everyone
+          </Text>
+        </View>
+      )}
       {QUICK_VIBES.map((vibe) => (
         <TouchableOpacity
           key={vibe.sendLabel}
-          onPress={() => onSendVibe(vibe.emoji, vibe.sendLabel)}
+          onPress={() => void send(vibe)}
           style={styles.btn}
           accessibilityRole="button"
-          accessibilityLabel={vibe.accessibilityLabel}
+          accessibilityLabel={
+            sendsToEveryone ? `${vibe.accessibilityLabel} to everyone` : vibe.accessibilityLabel
+          }
         >
           <View
             style={[
@@ -248,6 +288,22 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.08,
     shadowRadius: 10,
     elevation: 3,
+  },
+  audienceWrap: {
+    position: 'absolute',
+    top: -10,
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+  },
+  audience: {
+    fontSize: 10,
+    fontWeight: '700',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 9,
+    borderWidth: 1,
+    overflow: 'hidden',
   },
   btn: {
     alignItems: 'center',

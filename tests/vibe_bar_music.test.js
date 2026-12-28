@@ -98,7 +98,7 @@ function renderBar(overrides = {}) {
   // Default export is React.memo(inner); call the inner function.
   const inner = bar.default.type || bar.default;
   const tree = inner(props);
-  const buttons = tree.props.children.flat();
+  const buttons = tree.props.children.flat().filter(Boolean);
   return { tree, buttons, calls };
 }
 
