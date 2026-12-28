@@ -234,7 +234,7 @@ async function readCache(): Promise<CachedEntitlement | null> {
     if (parsed.expiresAtMs != null && !Number.isFinite(parsed.expiresAtMs)) return null;
     // Account-switch guard: another user's cached Pro must not
     // unlock this user (anonymous ids change on reinstall/reset).
-    if (parsed.userId && identifiedUserId && parsed.userId !== identifiedUserId) {
+    if (identifiedUserId && parsed.userId !== identifiedUserId) {
       await SecureStore.deleteItemAsync(PRO_CACHE_KEY).catch(() => {});
       return null;
     }
@@ -247,7 +247,7 @@ async function readCache(): Promise<CachedEntitlement | null> {
 async function writeCache(ent: CachedEntitlement): Promise<void> {
   // Skip redundant keychain writes: same state re-checked within
   // the hour needs no write (checkedAt refresh for grace is hourly).
-  const fingerprint = `${ent.isPro}|${ent.expiresAtMs}|${ent.userId ?? ''}`;
+  const fingerprint = `${ent.isPro}|${ent.expiresAtMs}|${ent.userId ?? ''}|${ent.source ?? ''}`;
   const now = Date.now();
   if (fingerprint === lastCacheWrite && now - lastCacheWriteAtMs < 60 * 60 * 1000) {
     return;
@@ -275,14 +275,27 @@ function entitlementFromCustomerInfo(info: CustomerInfo): ProEntitlement {
   };
 }
 
-async function cacheEntitlement(ent: ProEntitlement): Promise<void> {
+/** Remember an answer; returns what the user really has. */
+async function cacheEntitlement(ent: ProEntitlement): Promise<ProEntitlement> {
+  if (!ent.isPro && ent.source === 'store') {
+    // Play only knows Play purchases: its "free" must not wipe a
+    // Razorpay Pro that our server confirmed.
+    const cached = await readCache();
+    if (cached && cached.source !== 'store' && cachedEntitlementUsable(cached, Date.now())) {
+      const kept: ProEntitlement = { ...ent, isPro: true, expiresAtMs: cached.expiresAtMs, source: 'cache' };
+      memoryEntitlement = { ent: kept, atMs: Date.now() };
+      return kept;
+    }
+  }
   memoryEntitlement = { ent, atMs: Date.now() };
   await writeCache({
     isPro: ent.isPro,
     expiresAtMs: ent.expiresAtMs,
     checkedAtMs: Date.now(),
     userId: identifiedUserId,
+    source: ent.source === 'store' ? 'store' : 'server',
   });
+  return ent;
 }
 
 // ── RevenueCat initialization ───────────────────────────────────────
@@ -325,6 +338,8 @@ async function doInitPurchases(userId?: string): Promise<void> {
     } else {
       console.log('[purchaseService] RevenueCat demo mode active');
     }
+    // The saved Pro is bound to the account, also without Play.
+    if (userId) identifiedUserId = userId;
     isInitialized = true;
     return;
   }
@@ -337,9 +352,8 @@ async function doInitPurchases(userId?: string): Promise<void> {
     if (!listenerAdded) {
       listenerAdded = true;
       Purchases.addCustomerInfoUpdateListener((info) => {
-        const ent = entitlementFromCustomerInfo(info);
         const prev = memoryEntitlement?.ent;
-        void cacheEntitlement(ent).then(() => {
+        void cacheEntitlement(entitlementFromCustomerInfo(info)).then((ent) => {
           if (!prev || prev.isPro !== ent.isPro || prev.expiresAtMs !== ent.expiresAtMs) {
             notifyProChanged();
           }
@@ -424,6 +438,7 @@ async function fetchProEntitlement(): Promise<ProEntitlement> {
     return { isPro: true, expiresAtMs: null, willRenew: false, isTrial: false, source: 'test-unlock' };
   }
 
+  let playSaysFree = false;
   if (isInitialized && hasRealKey()) {
     try {
       const info: CustomerInfo = await withTimeout(Purchases.getCustomerInfo(), 8000);
@@ -433,6 +448,7 @@ async function fetchProEntitlement(): Promise<ProEntitlement> {
         return ent;
       }
       // Store says free — a Razorpay web purchase may still grant.
+      playSaysFree = true;
     } catch {
       // Offline / store unreachable: fall through to server/cache.
     }
@@ -454,10 +470,19 @@ async function fetchProEntitlement(): Promise<ProEntitlement> {
   }
 
   if (!hasRealKey() && !__DEV__) {
-    // Demo/missing keys FAIL CLOSED (audit F6).
-    return { isPro: false, expiresAtMs: null, willRenew: false, isTrial: false, source: 'none' };
+    // Demo/missing keys FAIL CLOSED (audit F6): no Play purchase can
+    // exist here, so our server alone decides.
+    playSaysFree = true;
+  }
+  if (server && playSaysFree) {
+    // Every payment source answered "not Pro" (refunded, expired or
+    // never bought): forget any saved Pro.
+    const ent: ProEntitlement = { isPro: false, expiresAtMs: null, willRenew: false, isTrial: false, source: 'server' };
+    return cacheEntitlement(ent);
   }
 
+  // Someone could not be reached: a saved, server-confirmed Pro holds
+  // until its expiry, so a buyer is not locked out without signal.
   const cached = await readCache();
   const usable = cachedEntitlementUsable(cached, Date.now());
   return {
@@ -659,7 +684,8 @@ async function purchaseProViaRazorpay(
     // full window, then an honest pending state (Restore re-checks).
     for (let attempt = 0; attempt < 15; attempt++) {
       const server = await fetchServerProStatus(orderId);
-      if (server?.isPro) {
+      // This order must be paid: someone topping up already has Pro.
+      if (server?.isPro && server.orderStatus === 'paid') {
         const ent: ProEntitlement = {
           isPro: true,
           expiresAtMs: server.expiresAtMs,
@@ -857,8 +883,7 @@ export async function restorePurchases(): Promise<{
   }
   try {
     const customerInfo = await Purchases.restorePurchases();
-    const ent = entitlementFromCustomerInfo(customerInfo);
-    await cacheEntitlement(ent);
+    const ent = await cacheEntitlement(entitlementFromCustomerInfo(customerInfo));
     notifyProChanged();
     return { isPro: ent.isPro, entitlement: ent };
   } catch (err) {

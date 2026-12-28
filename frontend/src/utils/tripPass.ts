@@ -209,6 +209,8 @@ export interface CachedEntitlement {
   /** Epoch ms access ends; null = no known expiry (auto-renew). */
   expiresAtMs: number | null;
   checkedAtMs: number;
+  /** Who said so: Play, or our server (Razorpay). Absent in old caches. */
+  source?: 'store' | 'server';
 }
 
 /**
