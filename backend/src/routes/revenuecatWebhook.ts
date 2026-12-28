@@ -118,9 +118,11 @@ router.post(
     const entitlementIds =
       event.entitlement_ids ??
       (event.entitlement_id ? [event.entitlement_id] : []);
+    // Transfer events carry no entitlement list; we only hold `pro`.
+    const listed = event.entitlement_ids != null || Boolean(event.entitlement_id);
     if (
-      !Array.isArray(entitlementIds) ||
-      !entitlementIds.includes(PRO_ENTITLEMENT_ID)
+      (type !== 'TRANSFER' || listed) &&
+      (!Array.isArray(entitlementIds) || !entitlementIds.includes(PRO_ENTITLEMENT_ID))
     ) {
       return res.json({ ok: true, ignored: true });
     }
@@ -153,10 +155,10 @@ router.post(
 
     if (type === 'TRANSFER') {
       // Entitlement moved between appUserIDs (restore on a new
-      // identity). Revoke every source; grant each destination the
-      // source row's real expiry (same purchase, same window) —
-      // never a null-expiry permanent grant. No source row/expiry
-      // means fail closed until the next RENEWAL event.
+      // identity). Each destination gets the Play access the source
+      // really has: never its Razorpay days, never a null-expiry
+      // grant. Destinations first, so a failure half way still finds
+      // the source on RevenueCat's retry.
       const fromIds = transferUserIds(event.transferred_from);
       const toIds = transferUserIds(event.transferred_to).filter(
         (id) => !fromIds.includes(id)
@@ -167,16 +169,18 @@ router.post(
       const eventAtMs = clampEventAtMs(event.event_timestamp_ms, now);
       let carriedExpiry: number | null = null;
       for (const fromId of fromIds) {
-        const { data } = await supabase
-          .from('pro_entitlements')
-          .select('is_pro, expires_at_ms')
+        const { data, error } = await supabase
+          .from('pro_rail_state')
+          .select('rc_expires_at_ms')
           .eq('user_id', fromId)
           .maybeSingle();
-        if (carriedExpiry === null && rowIsPro(data, now)) {
-          carriedExpiry = data!.expires_at_ms;
-        }
-        if (!(await apply(fromId, false, null, eventAtMs))) {
+        if (error) {
+          console.error('[revenuecat-webhook] transfer read failed:', error.message);
           return res.status(500).json({ error: 'Entitlement store unavailable' });
+        }
+        const expiry = (data?.rc_expires_at_ms as number | null | undefined) ?? null;
+        if (carriedExpiry === null && rowIsPro({ is_pro: true, expires_at_ms: expiry }, now)) {
+          carriedExpiry = expiry;
         }
       }
       const statedExpiry =
@@ -194,6 +198,11 @@ router.post(
           eventAtMs
         );
         if (!ok) {
+          return res.status(500).json({ error: 'Entitlement store unavailable' });
+        }
+      }
+      for (const fromId of fromIds) {
+        if (!(await apply(fromId, false, null, eventAtMs))) {
           return res.status(500).json({ error: 'Entitlement store unavailable' });
         }
       }

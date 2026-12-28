@@ -83,6 +83,15 @@ paywall → pick Trip 3-day → browser opens Razorpay test checkout.
 
 ## 5. Go live (after KYC)
 
+Before anything else, while only test keys have ever been used:
+
+- Apply `supabase/migrations/20261228_razorpay_rails.sql`, then deploy
+  the backend. It marks every existing order and grant as test, so
+  they end when the live key is set. Do not apply it for the first
+  time after a live payment.
+- Delete the **test mode** webhook in the Razorpay dashboard when you
+  switch to live keys.
+
 1. Complete Razorpay KYC/activation (PAN, bank account, business
    type) in the dashboard.
 2. Generate **live** API keys; in Vercel replace `RAZORPAY_KEY_ID`

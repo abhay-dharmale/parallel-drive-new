@@ -149,6 +149,7 @@ razorpayRouter.post(
       amount_paise: plan.amountPaise,
       currency: 'INR',
       status: 'created',
+      environment: razorpayEnvironment(keyId),
     });
     if (insertError) {
       console.error('[razorpay/order] order row insert failed:', insertError.message);
@@ -192,7 +193,7 @@ razorpayRouter.get(
       }
       const { data: order, error } = await supabase
         .from('razorpay_orders')
-        .select('order_id, user_id, plan, amount_paise, status')
+        .select('order_id, user_id, plan, amount_paise, status, environment')
         .eq('order_id', orderId)
         .maybeSingle();
       if (error) {
@@ -268,7 +269,7 @@ razorpayPublicRouter.get(
     const keyId = ready.keyId;
     const { data: order, error } = await supabase
       .from('razorpay_orders')
-      .select('order_id, user_id, plan, amount_paise, status')
+      .select('order_id, user_id, plan, amount_paise, status, environment')
       .eq('order_id', orderId)
       .maybeSingle();
     if (error) {
@@ -292,6 +293,11 @@ razorpayPublicRouter.get(
     }
     if (row.status === 'refunded') {
       res.send(checkoutMessageHtml('This order was refunded. Start a new purchase from the app if you still want Pro.'));
+      return;
+    }
+    // Razorpay rejects an order opened with the other key set.
+    if ((row.environment ?? 'test') !== razorpayEnvironment(keyId)) {
+      res.status(409).send(checkoutMessageHtml('This checkout has expired. Nothing was charged. Please start again from the app.'));
       return;
     }
     const amountInr = (plan.amountPaise / 100).toLocaleString('en-IN');
@@ -436,7 +442,7 @@ razorpayPublicRouter.post(
       const orderId = typeof payment.order_id === 'string' ? payment.order_id : '';
       const { data: order, error } = await supabase
         .from('razorpay_orders')
-        .select('order_id, user_id, plan, amount_paise, status')
+        .select('order_id, user_id, plan, amount_paise, status, environment')
         .eq('order_id', orderId)
         .maybeSingle();
       if (error) {
@@ -461,10 +467,7 @@ razorpayPublicRouter.post(
           p_duration_ms: decision.plan.days * DAY_MS,
           p_now_ms: now,
           p_event_at_ms: eventAtMs,
-          p_environment:
-            decision.environment !== 'unknown'
-              ? decision.environment
-              : razorpayEnvironment(process.env.RAZORPAY_KEY_ID),
+          p_environment: decision.environment,
         }
       );
       if (rpcError) {
@@ -485,7 +488,7 @@ razorpayPublicRouter.post(
       const paymentId = typeof payment.id === 'string' ? payment.id : '';
       const { data: order } = await supabase
         .from('razorpay_orders')
-        .select('order_id, user_id, plan, amount_paise, status')
+        .select('order_id, user_id, plan, amount_paise, status, environment')
         .eq('order_id', orderId)
         .maybeSingle();
       const plan = order ? razorpayPlan((order as RazorpayOrderRow).plan) : null;

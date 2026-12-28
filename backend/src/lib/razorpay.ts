@@ -38,7 +38,10 @@ export const DAY_MS = 24 * 60 * 60 * 1000;
 /** Allowlist lookup: anything else (incl. client-invented plans) is null. */
 export function razorpayPlan(value: unknown): RazorpayPlan | null {
   if (typeof value !== 'string') return null;
-  return (RAZORPAY_PLANS as Record<string, RazorpayPlan>)[value] ?? null;
+  // Own keys only: 'constructor' and the like are not plans.
+  return Object.prototype.hasOwnProperty.call(RAZORPAY_PLANS, value)
+    ? RAZORPAY_PLANS[value as RazorpayPlanId]
+    : null;
 }
 
 /**
@@ -180,6 +183,8 @@ export interface RazorpayOrderRow {
   plan: string;
   amount_paise: number;
   status?: string | null;
+  /** Key set the order was created with, written by our server. */
+  environment?: string | null;
 }
 
 export interface RazorpayPaymentEntity {
@@ -192,7 +197,7 @@ export interface RazorpayPaymentEntity {
 }
 
 export type CapturedDecision =
-  | { action: 'grant'; userId: string; plan: RazorpayPlan; paymentId: string; orderId: string; environment: 'test' | 'live' | 'unknown' }
+  | { action: 'grant'; userId: string; plan: RazorpayPlan; paymentId: string; orderId: string; environment: 'test' | 'live' }
   | { action: 'ignore'; reason: string };
 
 function notesRecord(notes: unknown): Record<string, unknown> {
@@ -232,12 +237,10 @@ export function decideCapturedPayment(
   if (notes.plan !== undefined && notes.plan !== order.plan) {
     return { action: 'ignore', reason: 'plan_mismatch' };
   }
-  // Environment binds to the order (notes.env set server-side at
-  // order creation), never to the currently configured key: a delayed
-  // test-mode webhook retry arriving after the live-key swap must
-  // still record a test grant, which the reader then ignores.
-  const environment =
-    notes.env === 'test' || notes.env === 'live' ? notes.env : 'unknown';
+  // Test or live comes only from our own order row. Payment notes are
+  // set in the payer's browser, and the current key may have changed
+  // since the order. An unmarked order never counts as live.
+  const environment = order.environment === 'live' ? 'live' : 'test';
   return { action: 'grant', userId: order.user_id, plan, paymentId, orderId, environment };
 }
 

@@ -34,7 +34,7 @@ interface CacheEntry<T> {
 
 const entitlementCache = new Map<string, CacheEntry<ProEntitlementRow | null>>();
 const sessionAccessCache = new Map<string, CacheEntry<boolean>>();
-// Grace upserts are throttled per session: the grant endpoint is
+// Grace upserts are throttled per session and payer: the grant endpoint is
 // hint-driven, but five members verifying at once must not write
 // five identical rows.
 const graceWriteCache = new Map<string, CacheEntry<number>>();
@@ -170,8 +170,10 @@ export async function recordProGrace(input: {
     nowMs,
   });
   if (expiresAtMs <= nowMs) return;
-  const lastWrite = cacheGet(graceWriteCache, input.sessionId);
-  if (lastWrite !== undefined && lastWrite >= expiresAtMs) return;
+  // The 48h cap moves with the clock, so compare within the cache time.
+  const cacheKey = `${input.sessionId}:${input.payerUserId}`;
+  const lastWrite = cacheGet(graceWriteCache, cacheKey);
+  if (lastWrite !== undefined && lastWrite >= expiresAtMs - CACHE_TTL_MS) return;
   const { error } = await supabase.from('session_pro_grace').upsert(
     {
       session_id: input.sessionId,
@@ -185,7 +187,7 @@ export async function recordProGrace(input: {
     console.warn('[proAccess] grace write unavailable:', error.message);
     return;
   }
-  cacheSet(graceWriteCache, input.sessionId, expiresAtMs);
+  cacheSet(graceWriteCache, cacheKey, expiresAtMs);
 }
 
 /**
@@ -260,7 +262,10 @@ export async function sessionProGrant(
         : [session.creator_id, session.partner_id].filter(
             (id): id is string => Boolean(id)
           );
-  if (!roster.includes(requesterId)) roster.push(requesterId);
+  // Off the roster (just left): no cover from this drive.
+  if (!roster.includes(requesterId)) {
+    return { granted: false, expiresAtMs: null, source: 'none', enforced };
+  }
   const rowsByUserId = await rosterEntitlements(roster);
   const legacyPartnerId =
     session.creator_id === requesterId ? session.partner_id : session.creator_id;
@@ -290,7 +295,8 @@ export async function sessionProGrant(
   }
   if (!decision.granted && session.id) {
     const grace = await readProGrace(session.id);
-    if (grace) {
+    // A refunded payer no longer covers the group.
+    if (grace && rowIsPro(await entitlementRow(grace.payerUserId), nowMs)) {
       decision = groupProGrant({
         rosterUserIds: roster,
         rowsByUserId,
@@ -330,7 +336,9 @@ export async function userHasProAccess(userId: string): Promise<boolean> {
       .from('session_participants')
       .select('session_id')
       .eq('user_id', userId)
-      .limit(10);
+      // Newest first: rows of ended drives stay and must not hide the live one.
+      .order('joined_at', { ascending: false })
+      .limit(50);
     if (membershipError) {
       console.error('[proAccess] membership lookup failed:', membershipError.message);
     } else {
@@ -352,7 +360,7 @@ export async function userHasProAccess(userId: string): Promise<boolean> {
       const { data: sessions, error } = await supabase
         .from('sessions')
         .select('id, creator_id, partner_id, status, max_expires_at')
-        .in('id', [...sessionIds].slice(0, 10))
+        .in('id', [...sessionIds])
         .in('status', ['waiting', 'active'])
         .limit(5);
       if (error) {

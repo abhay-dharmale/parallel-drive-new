@@ -126,8 +126,8 @@ function fakeSupabase({ tables = {}, rpc = {}, hooks = {} } = {}) {
     lt(c, v) { this.filters.push([c, 'lt', v]); return this; }
     lte(c, v) { this.filters.push([c, 'lte', v]); return this; }
     or() { return this; }
-    order() { return this; }
-    limit() { return this; }
+    order(c, o) { (this.sorts ??= []).push([c, o?.ascending === false ? -1 : 1]); return this; }
+    limit(n) { this.max = n; return this; }
     single() { this.single_ = 'single'; return this; }
     maybeSingle() { this.single_ = 'maybe'; return this; }
     match(row) {
@@ -149,7 +149,18 @@ function fakeSupabase({ tables = {}, rpc = {}, hooks = {} } = {}) {
       if (forced) return { data: null, error: null, ...forced };
       const rows = (tables[this.table] ??= []);
       let out;
-      if (this.op === 'select') out = rows.filter((r) => this.match(r)).map((r) => ({ ...r }));
+      if (this.op === 'select') {
+        out = rows.filter((r) => this.match(r)).map((r) => ({ ...r }));
+        if (this.sorts) {
+          out.sort((a, b) => {
+            for (const [c, dir] of this.sorts) {
+              if (a[c] !== b[c]) return ((a[c] ?? '') < (b[c] ?? '') ? -1 : 1) * dir;
+            }
+            return 0;
+          });
+        }
+        if (this.max !== undefined) out = out.slice(0, this.max);
+      }
       else if (this.op === 'update') {
         out = rows.filter((r) => this.match(r)).map((r) => ({ ...Object.assign(r, this.values) }));
       } else if (this.op === 'delete') {
@@ -184,6 +195,7 @@ function fakeSupabase({ tables = {}, rpc = {}, hooks = {} } = {}) {
     then(a, b) { return this.run().then(a, b); }
   }
   return {
+    realOrder: true,
     tables,
     calls,
     from: (t) => new Query(t),

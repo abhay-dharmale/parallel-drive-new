@@ -85,7 +85,7 @@ function loadProAccess(rowFor, counter = { reads: 0 }) {
     from(table) {
       if (table === 'session_participants' || table === 'session_pro_grace') {
         const sq = {
-          select() { return sq; }, eq() { return sq; }, in() { return sq; },
+          select() { return sq; }, eq() { return sq; }, in() { return sq; }, order() { return sq; },
           async limit() { return { data: [], error: null }; },
           async maybeSingle() { return { data: null, error: null }; },
         };
@@ -94,7 +94,7 @@ function loadProAccess(rowFor, counter = { reads: 0 }) {
       if (table === 'sessions') {
         // No live drive grants Pro to this user.
         const sq = {
-          select() { return sq; }, or() { return sq; }, in() { return sq; },
+          select() { return sq; }, or() { return sq; }, in() { return sq; }, order() { return sq; },
           async limit() { return { data: [], error: null }; },
         };
         return sq;
