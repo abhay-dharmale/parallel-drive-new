@@ -156,6 +156,7 @@ import {
   type RouteProposalVotes,
   type RouteVoteDecision,
 } from '../utils/groupSemantics';
+import { clockLabel, driveEndedByClockText } from '../utils/driveLease';
 import {
   applyParticipantFix,
   clampMaxParticipants,
@@ -4794,6 +4795,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           },
         });
 
+        const endsAt = Date.parse(leaseExpiresAt ?? '');
         notify({
           id: `session-decision-${Date.now()}`,
           type: 'session',
@@ -4801,8 +4803,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           title: 'Session Updated',
           message:
             action === 'keep_6h'
-              ? `${userName || 'Partner'} extended the drive for 6 hours.`
-              : `${userName || 'Partner'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
+              ? `${userName || 'The host'} extended the drive${
+                  Number.isFinite(endsAt) ? ` until ${clockLabel(endsAt)}` : ''
+                }.`
+              : `${userName || 'The host'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
           duration: 4000,
         });
       });
@@ -4877,20 +4881,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: serverSession.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : serverSession.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Your partner ended the driving session.',
+              message: driveEndedByClockText(serverSession.terminationReason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              serverSession.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : serverSession.terminationReason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(serverSession.terminationReason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
@@ -5405,20 +5401,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: newRec.termination_reason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : newRec.termination_reason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Your partner ended the driving session.',
+              message: driveEndedByClockText(newRec.termination_reason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              newRec.termination_reason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : newRec.termination_reason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(newRec.termination_reason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
@@ -5765,20 +5753,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: data.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : data.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Driving session ended.',
+              message: driveEndedByClockText(data.terminationReason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              data.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : data.terminationReason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(data.terminationReason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );

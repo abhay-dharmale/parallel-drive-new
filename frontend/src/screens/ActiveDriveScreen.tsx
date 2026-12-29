@@ -33,6 +33,7 @@ import {
   useChannel,
   broadcastDestinationSet,
   broadcastDestinationClear,
+  broadcastSessionDecision,
   broadcastSessionDecisionAcked,
   broadcastRouteProposal,
   broadcastRouteDecision,
@@ -64,9 +65,15 @@ import {
 import { calculateProximity } from '../utils/proximity';
 import {
   rotateSessionCode,
+  sendDriveDecision,
   sendSessionLeave,
   setCodeLocked,
 } from '../services/sessionGroup';
+import {
+  clockLabel,
+  driveEndInfo,
+  shouldPromptExtend,
+} from '../utils/driveLease';
 import type { PuckData } from '../components/DriveMap';
 import { supabase, authFetch } from '../services/supabaseClient';
 import {
@@ -1578,6 +1585,92 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   // Everyone hears about my guidance, whoever is selected.
   const othersToTell = partner?.isConnected || rosterOthers.length > 0;
+  // Extend / schedule the end. The prompt opens by itself near the
+  // end, but never over full-screen guidance: there a short notice
+  // says it, and the prompt waits until the map is minimised.
+  const [extendOpen, setExtendOpen] = useState(false);
+  const answeredEndRef = useRef<number | null>(null);
+  const noticedEndRef = useRef<number | null>(null);
+  const hostName = rosterOthers.find((r) => r.role === 'host')?.displayName;
+  const driveEnd = appState.session ? driveEndInfo(appState.session, nowTick) : null;
+  const extendDue = shouldPromptExtend(driveEnd, answeredEndRef.current);
+  const driveEndsAtMs = driveEnd?.endsAtMs ?? null;
+  const guidanceFullScreen = isNavigating && !navMinimized;
+  useEffect(() => {
+    if (!extendDue || driveEndsAtMs === null || !appActive || previewOverrides) return;
+    if (guidanceFullScreen) {
+      if (noticedEndRef.current === driveEndsAtMs) return;
+      noticedEndRef.current = driveEndsAtMs;
+      notify({
+        id: `drive-ending-${driveEndsAtMs}`,
+        type: 'session',
+        priority: 'high',
+        title: `Drive ends at ${clockLabel(driveEndsAtMs)}`,
+        message: isHost
+          ? 'When it is safe, minimise the map to extend it.'
+          : `Only the host${hostName ? ` (${hostName})` : ''} can extend it.`,
+        duration: 6000,
+      });
+      return;
+    }
+    if (endConfirmOpen) return;
+    answeredEndRef.current = driveEndsAtMs;
+    setExtendOpen(true);
+  }, [
+    extendDue, driveEndsAtMs, appActive, previewOverrides,
+    guidanceFullScreen, endConfirmOpen, isHost, hostName, notify,
+  ]);
+
+  const handleDriveDecision = useCallback(
+    async (action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now') => {
+      if (action === 'end_now') {
+        setExtendOpen(false);
+        setEndConfirmOpen(true);
+        return;
+      }
+      const sessionId = appState.session?.id;
+      if (!sessionId || !tapGuard.tryAcquire('drive-decision', 700)) return;
+      const result = await sendDriveDecision(sessionId, action);
+      if (result.ok && result.lifecycle) {
+        const { leaseExpiresAt, maxExpiresAt, scheduledEndAt, checkinId } = result.lifecycle;
+        dispatch({ type: 'UPDATE_SESSION_LIFECYCLE', payload: result.lifecycle });
+        if (channel) {
+          broadcastSessionDecision(
+            channel, action, leaseExpiresAt, maxExpiresAt, scheduledEndAt,
+            checkinId, appState.user?.displayName || 'Driver', appState.user?.id
+          );
+        }
+        setExtendOpen(false);
+        const endsAt = Date.parse(leaseExpiresAt ?? '');
+        notify({
+          id: `drive-decision-${Date.now()}`,
+          type: 'session',
+          priority: 'normal',
+          title: action === 'keep_6h' ? 'Drive extended' : 'Drive end set',
+          message: Number.isFinite(endsAt)
+            ? `This drive now ends at ${clockLabel(endsAt)}.`
+            : 'Everyone in the drive has been told.',
+          duration: 4000,
+        });
+        return;
+      }
+      notify({
+        id: `drive-decision-failed-${Date.now()}`,
+        type: 'session',
+        priority: 'high',
+        title: result.ended ? 'Drive already ended' : 'Drive time not changed',
+        message: result.ended
+          ? 'This drive is already over, so it could not be extended.'
+          : result.code === 'NOT_HOST'
+            ? 'Only the host can extend the drive or schedule its end.'
+            : 'Check your connection and try again.',
+        duration: 4000,
+      });
+      if (result.ended || result.code === 'NOT_HOST') setExtendOpen(false);
+    },
+    [appState.session?.id, appState.user?.displayName, appState.user?.id, tapGuard, dispatch, channel, notify]
+  );
+
   const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
     // View-only theirs: never start (mine or theirs) straight out
@@ -4162,6 +4255,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   ? 'Location sharing and synchronized music will stop for the whole group. Or leave and let the others continue.'
                   : 'You will stop sharing your location. The others keep driving.'
                 : 'Location sharing and synchronized music will stop immediately.'}
+              {driveEnd && driveEnd.remainingMs > 0
+                ? ` If you keep driving, it ends by itself at ${clockLabel(driveEnd.endsAtMs)}.`
+                : ''}
             </Text>
 
             <View style={styles.confirmActions}>
@@ -4194,6 +4290,22 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 />
               )}
 
+              {isHost && driveEnd && driveEnd.remainingMs > 0 && (
+                <AppButton
+                  title="Extend or set an end time"
+                  size="md"
+                  variant="secondary"
+                  fullWidth
+                  disabled={ending}
+                  onPress={() => {
+                    setEndConfirmOpen(false);
+                    setExtendOpen(true);
+                  }}
+                  accessibilityLabel="Extend the drive or set when it ends"
+                  style={{ marginBottom: Spacing.sm }}
+                />
+              )}
+
               <AppButton
                 title="Keep driving"
                 size="md"
@@ -4207,6 +4319,17 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           </View>
         </View>
       </Modal>
+
+      <SessionContinuationModal
+        visible={extendOpen && !!driveEnd && driveEnd.remainingMs > 0}
+        remainingMs={driveEnd?.remainingMs ?? 0}
+        canExtend={driveEnd?.canExtend}
+        isGroupDrive={isGroupDrive}
+        isHost={isHost}
+        hostName={hostName}
+        onDecision={handleDriveDecision}
+        onDismiss={() => setExtendOpen(false)}
+      />
 
       {/* Notification Settings Modal */}
       <NotificationSettingsModal

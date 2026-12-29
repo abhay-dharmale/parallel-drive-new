@@ -426,7 +426,7 @@ export default function VisualReviewScreen(): React.ReactElement {
             <SessionContinuationModal
               visible={true}
               isHost={true}
-              remainingMinutes={28}
+              remainingMs={28 * 60_000}
               onDecision={() => {}}
               onDismiss={() => {}}
             />
