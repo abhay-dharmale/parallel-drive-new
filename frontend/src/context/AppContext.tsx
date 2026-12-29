@@ -4732,6 +4732,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         // postgres_changes backstops still converge session end.
         if (!isFromPartner(sourceUserId)) return;
         if (isDuplicate((payload as { eventId?: string }).eventId)) return;
+        // S28: extend/schedule-end is host-only (backend enforces;
+        // a non-host broadcast is forged or from an old build and
+        // must not move this phone's lease view). Heartbeat /
+        // reconcile carry the server truth if roster lagged here.
+        if (action !== 'end_now' && !isFromHost(sourceUserId)) return;
 
         if (action === 'end_now') {
           // R2-8: do not clear the session on broadcast alone. The

@@ -769,10 +769,14 @@ router.post(
 );
 
 // ─── POST /api/sessions/:id/decision ──────────────────────────────────────────
-// Handles global continuation decision (either participant can
-// extend/schedule). end_now is end-for-all and follows the same
-// rights as PATCH /end: host only in a group session, either
-// participant in a legacy 2-driver session.
+// Handles global continuation decision. S28 (Abhay 2026-12-29):
+// extend (keep_6h) and schedule-end (end_1h/end_2h) are HOST
+// ONLY at every drive size, pair included — one driver owns the
+// lease clock, the other asks them. creator_id is the host
+// mirror (host transfer rewrites it), so it is the check.
+// end_now is end-for-all and follows the same rights as
+// PATCH /end: host only in a group session, either participant
+// in a legacy 2-driver session (unchanged).
 router.post(
   '/:id/decision',
   requireAuth,
@@ -819,6 +823,14 @@ router.post(
       }
 
       const now = Date.now();
+
+      if (action !== 'end_now' && session.creator_id !== userId) {
+        res.status(403).json({
+          error: 'Only the host can extend or schedule the end of this drive.',
+          code: 'NOT_HOST',
+        });
+        return;
+      }
 
       // Explicit "End now" ends the session for everyone, via
       // the same atomic RPC (and host rights) as PATCH /end —
@@ -891,6 +903,9 @@ router.post(
         })
         .eq('id', id)
         .eq('status', 'active')
+        // Host may have transferred between the read and here;
+        // only the still-current host may move the lease.
+        .eq('creator_id', userId)
         .select('id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
         .maybeSingle();
 
@@ -901,7 +916,21 @@ router.post(
       }
 
       if (!updated) {
-        // If no row updated, session was already ended by concurrent request or cleanup
+        // No row updated: ended concurrently, or host transferred
+        // away from the caller mid-request. Re-read to answer
+        // honestly instead of claiming the drive ended.
+        const { data: current } = await supabase
+          .from('sessions')
+          .select('status, creator_id')
+          .eq('id', id)
+          .maybeSingle();
+        if (current && current.status === 'active' && current.creator_id !== userId) {
+          res.status(403).json({
+            error: 'Only the host can extend or schedule the end of this drive.',
+            code: 'NOT_HOST',
+          });
+          return;
+        }
         res.json({ status: 'ended', message: 'Session is no longer active' });
         return;
       }

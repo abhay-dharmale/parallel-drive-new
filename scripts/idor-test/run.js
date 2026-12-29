@@ -1065,6 +1065,13 @@ async function main() {
     res = await api('POST', `/api/sessions/${s3}/decision`, B, { action: 'end_now' });
     check('B (member) decision end_now denied NOT_HOST (no bypass)',
       res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    // S28: extend / schedule-end are host-only too.
+    res = await api('POST', `/api/sessions/${s3}/decision`, B, { action: 'keep_6h' });
+    check('B (member) decision keep_6h denied NOT_HOST (S28)',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
+    res = await api('POST', `/api/sessions/${s3}/decision`, C, { action: 'end_1h' });
+    check('C (member) decision end_1h denied NOT_HOST (S28)',
+      res.status === 403 && res.json?.code === 'NOT_HOST', `HTTP ${res.status}`);
     res = await api('POST', `/api/sessions/${s3}/leave`, D, {});
     check('D (outsider) leave denied NOT_PARTICIPANT',
       res.status === 403 && res.json?.code === 'NOT_PARTICIPANT', `HTTP ${res.status}`);
