@@ -462,6 +462,7 @@ export type AppAction =
         // PR #42: sender motion for dead reckoning (display only).
         speedMps?: number | null;
         headingDeg?: number | null;
+        accuracyM?: number | null;
       };
     }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
@@ -480,6 +481,7 @@ export type AppAction =
         mocked?: boolean;
         speedMps?: number | null;
         headingDeg?: number | null;
+        accuracyM?: number | null;
       };
     }
   | { type: 'SELECT_PARTICIPANT'; payload: string | null }
@@ -812,6 +814,7 @@ function reducer(state: AppState, action: AppAction): AppState {
                 : null),
               speedMps: action.payload.speedMps ?? null,
               headingDeg: action.payload.headingDeg ?? null,
+              accuracyM: action.payload.accuracyM ?? null,
             })
           : state.participants,
         partnerLocation: buffered,
@@ -1809,6 +1812,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           ...(typeof opts?.fixAt === 'number' ? { fixAt: opts.fixAt } : null),
           speedMps: opts?.speedMps ?? null,
           headingDeg: opts?.headingDeg ?? null,
+          accuracyM: opts?.accuracy ?? null,
         },
       });
       // PR #42: partner gap drives my broadcast cadence.
@@ -1849,6 +1853,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       longitude: number,
       opts?: {
         mocked?: boolean;
+        accuracy?: number | null;
         fixAt?: number;
         speedMps?: number | null;
         headingDeg?: number | null;
@@ -1881,6 +1886,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             : null),
           speedMps: opts?.speedMps ?? null,
           headingDeg: opts?.headingDeg ?? null,
+          accuracyM: opts?.accuracy ?? null,
         },
       });
       if (proximity) {
@@ -2370,7 +2376,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
         const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
-        const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const rawAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const accuracy =
+          typeof rawAccuracy === 'number' && isFinite(rawAccuracy) && rawAccuracy >= 0
+            ? rawAccuracy
+            : null;
         const rawSpeed = (payload as { speed?: unknown }).speed;
         const rawHeading = (payload as { heading?: unknown }).heading;
         // Late, duplicate or future-dated fixes never move the puck or
@@ -2400,6 +2410,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (senderUserId !== partnerRef.current?.id) {
           applyMemberFix(senderUserId as string, partLat, partLng, {
             mocked: partnerMocked,
+            accuracy,
             fixAt,
             speedMps,
             headingDeg,
@@ -2417,7 +2428,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
         applyPartnerFix(partLat, partLng, {
           mocked: partnerMocked,
-          accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
+          accuracy,
           fixAt,
           speedMps,
           headingDeg,

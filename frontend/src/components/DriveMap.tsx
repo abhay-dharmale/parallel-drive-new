@@ -24,6 +24,11 @@ import MapActionBar, {
   attributionColorsForStyle,
 } from './MapActionBar';
 import { externalMapsUrl } from '../utils/partnerRoute';
+import {
+  angleDeltaDeg,
+  navigateIconRotationDeg,
+  screenRotationDeg,
+} from '../utils/heading';
 import { createTapGuard } from '../utils/tapGuard';
 import { routeBadgeLabel } from '../utils/driveScreenFormat';
 import { splitMeetRoute } from '../utils/routeSplit';
@@ -607,9 +612,18 @@ function DriveMapComponent({
   const styleVeil = useRef(new Animated.Value(0)).current;
   const prevStyleUrlRef = useRef<string | null>(null);
 
+  // How far the map itself is turned; markers stay upright, so the
+  // puck arrow has to subtract it. Re-renders only per 2 degrees.
+  const [mapBearing, setMapBearing] = useState(0);
   const handleRegionChange = useCallback((event: any) => {
     if (event?.nativeEvent?.userInteraction) {
       userCameraRef.current = true;
+    }
+    const bearing = event?.nativeEvent?.bearing;
+    if (typeof bearing === 'number' && Number.isFinite(bearing)) {
+      setMapBearing((prev) =>
+        Math.abs(angleDeltaDeg(prev, bearing)) >= 2 ? bearing : prev
+      );
     }
   }, []);
 
@@ -618,7 +632,10 @@ function DriveMapComponent({
   // heading at all gets the course.
   const effectiveHeading: number | null =
     heading !== undefined ? heading : (myLocation as any)?.heading ?? null;
-  const hasHeading = typeof effectiveHeading === 'number' && !isNaN(effectiveHeading);
+  const puckRotation =
+    effectiveHeading !== null && Number.isFinite(effectiveHeading)
+      ? screenRotationDeg(effectiveHeading, mapBearing)
+      : null;
 
   const styleUrl =
     mapStyleUrl ??
@@ -1173,6 +1190,7 @@ function DriveMapComponent({
           compassEnabled={false}
           onRegionWillChange={handleRegionChange}
           onRegionIsChanging={handleRegionChange}
+          onRegionDidChange={handleRegionChange}
           onDidFinishLoadingMap={() => {
             setMapLoaded(true);
             setMapError(false);
@@ -1208,25 +1226,27 @@ function DriveMapComponent({
                     },
                   ]}
                 />
-                {isNavigating ? (
+                {isNavigating && puckRotation !== null ? (
                   <View
                     style={[
                       styles.nav3DPuck,
                       {
                         backgroundColor: colors.cobalt,
-                        transform: [{ rotate: `${effectiveHeading || 0}deg` }],
+                        transform: [
+                          { rotate: `${navigateIconRotationDeg(puckRotation)}deg` },
+                        ],
                       },
                     ]}
                   >
                     <AppIcon name="navigate" size={20} color="#FFFFFF" />
                   </View>
-                ) : hasHeading ? (
+                ) : puckRotation !== null ? (
                   <View
                     style={[
                       styles.navPuckHeading,
                       {
                         backgroundColor: colors.cobalt,
-                        transform: [{ rotate: `${effectiveHeading}deg` }],
+                        transform: [{ rotate: `${puckRotation}deg` }],
                       },
                     ]}
                   >

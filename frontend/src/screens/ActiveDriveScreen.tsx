@@ -132,7 +132,7 @@ import {
   theirsViewBannerText,
   theirsViewOnlyToast,
 } from '../utils/partnerRoute';
-import { finalApproach } from '../utils/heading';
+import { finalApproach, navigateIconRotationDeg } from '../utils/heading';
 import { useDeviceHeading } from '../hooks/useDeviceHeading';
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
 import { useTapGuard } from '../hooks/useTapGuard';
@@ -1302,12 +1302,6 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     gpsCourseDeg: myLocation?.heading,
     speedMps: myLocation?.speed,
   });
-  const meetFinalApproach = finalApproach({
-    me: myLocation,
-    partnerExact: partnerMapLocation,
-    myHeadingDeg: deviceHeading.headingDeg,
-    myAccuracyMeters: myLocation?.accuracy,
-  });
 
   // Partner-route fetching pauses when nobody can see it and it is
   // not guiding: background, music tab, destination modal (D13).
@@ -1362,6 +1356,15 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // Never fetch a route to whoever the selection fell back to.
   const journeyOnTarget =
     journeyTargetStatus === 'ok' || journeyTargetStatus === 'offline';
+  const meetFinalApproach = finalApproach({
+    me: myLocation,
+    partnerExact: journeyOnTarget ? partnerMapLocation : null,
+    myHeadingDeg: deviceHeading.headingDeg,
+    myAccuracyMeters: myLocation?.accuracy,
+    partnerAccuracyMeters: selectedRecord?.accuracyM,
+    partnerFixAgeMs:
+      partnerLastFixAt != null ? Math.max(0, nowTick - partnerLastFixAt) : undefined,
+  });
   const meet = usePartnerRoute({
     mode: 'meet',
     active: partnerMapMode === 'meet' && journeyOnTarget,
@@ -1573,6 +1576,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     notify,
   ]);
 
+  // Everyone hears about my guidance, whoever is selected.
+  const othersToTell = partner?.isConnected || rosterOthers.length > 0;
   const navStartGuardRef = useRef(false);
   const startNavigation = useCallback(() => {
     // View-only theirs: never start (mine or theirs) straight out
@@ -1611,10 +1616,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         Speech.speak(firstRealStep.maneuver.instruction, { language: 'en', rate: 1.0 });
       }
     }
-    if (channel && partner?.isConnected && appState.user) {
+    if (channel && othersToTell && appState.user) {
       broadcastNavigationStarted(channel, appState.user.displayName || 'Driver', appState.user.id);
     }
-  }, [activeSteps, isNavigating, navVoiceEnabled, channel, partner?.isConnected, appState.user, partnerMapMode, activePartnerName, notify, tapGuard]);
+  }, [activeSteps, isNavigating, navVoiceEnabled, channel, othersToTell, appState.user, partnerMapMode, activePartnerName, notify, tapGuard]);
 
   const stopNavigation = useCallback(
     (reason: 'stopped' | 'arrived' = 'stopped') => {
@@ -1627,7 +1632,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       setIsNavigating(false);
       setNavMinimized(false);
       forceRouteRefetchRef.current = true;
-      if (channel && partner?.isConnected && appState.user) {
+      if (channel && othersToTell && appState.user) {
         broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
         broadcastNavigationEnded(
           channel,
@@ -1639,7 +1644,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         );
       }
     },
-    [channel, partner?.isConnected, appState.user, myDestination, journeyKind]
+    [channel, othersToTell, appState.user, myDestination, journeyKind]
   );
 
   const handleAcceptNavInvite = useCallback(() => {
@@ -2996,25 +3001,36 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     : `${activePartnerName} is ${formatDistanceDisplay(meetFinalApproach.distanceMeters ?? 0)} away`
                 }
               >
-                <View
-                  style={{
-                    transform: [
-                      {
-                        rotate: `${meetFinalApproach.relativeDeg ?? 0}deg`,
-                      },
-                    ],
-                    opacity: meetFinalApproach.relativeDeg == null ? 0.35 : 1,
-                  }}
-                >
-                  <AppIcon name="navigate" size={20} color="#F59E0B" />
-                </View>
+                {meetFinalApproach.relativeDeg != null ? (
+                  <View
+                    style={{
+                      transform: [
+                        {
+                          rotate: `${navigateIconRotationDeg(
+                            meetFinalApproach.relativeDeg
+                          )}deg`,
+                        },
+                      ],
+                      opacity: meetFinalApproach.freshness === 'live' ? 1 : 0.5,
+                    }}
+                  >
+                    <AppIcon name="navigate" size={20} color="#F59E0B" />
+                  </View>
+                ) : (
+                  <AppIcon name="location" size={20} color="#F59E0B" />
+                )}
                 <Text
                   style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
-                  numberOfLines={1}
+                  numberOfLines={2}
                 >
                   {formatDistanceDisplay(meetFinalApproach.distanceMeters ?? 0)}
                   {meetFinalApproach.direction
                     ? ` · ${meetFinalApproach.direction}`
+                    : meetFinalApproach.withinError
+                      ? ' · very close, look around'
+                      : ''}
+                  {meetFinalApproach.freshness !== 'live' && partnerLastSeenLabel
+                    ? ` · ${partnerLastSeenLabel}`
                     : ''}
                   {meetFinalApproach.weakGps ? ' · GPS weak' : ''}
                   {deviceHeading.needsCalibration

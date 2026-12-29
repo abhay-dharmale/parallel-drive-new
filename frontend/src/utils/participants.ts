@@ -43,6 +43,8 @@ export interface ParticipantRecord extends RosterEntry {
   locationMocked: boolean;
   speedMps: number | null;
   headingDeg: number | null;
+  /** Their phone's own error estimate; null = not reported. */
+  accuracyM: number | null;
 }
 
 export const MIN_PARTICIPANTS = 2;
@@ -209,6 +211,7 @@ function blankRecord(entry: RosterEntry): ParticipantRecord {
     locationMocked: false,
     speedMps: null,
     headingDeg: null,
+    accuracyM: null,
   };
 }
 
@@ -258,6 +261,7 @@ export interface ParticipantFix {
   mocked?: boolean;
   speedMps?: number | null;
   headingDeg?: number | null;
+  accuracyM?: number | null;
 }
 
 /**
@@ -285,6 +289,7 @@ export function applyParticipantFix(
       typeof fix.mocked === 'boolean' ? fix.mocked : record.locationMocked,
     speedMps: fix.speedMps ?? null,
     headingDeg: fix.headingDeg ?? null,
+    accuracyM: fix.accuracyM ?? null,
   };
   return next;
 }
