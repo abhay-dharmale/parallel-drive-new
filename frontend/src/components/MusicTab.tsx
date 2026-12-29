@@ -56,9 +56,12 @@ import {
   handshakePending,
   toggleMutedSender,
 } from '../services/music/groupSync';
+import { participantFreshness } from '../utils/participants';
 import {
+  addedByLabel,
   dedupePool,
   initialPage,
+  musicSyncLabel,
   nextShufflePage,
   nowPlayingScrollOffset,
   songPoolKey,
@@ -279,12 +282,12 @@ function MusicTabInner({
     state.participants
       .filter((r) => r.userId !== state.user?.id)
       .map((r) => `${r.userId}:${r.displayName}`)
-      .join('|')
+      .join('\n')
   );
   const rosterOthers = useMemo(
     () =>
       rosterOthersKey
-        ? rosterOthersKey.split('|').map((entry) => {
+        ? rosterOthersKey.split('\n').map((entry) => {
             const idx = entry.indexOf(':');
             return {
               userId: entry.slice(0, idx),
@@ -295,6 +298,18 @@ function MusicTabInner({
     [rosterOthersKey]
   );
   const groupConnected = rosterOthers.length > 0;
+  // Names for the player badge: a member silent for 2 min is not "in sync".
+  const presentNamesKey = useAppSelector((state) => {
+    const others = state.participants.filter((r) => r.userId !== state.user?.id);
+    if (others.length < 2) {
+      return state.partner?.isConnected ? state.partner.displayName || 'Driver' : '';
+    }
+    const now = Date.now();
+    return others
+      .filter((r) => participantFreshness(r, now) !== 'offline')
+      .map((r) => r.displayName || 'Driver')
+      .join('\n');
+  });
   const connectionQuality = useAppSelector((state) => state.connectionQuality);
   const dispatch = useAppDispatch();
   const channel = useChannel();
@@ -364,7 +379,14 @@ function MusicTabInner({
   const currentSong = previewOverrides?.previewCurrentSong !== undefined ? previewOverrides.previewCurrentSong : music.currentSong;
   const isPlaying = previewOverrides?.previewIsPlaying !== undefined ? previewOverrides.previewIsPlaying : music.isPlaying;
   const syncStatus = previewOverrides?.previewSyncStatus !== undefined ? previewOverrides.previewSyncStatus : music.syncStatus;
-  const effectivePartnerName = previewOverrides?.previewPartnerName ?? partner?.displayName ?? 'Riya';
+  const connectedNames = previewOverrides?.previewPartnerName
+    ? [previewOverrides.previewPartnerName]
+    : presentNamesKey
+      ? presentNamesKey.split('\n')
+      : [];
+  const addedBy = previewOverrides?.previewPartnerName
+    ? `Added by ${previewOverrides.previewPartnerName}`
+    : addedByLabel(currentSong?.addedByUserId, user?.id, rosterOthers);
   const { activeEventId, tickAuthorityUserId, eventSeq } = music;
   const musicStateRef = useRef(music);
   musicStateRef.current = music;
@@ -949,9 +971,8 @@ function MusicTabInner({
     setSearchError(null);
     setSpotifyForbidden(null);
     try {
-      await clearSpotifyTokens();
-      setSpotifyLinked(false);
-      setSpotifyAccount(null);
+      // The old login stays until the new one is saved: closing the
+      // Spotify page must not log the driver out.
       const ok = await connectSpotify();
       if (ok?.success) {
         const summary = await getSpotifyAccountSummary();
@@ -1145,7 +1166,10 @@ function MusicTabInner({
       // background-safe override left over from the previous track
       // dies here — even when the same song is re-tapped.
       dispatch({ type: 'SET_PATH_OVERRIDE', payload: null });
-      dispatch({ type: 'SET_CURRENT_SONG', payload: song });
+      dispatch({
+        type: 'SET_CURRENT_SONG',
+        payload: { ...song, addedByUserId: user?.id },
+      });
       dispatch({ type: 'SET_SYNC_STATUS', payload: 'syncing' });
 
       // Remember the list this song was picked from — Skip next/prev
@@ -1228,6 +1252,7 @@ function MusicTabInner({
           audioUrl: audioUrl || undefined,
           youtubeVideoId: resolvedYoutubeVideoId,
           uri: song.uri,
+          addedByUserId: user?.id,
         });
         let unifiedTrack = makeUnifiedTrack();
         dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
@@ -1627,7 +1652,7 @@ function MusicTabInner({
         const pos = await audioService.getPosition();
         const nextSeq = (eventSeq || 0) + 1;
 
-        if (channel && user && partner?.isConnected) {
+        if (channel && user && (partner?.isConnected || groupConnected)) {
           // Scheduled resume: name a shared server instant ahead and
           // resume locally at that same instant. Margin sized to the
           // player (PR #35): YouTube's bridge needs more than a
@@ -1714,7 +1739,7 @@ function MusicTabInner({
     } catch (err) {
       console.warn('[music] toggle play/pause error:', err);
     }
-  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong, partner?.isConnected]);
+  }, [currentSong, isPlaying, channel, user, activeEventId, tickAuthorityUserId, eventSeq, session?.id, dispatch, handleSelectSong, partner?.isConnected, groupConnected]);
 
   const handlePlayPause = useCallback(async () => {
     // PR-4: a transport double-tap must not pause+resume (two
@@ -1751,7 +1776,8 @@ function MusicTabInner({
           user.id,
           activeEventId || undefined,
           nextSeq,
-          session?.id
+          session?.id,
+          getClockOffsetMs()
         );
       }
     },
@@ -1974,20 +2000,14 @@ function MusicTabInner({
                           backgroundColor:
                             syncStatus === 'error'
                               ? '#EF4444'
-                              : partner?.isConnected
+                              : connectedNames.length > 0
                               ? '#10B981'
                               : '#60A5FA',
                         },
                       ]}
                     />
                     <Text style={styles.syncBadgeText}>
-                      {previewOverrides?.previewPartnerName || partner?.isConnected
-                        ? syncStatus === 'synced'
-                          ? `In sync with ${effectivePartnerName}`
-                          : syncStatus === 'syncing'
-                          ? `Syncing with ${effectivePartnerName}...`
-                          : 'Degraded sync'
-                        : 'Solo Session'}
+                      {musicSyncLabel(connectedNames, syncStatus)}
                     </Text>
                   </View>
 
@@ -2028,6 +2048,7 @@ function MusicTabInner({
                   late from their own Music tab. */}
               {isCurrentSourceActive &&
                 !previewOverrides &&
+                groupConnected &&
                 syncStatus === 'syncing' &&
                 currentSong &&
                 !isPlaying && (
@@ -2129,11 +2150,9 @@ function MusicTabInner({
                         {cleanHtmlEntities(currentSong.title)}
                       </Text>
                       <Text style={styles.addedByText} numberOfLines={1}>
-                        {currentSong.artist ? `${cleanHtmlEntities(currentSong.artist)} · ` : ''}
-                        Added by{' '}
-                        {previewOverrides?.previewPartnerName || partner?.isConnected
-                          ? effectivePartnerName
-                          : 'You'}
+                        {[cleanHtmlEntities(currentSong.artist || ''), addedBy]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </Text>
                     </View>
 

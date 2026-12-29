@@ -12,6 +12,27 @@
  *     cannot burn YouTube quota (PR #35 budget) or any network.
  */
 
+/** Player badge: who this phone is playing with, honestly. */
+export function musicSyncLabel(connectedNames: readonly string[], status: string): string {
+  if (connectedNames.length === 0) return 'Solo Session';
+  const who = connectedNames.length === 1 ? connectedNames[0] : 'the group';
+  if (status === 'synced') return `In sync with ${who}`;
+  if (status === 'syncing') return `Syncing with ${who}...`;
+  return status === 'error' ? 'Not in sync' : `Connected to ${who}`;
+}
+
+/** Null when the picker is unknown: no name is better than a wrong one. */
+export function addedByLabel(
+  addedByUserId: string | undefined,
+  myUserId: string | undefined,
+  others: ReadonlyArray<{ userId: string; displayName: string }>
+): string | null {
+  if (!addedByUserId) return null;
+  if (addedByUserId === myUserId) return 'Added by You';
+  const name = others.find((o) => o.userId === addedByUserId)?.displayName;
+  return name ? `Added by ${name}` : null;
+}
+
 export interface NowPlayingScrollInput {
   /** Card top within the scroll content (onLayout y + content padding). */
   cardY: number;

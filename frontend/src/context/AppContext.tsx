@@ -180,6 +180,7 @@ import {
   electionSilenceMs,
   HeldLease,
   shouldRepeatLeaseClaim,
+  handoverSuccessor,
   handshakeTimeoutDecision,
   leaseClaimAcceptable,
   markStarted,
@@ -208,6 +209,8 @@ export interface Song {
   source?: 'audius' | 'spotify' | 'youtube';
   uri?: string;
   youtubeVideoId?: string;
+  /** Who picked it. Set on this phone, never read from a payload. */
+  addedByUserId?: string;
 }
 
 export interface RouteProposalItem {
@@ -431,7 +434,7 @@ export interface AppState {
     expiresAtMs: number;
   } | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
-  navInvite: { fromName: string; at: number } | null;
+  navInvite: { fromName: string; fromUserId: string; at: number } | null;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
@@ -554,7 +557,11 @@ export type AppAction =
         decision: RouteVoteDecision;
       };
     }
-  | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
+  | {
+      type: 'SET_NAV_INVITE';
+      payload: { fromName: string; fromUserId: string; at: number } | null;
+    }
+  | { type: 'WITHDRAW_NAV_INVITE'; payload: string }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
   | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
@@ -1069,6 +1076,10 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_NAV_INVITE':
       return { ...state, navInvite: action.payload };
+    case 'WITHDRAW_NAV_INVITE':
+      return state.navInvite?.fromUserId === action.payload
+        ? { ...state, navInvite: null }
+        : state;
 
     case 'SET_ACCEPTED_ALTERNATIVE_ROUTE':
       return { ...state, acceptedAlternativeRoute: action.payload };
@@ -2612,11 +2623,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // control, thumbnail → auto-fetched beacon). Validate the
           // track identity strictly for its source and strip the
           // rest; a malformed identity rejects the invite outright.
-          const song = sanitizePartnerSong(rawSong);
-          if (!song) {
+          const cleanSong = sanitizePartnerSong(rawSong);
+          if (!cleanSong) {
             console.warn('[music] invite rejected: malformed partner track identity');
             return;
           }
+          const song = { ...cleanSong, addedByUserId: String(sourceUserId) };
           // A background-safe migration invite (PR #23): the sender
           // is keeping THIS song alive across a backgrounding, not
           // proposing a new one. Both flags must be present — a lone
@@ -4425,8 +4437,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'navigation_started' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        const fromName = payload.userName || 'Partner';
-        dispatch({ type: 'SET_NAV_INVITE', payload: { fromName, at: Date.now() } });
+        const fromName = rosterNameFor(payload.sourceUserId, payload.userName || 'Partner');
+        dispatch({
+          type: 'SET_NAV_INVITE',
+          payload: { fromName, fromUserId: payload.sourceUserId, at: Date.now() },
+        });
         notify({
           id: payload.eventId || `nav-start-${Date.now()}`,
           type: 'route',
@@ -4446,22 +4461,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        // Clear any pending invite; never force-stop this device's own
-        // navigation — just let the user know.
-        dispatch({ type: 'SET_NAV_INVITE', payload: null });
+        const byName = rosterNameFor(payload.sourceUserId, payload.userName || 'Partner');
+        // Withdraw that driver's own invite; never force-stop this
+        // device's navigation — just let the user know.
+        dispatch({ type: 'WITHDRAW_NAV_INVITE', payload: payload.sourceUserId });
         notify({
           id: payload.eventId || `nav-stop-${Date.now()}`,
           type: 'route',
           priority: 'normal',
           title: 'Navigation Stopped',
-          message: `${payload.userName || 'Partner'} stopped navigation.`,
+          message: `${byName} stopped navigation.`,
           duration: 4000,
         });
         interruptionEvent(
           'route_changed',
           'stopped navigation',
           payload.eventId || `nav-stop:${Date.now()}`,
-          { actorId: payload.sourceUserId, actorName: payload.userName }
+          { actorId: payload.sourceUserId, actorName: byName }
         );
       });
 
@@ -6407,10 +6423,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         eventId &&
         musicRef.current.tickAuthorityUserId === user.id
       ) {
-        const successor = participantsRef.current.find(
-          (r) => r.userId !== user.id
+        const successorId = handoverSuccessor(
+          participantsRef.current,
+          user.id,
+          Date.now()
         );
-        if (successor) {
+        if (successorId) {
           channel
             .send({
               type: 'broadcast',
@@ -6419,12 +6437,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 eventId,
                 songId: song.id,
                 fromUserId: user.id,
-                toUserId: successor.userId,
+                toUserId: successorId,
                 serverTimestamp: Date.now() + clockOffsetMsRef.current,
               },
             })
             .catch(() => {});
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successor.userId });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successorId });
           lastAuthorityTickAtRef.current = Date.now();
         }
       }
