@@ -191,7 +191,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     );
     assert.ok(vibe.includes("if (result !== 'ok')"), 'broadcast failure reported');
     assert.ok(
-      vibe.includes('lastVibeSentAtRef.current = 0;'),
+      (vibe.match(/vibeRepeatRef\.current\.failed\(/g) || []).length === 2,
       'failed send clears the cooldown so an immediate retry lands'
     );
     assert.ok(vibe.includes('return true;'), 'cooldown tap counts as accepted (sheet closes)');

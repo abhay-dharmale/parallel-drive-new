@@ -878,7 +878,11 @@ export async function restorePurchases(): Promise<{
     return {
       isPro: ent.isPro,
       entitlement: ent,
-      error: ent.isPro ? undefined : 'Purchases are not available in this build yet.',
+      error: ent.isPro
+        ? undefined
+        : server
+          ? 'No active Pro found for this phone. If you just paid, wait a minute and try again.'
+          : 'Could not check your purchases. Check your connection and try again.',
     };
   }
   try {

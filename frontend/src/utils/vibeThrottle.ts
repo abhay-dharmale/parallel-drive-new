@@ -41,3 +41,31 @@ export function createVibeThrottle(
     },
   };
 }
+
+/**
+ * Send side: a double tap sends once, but a different vibe (or the
+ * same one to someone else) is a new message and always goes out.
+ */
+export interface VibeRepeatGuard {
+  isRepeat(emoji: string, targetUserId: string | null, nowMs: number): boolean;
+  sent(emoji: string, targetUserId: string | null, nowMs: number): void;
+  failed(emoji: string, targetUserId: string | null): void;
+}
+
+export function createVibeRepeatGuard(windowMs = 2000): VibeRepeatGuard {
+  const sentAt = new Map<string, number>();
+  const keyOf = (emoji: string, target: string | null) => `${emoji}|${target ?? ''}`;
+  return {
+    isRepeat(emoji, targetUserId, nowMs) {
+      const at = sentAt.get(keyOf(emoji, targetUserId));
+      return at !== undefined && nowMs - at < windowMs;
+    },
+    sent(emoji, targetUserId, nowMs) {
+      for (const [key, at] of sentAt) if (nowMs - at >= windowMs) sentAt.delete(key);
+      sentAt.set(keyOf(emoji, targetUserId), nowMs);
+    },
+    failed(emoji, targetUserId) {
+      sentAt.delete(keyOf(emoji, targetUserId));
+    },
+  };
+}

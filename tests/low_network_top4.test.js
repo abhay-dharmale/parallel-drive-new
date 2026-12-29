@@ -189,7 +189,8 @@ test('PR #42 low-network top-4', async (t) => {
     assert.ok(ctx.includes('clockJitterMsRef.current'), 'jitter feeds margin + drift');
     assert.ok(ctx.includes('driftCorrection({'), 'drift policy in tick handler');
     assert.ok(ctx.includes('audioService.setRate(1)'), 'nudge rate reset');
-    assert.ok(ctx.includes('partnerGapM: proximity.distanceMeters'), 'gap feeds cadence');
+    assert.ok(ctx.includes('gapM: proximity.distanceMeters'), 'gap feeds cadence');
+    assert.ok(ctx.includes('nearestGapMeters('), 'nearest driver decides');
     const map = readSrc('frontend/src/components/DriveMap.tsx');
     assert.ok(map.includes('deadReckonedPosition'), 'puck dead-reckoned in DriveMap');
     assert.ok(map.includes('partnerMarkerPos'), 'marker uses display position');

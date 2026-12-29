@@ -140,6 +140,7 @@ import {
   theirsViewOnlyToast,
 } from '../utils/partnerRoute';
 import { finalApproach, navigateIconRotationDeg } from '../utils/heading';
+import { createVibeRepeatGuard } from '../utils/vibeThrottle';
 import { useDeviceHeading } from '../hooks/useDeviceHeading';
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
 import { useTapGuard } from '../hooks/useTapGuard';
@@ -759,23 +760,23 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // The "You" overlay stays optimistic (it is the send
   // confirmation), but it no longer shows when there is no channel
   // to send on at all.
-  const lastVibeSentAtRef = useRef(0);
+  const vibeRepeatRef = useRef(createVibeRepeatGuard());
   const handleSendDriverVibe = useCallback(
     async (
       emoji: string,
       _label: string,
       targetUserId?: string | null
     ): Promise<boolean> => {
-      // Send-side cooldown: rapid-fire vibe taps used to broadcast —
-      // and buzz/sound the partner's phone — once per tap. One vibe
-      // per 2s is plenty for a human signal and immune to tap spam.
+      // Send-side cooldown: rapid-fire taps on one vibe used to
+      // buzz the partner's phone once per tap. Only that repeat is
+      // held back; the receiver limits bursts of different vibes.
       // A tap inside the cooldown counts as accepted (a vibe just
       // went out; its overlay is the confirmation), so the sheet
       // still closes instead of erroring.
       const nowMs = Date.now();
-      if (nowMs - lastVibeSentAtRef.current < 2000) return true;
+      if (vibeRepeatRef.current.isRepeat(emoji, targetUserId ?? null, nowMs)) return true;
       if (!channel) return false;
-      lastVibeSentAtRef.current = nowMs;
+      vibeRepeatRef.current.sent(emoji, targetUserId ?? null, nowMs);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       // No sound on send — the vibe cue plays only on the receiving
       // device (AppContext vibe handlers). Haptics remain as send feedback.
@@ -794,12 +795,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         if (result !== 'ok') {
           // Let an immediate retry through instead of eating it in
           // the cooldown of a vibe that never landed.
-          if (lastVibeSentAtRef.current === nowMs) lastVibeSentAtRef.current = 0;
+          vibeRepeatRef.current.failed(emoji, targetUserId ?? null);
           return false;
         }
         return true;
       } catch {
-        if (lastVibeSentAtRef.current === nowMs) lastVibeSentAtRef.current = 0;
+        vibeRepeatRef.current.failed(emoji, targetUserId ?? null);
         return false;
       }
     },
