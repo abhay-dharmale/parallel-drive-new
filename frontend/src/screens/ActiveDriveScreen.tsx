@@ -132,6 +132,8 @@ import {
   theirsViewBannerText,
   theirsViewOnlyToast,
 } from '../utils/partnerRoute';
+import { finalApproach } from '../utils/heading';
+import { useDeviceHeading } from '../hooks/useDeviceHeading';
 import { usePartnerRoute } from '../hooks/usePartnerRoute';
 import { useTapGuard } from '../hooks/useTapGuard';
 import { newEventId } from '../utils/eventId';
@@ -1291,6 +1293,21 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   const effectiveDistance = previewOverrides?.distanceMeters ?? rawDistance;
   const effectiveElapsedSeconds = previewOverrides?.elapsedSeconds ?? 0;
+
+  // Real facing direction (gyro/compass): arrow faces where the
+  // phone faces standing/walking; GPS course takes over driving.
+  // Subscribed only while the drive screen is visible.
+  const deviceHeading = useDeviceHeading({
+    enabled: appActive && (activeTab === 'drive' || isNavigating),
+    gpsCourseDeg: myLocation?.heading,
+    speedMps: myLocation?.speed,
+  });
+  const meetFinalApproach = finalApproach({
+    me: myLocation,
+    partnerExact: partnerMapLocation,
+    myHeadingDeg: deviceHeading.headingDeg,
+    myAccuracyMeters: myLocation?.accuracy,
+  });
 
   // Partner-route fetching pauses when nobody can see it and it is
   // not guiding: background, music tab, destination modal (D13).
@@ -2798,6 +2815,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               pucks={groupPucks}
               onPuckPress={handlePuckPress}
               partnerRouteColor={selectedColor}
+              heading={deviceHeading.headingDeg}
               partnerProximity={partner?.proximity}
               partnerName={activePartnerName}
               destination={myDestination}
@@ -2956,6 +2974,53 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 >
                   <AppIcon name="close" size={13} color={colors.onSurfaceVariant} />
                 </TouchableOpacity>
+              </View>
+            )}
+            {partnerMapMode === 'meet' && meetFinalApproach.active && (
+              <View
+                style={[
+                  styles.finalApproachChip,
+                  isNavigating && !navMinimized
+                    ? { top: Math.max(insets.top, 24) + 166 }
+                    : null,
+                  {
+                    backgroundColor: isDark
+                      ? 'rgba(15, 23, 42, 0.94)'
+                      : 'rgba(255, 255, 255, 0.96)',
+                    borderColor: colors.line,
+                  },
+                ]}
+                accessibilityLabel={
+                  meetFinalApproach.direction
+                    ? `${activePartnerName} is ${formatDistanceDisplay(meetFinalApproach.distanceMeters ?? 0)}, ${meetFinalApproach.direction}`
+                    : `${activePartnerName} is ${formatDistanceDisplay(meetFinalApproach.distanceMeters ?? 0)} away`
+                }
+              >
+                <View
+                  style={{
+                    transform: [
+                      {
+                        rotate: `${meetFinalApproach.relativeDeg ?? 0}deg`,
+                      },
+                    ],
+                    opacity: meetFinalApproach.relativeDeg == null ? 0.35 : 1,
+                  }}
+                >
+                  <AppIcon name="navigate" size={20} color="#F59E0B" />
+                </View>
+                <Text
+                  style={[styles.partnerRouteChipText, { color: colors.onSurface }]}
+                  numberOfLines={1}
+                >
+                  {formatDistanceDisplay(meetFinalApproach.distanceMeters ?? 0)}
+                  {meetFinalApproach.direction
+                    ? ` · ${meetFinalApproach.direction}`
+                    : ''}
+                  {meetFinalApproach.weakGps ? ' · GPS weak' : ''}
+                  {deviceHeading.needsCalibration
+                    ? ' · wave phone in a figure-8 to calibrate compass'
+                    : ''}
+                </Text>
               </View>
             )}
             {!myLocation && (
@@ -4429,6 +4494,20 @@ const styles = StyleSheet.create({
     maxWidth: '72%',
     zIndex: 30,
     elevation: 8,
+  },
+  finalApproachChip: {
+    position: 'absolute',
+    top: 62,
+    left: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 20,
+    borderWidth: 1,
+    maxWidth: '86%',
+    zIndex: 30,
   },
   partnerRouteChipDot: {
     width: 8,

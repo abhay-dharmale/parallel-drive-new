@@ -12,7 +12,7 @@
  * honestly — never a fake checkout.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Modal,
   View,
@@ -33,7 +33,7 @@ import {
   resetProStatus,
   restorePurchases,
 } from '../services/purchaseService';
-import { ProPackageId, planTripPass } from '../utils/tripPass';
+import { ProPackageId } from '../utils/tripPass';
 import AppIcon from './AppIcon';
 
 // Placeholder legal URLs — replace with the published pages before
@@ -47,8 +47,6 @@ interface Props {
   onSuccess: () => void;
   onResetFree?: () => void;
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function fmtDate(ms: number): string {
   return new Date(ms).toLocaleDateString('en-IN', {
@@ -73,9 +71,6 @@ export default function ProPaywallModal({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusOk, setStatusOk] = useState(false);
   const [alreadyProUntil, setAlreadyProUntil] = useState<number | null>(null);
-  // Trip picker: start offset from today + trip length in days.
-  const [startOffset, setStartOffset] = useState(0);
-  const [tripLength, setTripLength] = useState(7);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scheduleClose = useCallback(() => {
@@ -113,27 +108,10 @@ export default function ProPaywallModal({
     };
   }, [visible]);
 
-  const plan = useMemo(() => {
-    if (!visible) {
-      return { error: 'Pick your trip dates.' } as const;
-    }
-    const now = Date.now();
-    return planTripPass(
-      now + startOffset * DAY_MS,
-      now + (startOffset + tripLength - 1) * DAY_MS,
-      now
-    );
-  }, [startOffset, tripLength, visible]);
-
-  const suggested = 'purchases' in plan ? plan.purchases : [];
   const selected = packages.find((p) => p.identifier === selectedId);
   // Web checkout needs no store package: the backend order call is
   // the availability check and answers honestly when paused.
   const canBuy = Boolean(selected) && !loading && !restoring;
-
-  const applySuggestion = useCallback(() => {
-    if (suggested.length > 0) setSelectedId(suggested[0]);
-  }, [suggested]);
 
   const handlePurchase = async () => {
     if (!selected || !canBuy) return;
@@ -180,40 +158,6 @@ export default function ProPaywallModal({
     scheduleClose();
   };
 
-  const stepper = (
-    label: string,
-    value: string,
-    onMinus: () => void,
-    onPlus: () => void,
-    minusLabel: string,
-    plusLabel: string
-  ) => (
-    <View style={styles.stepperRow}>
-      <Text style={[styles.stepperLabel, { color: colors.onSurfaceVariant }]}>{label}</Text>
-      <View style={styles.stepperControls}>
-        <TouchableOpacity
-          onPress={onMinus}
-          hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
-          style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
-          accessibilityRole="button"
-          accessibilityLabel={minusLabel}
-        >
-          <Text style={[styles.stepBtnText, { color: colors.onSurface }]}>−</Text>
-        </TouchableOpacity>
-        <Text style={[styles.stepperValue, { color: colors.onSurface }]}>{value}</Text>
-        <TouchableOpacity
-          onPress={onPlus}
-          hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
-          style={[styles.stepBtn, { borderColor: colors.line, backgroundColor: colors.surfaceContainer }]}
-          accessibilityRole="button"
-          accessibilityLabel={plusLabel}
-        >
-          <Text style={[styles.stepBtnText, { color: colors.onSurface }]}>+</Text>
-        </TouchableOpacity>
-      </View>
-    </View>
-  );
-
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.backdrop}>
@@ -245,64 +189,7 @@ export default function ProPaywallModal({
           </View>
 
           <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-            {/* Trip date picker → tier suggestion */}
-            <View
-              style={[
-                styles.tripCard,
-                { backgroundColor: colors.surfaceContainer, borderColor: colors.line },
-              ]}
-            >
-              <Text style={[styles.tripTitle, { color: colors.onSurface }]}>
-                Going on a trip?
-              </Text>
-              {stepper(
-                'Starts',
-                startOffset === 0 ? 'Today' : fmtDate(Date.now() + startOffset * DAY_MS),
-                () => setStartOffset((v) => Math.max(0, v - 1)),
-                () => setStartOffset((v) => Math.min(60, v + 1)),
-                'Trip starts a day earlier',
-                'Trip starts a day later'
-              )}
-              {stepper(
-                'Length',
-                `${tripLength} day${tripLength === 1 ? '' : 's'}`,
-                () => setTripLength((v) => Math.max(1, v - 1)),
-                () => setTripLength((v) => Math.min(30, v + 1)),
-                'One day shorter',
-                'One day longer'
-              )}
-              {'error' in plan ? (
-                <Text style={[styles.tripHint, { color: colors.error }]}>{plan.error}</Text>
-              ) : (
-                <>
-                  <Text style={[styles.tripHint, { color: colors.onSurfaceVariant }]}>
-                    {plan.tripDays}-day trip →{' '}
-                    {plan.purchases
-                      .map((id) => (id === 'trip_1w' ? '1-week pass' : '3-day pass'))
-                      .join(' + ')}{' '}
-                    (₹{plan.totalInr} list). Bought today, Pro runs until{' '}
-                    {fmtDate(plan.expiryMs)}. {plan.hint}
-                    {plan.purchases.length > 1
-                      ? ' Buy the first pass now, top up with the second any time — days stack.'
-                      : ''}
-                    {plan.tripDays > 14
-                      ? ' For trips this long, Monthly is usually cheaper.'
-                      : ''}
-                  </Text>
-                  <TouchableOpacity
-                    onPress={applySuggestion}
-                    accessibilityRole="button"
-                    accessibilityLabel="Select the suggested Trip Pass"
-                  >
-                    <Text style={[styles.suggestLink, { color: colors.cobalt }]}>
-                      Select suggested pass
-                    </Text>
-                  </TouchableOpacity>
-                </>
-              )}
-            </View>
-
-            {/* Plans */}
+            {/* Plans — direct pick; Pro starts on verified payment */}
             <View style={styles.packagesContainer}>
               {packages.map((pkg) => {
                 const isSelected = selectedId === pkg.identifier;
@@ -512,33 +399,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.md,
   },
   content: { paddingHorizontal: Spacing.lg },
-  tripCard: {
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
-    padding: Spacing.md,
-    marginVertical: Spacing.sm,
-    gap: Spacing.sm,
-  },
-  tripTitle: { fontSize: 15, fontWeight: '700' },
-  stepperRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  stepperLabel: { fontSize: 13, fontWeight: '600' },
-  stepperControls: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
-  stepBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: BorderRadius.full,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  stepBtnText: { fontSize: 18, fontWeight: '700', lineHeight: 20 },
-  stepperValue: { fontSize: 14, fontWeight: '700', minWidth: 84, textAlign: 'center' },
-  tripHint: { fontSize: 12, lineHeight: 17 },
-  suggestLink: { fontSize: 13, fontWeight: '700' },
   packagesContainer: { gap: Spacing.sm, marginVertical: Spacing.md },
   packageCard: {
     borderRadius: BorderRadius.lg,

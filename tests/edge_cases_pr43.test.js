@@ -32,7 +32,9 @@ test('PR #43 ProPaywallModal and screens: dark-mode contrast, timer cleanup, unm
   const paywall = readSrc('frontend/src/components/ProPaywallModal.tsx');
   assert.match(paywall, /isDark\s*\?\s*colors\.mint\s*:\s*colors\.moss/);
   assert.match(paywall, /closeTimerRef/);
-  assert.match(paywall, /if \(!visible\)\s*\{\s*return\s*\{\s*error:/);
+  // 2026-12-29: choose-date stepper removed — plans are direct.
+  assert.ok(!paywall.includes('Going on a trip?'));
+  assert.match(paywall, /if \(!visible\)/);
 
   for (const rel of [
     'frontend/src/components/MusicTab.tsx',
