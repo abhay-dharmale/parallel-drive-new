@@ -23,7 +23,7 @@ test('Sync recovery (PR-2 zombie channel)', async (t) => {
     assert.ok(ctx.includes("event: 'sync_probe'"), 'timed socket probe');
     assert.ok(ctx.includes('CHANNEL_PROBE_TIMEOUT_MS'), 'probe budget');
     assert.ok(ctx.includes("payload: 'weak'"), 'honest resyncing state, never false live');
-    assert.ok(ctx.includes('partnerBroadcastRxAtRef.current = 0'), 'partner re-seed poll forced');
+    assert.ok(ctx.includes('fixReceivedAtRef.current.clear()'), 'partner re-seed poll forced');
   });
 
   await t.test('heartbeat session-scoped: generation guard, cannot die with channel', () => {

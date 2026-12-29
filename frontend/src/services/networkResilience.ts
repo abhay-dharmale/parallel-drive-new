@@ -78,6 +78,21 @@ export function shouldPollPersistedPartnerLocation(
   return nowMs - lastBroadcastRxAtMs >= PERSISTED_POLL_SKIP_FRESH_MS;
 }
 
+/**
+ * Group drives: which members need their stored position read. One
+ * shared receipt time let any broadcasting member hide the fact that
+ * another had gone silent, whose stored position was then never read.
+ */
+export function membersNeedingStoredFix(
+  memberIds: readonly string[],
+  receivedAtMs: ReadonlyMap<string, number>,
+  nowMs: number
+): string[] {
+  return memberIds.filter((id) =>
+    shouldPollPersistedPartnerLocation(nowMs, receivedAtMs.get(id) ?? 0)
+  );
+}
+
 export function heartbeatDelayMs(
   consecutiveFailures: number,
   rand: () => number = Math.random

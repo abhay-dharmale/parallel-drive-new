@@ -408,6 +408,26 @@ export function distanceMetersBetween(
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+/**
+ * Metres to the nearest other driver: sets how often I send my
+ * position. `latest` overrides one member's stored position with a
+ * distance measured just now.
+ */
+export function nearestGapMeters(
+  me: { latitude: number; longitude: number } | null | undefined,
+  others: readonly Pick<ParticipantRecord, 'userId' | 'location'>[],
+  latest?: { userId: string | null; gapM: number } | null
+): number | null {
+  let nearest = latest ? latest.gapM : Infinity;
+  if (me) {
+    for (const member of others) {
+      if (!member.location || member.userId === latest?.userId) continue;
+      nearest = Math.min(nearest, distanceMetersBetween(me, member.location));
+    }
+  }
+  return Number.isFinite(nearest) ? nearest : null;
+}
+
 export function formatParticipantDistance(meters: number): string {
   if (!Number.isFinite(meters)) return '';
   if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
