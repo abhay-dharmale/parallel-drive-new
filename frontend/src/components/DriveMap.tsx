@@ -613,7 +613,11 @@ function DriveMapComponent({
     }
   }, []);
 
-  const effectiveHeading = heading ?? (myLocation as any)?.heading ?? null;
+  // null = facing is unknown right now: a plain dot, never the GPS
+  // course from before I stopped. Only a caller that passes no
+  // heading at all gets the course.
+  const effectiveHeading: number | null =
+    heading !== undefined ? heading : (myLocation as any)?.heading ?? null;
   const hasHeading = typeof effectiveHeading === 'number' && !isNaN(effectiveHeading);
 
   const styleUrl =
@@ -672,7 +676,7 @@ function DriveMapComponent({
           center: [myLocation.longitude, myLocation.latitude],
           zoom: 17.5,
           pitch: 50,
-          bearing: effectiveHeading ?? 0,
+          bearing: effectiveHeading ?? lastNavCamRef.current?.bearing ?? 0,
           duration: 700,
         });
       } else if (typeof cam.setCamera === 'function') {
@@ -680,7 +684,7 @@ function DriveMapComponent({
           centerCoordinate: [myLocation.longitude, myLocation.latitude],
           zoomLevel: 17.5,
           pitch: 50,
-          heading: effectiveHeading ?? 0,
+          heading: effectiveHeading ?? lastNavCamRef.current?.bearing ?? 0,
           animationDuration: 700,
         });
       }
@@ -840,8 +844,9 @@ function DriveMapComponent({
     if (userCameraRef.current) return;
     const cam = cameraRef.current;
     if (!cam) return;
-    const bearing = effectiveHeading ?? 0;
     const last = lastNavCamRef.current;
+    // Facing lost for a moment: keep the map as it is turned.
+    const bearing = effectiveHeading ?? last?.bearing ?? 0;
     if (last) {
       const dLat = (ownMarkerPos.latitude - last.lat) * 110540;
       const dLng =

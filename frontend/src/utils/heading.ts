@@ -16,7 +16,7 @@
  *                              user asked: arrow faces exactly
  *                              where I am facing.
  *   compass unusable           GPS course if moving at all,
- *   (accuracy -1 / very poor,  else null (plain dot, no lying
+ *   (accuracy level 0:         else null (plain dot, no lying
  *    magnetic interference)    arrow).
  *
  * Compass samples are smoothed on the circle (359°→1° is +2°, not
@@ -31,7 +31,7 @@ export interface CompassSample {
   trueHeading: number;
   /** Magnetic heading; always present on Android. */
   magHeading: number;
-  /** Degrees of error estimate; -1 = unknown/unusable. */
+  /** Calibration LEVEL, not degrees: 3 high, 2 medium, 1 low, 0 none. */
   accuracy: number;
 }
 
@@ -46,10 +46,13 @@ export interface ResolvedHeading {
 
 /** At/above this speed GPS course is trustworthy and preferred. */
 export const GPS_COURSE_MIN_SPEED_MPS = 3;
-/** Compass error above this is interference, not facing. */
-export const COMPASS_MAX_ACCURACY_DEG = 35;
-/** Compass error above this: show it, but ask for calibration. */
-export const COMPASS_CALIBRATE_ACCURACY_DEG = 20;
+/** Below this level the reading is interference, not facing. */
+export const COMPASS_MIN_LEVEL = 1;
+/** Below this level: show it, but ask for calibration. */
+export const COMPASS_GOOD_LEVEL = 2;
+/** Time between arrow updates while it is still turning. */
+export const HEADING_STEP_MS = 60;
+const HEADING_DEADBAND_DEG = 1.5;
 
 export function normalizeDeg(deg: number): number {
   return ((deg % 360) + 360) % 360;
@@ -69,7 +72,7 @@ export function angleDeltaDeg(from: number, to: number): number {
 export function smoothHeadingDeg(
   prev: number | null,
   next: number,
-  deadbandDeg = 1.5
+  deadbandDeg = HEADING_DEADBAND_DEG
 ): number {
   const target = normalizeDeg(next);
   if (prev == null || !isFinite(prev)) return target;
@@ -79,21 +82,91 @@ export function smoothHeadingDeg(
   return normalizeDeg(prev + delta * alpha);
 }
 
+export interface HeadingFollower {
+  /** Newest compass heading; null = compass unusable, stop. */
+  push: (headingDeg: number | null) => void;
+  current: () => number | null;
+  stop: () => void;
+}
+
+/**
+ * Follows the compass until the turn is finished. Android only sends
+ * a sample when the phone has turned another ~2°, so smoothing once
+ * per sample left the arrow 10-20° short after every quick turn,
+ * for as long as the phone was then held still.
+ */
+export function createHeadingFollower(
+  onStep: (headingDeg: number) => void,
+  clock: {
+    now: () => number;
+    set: (fn: () => void, ms: number) => unknown;
+    clear: (timer: unknown) => void;
+  } = {
+    now: () => Date.now(),
+    set: (fn, ms) => setTimeout(fn, ms),
+    clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  }
+): HeadingFollower {
+  let target: number | null = null;
+  let smoothed: number | null = null;
+  let timer: unknown = null;
+  let lastStepAt = -Infinity;
+
+  const stopTimer = () => {
+    if (timer !== null) clock.clear(timer);
+    timer = null;
+  };
+  const step = () => {
+    timer = null;
+    if (target === null) return;
+    lastStepAt = clock.now();
+    smoothed = smoothHeadingDeg(smoothed, target);
+    if (Math.abs(angleDeltaDeg(smoothed, target)) > HEADING_DEADBAND_DEG) {
+      timer = clock.set(step, HEADING_STEP_MS);
+    }
+    onStep(smoothed);
+  };
+  const stop = () => {
+    stopTimer();
+    target = null;
+    smoothed = null;
+  };
+  return {
+    push(headingDeg) {
+      if (headingDeg === null) {
+        stop();
+        return;
+      }
+      target = headingDeg;
+      if (timer !== null) return;
+      const wait = HEADING_STEP_MS - (clock.now() - lastStepAt);
+      // A clock set back must not hold the arrow still.
+      if (wait > 0 && wait <= HEADING_STEP_MS) timer = clock.set(step, wait);
+      else step();
+    },
+    current: () => smoothed,
+    stop,
+  };
+}
+
 /** Compass heading from a raw sample, or null when unusable. */
 export function compassHeadingDeg(sample: CompassSample | null): {
   headingDeg: number | null;
   needsCalibration: boolean;
 } {
   if (!sample) return { headingDeg: null, needsCalibration: false };
-  const raw =
-    typeof sample.trueHeading === 'number' && sample.trueHeading >= 0
-      ? sample.trueHeading
-      : sample.magHeading;
-  if (typeof raw !== 'number' || !isFinite(raw) || raw < 0) {
+  // Exactly -1 = not known yet. Other small negatives are real: just
+  // west of north, once the local declination has been added.
+  const hasTrue =
+    typeof sample.trueHeading === 'number' &&
+    isFinite(sample.trueHeading) &&
+    sample.trueHeading !== -1;
+  const raw = hasTrue ? sample.trueHeading : sample.magHeading;
+  if (typeof raw !== 'number' || !isFinite(raw) || raw === -1) {
     return { headingDeg: null, needsCalibration: true };
   }
-  const acc = sample.accuracy;
-  if (typeof acc === 'number' && (acc < 0 || acc > COMPASS_MAX_ACCURACY_DEG)) {
+  const level = sample.accuracy;
+  if (typeof level === 'number' && level < COMPASS_MIN_LEVEL) {
     // Magnetic interference (car body, magnets, indoors steel):
     // a wrong arrow is worse than no arrow.
     return { headingDeg: null, needsCalibration: true };
@@ -101,7 +174,7 @@ export function compassHeadingDeg(sample: CompassSample | null): {
   return {
     headingDeg: normalizeDeg(raw),
     needsCalibration:
-      typeof acc === 'number' && acc > COMPASS_CALIBRATE_ACCURACY_DEG,
+      typeof level === 'number' && level < COMPASS_GOOD_LEVEL,
   };
 }
 
