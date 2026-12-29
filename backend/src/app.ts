@@ -1,3 +1,4 @@
+import { PRIVACY_PAGE_HTML } from './privacyPage';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -282,7 +283,7 @@ app.get(['/join', '/join/:code'], (req, res) => {
     <a href="intent://join#Intent;scheme=paralleldrive;package=com.abhaydharmale.paralleldrive;end" class="btn">Open Parallel Drive</a>
     `
     }
-    <div class="privacy">Your exact location is never shown to your partner. Parallel Drive uses location data to calculate your relative distance and direction.</div>
+    <div class="privacy">Everyone in the drive can see your exact live location while the drive is active. Only join a drive with people you trust.</div>
   </div>
 
   <script>
@@ -310,6 +311,16 @@ app.get(['/join', '/join/:code'], (req, res) => {
   );
   res.setHeader('Cache-Control', 'no-store');
   res.send(html);
+});
+
+app.get('/privacy', (_req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  );
+  res.send(PRIVACY_PAGE_HTML);
 });
 
 // ─── ROUTES ──────────────────────────────────────────────────────────────────
