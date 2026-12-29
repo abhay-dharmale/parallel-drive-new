@@ -22,7 +22,7 @@ cd frontend/android
 # APK: app/build/outputs/apk/release/app-release.apk
 ```
 
-- [ ] ARM only: `unzip -l app-release.apk | grep lib/x86` prints nothing.
+- [ ] ARM only: `unzip -l app-release.apk | grep lib/x86` prints nothing. (v1.0.39 failed this: the file still held x86 libraries.)
 - [ ] Rename to `parallel-drive-vX.Y.Z.apk` (Obtainium-friendly, version in filename).
 - [ ] SHA-256 checksum:
 
@@ -61,6 +61,6 @@ SHA-256: `<checksum>`
 
 ### Known limits
 - No live-traffic ETAs (OpenStreetMap routing).
-- Pro (Spotify/YouTube sync) web checkout coming; free core + Audius music work now.
+- Spotify/YouTube sync needs Pro; the free core and Audius music work without it.
 - Android only, up to 5 cars. No shared song queue: someone picks the next song.
 ```
