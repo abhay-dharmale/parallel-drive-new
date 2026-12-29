@@ -225,4 +225,4 @@ Not separately tested: T-202, T-203, T-207, T-208. T-205 is in the device script
 
 ## Still open
 
-- S28: any member, not only the host, can extend a group drive or schedule its end. (An earlier version of this report wrongly described S28 as being about the destination.)
+- S28: closed by PR #70, only the host can extend a group drive or schedule its end. (An earlier version of this report wrongly described S28 as being about the destination.)
