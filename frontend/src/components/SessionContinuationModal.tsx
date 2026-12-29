@@ -15,6 +15,11 @@ interface SessionContinuationModalProps {
   remainingMinutes: number;
   onDecision: (action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now') => void;
   onDismiss: () => void;
+  // S28: extend / schedule-end is host-only at every drive size.
+  // Non-hosts see the prompt and the honest reason, buttons
+  // disabled — never a tap that the server then refuses.
+  isHost?: boolean;
+  hostName?: string;
 }
 
 export default function SessionContinuationModal({
@@ -22,6 +27,8 @@ export default function SessionContinuationModal({
   remainingMinutes,
   onDecision,
   onDismiss,
+  isHost = false,
+  hostName,
 }: SessionContinuationModalProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
 
@@ -70,17 +77,22 @@ export default function SessionContinuationModal({
             <Text style={{ fontWeight: '700', color: colors.primary }}>
               {Math.max(1, remainingMinutes)} min
             </Text>
-            . Either driver can extend or end the drive for both participants.
+            .{' '}
+            {isHost
+              ? 'As host, you can extend the drive or schedule its end.'
+              : `Only the host${hostName ? ` (${hostName})` : ''} can extend the drive or schedule its end — ask them to keep it going.`}
           </Text>
 
           {/* Action Buttons with comfortable >= 48dp touch targets */}
           <View style={styles.actions}>
             <TouchableOpacity
-              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary }]}
+              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary, opacity: isHost ? 1 : 0.45 }]}
               onPress={() => onDecision('keep_6h')}
+              disabled={!isHost}
               activeOpacity={0.8}
               accessibilityRole="button"
               accessibilityLabel="Keep session for another 6 hours"
+              accessibilityState={{ disabled: !isHost }}
             >
               <Text style={[styles.btnText, { color: colors.onPrimary }]}>
                 Keep for Another 6 Hours
@@ -97,12 +109,15 @@ export default function SessionContinuationModal({
                       ? colors.surfaceContainer
                       : colors.surfaceContainerLow,
                     borderColor: colors.outlineVariant,
+                    opacity: isHost ? 1 : 0.45,
                   },
                 ]}
                 onPress={() => onDecision('end_1h')}
+              disabled={!isHost}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel="End session in 1 hour"
+              accessibilityState={{ disabled: !isHost }}
               >
                 <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
                   End in 1 Hour
@@ -118,12 +133,15 @@ export default function SessionContinuationModal({
                       ? colors.surfaceContainer
                       : colors.surfaceContainerLow,
                     borderColor: colors.outlineVariant,
+                    opacity: isHost ? 1 : 0.45,
                   },
                 ]}
                 onPress={() => onDecision('end_2h')}
+              disabled={!isHost}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel="End session in 2 hours"
+              accessibilityState={{ disabled: !isHost }}
               >
                 <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
                   End in 2 Hours

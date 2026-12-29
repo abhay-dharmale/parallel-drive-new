@@ -117,7 +117,7 @@ test('T-021: a waiting drive joined while its timeout is being written stays ali
 test('T-021: a decision cannot revive an expired drive', async () => {
   const options = world({ lease_expires_at: iso(-1000) });
   await withApi(options, async (api) => {
-    const res = await api.call('POST', `/${ID}/decision`, 'm1', { action: 'keep_6h' });
+    const res = await api.call('POST', `/${ID}/decision`, 'host', { action: 'keep_6h' }); // S28: host-only
     assert.equal(res.status, 410);
     assert.equal(options.tables.sessions[0].status, 'ended');
   });
@@ -219,7 +219,7 @@ test('T-036 S24: outsiders cannot burn the budget members need to leave, end or 
     assert.ok(seen.every((r) => r.status === 403 || r.status === 429));
     assert.equal((await api.call('POST', `/${ID}/join-lock`, 'host', { locked: true })).status, 200);
     assert.equal((await api.call('POST', `/${ID}/leave`, 'm1', {})).status, 200);
-    assert.equal((await api.call('POST', `/${ID}/decision`, 'm1', { action: 'end_1h' })).status, 200);
+    assert.equal((await api.call('POST', `/${ID}/decision`, 'host', { action: 'end_1h' })).status, 200); // S28: host-only
     assert.equal((await api.call('PATCH', `/${ID}/end`, 'host', {})).status, 200);
   });
 });
@@ -228,12 +228,16 @@ test('T-036: members still share one bounded budget for group actions', async ()
   const options = world();
   options.tables.session_participants = ['host', 'm1', 'm2', 'm3', 'm4'].map(member);
   await withApi(options, async (api) => {
-    const res = await Promise.all(
-      ['host', 'm1', 'm2', 'm3', 'm4'].flatMap((u) =>
+    // S28: member extend/schedule attempts are refused 403
+    // NOT_HOST and, like other refusals, do not drain the
+    // group's shared budget — the host can still act after.
+    const refused = await Promise.all(
+      ['m1', 'm2', 'm3', 'm4'].flatMap((u) =>
         Array.from({ length: 30 }, () => api.call('POST', `/${ID}/decision`, u, { action: 'end_2h' }))
       )
     );
-    assert.equal(res.filter((r) => r.status === 200).length, 120);
+    assert.ok(refused.every((r) => r.status === 403 && r.body.code === 'NOT_HOST'));
+    assert.equal((await api.call('POST', `/${ID}/decision`, 'host', { action: 'end_2h' })).status, 200);
   });
 });
 

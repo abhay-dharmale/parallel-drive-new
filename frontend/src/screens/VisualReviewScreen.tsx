@@ -425,6 +425,7 @@ export default function VisualReviewScreen(): React.ReactElement {
             <ActiveDriveScreen navigation={mockNavigation as any} />
             <SessionContinuationModal
               visible={true}
+              isHost={true}
               remainingMinutes={28}
               onDecision={() => {}}
               onDismiss={() => {}}
