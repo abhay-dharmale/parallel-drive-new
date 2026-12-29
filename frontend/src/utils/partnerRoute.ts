@@ -43,6 +43,39 @@ export const TOGETHER_RELEASE_METERS = 150;
 /** My fix coarser than this must not trigger a meet refetch. */
 export const COARSE_ORIGIN_ACCURACY_METERS = 100;
 
+/**
+ * Near-partner final approach (2026-12-29): inside 300 m the old
+ * cadence (refetch after I move 100 m / partner 150 m, 15 s
+ * throttle) is useless — the whole remaining walk is smaller
+ * than one trigger. Bands tighten as we close in. The road route
+ * still targets the ~110 m-rounded partner point (provider
+ * privacy rule unchanged); the final metres are guided LOCALLY
+ * by the exact in-drive partner fix + bearing arrow, which never
+ * leaves the phone.
+ */
+export const FINAL_APPROACH_METERS = 300;
+export interface NearBand {
+  throttleMs: number;
+  myMoveMeters: number;
+  partnerMoveMeters: number;
+}
+export function nearBand(distanceToPartnerMeters: number | null): NearBand {
+  if (distanceToPartnerMeters != null && distanceToPartnerMeters <= 100) {
+    return { throttleMs: 3_000, myMoveMeters: 10, partnerMoveMeters: 10 };
+  }
+  if (
+    distanceToPartnerMeters != null &&
+    distanceToPartnerMeters <= FINAL_APPROACH_METERS
+  ) {
+    return { throttleMs: 5_000, myMoveMeters: 25, partnerMoveMeters: 25 };
+  }
+  return {
+    throttleMs: PARTNER_ROUTE_THROTTLE_MS,
+    myMoveMeters: MEET_MY_MOVE_METERS,
+    partnerMoveMeters: PARTNER_MOVE_METERS,
+  };
+}
+
 export function distanceMeters(a: LatLng, b: LatLng): number {
   const R = 6371000;
   const dLat = ((b.latitude - a.latitude) * Math.PI) / 180;
@@ -170,11 +203,12 @@ export function decidePartnerRouteFetch(args: {
     // the old journey is mislabelled from this instant (D4).
     return { action: 'fetch', reason: 'destination' };
   }
+  const band = nearBand(me != null ? distanceMeters(me, partner) : null);
   const partnerMoved =
-    distanceMeters(last.partner, partner) >= PARTNER_MOVE_METERS;
+    distanceMeters(last.partner, partner) >= band.partnerMoveMeters;
   const meMoved =
     mode === 'meet' && me != null &&
-    distanceMeters(last.origin, me) >= MEET_MY_MOVE_METERS;
+    distanceMeters(last.origin, me) >= band.myMoveMeters;
   if (!partnerMoved && !meMoved) return { action: 'skip' };
   if (
     meMoved && !partnerMoved &&
@@ -186,10 +220,10 @@ export function decidePartnerRouteFetch(args: {
     return { action: 'skip' };
   }
   const sinceFetch = now - last.fetchedAt;
-  if (sinceFetch < PARTNER_ROUTE_THROTTLE_MS) {
+  if (sinceFetch < band.throttleMs) {
     // Trailing edge: the caller schedules a refetch for when the
     // throttle expires, so movement-then-stop still catches up.
-    return { action: 'wait', retryInMs: PARTNER_ROUTE_THROTTLE_MS - sinceFetch };
+    return { action: 'wait', retryInMs: band.throttleMs - sinceFetch };
   }
   return { action: 'fetch', reason: 'moved' };
 }
@@ -626,3 +660,4 @@ export function parseJourneyIntent(
     return null;
   }
 }
+
