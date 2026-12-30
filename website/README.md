@@ -24,7 +24,7 @@ Notes:
 - Every later push to `main` that touches `website/` redeploys the site
   automatically. Pushes that don't touch it may still trigger a deploy of
   the same static files — harmless.
-- To update the download button when a new APK ships, edit the
-  `releases/tag/v1.0.36` links in `index.html` to the new tag.
+- Download links open the GitHub Releases list, not one version, so a
+  new APK needs no website change.
 - A custom domain can be attached later in the Vercel project settings;
   the domain itself would be a paid purchase, so only with explicit approval.
