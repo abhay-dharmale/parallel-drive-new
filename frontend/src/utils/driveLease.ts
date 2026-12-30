@@ -84,3 +84,55 @@ export function driveEndedByClockText(
       return null;
   }
 }
+
+/** Presence windows mirroring backend lib/participants.ts. */
+export const MEMBER_ONLINE_MS = 2 * MINUTE_MS;
+export const HOST_SILENT_MS = 10 * MINUTE_MS;
+
+export interface PresenceEntry {
+  userId: string;
+  role: 'host' | 'member';
+  lastSeenAt: string | null;
+}
+
+const seenMs = (entry: PresenceEntry | undefined): number | null => {
+  const ms = entry?.lastSeenAt ? Date.parse(entry.lastSeenAt) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/**
+ * Stand-in extend (client mirror of the backend rule): the host
+ * has been silent for over 10 minutes and this driver is an
+ * online member, inside the last-30-minutes prompt window. For
+ * "me", being on this screen is the online proof — my own roster
+ * lastSeen can lag a heartbeat behind a foreground return, and
+ * the server re-checks presence before it moves the lease. For
+ * another driver (broadcast guard) their roster lastSeen must be
+ * fresh. Unknown host presence fails closed.
+ */
+export function canStandInExtend(input: {
+  roster: PresenceEntry[];
+  userId: string | null | undefined;
+  nowMs: number;
+  endsAtMs?: number | null;
+  /** True when userId is this device's driver. */
+  isSelf?: boolean;
+}): boolean {
+  if (!input.userId) return false;
+  if (
+    input.endsAtMs !== undefined &&
+    (input.endsAtMs === null ||
+      input.endsAtMs - input.nowMs > PROMPT_LEAD_MS ||
+      input.endsAtMs <= input.nowMs)
+  ) {
+    return false;
+  }
+  const host = input.roster.find((r) => r.role === 'host');
+  const caller = input.roster.find((r) => r.userId === input.userId);
+  if (!host || !caller || host.userId === input.userId) return false;
+  const hostSeen = seenMs(host);
+  if (hostSeen === null || input.nowMs - hostSeen <= HOST_SILENT_MS) return false;
+  if (input.isSelf) return true;
+  const callerSeen = seenMs(caller);
+  return callerSeen !== null && input.nowMs - callerSeen <= MEMBER_ONLINE_MS;
+}

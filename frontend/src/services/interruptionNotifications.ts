@@ -37,7 +37,8 @@ export type InterruptionKind =
   | 'route_changed'
   | 'partner_ended'
   | 'vibe_message'
-  | 'music_stopped';
+  | 'music_stopped'
+  | 'lease_expiring';
 
 /** Member fix older than this = quiet. Matches PARTICIPANT_OFFLINE_MS
  *  (participants.ts): the puck already reads offline at 2min, so the
@@ -54,6 +55,9 @@ export const SYNC_LOST_MS = 30_000;
  *  inside that window from alerting, while still firing ~35s after
  *  the last success instead of 70-85s (emulator, 2026-12-25). */
 export const SYNC_LOST_CONFIRM_MS = 5_000;
+/** Background warning before the 6-hour lease limit: close enough
+ *  to act on, early enough to find the phone and extend. */
+export const LEASE_WARNING_LEAD_MS = 15 * 60_000;
 
 /** Android channel per kind: alerts interrupt, updates inform. */
 export const INTERRUPTION_CHANNELS = {
@@ -87,6 +91,7 @@ export const INTERRUPTION_COOLDOWN_MS: Record<InterruptionKind, number> = {
   partner_ended: 0, // deduped by session key instead
   vibe_message: 15_000,
   music_stopped: 60_000,
+  lease_expiring: 0, // deduped per end time instead
 };
 
 const ALERT_KINDS: ReadonlySet<InterruptionKind> = new Set([
@@ -94,6 +99,7 @@ const ALERT_KINDS: ReadonlySet<InterruptionKind> = new Set([
   'sync_lost',
   'partner_ended',
   'music_stopped',
+  'lease_expiring',
 ]);
 
 /** Kinds whose notices are per-driver: identifier carries the actor
@@ -307,6 +313,12 @@ export function interruptionNoticeContent(
         ? `Playback stopped: ${info}. Tap to open the drive.`
         : 'Music playback stopped. Tap to open the drive.';
       break;
+    case 'lease_expiring':
+      title = 'Drive ending soon';
+      body = info
+        ? `This drive ends at ${info}. Open Parallel Drive before then if you want to keep it going.`
+        : 'This drive ends in about 15 minutes. Open Parallel Drive before then if you want to keep it going.';
+      break;
   }
   if (summary) body = `${body} ${summary}.`;
   const isAggregate = kind === 'partner_quiet' && quietNames.length >= 2;
@@ -352,6 +364,7 @@ export class InterruptionNotificationPolicy {
   private syncLostNotified = false;
   private lastNotifiedAtMs = new Map<string, number>();
   private seenDedupeKeys = new Set<string>();
+  private leaseWarnedEndsAtMs = new Set<number>();
 
   /** Hot-path peek: is there a notified quiet episode for this
    *  member? Lets fix handlers skip recovery work entirely on the
@@ -367,6 +380,34 @@ export class InterruptionNotificationPolicy {
     this.syncLostNotified = false;
     this.lastNotifiedAtMs.clear();
     this.seenDedupeKeys.clear();
+    this.leaseWarnedEndsAtMs.clear();
+  }
+
+  /**
+   * 15-minutes-before-the-lease-limit warning, background only.
+   * Once per end time: extending moves the end, so the new end
+   * earns its own warning; repeated checks inside the window
+   * never re-fire. A foreground check (the extend prompt/modal
+   * owns that surface) does not consume the warning — backgrounding
+   * inside the window still alerts.
+   */
+  checkLeaseExpiring(input: {
+    nowMs: number;
+    foreground: boolean;
+    endsAtMs: number | null;
+    /** Clock label for the end, e.g. "21:40". */
+    endsAtLabel?: string | null;
+  }): InterruptionNotice | null {
+    if (input.foreground || input.endsAtMs === null) return null;
+    const remainingMs = input.endsAtMs - input.nowMs;
+    if (remainingMs <= 0 || remainingMs > LEASE_WARNING_LEAD_MS) return null;
+    if (this.leaseWarnedEndsAtMs.has(input.endsAtMs)) return null;
+    this.leaseWarnedEndsAtMs.add(input.endsAtMs);
+    return interruptionNoticeContent(
+      'lease_expiring',
+      null,
+      input.endsAtLabel ?? null
+    );
   }
 
   /**

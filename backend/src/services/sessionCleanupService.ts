@@ -49,7 +49,10 @@ export async function runSessionCleanup(): Promise<{
     }
 
     // 2. Expire active sessions whose lease_expires_at, max_expires_at, or scheduled_end_at has passed,
-    // or fallback if lifecycle timestamps are NULL (enforcing 6h lease / 24h absolute ceiling from created_at)
+    // or fallback if lifecycle timestamps are NULL (6h lease / 24h
+    // ceiling count from ACTIVATION, created_at only when the row
+    // was never stamped activated — same rule as lib/sessionExpiry
+    // and the cleanup_expired_sessions cron function).
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
 
@@ -58,7 +61,7 @@ export async function runSessionCleanup(): Promise<{
       .update({ status: 'ended', ended_at: nowIso, termination_reason: 'lease_expired' })
       .eq('status', 'active')
       .or(
-        `lease_expires_at.lte.${nowIso},max_expires_at.lte.${nowIso},scheduled_end_at.lte.${nowIso},created_at.lte.${twentyFourHoursAgo},and(lease_expires_at.is.null,created_at.lte.${sixHoursAgo})`
+        `lease_expires_at.lte.${nowIso},max_expires_at.lte.${nowIso},scheduled_end_at.lte.${nowIso},activated_at.lte.${twentyFourHoursAgo},and(activated_at.is.null,created_at.lte.${twentyFourHoursAgo}),and(lease_expires_at.is.null,activated_at.lte.${sixHoursAgo}),and(lease_expires_at.is.null,activated_at.is.null,created_at.lte.${sixHoursAgo})`
       )
       .select('id');
 

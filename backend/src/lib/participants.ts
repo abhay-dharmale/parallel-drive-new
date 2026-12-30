@@ -214,16 +214,79 @@ export function isSessionHost(
 }
 
 /**
- * Longest-present remaining member — the host successor when the
- * host leaves. Join order is (joinedAt, colour slot), the same
- * order the roster is presented in.
+ * Presence windows for host-silence decisions (2026-12-30). A
+ * member counts as online while their heartbeat (20s cadence) is
+ * no older than the roster's offline threshold; the host counts
+ * as silent once no heartbeat has landed for 10 minutes — long
+ * enough to ride out a tunnel, short enough that the drive can
+ * still be extended before its lease runs out.
+ */
+export const MEMBER_ONLINE_MS = 2 * 60 * 1000;
+export const HOST_SILENT_MS = 10 * 60 * 1000;
+
+export function isMemberOnline(
+  participant: Pick<SessionParticipant, 'lastSeenAt'> | null | undefined,
+  nowMs: number
+): boolean {
+  const seenMs = participant?.lastSeenAt
+    ? new Date(participant.lastSeenAt).getTime()
+    : NaN;
+  return Number.isFinite(seenMs) && nowMs - seenMs <= MEMBER_ONLINE_MS;
+}
+
+/**
+ * Stand-in extend: S28 keeps extend/schedule-end host-only, with
+ * one exception — when the host has been silent for over
+ * HOST_SILENT_MS, an online member may extend (keep_6h only;
+ * schedule-end stays host-only). Unknown host presence fails
+ * closed: no last_seen, no stand-in.
+ */
+export const STAND_IN_EXTEND_WINDOW_MS = 30 * 60 * 1000;
+
+export function canStandInExtend(input: {
+  roster: SessionParticipant[];
+  hostId: string;
+  userId: string;
+  nowMs: number;
+  /** When the drive currently ends. A stand-in may only extend
+   *  inside the prompt window (last 30 minutes): earlier, the
+   *  host may still return, and repeated stand-in taps from
+   *  several phones must not stack 6 hours each. */
+  endsAtMs?: number | null;
+}): boolean {
+  if (
+    input.endsAtMs !== undefined &&
+    (input.endsAtMs === null ||
+      input.endsAtMs - input.nowMs > STAND_IN_EXTEND_WINDOW_MS ||
+      input.endsAtMs <= input.nowMs)
+  ) {
+    return false;
+  }
+  if (input.userId === input.hostId) return false;
+  const host = input.roster.find((p) => p.userId === input.hostId);
+  const caller = input.roster.find((p) => p.userId === input.userId);
+  if (!host || !caller) return false;
+  const hostSeenMs = host.lastSeenAt ? new Date(host.lastSeenAt).getTime() : NaN;
+  if (!Number.isFinite(hostSeenMs)) return false;
+  if (input.nowMs - hostSeenMs <= HOST_SILENT_MS) return false;
+  return isMemberOnline(caller, input.nowMs);
+}
+
+/**
+ * Host successor when the host leaves: the longest-present
+ * ONLINE remaining member, so the drive is handed to a phone
+ * that is actually there; when nobody is online, the
+ * longest-present member (previous behaviour). Join order is
+ * (joinedAt, colour slot), the roster presentation order. The
+ * leave_session RPC implements the same rule in SQL.
  */
 export function pickHostSuccessor(
   roster: SessionParticipant[],
-  leavingUserId: string
+  leavingUserId: string,
+  nowMs: number = Date.now()
 ): SessionParticipant | null {
   const remaining = sortRoster(roster.filter((p) => p.userId !== leavingUserId));
-  return remaining[0] ?? null;
+  return remaining.find((p) => isMemberOnline(p, nowMs)) ?? remaining[0] ?? null;
 }
 
 /**

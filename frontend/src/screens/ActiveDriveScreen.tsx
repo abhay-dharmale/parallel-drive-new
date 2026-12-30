@@ -70,6 +70,7 @@ import {
   setCodeLocked,
 } from '../services/sessionGroup';
 import {
+  canStandInExtend,
   clockLabel,
   driveEndInfo,
   shouldPromptExtend,
@@ -1591,35 +1592,64 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // says it, and the prompt waits until the map is minimised.
   const [extendOpen, setExtendOpen] = useState(false);
   const answeredEndRef = useRef<number | null>(null);
-  const noticedEndRef = useRef<number | null>(null);
+  const answeredStandInRef = useRef<number | null>(null);
+  const noticedEndRef = useRef<string | null>(null);
   const hostName = rosterOthers.find((r) => r.role === 'host')?.displayName;
   const driveEnd = appState.session ? driveEndInfo(appState.session, nowTick) : null;
+  // Host silent >10min: an online member may extend (server
+  // re-checks). Recomputed on the freshness tick, so eligibility
+  // appears as the silence crosses 10 minutes.
+  const standInExtend =
+    !isHost &&
+    canStandInExtend({
+      roster: appState.participants,
+      userId: myUserId,
+      nowMs: nowTick,
+      endsAtMs: driveEnd?.endsAtMs ?? null,
+      isSelf: true,
+    });
   const extendDue = shouldPromptExtend(driveEnd, answeredEndRef.current);
   const driveEndsAtMs = driveEnd?.endsAtMs ?? null;
   const guidanceFullScreen = isNavigating && !navMinimized;
   useEffect(() => {
-    if (!extendDue || driveEndsAtMs === null || !appActive || previewOverrides) return;
+    // A non-host may see the prompt before the host has been
+    // silent 10 minutes (buttons disabled); when eligibility
+    // arrives for the same end time, ask once more — now with a
+    // working Extend button.
+    const standInDue =
+      standInExtend && answeredStandInRef.current !== driveEndsAtMs;
+    if (
+      (!extendDue && !standInDue) ||
+      driveEndsAtMs === null ||
+      !appActive ||
+      previewOverrides
+    ) {
+      return;
+    }
     if (guidanceFullScreen) {
-      if (noticedEndRef.current === driveEndsAtMs) return;
-      noticedEndRef.current = driveEndsAtMs;
+      const noticeKey = `${driveEndsAtMs}:${standInExtend ? 'stand-in' : 'plain'}`;
+      if (noticedEndRef.current === noticeKey) return;
+      noticedEndRef.current = noticeKey;
       notify({
         id: `drive-ending-${driveEndsAtMs}`,
         type: 'session',
         priority: 'high',
         title: `Drive ends at ${clockLabel(driveEndsAtMs)}`,
-        message: isHost
-          ? 'When it is safe, minimise the map to extend it.'
-          : `Only the host${hostName ? ` (${hostName})` : ''} can extend it.`,
+        message:
+          isHost || standInExtend
+            ? 'When it is safe, minimise the map to extend it.'
+            : `Only the host${hostName ? ` (${hostName})` : ''} can extend it.`,
         duration: 6000,
       });
       return;
     }
     if (endConfirmOpen) return;
     answeredEndRef.current = driveEndsAtMs;
+    if (standInExtend) answeredStandInRef.current = driveEndsAtMs;
     setExtendOpen(true);
   }, [
     extendDue, driveEndsAtMs, appActive, previewOverrides,
-    guidanceFullScreen, endConfirmOpen, isHost, hostName, notify,
+    guidanceFullScreen, endConfirmOpen, isHost, standInExtend, hostName, notify,
   ]);
 
   const handleDriveDecision = useCallback(
@@ -1663,7 +1693,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         message: result.ended
           ? 'This drive is already over, so it could not be extended.'
           : result.code === 'NOT_HOST'
-            ? 'Only the host can extend the drive or schedule its end.'
+            ? 'Only the host can do that right now — they may have just come back. Try again in a moment.'
             : 'Check your connection and try again.',
         duration: 4000,
       });
@@ -4291,7 +4321,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                 />
               )}
 
-              {isHost && driveEnd && driveEnd.remainingMs > 0 && (
+              {(isHost || standInExtend) && driveEnd && driveEnd.remainingMs > 0 && (
                 <AppButton
                   title="Extend or set an end time"
                   size="md"
@@ -4327,6 +4357,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         canExtend={driveEnd?.canExtend}
         isGroupDrive={isGroupDrive}
         isHost={isHost}
+        canStandInExtend={standInExtend}
         hostName={hostName}
         onDecision={handleDriveDecision}
         onDismiss={() => setExtendOpen(false)}

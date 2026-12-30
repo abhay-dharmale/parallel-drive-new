@@ -22,7 +22,10 @@ interface SessionContinuationModalProps {
   // S28: extend / schedule-end is host-only at every drive size.
   // Non-hosts see the prompt and the honest reason, buttons
   // disabled — never a tap that the server then refuses.
+  // Exception: host silent >10min, an online member may extend
+  // (keep_6h only; schedule-end stays host-only).
   isHost?: boolean;
+  canStandInExtend?: boolean;
   hostName?: string;
 }
 
@@ -34,6 +37,7 @@ export default function SessionContinuationModal({
   onDecision,
   onDismiss,
   isHost = false,
+  canStandInExtend = false,
   hostName,
 }: SessionContinuationModalProps): React.ReactElement | null {
   const { colors, isDark } = useTheme();
@@ -88,20 +92,22 @@ export default function SessionContinuationModal({
               ? canExtend
                 ? 'As host, you can extend the drive or schedule its end.'
                 : 'It has reached the 24 hours one drive can last. Start a new drive to continue.'
-              : `Only the host${hostName ? ` (${hostName})` : ''} can extend the drive or schedule its end — ask them to keep it going.`}
+              : canStandInExtend && canExtend
+                ? `The host${hostName ? ` (${hostName})` : ''} hasn't been seen for over 10 minutes, so you can extend the drive. Only the host can schedule its end.`
+                : `Only the host${hostName ? ` (${hostName})` : ''} can extend the drive or schedule its end — ask them to keep it going.`}
           </Text>
 
           {/* Action Buttons with comfortable >= 48dp touch targets */}
           <View style={styles.actions}>
             {canExtend && (
             <TouchableOpacity
-              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary, opacity: isHost ? 1 : 0.45 }]}
+              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary, opacity: isHost || canStandInExtend ? 1 : 0.45 }]}
               onPress={() => onDecision('keep_6h')}
-              disabled={!isHost}
+              disabled={!isHost && !canStandInExtend}
               activeOpacity={0.8}
               accessibilityRole="button"
               accessibilityLabel="Keep session for another 6 hours"
-              accessibilityState={{ disabled: !isHost }}
+              accessibilityState={{ disabled: !isHost && !canStandInExtend }}
             >
               <Text style={[styles.btnText, { color: colors.onPrimary }]}>
                 Keep for Another 6 Hours
