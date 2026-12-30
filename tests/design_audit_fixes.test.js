@@ -329,3 +329,25 @@ test('every way into a drive asks: Home, name screen, invite link', () => {
     assert.match(src, /<PrivacyDisclosureModal\s+visible=\{[^}]*askConsent/, s);
   }
 });
+
+test('a long note can be read: three lines, own sender line, more time', () => {
+  const { isLongNote, vibeDisplayMs } = loadGraph('frontend/src/utils/vibes.ts', { pkgRoot: 'frontend' });
+  const note = 'Stop at the next fuel pump please, I need air in the front left tyre too, thanks';
+  assert.equal(isLongNote('message', note), true);
+  assert.equal(isLongNote('message', 'Fuel stop'), false);
+  assert.equal(isLongNote('vibe', note), false);
+  assert.equal(vibeDisplayMs(false), 3500);
+  assert.equal(vibeDisplayMs(true), 7000);
+  const src = readSrc('frontend/src/components/VibeOverlay.tsx');
+  assert.match(src, /numberOfLines=\{longNote \? 3 : 1\}/);
+  assert.match(src, /vibeDisplayMs\(longNote\)/);
+  assert.match(src, /singleLineBubble: \{[^}]*minHeight: 46/);
+});
+
+test('the loading screen shows the app name in the theme colours, not fixed dark ones', () => {
+  assert.match(readSrc('frontend/src/components/LoadingScreen.tsx'), /textColor=\{colors\.onBackground\}\s+mutedColor=\{colors\.onSurfaceVariant\}/);
+  const logo = readSrc('frontend/src/components/BrandLogo.tsx');
+  assert.match(logo, /styles\.name, \{ color: textColor \}/);
+  const { DarkColors } = loadColors();
+  assert.ok(contrast(DarkColors.onBackground, DarkColors.background) >= 4.5);
+});

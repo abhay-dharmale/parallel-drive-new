@@ -21,7 +21,13 @@ export default function LoadingScreen({ message = 'Getting things ready…' }: P
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
-      <BrandLogo size={82} animated showWordmark />
+      <BrandLogo
+        size={82}
+        animated
+        showWordmark
+        textColor={colors.onBackground}
+        mutedColor={colors.onSurfaceVariant}
+      />
       <View style={styles.threadWrap}>
         <TwoPointsThreadVisual mode="waiting" size={170} isDark={isDark} />
       </View>
