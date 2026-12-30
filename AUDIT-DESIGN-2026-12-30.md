@@ -161,3 +161,13 @@ None have been run. The full list with steps is in `docs/device-test-script.md`.
 | T-084 screen off | Lock one phone for 60 min | Position age under 60 s | Gap over 2 min |
 | T-190 payment | Test keys: success, fail, cancel | Pro only after success | Pro after fail |
 | T-200 ARM only | `unzip -l app-release.apk \| grep lib/x86` | Prints nothing | Prints files |
+
+## Update: decisions applied (Abhay said yes to all five)
+
+1. Partner connecting no longer switches the app to dark.
+2. Far apart (>2 km) live position sends drop from ~3,600/hr to ~450/hr at highway speed; close/meet freshness unchanged.
+3. Privacy label now reads "Shared only with your group".
+4. Blue is the one main action (deeper blue in dark mode, passes contrast); sage wash for the rest.
+5. All three mockups applied: driver rows line up with map colours, deeper dark button, navy dark map with lighter roads (stock dark style is the fallback if the recolour cannot load).
+
+Terms page (decision 4 in the table above) is still open and still blocks live payments.

@@ -66,14 +66,21 @@ export function locationCadence(input: CadenceInputs): Cadence {
   } else if (close) {
     minIntervalMs = 2_000;
     minDisplacementM = 10;
-  } else if (near || input.navigating) {
+  } else if (near) {
     minIntervalMs = 4_000;
     minDisplacementM = 15;
   } else {
-    // Partner far / unknown and not navigating: dead reckoning +
-    // proximity smoothing carry the display between sparse fixes.
+    // Partner far (>2 km) / unknown, navigating or not: nobody is
+    // watching metre-level movement, so spend far fewer counted
+    // messages (design audit decision 2). The 200 m displacement
+    // gate is the real limiter at highway speed — 30 m fired about
+    // every second; 200 m + the 8 s interval cap sends ~450/hr
+    // instead of ~3,600/hr. Dead reckoning + proximity smoothing
+    // carry the display; the 8 s interval still beats the 15 s
+    // staleness line, and cadence tightens automatically as the
+    // gap closes.
     minIntervalMs = 8_000;
-    minDisplacementM = 30;
+    minDisplacementM = 200;
   }
 
   if (!input.screenOn && !input.meeting) {

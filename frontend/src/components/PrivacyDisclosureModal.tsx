@@ -66,7 +66,7 @@ export default function PrivacyDisclosureModal({
               ]}
             >
               <Text style={[styles.badgeText, { color: colors.primary }]}>
-                ENCRYPTED & PRIVATE
+                SHARED ONLY WITH YOUR GROUP
               </Text>
             </View>
             <Text style={[styles.title, { color: colors.onSurface }]}>

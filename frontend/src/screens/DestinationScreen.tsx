@@ -56,15 +56,17 @@ import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 
 const START_ACTION_LABEL = 'Start driving';
 
-// Compact C named rows (mockup selector-compact.html). Dot colours
-// match the mockup seat order; counts stay MAX_PARTICIPANT_OPTIONS.
+// Compact C named rows. Dot colours are the colours people get on
+// the map: cobalt for you, then the participant palette in the
+// order a group sees them (legacy partner mint, then rose/cyan/
+// lime); counts stay MAX_PARTICIPANT_OPTIONS.
 const DRIVER_COUNT_OPTIONS = [
   { count: 2, name: 'Pair', desc: 'You + 1 guest' },
   { count: 3, name: 'Trio', desc: 'You + 2 guests' },
   { count: 4, name: 'Group', desc: 'You + 3 guests' },
   { count: 5, name: 'Full convoy', desc: 'You + 4 guests' },
 ] as const;
-const DRIVER_DOT_COLORS = ['#4F7CFF', '#57B98A', '#E0A458', '#C97BB8', '#6FB7C9'] as const;
+const DRIVER_DOT_COLORS = ['#1B46F5', '#10B981', '#F43F5E', '#06B6D4', '#84CC16'] as const;
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -907,11 +909,13 @@ const styles = StyleSheet.create({
   },
   driverAvatars: {
     flexDirection: 'row',
+    // Fixed column: names line up on every row (mockup 1).
+    width: 84,
   },
   driverDot: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
     borderWidth: 2,
   },
   driverRowText: {

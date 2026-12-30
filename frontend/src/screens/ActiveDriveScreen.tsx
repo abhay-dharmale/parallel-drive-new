@@ -348,7 +348,7 @@ const DriveMusicMiniPlayer = React.memo(function DriveMusicMiniPlayer(props: {
 });
 
 export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
-  const { colors, isDark, setMode, toggleTheme } = useTheme();
+  const { colors, isDark, toggleTheme } = useTheme();
   const { height: windowHeight } = useWindowDimensions();
   const sageBtn = sageWashButton(isDark);
   const ghostBtn = ghostButton(isDark);
@@ -723,16 +723,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // smoothers in series, audit redundancy #8). One smoother now.
   const rawDistance = effectivePartner?.proximity?.distanceMeters ?? null;
 
-  // Auto-switch to midnight dark theme ONCE when partner connects (Spec 3.6)
-  const hasAutoSwitchedDarkRef = useRef(false);
-  useEffect(() => {
-    if (appState.partner?.isConnected && !hasAutoSwitchedDarkRef.current) {
-      hasAutoSwitchedDarkRef.current = true;
-      if (!isDark) {
-        setMode('dark');
-      }
-    }
-  }, [appState.partner?.isConnected, isDark, setMode]);
+  // Theme is the person's choice: connecting a partner never
+  // switches it (design audit decision 1, 2026-12-30).
 
   // Incoming vibes join the overlay queue (max 3, coalescing);
   // sender name/colour were roster-derived in AppContext.
