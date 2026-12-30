@@ -10,6 +10,7 @@ import {
   KeyboardAvoidingView,
   Keyboard,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
@@ -89,7 +90,12 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   // The last finished search found nothing (or could not be reached).
   const [noMatches, setNoMatches] = useState(false);
   // While typing, the space belongs to the results.
-  const typing = useKeyboardHeight().keyboardHeight > 0;
+  const { keyboardHeight } = useKeyboardHeight();
+  const typing = keyboardHeight > 0;
+  // Short phone or big text: the title and Start button fold away
+  // too, or no result would fit above the keyboard.
+  const { height: windowHeight, fontScale } = useWindowDimensions();
+  const cramped = typing && windowHeight - keyboardHeight < 480 * fontScale;
   // Group drives: capacity chosen at create. 2 is the classic pair
   // and stays the default; up to 5 drivers can share one code.
   const [maxParticipants, setMaxParticipants] = useState(2);
@@ -432,6 +438,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
         behavior="padding"
+        enabled={typing}
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Consistent Theme Toggle */}
@@ -469,7 +476,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           </View>
 
           {/* Heading */}
-          <View style={styles.header}>
+          {!cramped && <View style={styles.header}>
             <Text style={[Typography.screenTitle, { color: colors.textPrimary, marginBottom: Spacing.xs }]}>
               Where to?
             </Text>
@@ -478,7 +485,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                 ? `${appState.myDestination.name} is already set — just tap Start driving to use it, or pick a different destination below.`
                 : 'Optional. Gives everyone an arrival time.'}
             </Text>
-          </View>
+          </View>}
 
           {/* Pill Search Field */}
           <View
@@ -612,13 +619,14 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                           {item.displayName}
                         </Text>
                       ) : null}
+                      {/* Own line: beside the name it cut names short. */}
+                      {distText ? (
+                        <Text style={[Typography.labelSm, { color: colors.textSecondary, marginTop: 2 }]}>
+                          {distText}
+                        </Text>
+                      ) : null}
                     </View>
 
-                    {distText ? (
-                      <Text style={[Typography.labelSm, { color: colors.textSecondary }]}>
-                        {distText}
-                      </Text>
-                    ) : null}
                   </Pressable>
                 );
             })}
@@ -775,7 +783,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           </ScrollView>
 
           {/* Bottom Actions */}
-          <View style={styles.bottomArea}>
+          {!cramped && <View style={styles.bottomArea}>
             {!typing && <AppButton
               title="Skip for now"
               size="md"
@@ -797,7 +805,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               onPress={() => proceedToDrive(selected)}
               accessibilityLabel="Start driving"
             />
-          </View>
+          </View>}
         </View>
       </KeyboardAvoidingView>
     </SafeAreaView>

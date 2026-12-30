@@ -8,7 +8,7 @@ const { createHookRunner } = require('./helpers/hooks');
 const PLACE = { name: 'Lonavala', displayName: 'Lonavala, Maharashtra', lat: 18.75, lng: 73.4 };
 const OTHER = { name: 'Lonar', displayName: 'Lonar, Maharashtra', lat: 19.98, lng: 76.5 };
 
-function mountWhereTo({ places = [], params = {}, keyboard = 0 } = {}) {
+function mountWhereTo({ places = [], params = {}, keyboard = 0, height = 914, fontScale = 1 } = {}) {
   const runner = createHookRunner();
   const createElement = (type, p, ...children) => ({
     type,
@@ -28,6 +28,7 @@ function mountWhereTo({ places = [], params = {}, keyboard = 0 } = {}) {
       View: 'View', Text: 'Text', TextInput: 'TextInput', Pressable: 'Pressable',
       FlatList: 'FlatList', ScrollView: 'ScrollView', ActivityIndicator: 'ActivityIndicator',
       KeyboardAvoidingView: 'KeyboardAvoidingView', Keyboard: { dismiss: noop },
+      useWindowDimensions: () => ({ width: 411, height, scale: 1, fontScale }),
       Platform: { OS: 'android' }, StyleSheet: { create: (s) => s },
     },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
@@ -113,6 +114,19 @@ test('while typing, the results get the room; Start driving is still there', () 
   assert.equal(s.button('Skip for now'), undefined);
   assert.ok(s.button('Start driving'));
   s.unmount();
+});
+
+test('short phone or big text: only the search box and results stay while typing', () => {
+  for (const size of [{ height: 640 }, { height: 800, fontScale: 1.3 }]) {
+    const s = mountWhereTo({ keyboard: 300, ...size });
+    assert.equal(s.says(/Where to\?/), false);
+    assert.equal(s.button('Start driving'), undefined);
+    assert.ok(s.nodes().some((n) => n.type === 'TextInput'));
+    s.unmount();
+    const closed = mountWhereTo(size);
+    assert.ok(closed.says(/Where to\?/) && closed.button('Start driving'));
+    closed.unmount();
+  }
 });
 
 test('a search with no result says so, and typing again clears it', async () => {
