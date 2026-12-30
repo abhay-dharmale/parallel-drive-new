@@ -5,11 +5,12 @@ import {
   StyleSheet,
   TextInput,
   Pressable,
-  FlatList,
+  ScrollView,
   ActivityIndicator,
   KeyboardAvoidingView,
   Keyboard,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
@@ -51,18 +52,21 @@ import {
 } from '../utils/participants';
 import { clientCapabilityFields } from '../services/sessionGroup';
 import { keepPickedRoute, previewOrigin } from '../utils/previewRoute';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 
 const START_ACTION_LABEL = 'Start driving';
 
-// Compact C named rows (mockup selector-compact.html). Dot colours
-// match the mockup seat order; counts stay MAX_PARTICIPANT_OPTIONS.
+// Compact C named rows. Dot colours are the colours people get on
+// the map: cobalt for you, then the participant palette in the
+// order a group sees them (legacy partner mint, then rose/cyan/
+// lime); counts stay MAX_PARTICIPANT_OPTIONS.
 const DRIVER_COUNT_OPTIONS = [
   { count: 2, name: 'Pair', desc: 'You + 1 guest' },
   { count: 3, name: 'Trio', desc: 'You + 2 guests' },
   { count: 4, name: 'Group', desc: 'You + 3 guests' },
   { count: 5, name: 'Full convoy', desc: 'You + 4 guests' },
 ] as const;
-const DRIVER_DOT_COLORS = ['#4F7CFF', '#57B98A', '#E0A458', '#C97BB8', '#6FB7C9'] as const;
+const DRIVER_DOT_COLORS = ['#1B46F5', '#10B981', '#F43F5E', '#06B6D4', '#84CC16'] as const;
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -85,6 +89,15 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [results, setResults] = useState<GeocodingResult[]>(initialResults);
   const [selected, setSelected] = useState<GeocodingResult | null>(initialSelected);
   const [searching, setSearching] = useState(false);
+  // The last finished search found nothing (or could not be reached).
+  const [noMatches, setNoMatches] = useState(false);
+  // While typing, the space belongs to the results.
+  const { keyboardHeight } = useKeyboardHeight();
+  const typing = keyboardHeight > 0;
+  // Short phone or big text: the title and Start button fold away
+  // too, or no result would fit above the keyboard.
+  const { height: windowHeight, fontScale } = useWindowDimensions();
+  const cramped = typing && windowHeight - keyboardHeight < 480 * fontScale;
   // Group drives: capacity chosen at create. 2 is the classic pair
   // and stays the default; up to 5 drivers can share one code.
   const [maxParticipants, setMaxParticipants] = useState(2);
@@ -105,7 +118,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [previewRoute, setPreviewRoute] = useState<RouteResult | null>(null);
   const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  // Same map action bar + persisted style pick as the drive screen.
+  // Same map action bar + theme-synced style as the drive screen.
   const { activeMapStyle, activeMapStyleUrl, selectMapStyle, cycleMapStyle } = useMapStyle(isDark);
 
   // This is the last screen before the "Start driving" tap: re-warm
@@ -155,6 +168,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
     setSelected(null);
+    setNoMatches(false);
     if (debounceRef.current) clearTimeout(debounceRef.current);
     // 250ms debounce, with a stale-response guard: a slow earlier search must
     // never overwrite the results of a newer one, or refill a cleared box.
@@ -169,6 +183,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       const places = await searchPlaces(text, userLocationRef.current);
       if (searchRequestRef.current !== requestId) return;
       setResults(places);
+      setNoMatches(places.length === 0);
       setSearching(false);
     }, 250);
   }, []);
@@ -425,6 +440,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
         behavior="padding"
+        enabled={typing}
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Consistent Theme Toggle */}
@@ -462,16 +478,16 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
           </View>
 
           {/* Heading */}
-          <View style={styles.header}>
+          {!cramped && <View style={styles.header}>
             <Text style={[Typography.screenTitle, { color: colors.textPrimary, marginBottom: Spacing.xs }]}>
               Where to?
             </Text>
             <Text style={[Typography.secondary2027, { color: colors.textSecondary }]}>
               {mode === 'join' && appState.myDestination
-                ? `Your partner already set ${appState.myDestination.name} — just tap Start driving to use it, or pick a different destination below.`
-                : 'Optional. Gives you both an arrival time.'}
+                ? `${appState.myDestination.name} is already set — just tap Start driving to use it, or pick a different destination below.`
+                : 'Optional. Gives everyone an arrival time.'}
             </Text>
-          </View>
+          </View>}
 
           {/* Pill Search Field */}
           <View
@@ -503,21 +519,29 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             )}
           </View>
 
-          {/* Results List */}
-          <View style={styles.resultsContainer}>
+          {/* Results, route preview and drive size share one scroll
+              area; Start driving stays pinned below it, so it is on
+              screen at every phone size and text size. */}
+          <ScrollView
+            style={styles.scrollArea}
+            contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
             {error && (
               <Text style={[Typography.bodySm, { color: colors.error, marginBottom: Spacing.sm }]}>
                 {error}
               </Text>
             )}
 
-            <FlatList
-              data={results}
-              keyExtractor={(item) => `${item.lat}_${item.lng}_${item.name}`}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              renderItem={({ item }) => {
-                const isSelected = selected?.name === item.name;
+            {noMatches && !searching && (
+              <Text style={[Typography.bodyMd, { color: colors.textSecondary, marginBottom: Spacing.md }]}>
+                No places found. Check the spelling or your connection.
+              </Text>
+            )}
+
+            {(selected ? [selected] : results).map((item) => {
+                const isSelected = selected !== null;
                 let distText = '';
                 if (userLocation) {
                   const dMeters = getDistanceMeters(userLocation, {
@@ -535,8 +559,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
                 return (
                   <Pressable
+                    key={`${item.lat}_${item.lng}_${item.name}`}
                     onPress={() => {
-                      setSelected(item);
+                      // Only the pick stays listed; tap it for the rest.
+                      setSelected(isSelected ? null : item);
                       setPreviewRoute(null);
                       setPreviewRouteId(null);
                       setQuery(item.name);
@@ -595,18 +621,17 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                           {item.displayName}
                         </Text>
                       ) : null}
+                      {/* Own line: beside the name it cut names short. */}
+                      {distText ? (
+                        <Text style={[Typography.labelSm, { color: colors.textSecondary, marginTop: 2 }]}>
+                          {distText}
+                        </Text>
+                      ) : null}
                     </View>
 
-                    {distText ? (
-                      <Text style={[Typography.labelSm, { color: colors.textSecondary }]}>
-                        {distText}
-                      </Text>
-                    ) : null}
                   </Pressable>
                 );
-              }}
-            />
-          </View>
+            })}
 
           {/* Route preview: alternatives on the map, selectable before starting */}
           {selected && userLocation && (
@@ -664,7 +689,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               (user pick 2026-12-30) — Pair/Trio/Group/Full convoy
               slim 56dp rows. 2 default, up to 5. Group drives share
               exact live location — said plainly before code exists. */}
-          {mode === 'start' && !routeSessionId && (
+          {mode === 'start' && !routeSessionId && !typing && (
             <View style={styles.driversSelector}>
               <Text
                 style={[
@@ -757,10 +782,11 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               </Text>
             </View>
           )}
+          </ScrollView>
 
           {/* Bottom Actions */}
-          <View style={styles.bottomArea}>
-            <AppButton
+          {!cramped && <View style={styles.bottomArea}>
+            {!typing && <AppButton
               title="Skip for now"
               size="md"
               variant="ghost"
@@ -769,7 +795,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               onPress={() => proceedToDrive(null)}
               accessibilityLabel="Skip for now"
               style={{ marginBottom: Spacing.xs }}
-            />
+            />}
 
             <AppButton
               title="Start driving"
@@ -781,7 +807,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               onPress={() => proceedToDrive(selected)}
               accessibilityLabel="Start driving"
             />
-          </View>
+          </View>}
         </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -839,9 +865,11 @@ const styles = StyleSheet.create({
     height: '100%',
     padding: 0,
   },
-  resultsContainer: {
+  scrollArea: {
     flex: 1,
-    marginVertical: Spacing.xs,
+  },
+  scrollContent: {
+    paddingVertical: Spacing.xs,
   },
   resultRow: {
     flexDirection: 'row',
@@ -881,11 +909,13 @@ const styles = StyleSheet.create({
   },
   driverAvatars: {
     flexDirection: 'row',
+    // Fixed column: names line up on every row (mockup 1).
+    width: 84,
   },
   driverDot: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
     borderWidth: 2,
   },
   driverRowText: {

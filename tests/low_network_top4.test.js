@@ -115,6 +115,11 @@ test('PR #42 low-network top-4', async (t) => {
     );
     assert.equal(
       cad.shouldBroadcastFix({ cadence: c, nowMs: 5000, lastBroadcastAtMs: 1000, displacementM: 40 }),
+      false,
+      'far apart: 40 m no longer opens the gate (200 m now)'
+    );
+    assert.equal(
+      cad.shouldBroadcastFix({ cadence: c, nowMs: 5000, lastBroadcastAtMs: 1000, displacementM: 200 }),
       true,
       'displacement opens the gate early'
     );

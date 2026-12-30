@@ -16,6 +16,9 @@ import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
+import { usePrivacyConsent } from '../hooks/usePrivacyConsent';
+import PrivacyDisclosureModal from '../components/PrivacyDisclosureModal';
 import { authFetch } from '../services/supabaseClient';
 import { transientFailureCopy } from '../services/requestRetry';
 import { saveActiveSession } from '../services/sessionStorage';
@@ -39,6 +42,8 @@ type Props = {
 
 export default function JoinScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
+  const { isKeyboardVisible } = useKeyboardHeight();
+  const { askConsent, acknowledge } = usePrivacyConsent();
   const appState = useAppState();
   const initialCode = (route.params?.initialCode || route.params?.code || '').trim().toUpperCase();
   const displayName = route.params?.displayName || appState.user?.displayName || 'Driver';
@@ -297,6 +302,8 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
         behavior="padding"
+        // Off when closed: it kept a gap the size of the nav bar.
+        enabled={isKeyboardVisible}
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Theme Toggle */}
@@ -444,6 +451,7 @@ export default function JoinScreen({ navigation, route }: Props): React.ReactEle
           </View>
         </View>
       </KeyboardAvoidingView>
+      <PrivacyDisclosureModal visible={askConsent} onAcknowledge={acknowledge} />
     </SafeAreaView>
   );
 }

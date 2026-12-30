@@ -14,6 +14,9 @@ import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, FontFamilies } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
+import { usePrivacyConsent } from '../hooks/usePrivacyConsent';
+import PrivacyDisclosureModal from '../components/PrivacyDisclosureModal';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import { useAppState } from '../context/AppContext';
@@ -27,6 +30,8 @@ type Props = {
 
 export default function SetupScreen({ navigation, route }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
+  const { isKeyboardVisible } = useKeyboardHeight();
+  const { askConsent, acknowledge } = usePrivacyConsent();
   const state = useAppState();
   const { mode } = route.params;
   const rawInitial = ((route.params as any)?.initialName ??
@@ -88,6 +93,8 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
         behavior="padding"
+        // Off when closed: it kept a gap the size of the nav bar.
+        enabled={isKeyboardVisible}
       >
         <View style={styles.content}>
           {/* Top Bar with Back Chevron & Theme Toggle */}
@@ -178,6 +185,7 @@ export default function SetupScreen({ navigation, route }: Props): React.ReactEl
           </View>
         </View>
       </KeyboardAvoidingView>
+      <PrivacyDisclosureModal visible={askConsent} onAcknowledge={acknowledge} />
     </SafeAreaView>
   );
 }

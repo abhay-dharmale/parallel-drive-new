@@ -11,6 +11,7 @@ import { useTheme } from '../utils/theme';
 import { BorderRadius, Shadows } from '../utils/tokens';
 import AppIcon from './AppIcon';
 import { useTapGuard } from '../hooks/useTapGuard';
+import { loadNavyDarkMapStyle, type MapStyleSpec } from '../utils/darkMapStyle';
 
 // ── Basemap styles ──────────────────────────────────────────────────
 // OpenFreeMap style options. The app theme decides by default
@@ -83,7 +84,8 @@ export function resolveMapStyleId(
  */
 export function useMapStyle(isDark: boolean): {
   activeMapStyle: (typeof MAP_STYLE_OPTIONS)[number];
-  activeMapStyleUrl: string;
+  /** Style URL, or the recoloured navy style object for Dark. */
+  activeMapStyleUrl: string | MapStyleSpec;
   selectMapStyle: (id: string) => void;
   cycleMapStyle: () => MapStyleId;
 } {
@@ -112,9 +114,26 @@ export function useMapStyle(isDark: boolean): {
     selectMapStyle(next);
     return next;
   }, [activeMapStyle.id, selectMapStyle]);
+  // Dark = navy recoloured style (mockup 3), fetched once per
+  // session; until it lands (or if it fails) the stock dark URL
+  // is used, so the map never waits on this.
+  const [navyDark, setNavyDark] = useState<MapStyleSpec | null>(null);
+  useEffect(() => {
+    if (activeMapStyle.id !== 'dark' || navyDark) return;
+    let alive = true;
+    loadNavyDarkMapStyle().then((style) => {
+      if (alive && style) setNavyDark(style);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeMapStyle.id, navyDark]);
   return {
     activeMapStyle,
-    activeMapStyleUrl: `https://tiles.openfreemap.org/styles/${activeMapStyle.id}`,
+    activeMapStyleUrl:
+      activeMapStyle.id === 'dark' && navyDark
+        ? navyDark
+        : `https://tiles.openfreemap.org/styles/${activeMapStyle.id}`,
     selectMapStyle,
     cycleMapStyle,
   };

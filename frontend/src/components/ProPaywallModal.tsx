@@ -252,13 +252,13 @@ export default function ProPaywallModal({
               driver's own Spotify Premium.
             </Text>
             <View style={styles.legalRow}>
-              <TouchableOpacity onPress={() => Linking.openURL(TERMS_URL).catch(() => {})}>
+              <TouchableOpacity hitSlop={LINK_SLOP} accessibilityRole="link" onPress={() => Linking.openURL(TERMS_URL).catch(() => {})}>
                 <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
                   Terms
                 </Text>
               </TouchableOpacity>
               <Text style={{ color: colors.onSurfaceVariant }}>·</Text>
-              <TouchableOpacity onPress={() => Linking.openURL(PRIVACY_URL).catch(() => {})}>
+              <TouchableOpacity hitSlop={LINK_SLOP} accessibilityRole="link" onPress={() => Linking.openURL(PRIVACY_URL).catch(() => {})}>
                 <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
                   Privacy
                 </Text>
@@ -313,7 +313,7 @@ export default function ProPaywallModal({
             </TouchableOpacity>
 
             <View style={styles.footerLinks}>
-              <TouchableOpacity disabled={loading || restoring} onPress={handleRestore}>
+              <TouchableOpacity hitSlop={LINK_SLOP} accessibilityRole="button" accessibilityLabel="Restore Purchases" disabled={loading || restoring} onPress={handleRestore}>
                 {restoring ? (
                   <ActivityIndicator size="small" color={colors.onSurfaceVariant} />
                 ) : (
@@ -323,7 +323,7 @@ export default function ProPaywallModal({
                 )}
               </TouchableOpacity>
               <Text style={{ color: colors.onSurfaceVariant }}>·</Text>
-              <TouchableOpacity onPress={onClose}>
+              <TouchableOpacity hitSlop={LINK_SLOP} accessibilityRole="button" onPress={onClose}>
                 <Text style={[styles.linkText, { color: colors.onSurfaceVariant }]}>
                   Keep Free Version
                 </Text>
@@ -345,6 +345,9 @@ export default function ProPaywallModal({
     </Modal>
   );
 }
+
+/** Small text links: 18dp of text, 44dp to touch. */
+const LINK_SLOP = { top: 13, bottom: 13, left: 6, right: 6 };
 
 const styles = StyleSheet.create({
   backdrop: {

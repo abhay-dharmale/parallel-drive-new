@@ -112,3 +112,13 @@ export const VIBE_SOUND_BY_EMOJI: Record<string, VibeSoundCategory> = {
   '🚨': 'fuel',
   '👍': 'friendly',
 };
+
+/** A typed note too long to sit beside its sender's name. */
+export function isLongNote(type: 'vibe' | 'message', message?: string): boolean {
+  return type === 'message' && (message ?? '').trim().length > 20;
+}
+
+/** How long the bubble stays: a long note needs reading time. */
+export function vibeDisplayMs(longNote: boolean): number {
+  return longNote ? 7000 : 3500;
+}

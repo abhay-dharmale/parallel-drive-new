@@ -16,6 +16,10 @@ interface Props {
   showWordmark?: boolean;
   animated?: boolean;
   style?: ViewStyle;
+  /** Passed in, not read from the theme: the crash screen uses this
+   *  logo too and may render without a theme. */
+  textColor?: string;
+  mutedColor?: string;
 }
 
 export default function BrandLogo({
@@ -23,6 +27,8 @@ export default function BrandLogo({
   showWordmark = true,
   animated = true,
   style,
+  textColor = Colors.onBackground,
+  mutedColor = Colors.onSurfaceVariant,
 }: Props): React.ReactElement {
   const progress = useSharedValue(animated ? 0 : 1);
   const connector = useSharedValue(animated ? 0 : 1);
@@ -122,8 +128,8 @@ export default function BrandLogo({
 
       {showWordmark && (
         <View style={styles.wordmark}>
-          <Text style={styles.name}>Parallel Drive</Text>
-          <Text style={styles.tagline}>drive together, stay private.</Text>
+          <Text style={[styles.name, { color: textColor }]}>Parallel Drive</Text>
+          <Text style={[styles.tagline, { color: mutedColor }]}>drive together, stay private.</Text>
         </View>
       )}
     </View>
@@ -148,14 +154,12 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   name: {
-    color: Colors.onBackground,
     fontFamily: FontFamilies.headline,
     fontSize: 17,
     letterSpacing: -0.3,
   },
   tagline: {
     marginTop: 2,
-    color: Colors.onSurfaceVariant,
     fontFamily: FontFamilies.bodyMedium,
     fontSize: 10,
     letterSpacing: 0.2,

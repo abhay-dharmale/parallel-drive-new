@@ -11,7 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
-import { getVibeName } from '../utils/vibes';
+import { getVibeName, isLongNote, vibeDisplayMs } from '../utils/vibes';
 import { participantColor } from '../utils/participants';
 
 import AppIcon from './AppIcon';
@@ -55,6 +55,7 @@ export default function VibeOverlay({
   const opacity = useRef(new Animated.Value(0)).current;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeVibeIdRef = useRef<string | null>(null);
+  const longNote = vibe ? isLongNote(vibe.type, vibe.message) : false;
   const onFinishedRef = useRef(onFinished);
   onFinishedRef.current = onFinished;
 
@@ -129,14 +130,14 @@ export default function VibeOverlay({
       }),
     ]).start();
 
-    // Prominent display for 3.5 seconds
+    // 3.5 seconds; 7 for a long note
     const currentId = vibe.id;
     timerRef.current = setTimeout(() => {
       if (activeVibeIdRef.current === currentId) {
         handleDismiss();
       }
-    }, 3500);
-  }, [vibe?.id, handleDismiss, cleanupTimer, vibe?.emoji]);
+    }, vibeDisplayMs(longNote));
+  }, [vibe?.id, handleDismiss, cleanupTimer, vibe?.emoji, longNote]);
 
   if (!vibe) return null;
 
@@ -201,9 +202,12 @@ export default function VibeOverlay({
               ]}
             />
           ) : null}
+          <View style={longNote ? styles.noteStack : styles.noteInline}>
           <Text
+            numberOfLines={1}
             style={[
               styles.pillSender,
+              longNote && styles.pillSenderFull,
               {
                 color:
                   vibe.fromColorIndex != null
@@ -223,12 +227,13 @@ export default function VibeOverlay({
 
           <Text
             style={[styles.pillText, { color: colors.textPrimary }]}
-            numberOfLines={1}
+            numberOfLines={longNote ? 3 : 1}
             ellipsizeMode="tail"
           >
             {displayMessage}
             {(vibe.count ?? 1) > 1 ? ` ×${vibe.count}` : ''}
           </Text>
+          </View>
 
           {/* Close Button */}
           <TouchableOpacity
@@ -264,7 +269,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'nowrap',
-    height: 46,
+    minHeight: 46,
+    paddingVertical: 8,
     paddingHorizontal: 16,
     borderRadius: 23,
     borderWidth: 1.5,
@@ -283,10 +289,24 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   pillSender: {
+    maxWidth: '45%',
     ...Typography.labelMd,
     fontWeight: '800',
     letterSpacing: 0.5,
     includeFontPadding: false,
+  },
+  pillSenderFull: {
+    maxWidth: '100%',
+  },
+  noteInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+    gap: 8,
+  },
+  noteStack: {
+    flexShrink: 1,
+    gap: 2,
   },
   pillText: {
     ...Typography.bodyMd,

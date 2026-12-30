@@ -70,14 +70,41 @@ export default function AppButton({
 
   switch (variant) {
     case 'primary':
-      backgroundColor = disabled ? (isDark ? '#1E293B' : '#E2E8F0') : colors.cobalt;
+      // Blue is the one main action. Dark uses the deeper blue:
+      // white on #4D74FF is 3.99:1, below the 4.5:1 minimum;
+      // white on #3F63E8 passes (mockup 2).
+      backgroundColor = disabled
+        ? isDark
+          ? '#1E293B'
+          : '#E2E8F0'
+        : isDark
+          ? '#3F63E8'
+          : colors.cobalt;
       textColor = disabled ? (isDark ? '#64748B' : '#94A3B8') : '#FFFFFF';
       break;
     case 'secondary':
+      // Sage wash for everything that is not the one main action
+      // (design audit decision 5): same T3 treatment as the drive
+      // screen buttons.
       backgroundColor = disabled
-        ? (isDark ? '#141D3D' : '#F1F5F9')
-        : (isDark ? colors.surfaceContainer : colors.surfaceContainerLow);
-      textColor = disabled ? (isDark ? '#64748B' : '#94A3B8') : colors.ink;
+        ? isDark
+          ? '#141D3D'
+          : '#F1F5F9'
+        : isDark
+          ? 'rgba(154,167,155,0.22)'
+          : 'rgba(95,125,102,0.16)';
+      borderColor = disabled
+        ? undefined
+        : isDark
+          ? 'rgba(154,167,155,0.3)'
+          : 'rgba(95,125,102,0.45)';
+      textColor = disabled
+        ? isDark
+          ? '#64748B'
+          : '#94A3B8'
+        : isDark
+          ? '#FFFFFF'
+          : '#22301F';
       break;
     case 'outline':
       backgroundColor = 'transparent';
@@ -86,7 +113,8 @@ export default function AppButton({
       break;
     case 'destructive':
       backgroundColor = disabled ? (isDark ? '#2D1515' : '#FEE2E2') : colors.error;
-      textColor = '#FFFFFF';
+      // White on the dark theme's coral was 2.8:1.
+      textColor = isDark ? '#2A0A0A' : '#FFFFFF';
       break;
     case 'ghost':
       backgroundColor = 'transparent';

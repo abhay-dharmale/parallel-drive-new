@@ -1,21 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import {
   View,
+  ScrollView,
   Text,
   StyleSheet,
   Pressable,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useIsFocused } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
-import PrivacyDisclosureModal, {
-  PRIVACY_STORAGE_KEY,
-} from '../components/PrivacyDisclosureModal';
+import PrivacyDisclosureModal from '../components/PrivacyDisclosureModal';
+import { usePrivacyConsent } from '../hooks/usePrivacyConsent';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import AboutModal from '../components/AboutModal';
@@ -29,7 +28,11 @@ type Props = {
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
   const isFocused = useIsFocused();
+  const { askConsent, acknowledge } = usePrivacyConsent();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
+  // The drawing takes the room the words and buttons leave; on a
+  // short phone or with big text it shrinks, then steps aside.
+  const [heroSize, setHeroSize] = useState(280);
   const [aboutModalVisible, setAboutModalVisible] = useState(false);
   // PR-4: one navigation per tap burst — a double-tap used to stack
   // two Setup screens (and two create flows behind them).
@@ -41,24 +44,10 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
 
   useEffect(() => {
     warmUpBackendAndAuth();
-    (async () => {
-      try {
-        const acknowledged = await AsyncStorage.getItem(PRIVACY_STORAGE_KEY);
-        if (acknowledged !== 'true') {
-          setPrivacyModalVisible(true);
-        }
-      } catch {
-        // Safe fallback
-      }
-    })();
   }, []);
 
-  const handleAcknowledgePrivacy = async () => {
-    try {
-      await AsyncStorage.setItem(PRIVACY_STORAGE_KEY, 'true');
-    } catch {
-      // Ignore storage error
-    }
+  const handleAcknowledgePrivacy = () => {
+    acknowledge();
     setPrivacyModalVisible(false);
   };
 
@@ -92,14 +81,21 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
         </Pressable>
       </View>
 
-      <View style={styles.content}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+      >
         {/* Top 2027 Hero Diagram: Two points, one thread */}
-        <View style={styles.heroVisualContainer}>
-          <TwoPointsThreadVisual
-            mode="hero"
-            isDark={isDark}
-            size={280}
-          />
+        <View
+          style={styles.heroVisualContainer}
+          onLayout={(e) => setHeroSize(Math.min(280, Math.floor(e.nativeEvent.layout.height)))}
+        >
+          {heroSize >= 120 && (
+            <View style={styles.heroArt}>
+              <TwoPointsThreadVisual mode="hero" isDark={isDark} size={heroSize} />
+            </View>
+          )}
         </View>
 
         {/* Middle Typography */}
@@ -148,7 +144,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
           {/* Privacy Footnote */}
           <Pressable
             onPress={() => setPrivacyModalVisible(true)}
-            hitSlop={8}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
             style={styles.privacyLink}
             accessibilityRole="button"
             accessibilityLabel="Your exact live location is shared with everyone in your drive. View privacy terms."
@@ -167,7 +163,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
 
           <Pressable
             onPress={() => setAboutModalVisible(true)}
-            hitSlop={8}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
             style={styles.privacyLink}
             accessibilityRole="button"
             accessibilityLabel="About Parallel Drive"
@@ -183,10 +179,10 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
             </Text>
           </Pressable>
         </View>
-      </View>
+      </ScrollView>
 
       <PrivacyDisclosureModal
-        visible={isFocused && privacyModalVisible}
+        visible={askConsent || (isFocused && privacyModalVisible)}
         onAcknowledge={handleAcknowledgePrivacy}
       />
       <AboutModal
@@ -201,8 +197,11 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  content: {
+  scroll: {
     flex: 1,
+  },
+  content: {
+    flexGrow: 1,
     paddingHorizontal: 26,
     justifyContent: 'space-between',
     paddingTop: Spacing.sm,
@@ -224,15 +223,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   heroVisualContainer: {
-    flex: 1.2,
+    flex: 1,
+  },
+  // Out of the flow: inside a ScrollView the drawing would
+  // otherwise claim its full height and push the buttons down.
+  heroArt: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingTop: Spacing.sm,
   },
   heroCopy: {
-    flex: 0.9,
-    justifyContent: 'center',
-    paddingBottom: Spacing.md,
+    paddingVertical: Spacing.md,
   },
   actions: {
     gap: Spacing.sm,

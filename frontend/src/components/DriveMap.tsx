@@ -190,7 +190,7 @@ export interface DriveMapProps {
   onPartnerPress?: () => void;
   // Basemap style override (the screen's style pick). Defaults
   // to the theme-derived style when absent.
-  mapStyleUrl?: string;
+  mapStyleUrl?: string | object;
   // Partner action sheet open state, controlled by the screen when
   // the partner puck / partner card must open it; when the
   // controlled props are absent DriveMap holds the state itself.
@@ -610,7 +610,7 @@ function DriveMapComponent({
   // swap when the style cycles. Native-driver opacity only, skipped
   // on first mount, pointer-transparent throughout.
   const styleVeil = useRef(new Animated.Value(0)).current;
-  const prevStyleUrlRef = useRef<string | null>(null);
+  const prevStyleUrlRef = useRef<string | object | null>(null);
 
   // How far the map itself is turned; markers stay upright, so the
   // puck arrow has to subtract it. Re-renders only per 2 degrees.
@@ -788,7 +788,8 @@ function DriveMapComponent({
 
     if (typeof cam.fitBounds === 'function') {
       cam.fitBounds([minLng, minLat, maxLng, maxLat], {
-        padding: { top: 68, right: 64, bottom: 96, left: 64 },
+        // Right side clears the map buttons (68dp) plus half a puck.
+        padding: { top: 68, right: 96, bottom: 96, left: 64 },
         duration: 800,
       });
     }

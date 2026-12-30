@@ -519,3 +519,13 @@ export function createdDriveSize(
   const size = clampMaxParticipants(answered);
   return { size, reduced: size < wanted };
 }
+
+/** Colour index as this device shows it: the first partner is mint. */
+export function seenColorIndex(
+  colorIndex: number | null | undefined,
+  userId: string | null | undefined,
+  partnerId: string | null | undefined
+): number | null {
+  if (colorIndex == null) return null;
+  return userId != null && userId === partnerId ? 0 : colorIndex;
+}

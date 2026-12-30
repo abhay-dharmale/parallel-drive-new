@@ -107,6 +107,8 @@ h1 .serif{letter-spacing:-.01em;color:var(--sage)}
   .hero{padding-top:40px}
   .fc-music{left:0}.fc-vibe{right:0}
 }
+/* On a phone the floating cards cover the map card's own text. */
+@media(max-width:560px){.float-card{display:none}}
 @media(max-width:560px){.hero-facts{grid-template-columns:1fr 1fr;gap:18px 0}.fact{padding-right:16px;margin-right:16px}.fact b{font-size:21px}}
 
 /* ---------- marquee ---------- */
@@ -133,7 +135,7 @@ h2 .serif{color:var(--sage)}
 /* ---------- demo player ---------- */
 .player{background:var(--pine2);border-radius:30px;padding:14px;box-shadow:var(--shadow);color:#e9f2e8}
 .stage{position:relative;border-radius:20px;overflow:hidden;aspect-ratio:16/9;background:#16281c}
-@media(max-width:640px){.stage{aspect-ratio:4/3.4}}
+@media(max-width:640px){.stage{aspect-ratio:3/4.6}}
 .scene{position:absolute;inset:0;opacity:0;pointer-events:none;transition:opacity .55s ease}
 .scene.active{opacity:1;pointer-events:auto}
 .scene svg{position:absolute;inset:0;width:100%;height:100%}
@@ -207,13 +209,13 @@ h2 .serif{color:var(--sage)}
 
 /* ---------- how ---------- */
 .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
-@media(max-width:820px){.steps{grid-template-columns:1fr}}
+@media(max-width:820px){.steps{grid-template-columns:minmax(0,1fr)}}
 .step{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:28px}
 .step-num{font-family:"Newsreader",serif;font-style:italic;font-size:40px;color:var(--sage);line-height:1}
 .step h3{margin:14px 0 8px;font-size:19px;letter-spacing:-.02em}
 .step p{margin:0;color:var(--ink2);line-height:1.6;font-size:15px}
 .code-row{display:flex;gap:7px;margin-top:18px}
-.code-cell{width:40px;height:50px;border-radius:12px;background:var(--card);border:1.5px solid var(--line);display:grid;place-items:center;font-weight:800;font-size:19px;animation:codeFlip 3.6s ease infinite}
+.code-cell{flex:0 1 40px;min-width:0;height:50px;border-radius:12px;background:var(--card);border:1.5px solid var(--line);display:grid;place-items:center;font-weight:800;font-size:19px;animation:codeFlip 3.6s ease infinite}
 @keyframes codeFlip{0%,12%{transform:rotateX(90deg);opacity:0}24%,88%{transform:none;opacity:1}100%{transform:none;opacity:1}}
 
 /* ---------- music ---------- */
@@ -299,7 +301,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
 .join-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid rgba(28,58,41,.09);font-size:13.5px;font-weight:700}
 .join-row:last-child{border-bottom:none}
 .join-row .avatar{margin:0;width:26px;height:26px;font-size:10px;border:none}
-.join-row span{margin-left:auto;font-size:11.5px;color:#71857a;font-weight:700}
+.join-row span{margin-left:auto;font-size:11.5px;color:#71857a;font-weight:700}.join-row .avatar{color:#fff;margin-left:0}
 .tally-track{height:9px;border-radius:99px;background:#d9e7da;overflow:hidden;margin:12px 0 6px}
 .tally-bar{height:100%;border-radius:99px;background:var(--green);width:60%}
 .keep-btn{display:inline-block;margin-top:12px;background:#1c3a29;color:#f2f7ef;font-weight:700;font-size:13.5px;border-radius:999px;padding:9px 18px}
@@ -321,7 +323,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
     <div class="nav-links">
       <a href="#demo">Demo</a><a href="#features">Features</a><a href="#music">Music</a><a href="#privacy">Privacy</a><a href="#pricing">Pro</a>
     </div>
-    <a class="btn btn-dark btn-sm nav-cta" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">Get the APK</a>
+    <a class="btn btn-dark btn-sm nav-cta" href="https://github.com/abhay-dharmale/parallel-drive-new/releases" target="_blank" rel="noopener">Get the APK</a>
   </div>
 </nav>
 
@@ -332,7 +334,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       <h1>Different cars.<br><span class="serif">Same drive.</span></h1>
       <p class="lede">Parallel Drive keeps your whole convoy together on the road — everyone's live location on one map, one shared destination, routes you can meet on, and the same song playing in every car at the same time.</p>
       <div class="hero-ctas">
-        <a class="btn btn-dark" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">
+        <a class="btn btn-dark" href="https://github.com/abhay-dharmale/parallel-drive-new/releases" target="_blank" rel="noopener">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           Get the Android APK
         </a>
@@ -496,7 +498,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
           <span class="bubble-chip" style="right:12%;top:30%;animation-delay:1s">Coffee stop? ☕</span>
           <span class="bubble-chip" style="right:22%;top:52%;animation-delay:2s">Fuel in 10 km ⛽</span>
           <span class="bubble-chip" style="right:8%;top:64%;animation-delay:3s">This song! 🎶</span>
-          <div class="scene-caption"><b>Change plans, together</b><span>Anyone can propose a destination or route — the group tally decides. Vibes and quick notes fly car to car, no calls.</span></div>
+          <div class="scene-caption"><b>Change plans, together</b><span>Anyone can change the destination or suggest a route — each driver chooses for their own car. Vibes and quick notes fly car to car, no calls.</span></div>
         </div>
       </div>
 
@@ -556,7 +558,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       <article class="bcard span2 reveal">
         <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.4-6.5-10.4A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.6C18.5 15.6 12 21 12 21Z"/><circle cx="12" cy="10.4" r="2.4"/></svg></div>
         <h3>Destination &amp; route proposals</h3>
-        <p>Anyone can suggest a new destination or a better route. The group votes, the tally decides, and the change lands on every phone at once — with the proposer's name on it.</p>
+        <p>Anyone can set a new destination, and it lands on every phone with their name on it. Suggest a better route and each driver chooses for their own car — you see how many said yes.</p>
       </article>
 
       <article class="bcard span2 reveal">
@@ -593,7 +595,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       <article class="bcard span3 reveal">
         <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.4"/><path d="M3.5 20c.6-3.4 2.8-5 5.5-5s4.9 1.6 5.5 5"/><circle cx="17" cy="9" r="2.7"/><path d="M16.4 15.2c2.3.2 3.7 1.7 4.1 4.3"/></svg></div>
         <h3>A real group, not a pair with extras</h3>
-        <p>Host plus up to four guests, with a proper roster on every phone. Leave whenever you like, hand over hosting, lock the join code or rotate it if it leaks. Older app versions are politely stopped from joining group drives they can't handle.</p>
+        <p>Host plus up to four guests, with a proper roster on every phone. Leave whenever you like, lock the join code or rotate it if it leaks. If the host leaves, hosting passes to someone still in the drive. Older app versions are politely stopped from joining group drives they can't handle.</p>
       </article>
 
       <article class="bcard span3 reveal">
@@ -629,7 +631,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       <div class="step reveal">
         <div class="step-num">three</div>
         <h3>Drive together</h3>
-        <p>Watch each other's pucks, meet up on route, vote on detours, send vibes, and hear the same song at the same second.</p>
+        <p>Watch each other's pucks, meet up on route, suggest detours, send vibes, and hear the same song at the same second.</p>
       </div>
     </div>
   </div>
@@ -669,7 +671,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
         </div>
         <div class="priv-item">
           <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg></span>
-          <div><h3>You control the door</h3><p>Lock the join code once everyone's in, rotate it if it spreads, and leave anytime. Hosting can be handed over, never taken.</p></div>
+          <div><h3>You control the door</h3><p>Lock the join code once everyone's in, rotate it if it spreads, and leave anytime. If the host leaves, hosting passes to another driver, so the drive carries on.</p></div>
         </div>
         <div class="priv-item">
           <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg></span>
@@ -774,7 +776,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       </details>
       <details>
         <summary>Which phones can run it?</summary>
-        <p>Android, via the signed APK on GitHub Releases — 32-bit and 64-bit ARM phones are both supported. The newest group features are rolling into the next APK build.</p>
+        <p>Android, via the signed APK on GitHub Releases — 32-bit and 64-bit ARM phones are both supported.</p>
       </details>
     </div>
   </div>
@@ -786,7 +788,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
     <div class="cta-band reveal">
       <h2>Your next drive, <span class="serif">together.</span></h2>
       <p>Download the Android APK from GitHub, create a drive, and send the code to your convoy. The first song is on whoever grabs the DJ seat.</p>
-      <a class="btn btn-light" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">
+      <a class="btn btn-light" href="https://github.com/abhay-dharmale/parallel-drive-new/releases" target="_blank" rel="noopener">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         Get Parallel Drive on GitHub
       </a>
@@ -802,7 +804,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
       <span class="brand-mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20C4 12 9 12 9 4" stroke="#e39a2d" stroke-width="2.6" stroke-linecap="round"/><path d="M20 20C20 12 15 12 15 4" stroke="#7d9b84" stroke-width="2.6" stroke-linecap="round"/><circle cx="4" cy="20" r="2.4" fill="#f2f7ef"/><circle cx="20" cy="20" r="2.4" fill="#f2f7ef"/></svg></span>
       Parallel Drive
     </a>
-    <p style="flex:1;min-width:230px">Different cars. Same drive. Android APK via <a href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">GitHub Releases</a>; latest group features rolling into the next build.</p>
+    <p style="flex:1;min-width:230px">Different cars. Same drive. Android APK via <a href="https://github.com/abhay-dharmale/parallel-drive-new/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
     <p><a href="https://parallel-drive-new.vercel.app/privacy" target="_blank" rel="noopener">Privacy policy</a></p>
     <p>Drive safe — let the passengers tap.</p>
   </div>
@@ -813,7 +815,7 @@ footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
 var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /* ---------- marquee + hero wave ---------- */
-var items = ["Up to 5 drivers","Live group location","Meet routes","Theirs view","Destination proposals","Route voting","Vibes & quick notes","Music in sync","Audius · YouTube · Spotify","No account needed","Privacy first","One Pro covers the group"];
+var items = ["Up to 5 drivers","Live group location","Meet routes","Theirs view","Destination proposals","Route suggestions","Vibes & quick notes","Music in sync","Audius · YouTube · Spotify","No account needed","Privacy first","One Pro covers the group"];
 var half = items.map(function(t){return "<span>"+t+"<i></i></span>";}).join("");
 document.getElementById("marqueeTrack").innerHTML = half + half;
 var hw = document.getElementById("heroWave"), waveHtml = "";

@@ -119,7 +119,7 @@ describe('driveScreenFormat (pure)', () => {
 
 describe('Drive screen layout (PR #39)', () => {
   test('map ~60% taller (260 -> 416)', () => {
-    assert.ok(screen.includes('embeddedMapContainer: {\n    height: 416,'));
+    assert.ok(/height: driveMapHeight\(windowHeight\)/.test(screen) && /Math\.min\(416, /.test(readSrc('frontend/src/utils/driveScreenFormat.ts')));
   });
 
   test('route pills, SELECT ROUTE and floating chips deleted', () => {
