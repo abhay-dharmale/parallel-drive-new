@@ -114,3 +114,15 @@ Do the arrow cases outdoors, on foot unless it says driving.
 - [ ] T-198: installs over 1.0.39 without uninstalling (same signing key).
 - [ ] T-210: SHA-256 of the downloaded APK matches the release notes.
 - [ ] T-200: installs on a 64-bit phone and, if you have one, a 32-bit phone.
+
+## 9. Design audit 2026-12-30
+
+| Case | Do | Pass | Fail |
+|---|---|---|---|
+| P-01 invite | Uninstall, install, tap an invite link | Privacy sheet first, then Join with the code filled in; not asked again on Home | Join opens with no sheet |
+| P-02 note | Drive with 3 or more people, open More, type a note | The note and its send button stay above the keyboard | Keyboard covers them |
+| P-03 long note | Send an 80-letter note to a phone on Drive, then one on Music | Readable, stays about 7 seconds | Cut off with "…" |
+| P-04 small phone | Smallest phone you have, largest text: Home, Where to?, search a place | Start a drive, Start driving and the results can all be seen | A button or result is out of reach |
+| P-05 keyboard gap | On Where to?, Join and the name screen, open and close the keyboard | No empty strip is left under the button | Button stays raised |
+| P-06 loading | Dark mode, force-stop during a drive, open | "Parallel Drive" is readable | Name nearly invisible |
+| P-07 meet time | Meet the same person three times from the same spot | About the same minutes each time | 2 min once, 5 min next |
