@@ -62,7 +62,7 @@ Pure policy: `frontend/src/services/interruptionNotifications.ts`
 Permission is requested at drive start (existing flow); denial =
 silent no-op, never re-nagged mid-drive. Android channels:
 `drive-alerts` (HIGH: partner quiet, sync lost, drive ended,
-music stopped) and `drive-updates` (DEFAULT: destination/route,
+music stopped, lease expiring) and `drive-updates` (DEFAULT: destination/route,
 vibe/message, recoveries), plus the existing low-importance
 `drive-session` sticky surface. Category `drive-open` with an
 "Open Drive" action; body tap also lands on ActiveDrive
@@ -82,6 +82,7 @@ vibe/message, recoveries), plus the existing low-importance
 | partner_ended | Host ended / session ended (broadcast, reconcile, postgres, heartbeat) | Once per session; host named in a group, expiry reasons named as themselves |
 | vibe_message | Vibe or quick message received (targeted vibes drop for non-targets; copy says "to everyone" vs sent-to-you in a group) | 15s cooldown per sender |
 | music_stopped | Playing → stopped while backgrounded, still stopped after 8s grace, not own shade pause | 60s cooldown |
+| lease_expiring | Drive end (6h lease / scheduled / 24h cap) within 15 min, app backgrounded (5s episode check) | Once per end time; extending earns the new end its own warning; foreground prompt suppresses without consuming |
 
 Group drives (3–5): identifiers and cooldowns are per participant
 (`pd-interruption-<kind>-<userId>`) so drivers' notices coexist

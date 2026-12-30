@@ -108,11 +108,15 @@ test('S28: UI + broadcast guards present (modal disabled, receiver host-check)',
   const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
   const modal = read('frontend/src/components/SessionContinuationModal.tsx');
   assert.match(modal, /isHost = false/);
-  assert.equal((modal.match(/disabled=\{!isHost\}/g) || []).length, 3);
+  // Schedule-end stays host-only (2 buttons); keep_6h also opens
+  // for an eligible stand-in (host silent >10min).
+  assert.equal((modal.match(/disabled=\{!isHost\}/g) || []).length, 2);
+  assert.match(modal, /disabled=\{!isHost && !canStandInExtend\}/);
   assert.match(modal, /Only the host/);
   assert.doesNotMatch(modal, /Either driver can extend/);
   const ctx = read('frontend/src/context/AppContext.tsx');
-  assert.match(ctx, /action !== 'end_now' && !isFromHost\(sourceUserId\)/);
+  assert.match(ctx, /action === 'end_1h' \|\| action === 'end_2h'/);
+  assert.match(ctx, /canStandInExtend\(\{/);
   const idor = read('scripts/idor-test/run.js');
   assert.match(idor, /decision keep_6h denied NOT_HOST/);
   assert.match(idor, /decision end_1h denied NOT_HOST/);

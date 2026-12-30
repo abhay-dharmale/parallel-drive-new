@@ -36,10 +36,7 @@ import {
 import { ProPackageId } from '../utils/tripPass';
 import AppIcon from './AppIcon';
 
-// /privacy is served by the backend. /terms does not exist yet: publish it before
-// the Play listing goes live (console checklist step).
-const TERMS_URL = 'https://parallel-drive-new.vercel.app/terms';
-const PRIVACY_URL = 'https://parallel-drive-new.vercel.app/privacy';
+import { PRIVACY_URL, TERMS_URL } from '../utils/appLinks';
 
 interface Props {
   visible: boolean;

@@ -18,6 +18,7 @@ import PrivacyDisclosureModal, {
 } from '../components/PrivacyDisclosureModal';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
+import AboutModal from '../components/AboutModal';
 import { warmUpBackendAndAuth } from '../services/supabaseClient';
 import { useTapGuard } from '../hooks/useTapGuard';
 
@@ -29,6 +30,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
   const isFocused = useIsFocused();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
+  const [aboutModalVisible, setAboutModalVisible] = useState(false);
   // PR-4: one navigation per tap burst — a double-tap used to stack
   // two Setup screens (and two create flows behind them).
   const navGuard = useTapGuard();
@@ -162,12 +164,34 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
               <Text style={styles.privacyUnderline}>Privacy</Text>
             </Text>
           </Pressable>
+
+          <Pressable
+            onPress={() => setAboutModalVisible(true)}
+            hitSlop={8}
+            style={styles.privacyLink}
+            accessibilityRole="button"
+            accessibilityLabel="About Parallel Drive"
+          >
+            <AppIcon
+              name="info"
+              size={14}
+              color={colors.textSecondary}
+              style={{ marginRight: Spacing.xs }}
+            />
+            <Text style={[Typography.bodySm, { color: colors.textSecondary }]}>
+              <Text style={styles.privacyUnderline}>About</Text>
+            </Text>
+          </Pressable>
         </View>
       </View>
 
       <PrivacyDisclosureModal
         visible={isFocused && privacyModalVisible}
         onAcknowledge={handleAcknowledgePrivacy}
+      />
+      <AboutModal
+        visible={isFocused && aboutModalVisible}
+        onClose={() => setAboutModalVisible(false)}
       />
     </SafeAreaView>
   );

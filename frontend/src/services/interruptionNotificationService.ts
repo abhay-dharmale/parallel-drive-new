@@ -44,6 +44,7 @@ const KIND_CATEGORY: Record<InterruptionKind, NotificationCategory> = {
   route_changed: 'route',
   vibe_message: 'vibe',
   music_stopped: 'music',
+  lease_expiring: 'session',
 };
 /** Shown whatever the category switches say, as in the app. */
 const ALWAYS_SHOWN: InterruptionKind = 'partner_ended';
@@ -228,6 +229,7 @@ const LEGACY_INTERRUPTION_KINDS: InterruptionKind[] = [
   'partner_ended',
   'vibe_message',
   'music_stopped',
+  'lease_expiring',
 ];
 
 /** Dismiss every interruption notice. Called at drive START to clear

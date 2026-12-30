@@ -156,7 +156,12 @@ import {
   type RouteProposalVotes,
   type RouteVoteDecision,
 } from '../utils/groupSemantics';
-import { clockLabel, driveEndedByClockText } from '../utils/driveLease';
+import {
+  canStandInExtend,
+  clockLabel,
+  driveEndInfo,
+  driveEndedByClockText,
+} from '../utils/driveLease';
 import {
   applyParticipantFix,
   clampMaxParticipants,
@@ -1664,6 +1669,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         groupSummary: groupSummaryForNotice,
       })
     );
+    // 15-minute lease warning while backgrounded. Foreground the
+    // extend prompt owns this (policy suppresses, and does not
+    // consume the warning), so no duplicate over the modal.
+    const session = sessionRef.current;
+    if (session && session.status === 'active') {
+      const end = driveEndInfo(session, Date.now());
+      presentInterruption(
+        interruptionPolicyRef.current.checkLeaseExpiring({
+          nowMs: Date.now(),
+          foreground,
+          endsAtMs: end?.endsAtMs ?? null,
+          endsAtLabel: end ? clockLabel(end.endsAtMs) : null,
+        })
+      );
+    }
   }, [presentInterruption, checkMembersQuietNow, groupSummaryForNotice]);
 
   // GPS-weak tracking: when the current coarse streak began, and
@@ -4747,9 +4767,31 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (isDuplicate((payload as { eventId?: string }).eventId)) return;
         // S28: extend/schedule-end is host-only (backend enforces;
         // a non-host broadcast is forged or from an old build and
-        // must not move this phone's lease view). Heartbeat /
-        // reconcile carry the server truth if roster lagged here.
-        if (action !== 'end_now' && !isFromHost(sourceUserId)) return;
+        // must not move this phone's lease view). Exception: a
+        // stand-in keep_6h from an online member while the host
+        // has been silent >10min, judged on this phone's roster
+        // and the pre-extend end time. Schedule-end never gets
+        // the exception. Heartbeat / reconcile carry the server
+        // truth if roster lagged here.
+        if (action === 'end_1h' || action === 'end_2h') {
+          if (!isFromHost(sourceUserId)) return;
+        } else if (action === 'keep_6h' && !isFromHost(sourceUserId)) {
+          const currentEnd = sessionRef.current
+            ? driveEndInfo(sessionRef.current, Date.now())
+            : null;
+          if (
+            !canStandInExtend({
+              roster: participantsRef.current,
+              userId: sourceUserId,
+              nowMs: Date.now(),
+              endsAtMs: currentEnd?.endsAtMs ?? null,
+            })
+          ) {
+            return;
+          }
+        } else if (action !== 'end_now' && action !== 'keep_6h') {
+          return;
+        }
 
         if (action === 'end_now') {
           // R2-8: do not clear the session on broadcast alone. The
@@ -4819,7 +4861,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           title: 'Session Updated',
           message:
             action === 'keep_6h'
-              ? `${userName || 'The host'} extended the drive${
+              ? `${rosterNameFor(sourceUserId, userName || 'A driver')} extended the drive${
                   Number.isFinite(endsAt) ? ` until ${clockLabel(endsAt)}` : ''
                 }.`
               : `${userName || 'The host'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
@@ -5206,7 +5248,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                   const nowServerMs = Date.now() + clockOffsetMsRef.current;
                   const isSameSong = musicRef.current.currentSong?.id === s.songId;
 
-                  dispatch({ type: 'SET_CURRENT_SONG', payload: snapshotSong });
+                  // Reconnect snapshot: who asked for this song rides
+                  // the state (lastRequestedByUserId), not the song
+                  // metadata — without it "Added by …" vanished after
+                  // a reconnect until the next song change.
+                  dispatch({
+                    type: 'SET_CURRENT_SONG',
+                    payload: {
+                      ...snapshotSong,
+                      ...(typeof s.lastRequestedByUserId === 'string' &&
+                      s.lastRequestedByUserId
+                        ? { addedByUserId: s.lastRequestedByUserId }
+                        : null),
+                    },
+                  });
                   dispatch({ type: 'SET_TICK_AUTHORITY', payload: s.playbackAuthorityUserId });
                   dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: s.eventId });
 

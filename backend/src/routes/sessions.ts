@@ -20,6 +20,7 @@ import {
   supportsGroupSessions,
   groupCapabilityRefusal,
   parseJoinLockBody,
+  canStandInExtend,
 } from '../lib/participants';
 import {
   fetchRoster,
@@ -774,6 +775,10 @@ router.post(
 // ONLY at every drive size, pair included — one driver owns the
 // lease clock, the other asks them. creator_id is the host
 // mirror (host transfer rewrites it), so it is the check.
+// Exception (2026-12-30): if the host has been silent for over
+// 10 minutes (no heartbeat), an online member may keep_6h so a
+// dead host phone cannot kill the drive. Schedule-end stays
+// host-only even then.
 // end_now is end-for-all and follows the same rights as
 // PATCH /end: host only in a group session, either participant
 // in a legacy 2-driver session (unchanged).
@@ -797,7 +802,7 @@ router.post(
     try {
       const { data: session, error: findErr } = await supabase
         .from('sessions')
-        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
+        .select('id, creator_id, partner_id, status, created_at, activated_at, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id, creator_last_seen_at, partner_last_seen_at, max_participants')
         .eq('id', id)
         .single();
 
@@ -824,12 +829,53 @@ router.post(
 
       const now = Date.now();
 
-      if (action !== 'end_now' && session.creator_id !== userId) {
-        res.status(403).json({
-          error: 'Only the host can extend or schedule the end of this drive.',
-          code: 'NOT_HOST',
-        });
-        return;
+      const isHost = session.creator_id === userId;
+      let standInExtend = false;
+      if (action !== 'end_now' && !isHost) {
+        // Stand-in extend (keep_6h only): host silent >10min and
+        // the caller an online member. Presence is the roster's
+        // last_seen_at (heartbeat-stamped), with the legacy
+        // creator/partner columns as a floor — the heartbeat
+        // always stamps those, the participant row is best-effort,
+        // so a live host must never read as silent because one
+        // roster write failed.
+        if (action === 'keep_6h') {
+          const roster = await fetchRoster(session);
+          const fresher = (a: string | null, b: string | null | undefined) =>
+            !a || (b && new Date(b).getTime() > new Date(a).getTime()) ? b ?? a : a;
+          const presence = roster.map((entry) => ({
+            ...entry,
+            lastSeenAt:
+              entry.userId === session.creator_id
+                ? fresher(entry.lastSeenAt, session.creator_last_seen_at)
+                : entry.userId === session.partner_id
+                  ? fresher(entry.lastSeenAt, session.partner_last_seen_at)
+                  : entry.lastSeenAt,
+          }));
+          const endsAtMs = Math.min(
+            session.lease_expires_at
+              ? new Date(session.lease_expires_at).getTime()
+              : Infinity,
+            session.scheduled_end_at
+              ? new Date(session.scheduled_end_at).getTime()
+              : Infinity,
+            sessionMaxExpiryMs(session, now)
+          );
+          standInExtend = canStandInExtend({
+            roster: presence,
+            hostId: session.creator_id,
+            userId,
+            nowMs: now,
+            endsAtMs: Number.isFinite(endsAtMs) ? endsAtMs : null,
+          });
+        }
+        if (!standInExtend) {
+          res.status(403).json({
+            error: 'Only the host can extend or schedule the end of this drive.',
+            code: 'NOT_HOST',
+          });
+          return;
+        }
       }
 
       // Explicit "End now" ends the session for everyone, via
@@ -894,7 +940,7 @@ router.post(
       }
 
       // Concurrency guard: Only update if the session is still active (prevents revival if ended concurrently)
-      const { data: updated, error: updateErr } = await supabase
+      let updateQuery = supabase
         .from('sessions')
         .update({
           lease_expires_at: newLeaseExpiresAt,
@@ -902,10 +948,19 @@ router.post(
           checkin_id: checkinId || `checkin-${Date.now()}`,
         })
         .eq('id', id)
-        .eq('status', 'active')
+        .eq('status', 'active');
+      if (standInExtend && session.lease_expires_at) {
+        // Two stand-ins tapping together: only the first moves
+        // the lease; the second lands in the re-read below and
+        // is answered with the already-extended lease.
+        updateQuery = updateQuery.eq('lease_expires_at', session.lease_expires_at);
+      }
+      const { data: updated, error: updateErr } = await updateQuery
         // Host may have transferred between the read and here;
-        // only the still-current host may move the lease.
-        .eq('creator_id', userId)
+        // the lease only moves under the host we authorised
+        // against (the caller themselves, or the silent host a
+        // stand-in is extending for).
+        .eq('creator_id', session.creator_id)
         .select('id, status, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
         .maybeSingle();
 
@@ -921,10 +976,28 @@ router.post(
         // honestly instead of claiming the drive ended.
         const { data: current } = await supabase
           .from('sessions')
-          .select('status, creator_id')
+          .select('status, creator_id, lease_expires_at, max_expires_at, scheduled_end_at, checkin_id')
           .eq('id', id)
           .maybeSingle();
-        if (current && current.status === 'active' && current.creator_id !== userId) {
+        // Another driver extended first (two stand-ins racing, or
+        // the host came back): the goal is met, answer with the
+        // live lease instead of stacking a second 6 hours.
+        if (
+          current &&
+          current.status === 'active' &&
+          current.lease_expires_at &&
+          current.lease_expires_at !== session.lease_expires_at
+        ) {
+          res.json({
+            status: current.status,
+            leaseExpiresAt: current.lease_expires_at,
+            maxExpiresAt: current.max_expires_at,
+            scheduledEndAt: current.scheduled_end_at,
+            checkinId: current.checkin_id,
+          });
+          return;
+        }
+        if (current && current.status === 'active' && current.creator_id !== session.creator_id) {
           res.status(403).json({
             error: 'Only the host can extend or schedule the end of this drive.',
             code: 'NOT_HOST',

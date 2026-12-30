@@ -14,7 +14,9 @@ import AppIcon from './AppIcon';
 // v2: honest routing-server disclosure (audit F2) — bump forces re-acknowledgement.
 // v3: group drives — exact live location is shared with everyone in
 // the drive (up to 5 people), stated plainly; bump re-acknowledges.
-export const PRIVACY_TERMS_VERSION = 'v3';
+// v4: re-acknowledgement bump (2026-12-30 decisions follow-up) —
+// everyone sees the current disclosure again before driving.
+export const PRIVACY_TERMS_VERSION = 'v4';
 export const PRIVACY_STORAGE_KEY = `@parallel_drive_privacy_acknowledged_${PRIVACY_TERMS_VERSION}`;
 
 interface PrivacyDisclosureModalProps {

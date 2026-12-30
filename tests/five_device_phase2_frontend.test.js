@@ -425,7 +425,7 @@ test('active drive: roster UI, meet-one target, leave/end, host controls', () =>
 test('consent copy: exact coords shared with the group, everywhere', () => {
   assert.match(P.GROUP_LOCATION_CONSENT, /exact live location/);
   assert.match(privacy, /Everyone in your drive can see your exact live location/);
-  assert.match(privacy, /PRIVACY_TERMS_VERSION = 'v3'/);
+  assert.match(privacy, /PRIVACY_TERMS_VERSION = 'v4'/);
   assert.doesNotMatch(privacy, /never shown to your partner/);
   assert.doesNotMatch(home, /never shown to your partner/);
   assert.doesNotMatch(home, /Never exactly where/);
