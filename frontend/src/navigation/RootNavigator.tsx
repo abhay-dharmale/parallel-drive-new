@@ -21,6 +21,7 @@ const VisualReviewScreen = __DEV__
   : null;
 
 import { useTheme } from '../utils/theme';
+import { inviteLinkAction } from '../utils/inviteLink';
 import LoadingScreen from '../components/LoadingScreen';
 import {
   useAppState,
@@ -96,7 +97,6 @@ export default function RootNavigator(): React.ReactElement {
   const retryRecovery = useRetrySessionRecovery();
   const { notify } = useNotification();
   const { colors, isDark } = useTheme();
-  const lastProcessedUrlRef = useRef<string | null>(null);
   const recoveryNavDoneRef = useRef(false);
 
   // ─── Restore gate ─────────────────────────────────────────────────
@@ -197,14 +197,28 @@ export default function RootNavigator(): React.ReactElement {
     if (sessionRecoveryReady) replayPendingOpenDrive();
   }, [sessionRecoveryReady, driveLive]);
 
-  // Handle incoming deep link URLs (cold start and warm/background state)
+  // Links are kept until the navigator is on screen, so one that
+  // arrives while signing in or restoring a drive is not lost.
+  const [incomingUrl, setIncomingUrl] = useState<string | null>(null);
   useEffect(() => {
-    if (!authReady || !user) return;
+    Linking.getInitialURL()
+      .then((url) => {
+        if (url) setIncomingUrl(url);
+      })
+      .catch(() => {});
+    const subscription = Linking.addEventListener('url', ({ url }) => {
+      setIncomingUrl(url);
+    });
+    return () => subscription.remove();
+  }, []);
 
-    const handleIncomingUrl = (url: string | null) => {
-      if (!url || url === lastProcessedUrlRef.current) return;
-      lastProcessedUrlRef.current = url;
+  const navigatorShown =
+    authReady && !!user && !recoveryError && (!restoreGateActive || restoreGateExpired);
+  useEffect(() => {
+    if (!incomingUrl || !navigatorShown) return;
+    setIncomingUrl(null);
 
+    const handleIncomingUrl = (url: string) => {
       // Razorpay checkout return: no navigation, no client unlock —
       // just re-check the server entitlement (webhook is authority).
       if (url.startsWith('paralleldrive://payment-return')) {
@@ -239,16 +253,19 @@ export default function RootNavigator(): React.ReactElement {
       }
       if (!code) return;
 
-      // Active session guard: do not overwrite active session
-      if (session?.status === 'active') {
-        notify({
-          id: `link-active-conflict-${Date.now()}`,
-          type: 'session',
-          priority: 'high',
-          title: 'Active Drive in Progress',
-          message: `Received invite for drive ${code}, but you already have an active drive. End current drive to join a new one.`,
-          duration: 6000,
-        });
+      const action = inviteLinkAction(code, session);
+      if (action !== 'join') {
+        requestOpenDrive();
+        if (action === 'busy') {
+          notify({
+            id: `link-active-conflict-${Date.now()}`,
+            type: 'session',
+            priority: 'high',
+            title: 'You are already in a drive',
+            message: `To join drive ${code}, end or leave this one first, then tap the link again.`,
+            duration: 6000,
+          });
+        }
         return;
       }
 
@@ -258,7 +275,7 @@ export default function RootNavigator(): React.ReactElement {
           navigationRef.navigate('Join', {
             initialCode: code,
             code: code,
-            displayName: user.displayName || 'Driver',
+            displayName: user?.displayName || 'Driver',
           });
         } else {
           setTimeout(() => {
@@ -266,7 +283,7 @@ export default function RootNavigator(): React.ReactElement {
               navigationRef.navigate('Join', {
                 initialCode: code,
                 code: code,
-                displayName: user.displayName || 'Driver',
+                displayName: user?.displayName || 'Driver',
               });
             }
           }, 300);
@@ -276,18 +293,8 @@ export default function RootNavigator(): React.ReactElement {
       navigateToJoin();
     };
 
-    // Cold start
-    Linking.getInitialURL().then(handleIncomingUrl).catch(() => {});
-
-    // Warm start / Foreground listener
-    const subscription = Linking.addEventListener('url', ({ url }) => {
-      handleIncomingUrl(url);
-    });
-
-    return () => {
-      subscription.remove();
-    };
-  }, [authReady, user, session?.status, notify]);
+    handleIncomingUrl(incomingUrl);
+  }, [incomingUrl, navigatorShown, user, session, notify]);
 
   // First paint is gated on AUTH ONLY — with one narrow exception:
   // the restore gate below. Session recovery (a backend round-trip
@@ -363,23 +370,11 @@ export default function RootNavigator(): React.ReactElement {
       ? 'ActiveDrive'
       : 'Home';
 
-  // R2-5/R2-6: deep links may reach ONLY the join flow (plus the
-  // empty Home path). Destination/ActiveDrive/Preview
-  // were linkable with attacker-chosen params — mid-drive, a crafted
-  // destination link broadcast to the real partner under a fake
-  // displayName. Internal navigation is unaffected.
-  const linking = {
-    prefixes: ['paralleldrive://', 'https://parallel-drive-new.vercel.app'],
-    config: {
-      screens: {
-        Home: '',
-        Join: 'join',
-      },
-    },
-  };
-
+  // No `linking` prop: links go through the handler above, which can
+  // open only the join form. The library's own linking also opened
+  // Join over a running drive, past the "already in a drive" guard.
   return (
-    <NavigationContainer ref={navigationRef} linking={linking}>
+    <NavigationContainer ref={navigationRef}>
       <Stack.Navigator
         initialRouteName={initialRoute}
         screenOptions={{

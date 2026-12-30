@@ -9,9 +9,10 @@
  * standing/walking, course driving).
  *
  * Battery/perf: subscribes ONLY while `enabled` (drive screen
- * visible), unsubscribes on background/unmount, smooths samples
- * in a ref and re-renders only on a >=2° change (or source /
- * calibration change) — a still phone costs no renders.
+ * visible), unsubscribes on background/unmount, follows each turn
+ * to its end (createHeadingFollower) and re-renders only on a >=2°
+ * change (or source / calibration change) — a still phone costs no
+ * renders and no timer.
  */
 import { useEffect, useRef, useState } from 'react';
 import * as Location from 'expo-location';
@@ -20,8 +21,8 @@ import {
   ResolvedHeading,
   angleDeltaDeg,
   compassHeadingDeg,
+  createHeadingFollower,
   resolveHeading,
-  smoothHeadingDeg,
 } from '../utils/heading';
 
 export interface UseDeviceHeadingArgs {
@@ -83,15 +84,19 @@ export function useDeviceHeading(args: UseDeviceHeadingArgs): ResolvedHeading {
     }
     let cancelled = false;
     let sub: Location.LocationSubscription | null = null;
+    const follower = createHeadingFollower((deg) => {
+      smoothedRef.current = deg;
+      publishRef.current();
+    });
     Location.watchHeadingAsync((sample) => {
       if (cancelled) return;
       compassRef.current = sample;
       const { headingDeg } = compassHeadingDeg(sample);
-      smoothedRef.current =
-        headingDeg == null
-          ? null
-          : smoothHeadingDeg(smoothedRef.current, headingDeg);
-      publishRef.current();
+      follower.push(headingDeg);
+      if (headingDeg === null) {
+        smoothedRef.current = null;
+        publishRef.current();
+      }
     })
       .then((s) => {
         if (cancelled) {
@@ -111,6 +116,7 @@ export function useDeviceHeading(args: UseDeviceHeadingArgs): ResolvedHeading {
     return () => {
       cancelled = true;
       sub?.remove();
+      follower.stop();
       compassRef.current = null;
       smoothedRef.current = null;
     };

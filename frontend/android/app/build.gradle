@@ -1,3 +1,13 @@
+// Phones are ARM; x86 is for emulators and nearly doubles the APK.
+// Excluding x86 at packaging is not enough: React Native marks its core
+// libraries "pick first", which beats an exclude, and an x86 device
+// would then install an app that cannot start. So release tasks ask for
+// ARM only, before the plugins read the list.
+def requestedTasks = gradle.startParameter.taskNames.collect { it.toLowerCase() }
+if (requestedTasks.any { it.contains('release') } && !requestedTasks.any { it.contains('debug') }) {
+    ext.reactNativeArchitectures = 'armeabi-v7a,arm64-v8a'
+}
+
 apply plugin: "com.android.application"
 apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
@@ -93,8 +103,8 @@ android {
         applicationId 'com.abhaydharmale.paralleldrive'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 62
-        versionName "1.0.39"
+        versionCode 63
+        versionName "1.0.40"
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }
@@ -200,10 +210,8 @@ dependencies {
 
 apply plugin: 'com.google.gms.google-services'
 
-// Phones are ARM; x86 exists only in emulators and nearly doubles the
-// APK. React Native adds every architecture to defaultConfig last, so an
-// abiFilters block cannot remove it: leave it out of the package instead.
-// Debug builds keep x86 for emulators.
+// Second guard for x86 in release (see the top of this file). Debug
+// builds keep x86 for emulators.
 androidComponents {
     onVariants(selector().withBuildType('release')) { variant ->
         variant.packaging.jniLibs.excludes.addAll('**/x86/**', '**/x86_64/**')

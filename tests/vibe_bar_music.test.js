@@ -197,9 +197,9 @@ describe('Vibe bar on Music (PR-6)', () => {
   test('5. Double-tap guards: shared vibe cooldown + sheet send guard', () => {
     // One cooldown ref in the screen handler covers Drive bar,
     // Music bar and StatusSheet vibes alike (same function).
-    assert.ok(screen.includes('const lastVibeSentAtRef = useRef(0);'));
+    assert.ok(screen.includes('const vibeRepeatRef = useRef(createVibeRepeatGuard());'));
     assert.ok(
-      screen.includes('if (nowMs - lastVibeSentAtRef.current < 2000) return true;'),
+      screen.includes('if (vibeRepeatRef.current.isRepeat(emoji, targetUserId ?? null, nowMs)) return true;'),
       '2s cooldown swallows repeat taps'
     );
     // Custom message + sheet vibes: synchronous in-flight guard.

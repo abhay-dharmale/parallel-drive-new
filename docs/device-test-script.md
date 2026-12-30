@@ -13,7 +13,7 @@ Write pass or fail next to each line, with the time if it fails.
 
 | Case | Do | Pass | Fail |
 |---|---|---|---|
-| T-210 update | Install over 1.0.38 while a drive is running, open the app | Same drive, same user, Pro unchanged | New user, or drive gone |
+| T-210 update | Install over 1.0.39 while a drive is running, open the app | Same drive, same user, Pro unchanged | New user, or drive gone |
 | Cold start | Force-stop, open, tap Start once | Drive starts from that one tap | Second tap needed, or two drives |
 | T-092 solo nav | Set a destination, navigate, drive 1 km | Puck moves smoothly and turns with the road | Frozen or jumping puck |
 | T-136 lists | Scroll Audius, YouTube and Spotify lists to the end, normal and largest font | Last row fully above the vibe bar | Last row hidden |
@@ -71,7 +71,7 @@ Write pass or fail next to each line, with the time if it fails.
 | T-204 pair | Full drive: join, destination, music, vibe, end — once with A as host, once B | All work both ways | Anything B can no longer do |
 | T-204 group | B tries to join a 5-car drive | Refused with a clear message; A's drive is unaffected | Half-joined, or a crash |
 | T-205 mixed | In a pair: A sends vibes, changes the destination, starts music | B shows the same within 30 s | B shows another state after 30 s |
-| T-206 back | Try to install 1.0.38 over 1.0.39 | Android refuses it, 1.0.39 still works | 1.0.38 installs |
+| T-206 back | Try to install 1.0.39 over 1.0.40 | Android refuses it, 1.0.40 still works | 1.0.39 installs |
 
 ## 6. Payments (test keys, never real money)
 
@@ -84,9 +84,33 @@ Write pass or fail next to each line, with the time if it fails.
 | T-190 offline | With Pro, airplane mode, force-stop, open | Still Pro | Locked |
 | T-185 refund | Refund that payment in the test dashboard | Pro ends within 2 min of opening the app | Pro stays |
 
-## 7. Release file
+## 7. Full audit 2026-12-29: arrow, long drives, links
+
+Do the arrow cases outdoors, on foot unless it says driving.
+
+| Case | Do | Pass | Fail |
+|---|---|---|---|
+| N-01 rotate | Meet mode, B 50 m away, stand still, turn slowly in a full circle | Arrow keeps pointing at B, settles within 1 s | Lags, stops short, or points 45° off |
+| N-02 distances | Walk to B; look at 300, 100, 50, 25 and 10 m | Distance falls; close up it says "very close, look around" | Arrow spins or points wrong when close |
+| N-03 B moves | B walks toward you, away, crosses the road, stands on the other side | Arrow follows within 5 s | Points at the old place |
+| N-04 driving | Drive past B at 20 km/h or more, passenger holds the phone | Arrow follows the car's direction, not how the phone is held | Jumps when the phone turns |
+| N-05 magnet | Hold the phone near a car speaker or magnet | "Wave phone in a figure-8" or no arrow | Confident wrong arrow |
+| N-06 stale | B in airplane mode for 15, 60 and 120 s | Arrow fades, "last seen" shown, then no arrow | Old arrow looks live |
+| N-07 indoors | Basement or covered parking | "GPS weak" shown | Exact-looking arrow |
+| N-08 group | 3+ phones: pick each driver, then meet | Arrow and distance change to the picked driver | Points to another driver |
+| N-09 battery | 30 min drive, screen on, then 30 min off; note battery % | Screen-off use clearly lower | Same drain with screen off |
+| L-01 extend | Leave a test drive running 5 h 50 min; host opens the app | Asked to extend; after it the drive goes on past 6 h | No question, or drive ends |
+| L-02 not host | Same moment on the other phone in a group | Told that only the host can extend | A button that fails |
+| L-03 link | During a drive, tap an invite for another drive | Stays in the drive, says you are already driving | Join screen covers the drive |
+| L-04 same link | Tap the same invite twice, once with the app closed | Join opens both times | Nothing happens |
+| L-05 vibes | Two different vibes within 1 s | Both arrive | One is lost |
+| M-01 group music | 3 phones, first partner offline: pause, resume, seek | The rest stay in step | They drift apart |
+| M-02 clock | One phone's clock set 1 min wrong, seek | Same place on all phones | Off by a second or more |
+| D-01 route pick | Join, choose a place, pick route 2, drive 500 m before confirming | Route 2 stays picked | Jumps back to route 1 |
+
+## 8. Release file
 
 - [ ] T-197: `node frontend/scripts/release-gate.js` passes; the APK was built without `-PallowTestUnlock`.
-- [ ] T-198: installs over 1.0.38 without uninstalling (same signing key).
+- [ ] T-198: installs over 1.0.39 without uninstalling (same signing key).
 - [ ] T-210: SHA-256 of the downloaded APK matches the release notes.
 - [ ] T-200: installs on a 64-bit phone and, if you have one, a 32-bit phone.

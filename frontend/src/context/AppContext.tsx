@@ -108,7 +108,7 @@ import {
   handshakeWatchdogMs,
   positionUpdateIsNoop,
   locationUpdateIsNoop,
-  shouldPollPersistedPartnerLocation,
+  membersNeedingStoredFix,
 } from '../services/networkResilience';
 import { createSelectorStore } from '../utils/selectorStore';
 import { newEventId } from '../utils/eventId';
@@ -156,6 +156,7 @@ import {
   type RouteProposalVotes,
   type RouteVoteDecision,
 } from '../utils/groupSemantics';
+import { clockLabel, driveEndedByClockText } from '../utils/driveLease';
 import {
   applyParticipantFix,
   clampMaxParticipants,
@@ -163,6 +164,7 @@ import {
   legacyRosterEntries,
   mergeRosterRecords,
   normalizeRosterEntries,
+  nearestGapMeters,
   otherParticipants,
   rosterSenderSet,
   rosterSummary,
@@ -178,6 +180,7 @@ import {
   electionSilenceMs,
   HeldLease,
   shouldRepeatLeaseClaim,
+  handoverSuccessor,
   handshakeTimeoutDecision,
   leaseClaimAcceptable,
   markStarted,
@@ -206,6 +209,8 @@ export interface Song {
   source?: 'audius' | 'spotify' | 'youtube';
   uri?: string;
   youtubeVideoId?: string;
+  /** Who picked it. Set on this phone, never read from a payload. */
+  addedByUserId?: string;
 }
 
 export interface RouteProposalItem {
@@ -429,7 +434,7 @@ export interface AppState {
     expiresAtMs: number;
   } | null;
   acceptedAlternativeRoute: RouteOption | { proposalId: string; summary: string } | null;
-  navInvite: { fromName: string; at: number } | null;
+  navInvite: { fromName: string; fromUserId: string; at: number } | null;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
@@ -461,6 +466,7 @@ export type AppAction =
         // PR #42: sender motion for dead reckoning (display only).
         speedMps?: number | null;
         headingDeg?: number | null;
+        accuracyM?: number | null;
       };
     }
   | { type: 'SET_PARTNER_LAST_FIX_AT'; payload: number | null }
@@ -479,6 +485,7 @@ export type AppAction =
         mocked?: boolean;
         speedMps?: number | null;
         headingDeg?: number | null;
+        accuracyM?: number | null;
       };
     }
   | { type: 'SELECT_PARTICIPANT'; payload: string | null }
@@ -550,7 +557,11 @@ export type AppAction =
         decision: RouteVoteDecision;
       };
     }
-  | { type: 'SET_NAV_INVITE'; payload: { fromName: string; at: number } | null }
+  | {
+      type: 'SET_NAV_INVITE';
+      payload: { fromName: string; fromUserId: string; at: number } | null;
+    }
+  | { type: 'WITHDRAW_NAV_INVITE'; payload: string }
   | { type: 'SET_ACCEPTED_ALTERNATIVE_ROUTE'; payload: RouteOption | { proposalId: string; summary: string } | null }
   | { type: 'SESSION_RECOVERY_TARGET_LIVE' }
   | { type: 'SESSION_RECOVERY_COMPLETE'; payload: { recovered: boolean } }
@@ -811,6 +822,7 @@ function reducer(state: AppState, action: AppAction): AppState {
                 : null),
               speedMps: action.payload.speedMps ?? null,
               headingDeg: action.payload.headingDeg ?? null,
+              accuracyM: action.payload.accuracyM ?? null,
             })
           : state.participants,
         partnerLocation: buffered,
@@ -1064,6 +1076,10 @@ function reducer(state: AppState, action: AppAction): AppState {
 
     case 'SET_NAV_INVITE':
       return { ...state, navInvite: action.payload };
+    case 'WITHDRAW_NAV_INVITE':
+      return state.navInvite?.fromUserId === action.payload
+        ? { ...state, navInvite: null }
+        : state;
 
     case 'SET_ACCEPTED_ALTERNATIVE_ROUTE':
       return { ...state, acceptedAlternativeRoute: action.payload };
@@ -1536,9 +1552,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   const lastPartnerFixAtRef = useRef<number>(0);
   // Per-sender clock/order gate for every incoming fix (fixGate.ts).
   const fixGatesRef = useRef<FixGates>(new Map());
-  // Local receipt time of the last accepted partner broadcast (gates
-  // the heartbeat's persisted-location poll; see networkResilience).
-  const partnerBroadcastRxAtRef = useRef<number>(0);
+  // Local receipt time of each member's last accepted broadcast fix
+  // (gates the heartbeat's stored-position poll per member; see
+  // networkResilience).
+  const fixReceivedAtRef = useRef<Map<string, number>>(new Map());
   // Newest fix from ANY member (group drives): connection quality
   // reads "no fix from anyone" as the half-dead-socket signal, so
   // one quiet member never marks a healthy group link weak.
@@ -1677,8 +1694,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   // Last proximity dispatched from either fix path, so my-fix
   // recomputation only dispatches on a material change.
   const lastProximityRef = useRef<ProximityData | null>(null);
-  // Last min-gap-to-any-member pushed into the cadence context.
-  const lastMinMemberGapRef = useRef<number>(Infinity);
+  // My broadcast cadence follows the NEAREST driver, whoever joined
+  // first: approaching member 3 tightens it like approaching the
+  // partner does. Local math over at most four records.
+  const pushCadenceGap = useCallback(
+    (latest: { userId: string | null; gapM: number } | null) => {
+      const gapM = nearestGapMeters(
+        myProximitySmootherRef.current?.current() ?? myLocationRef.current,
+        otherParticipants(participantsRef.current, userRef.current?.id),
+        latest
+      );
+      if (gapM !== null) {
+        locationService.setLocationCadenceContext({ partnerGapM: gapM });
+      }
+    },
+    []
+  );
 
   // Own fixes feed the proximity smoother on their way into state.
   // The map/navigation keep consuming the raw state value; only the
@@ -1725,6 +1756,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     // direction/nearby flip) so the 1Hz navigation fix rate does
     // not double the dispatch rate. Zero network — local math.
     const smoothedPartner = partnerProximitySmootherRef.current?.current();
+    let partnerGap: { userId: string | null; gapM: number } | null = null;
     if (smoothedMine && smoothedPartner && partnerRef.current?.location) {
       const proximity = calculateProximity(
         smoothedMine.latitude,
@@ -1732,6 +1764,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         smoothedPartner.latitude,
         smoothedPartner.longitude
       );
+      partnerGap = {
+        userId: partnerRef.current.id,
+        gapM: proximity.distanceMeters,
+      };
       const last = lastProximityRef.current;
       if (
         !last ||
@@ -1741,41 +1777,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       ) {
         lastProximityRef.current = proximity;
         dispatch({ type: 'SET_PARTNER_PROXIMITY', payload: proximity });
-        locationService.setLocationCadenceContext({
-          partnerGapM: proximity.distanceMeters,
-        });
       }
     }
-    // Group drives: broadcast cadence follows the NEAREST member,
-    // not only the legacy partner — approaching member 3 must tighten
-    // my cadence exactly like approaching the partner does. Local
-    // math over at most four records, pushed only on a material
-    // change so the 1Hz fix rate stays cheap.
-    const others = otherParticipants(
-      participantsRef.current,
-      userRef.current?.id
-    );
-    if (others.length > 1) {
-      let minGap = Infinity;
-      for (const member of others) {
-        if (!member.location) continue;
-        const gap = calculateProximity(
-          coords.latitude,
-          coords.longitude,
-          member.location.latitude,
-          member.location.longitude
-        ).distanceMeters;
-        if (gap < minGap) minGap = gap;
-      }
-      if (
-        Number.isFinite(minGap) &&
-        Math.abs(minGap - lastMinMemberGapRef.current) >= 5
-      ) {
-        lastMinMemberGapRef.current = minGap;
-        locationService.setLocationCadenceContext({ partnerGapM: minGap });
-      }
-    }
-  }, []);
+    pushCadenceGap(partnerGap);
+  }, [pushCadenceGap]);
 
   // Single entry point for an incoming partner fix (live broadcast or
   // heartbeat poll): smooth both ends, compute proximity from the
@@ -1819,13 +1824,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           ...(typeof opts?.fixAt === 'number' ? { fixAt: opts.fixAt } : null),
           speedMps: opts?.speedMps ?? null,
           headingDeg: opts?.headingDeg ?? null,
+          accuracyM: opts?.accuracy ?? null,
         },
       });
       // PR #42: partner gap drives my broadcast cadence.
       if (proximity) {
         lastProximityRef.current = proximity;
-        locationService.setLocationCadenceContext({
-          partnerGapM: proximity.distanceMeters,
+        pushCadenceGap({
+          userId: partnerRef.current?.id ?? null,
+          gapM: proximity.distanceMeters,
         });
       }
       // A fresh partner fix is positive evidence the pipe works —
@@ -1858,6 +1865,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       longitude: number,
       opts?: {
         mocked?: boolean;
+        accuracy?: number | null;
         fixAt?: number;
         speedMps?: number | null;
         headingDeg?: number | null;
@@ -1890,16 +1898,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             : null),
           speedMps: opts?.speedMps ?? null,
           headingDeg: opts?.headingDeg ?? null,
+          accuracyM: opts?.accuracy ?? null,
         },
       });
-      if (
-        proximity &&
-        proximity.distanceMeters < lastMinMemberGapRef.current
-      ) {
-        lastMinMemberGapRef.current = proximity.distanceMeters;
-        locationService.setLocationCadenceContext({
-          partnerGapM: proximity.distanceMeters,
-        });
+      if (proximity) {
+        pushCadenceGap({ userId, gapM: proximity.distanceMeters });
       }
       // Recovery notice if this member's quiet alert went out —
       // fresh fixes only, never an old catch-up row.
@@ -2385,7 +2388,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           return;
         }
         const fixTimestamp = (payload as { timestamp?: unknown }).timestamp;
-        const partnerAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const rawAccuracy = (payload as { accuracy?: unknown }).accuracy;
+        const accuracy =
+          typeof rawAccuracy === 'number' && isFinite(rawAccuracy) && rawAccuracy >= 0
+            ? rawAccuracy
+            : null;
         const rawSpeed = (payload as { speed?: unknown }).speed;
         const rawHeading = (payload as { heading?: unknown }).heading;
         // Late, duplicate or future-dated fixes never move the puck or
@@ -2399,7 +2406,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           true
         );
         if (fixAt === null) return;
-        partnerBroadcastRxAtRef.current = Date.now();
+        fixReceivedAtRef.current.set(senderUserId as string, Date.now());
         const speedMps =
           typeof rawSpeed === 'number' && isFinite(rawSpeed) && rawSpeed >= 0 && rawSpeed <= 70
             ? rawSpeed
@@ -2415,6 +2422,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (senderUserId !== partnerRef.current?.id) {
           applyMemberFix(senderUserId as string, partLat, partLng, {
             mocked: partnerMocked,
+            accuracy,
             fixAt,
             speedMps,
             headingDeg,
@@ -2432,7 +2440,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         }
         applyPartnerFix(partLat, partLng, {
           mocked: partnerMocked,
-          accuracy: typeof partnerAccuracy === 'number' ? partnerAccuracy : null,
+          accuracy,
           fixAt,
           speedMps,
           headingDeg,
@@ -2615,11 +2623,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           // control, thumbnail → auto-fetched beacon). Validate the
           // track identity strictly for its source and strip the
           // rest; a malformed identity rejects the invite outright.
-          const song = sanitizePartnerSong(rawSong);
-          if (!song) {
+          const cleanSong = sanitizePartnerSong(rawSong);
+          if (!cleanSong) {
             console.warn('[music] invite rejected: malformed partner track identity');
             return;
           }
+          const song = { ...cleanSong, addedByUserId: String(sourceUserId) };
           // A background-safe migration invite (PR #23): the sender
           // is keeping THIS song alive across a backgrounding, not
           // proposing a new one. Both flags must be present — a lone
@@ -4428,8 +4437,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'navigation_started' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        const fromName = payload.userName || 'Partner';
-        dispatch({ type: 'SET_NAV_INVITE', payload: { fromName, at: Date.now() } });
+        const fromName = rosterNameFor(payload.sourceUserId, payload.userName || 'Partner');
+        dispatch({
+          type: 'SET_NAV_INVITE',
+          payload: { fromName, fromUserId: payload.sourceUserId, at: Date.now() },
+        });
         notify({
           id: payload.eventId || `nav-start-${Date.now()}`,
           type: 'route',
@@ -4449,22 +4461,23 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        // Clear any pending invite; never force-stop this device's own
-        // navigation — just let the user know.
-        dispatch({ type: 'SET_NAV_INVITE', payload: null });
+        const byName = rosterNameFor(payload.sourceUserId, payload.userName || 'Partner');
+        // Withdraw that driver's own invite; never force-stop this
+        // device's navigation — just let the user know.
+        dispatch({ type: 'WITHDRAW_NAV_INVITE', payload: payload.sourceUserId });
         notify({
           id: payload.eventId || `nav-stop-${Date.now()}`,
           type: 'route',
           priority: 'normal',
           title: 'Navigation Stopped',
-          message: `${payload.userName || 'Partner'} stopped navigation.`,
+          message: `${byName} stopped navigation.`,
           duration: 4000,
         });
         interruptionEvent(
           'route_changed',
           'stopped navigation',
           payload.eventId || `nav-stop:${Date.now()}`,
-          { actorId: payload.sourceUserId, actorName: payload.userName }
+          { actorId: payload.sourceUserId, actorName: byName }
         );
       });
 
@@ -4798,6 +4811,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           },
         });
 
+        const endsAt = Date.parse(leaseExpiresAt ?? '');
         notify({
           id: `session-decision-${Date.now()}`,
           type: 'session',
@@ -4805,8 +4819,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           title: 'Session Updated',
           message:
             action === 'keep_6h'
-              ? `${userName || 'Partner'} extended the drive for 6 hours.`
-              : `${userName || 'Partner'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
+              ? `${userName || 'The host'} extended the drive${
+                  Number.isFinite(endsAt) ? ` until ${clockLabel(endsAt)}` : ''
+                }.`
+              : `${userName || 'The host'} set the drive to end in ${action === 'end_1h' ? '1 hour' : '2 hours'}.`,
           duration: 4000,
         });
       });
@@ -4827,7 +4843,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'sync_probe_ack' }, ({ payload }) => {
         const senderId = (payload as { sourceUserId?: unknown })?.sourceUserId;
         if (!isFromPartner(senderId)) return;
-        partnerBroadcastRxAtRef.current = Date.now();
+        // Proves the link, not a position: the stored-position poll
+        // must stay available.
+        lastSyncSuccessAtRef.current = Date.now();
       });
 
       // ── Authoritative Session Reconciliation ──────────────────
@@ -4879,20 +4897,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: serverSession.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : serverSession.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Your partner ended the driving session.',
+              message: driveEndedByClockText(serverSession.terminationReason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              serverSession.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : serverSession.terminationReason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(serverSession.terminationReason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
@@ -5407,20 +5417,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: newRec.termination_reason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : newRec.termination_reason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Your partner ended the driving session.',
+              message: driveEndedByClockText(newRec.termination_reason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              newRec.termination_reason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : newRec.termination_reason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(newRec.termination_reason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
@@ -5694,25 +5696,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           )
             .map((r) => r.userId)
             .filter((id) => id !== userId);
-          if (
-            data.status === 'active' &&
-            (pollPartnerId || pollMemberIds.length > 0) &&
-            shouldPollPersistedPartnerLocation(Date.now(), partnerBroadcastRxAtRef.current)
-          ) {
+          const silentMemberIds = membersNeedingStoredFix(
+            pollMemberIds.length > 0
+              ? pollMemberIds
+              : pollPartnerId
+                ? [pollPartnerId]
+                : [],
+            fixReceivedAtRef.current,
+            Date.now()
+          );
+          if (data.status === 'active' && silentMemberIds.length > 0) {
             try {
-              // One .in() SELECT for the whole roster; per-member
+              // One .in() SELECT for the silent members; per-member
               // watermarks (legacy scalar + roster records) keep
               // stale rows from rewinding any puck.
               const { data: locRows } = await supabase
                 .from('session_locations')
                 .select('user_id, latitude, longitude, updated_at')
                 .eq('session_id', sessionId)
-                .in(
-                  'user_id',
-                  pollMemberIds.length > 0
-                    ? pollMemberIds
-                    : [pollPartnerId as string]
-                );
+                .in('user_id', silentMemberIds);
               if (Array.isArray(locRows)) {
                 for (const locRow of locRows) {
                   if (
@@ -5767,20 +5769,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               type: 'session',
               priority: 'critical',
               title: 'Drive Ended',
-              message: data.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : data.terminationReason === 'waiting_timeout'
-                ? 'Session expired — 2 hour waiting limit.'
-                : 'Driving session ended.',
+              message: driveEndedByClockText(data.terminationReason) ?? 'Driving session ended.',
               duration: 5000,
             });
             interruptionEvent(
               'partner_ended',
-              data.terminationReason === 'max_duration_reached'
-                ? 'Maximum 24-hour drive limit reached.'
-                : data.terminationReason === 'waiting_timeout'
-                  ? 'Session expired — 2 hour waiting limit.'
-                  : null,
+              driveEndedByClockText(data.terminationReason),
               `ended:${sessionId}`,
               driveEndedActorOpts()
             );
@@ -5994,9 +5988,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       partnerProximitySmootherRef.current?.reset();
       lastPartnerFixAtRef.current = 0;
       fixGatesRef.current.clear();
-      partnerBroadcastRxAtRef.current = 0;
+      fixReceivedAtRef.current.clear();
       lastAnyMemberFixAtRef.current = 0;
-      lastMinMemberGapRef.current = Infinity;
       vibeThrottleBySenderRef.current.clear();
       // Freshness/quality bookkeeping resets with the drive, so a
       // stale "Last seen" or a dead-zone 'offline' can never leak
@@ -6146,7 +6139,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       }
       // Partner re-seed: force the heartbeat's persisted-location
       // poll (S1 gate would skip it on a stale receipt stamp).
-      partnerBroadcastRxAtRef.current = 0;
+      fixReceivedAtRef.current.clear();
       const control = heartbeatControlRef.current;
       if (control && control.sessionId === sessionId) {
         // Immediate heartbeat on every return: timers freeze in the
@@ -6430,10 +6423,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         eventId &&
         musicRef.current.tickAuthorityUserId === user.id
       ) {
-        const successor = participantsRef.current.find(
-          (r) => r.userId !== user.id
+        const successorId = handoverSuccessor(
+          participantsRef.current,
+          user.id,
+          Date.now()
         );
-        if (successor) {
+        if (successorId) {
           channel
             .send({
               type: 'broadcast',
@@ -6442,12 +6437,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                 eventId,
                 songId: song.id,
                 fromUserId: user.id,
-                toUserId: successor.userId,
+                toUserId: successorId,
                 serverTimestamp: Date.now() + clockOffsetMsRef.current,
               },
             })
             .catch(() => {});
-          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successor.userId });
+          dispatch({ type: 'SET_TICK_AUTHORITY', payload: successorId });
           lastAuthorityTickAtRef.current = Date.now();
         }
       }

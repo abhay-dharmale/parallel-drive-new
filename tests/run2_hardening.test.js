@@ -74,7 +74,9 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
   });
 
   await t.test('3. R2-1: invite + snapshot + providers all validate', () => {
-    assert.ok(ctx.includes('const song = sanitizePartnerSong(rawSong);'), 'invite sanitised');
+    assert.ok(ctx.includes('const cleanSong = sanitizePartnerSong(rawSong);'), 'invite sanitised');
+    assert.ok(ctx.includes('const song = { ...cleanSong, addedByUserId: String(sourceUserId) };'),
+      'only the sanitised song and the checked sender are used');
     assert.ok(ctx.includes('const snapshotSong = sanitizePartnerSong(s.songMetadata);'),
       'late-join snapshot sanitised');
     assert.ok(!ctx.includes('s.songMetadata.audioUrl'), 'snapshot audioUrl never fetched');
@@ -140,11 +142,11 @@ test('Run-2 hardening (R2-1..R2-6 + lows) contracts', async (t) => {
 
   await t.test('7. R2-5/R2-6: linking allowlist, preview dev-only, destination binding', () => {
     const nav = readSrc('frontend/src/navigation/RootNavigator.tsx');
-    const linking = nav.slice(nav.indexOf('const linking = {'), nav.indexOf('return (', nav.indexOf('const linking = {')));
-    assert.ok(linking.includes("Join: 'join'"), 'join link kept');
-    for (const banned of ['Destination:', 'ActiveDrive:', 'MusicSearch:', 'VisualReview:', 'Setup:']) {
-      assert.ok(!linking.includes(banned), `${banned} not deep-linkable`);
-    }
+    // Links reach one handler, and it can open only the join form.
+    assert.ok(!/<NavigationContainer[^>]*linking/.test(nav), 'no library linking');
+    const handler = nav.slice(nav.indexOf('const handleIncomingUrl ='), nav.indexOf('handleIncomingUrl(incomingUrl);'));
+    const targets = new Set([...handler.matchAll(/navigate\('(\w+)'/g)].map((m) => m[1]));
+    assert.deepEqual([...targets].sort(), ['Join', 'VisualReview'], 'only join (and the dev preview) is linkable');
     assert.ok(nav.includes("if (__DEV__ && url.includes('preview'))"), 'preview handler dev-gated');
     assert.ok(nav.includes('__DEV__ && VisualReviewScreen'), 'preview screen dev-gated');
     assert.ok(!nav.includes("import VisualReviewScreen from"), 'preview not statically bundled');

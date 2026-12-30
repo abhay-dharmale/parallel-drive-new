@@ -35,7 +35,8 @@ export default function PrivacyDisclosureModal({
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={onAcknowledge}
+      // Back closes nothing: only the button below is consent.
+      onRequestClose={() => {}}
     >
       <View style={styles.backdrop}>
         <View
@@ -124,8 +125,9 @@ export default function PrivacyDisclosureModal({
                 4. Synchronized Music Playback
               </Text>
               <Text style={[styles.sectionBody, { color: colors.onSurface }]}>
-                • Song searches and stream resolution communicate with our secure backend and decentralized Audius music provider.
+                • Music searches and playback use Audius, YouTube or Spotify, whichever you pick. If a search service is unavailable, the search text may go to Apple&apos;s iTunes search.
                 {'\n'}• We do not track or store your personal music listening history.
+                {'\n'}• Payments happen on Razorpay&apos;s page. We keep the order, plan, amount and dates, never your card or UPI details.
               </Text>
             </View>
 

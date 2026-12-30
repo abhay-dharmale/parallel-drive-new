@@ -8,11 +8,15 @@ import {
 } from 'react-native';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
+import { timeLeftLabel } from '../utils/driveLease';
 import AppIcon from './AppIcon';
 
 interface SessionContinuationModalProps {
   visible: boolean;
-  remainingMinutes: number;
+  remainingMs: number;
+  /** False at the 24-hour limit. */
+  canExtend?: boolean;
+  isGroupDrive?: boolean;
   onDecision: (action: 'keep_6h' | 'end_1h' | 'end_2h' | 'end_now') => void;
   onDismiss: () => void;
   // S28: extend / schedule-end is host-only at every drive size.
@@ -24,7 +28,9 @@ interface SessionContinuationModalProps {
 
 export default function SessionContinuationModal({
   visible,
-  remainingMinutes,
+  remainingMs,
+  canExtend = true,
+  isGroupDrive = false,
   onDecision,
   onDismiss,
   isHost = false,
@@ -58,7 +64,7 @@ export default function SessionContinuationModal({
             <View style={styles.titleRow}>
               <AppIcon name="timer" size={24} color={colors.primary} style={{ marginRight: 8 }} />
               <Text style={[styles.title, { color: colors.onSurface }]}>
-                Continue Driving Session?
+                Keep This Drive Going?
               </Text>
             </View>
             <TouchableOpacity
@@ -73,18 +79,21 @@ export default function SessionContinuationModal({
           </View>
 
           <Text style={[styles.subtitle, { color: colors.onSurfaceVariant }]}>
-            Current session lease expires in{' '}
+            This drive ends in{' '}
             <Text style={{ fontWeight: '700', color: colors.primary }}>
-              {Math.max(1, remainingMinutes)} min
+              {timeLeftLabel(remainingMs)}
             </Text>
             .{' '}
             {isHost
-              ? 'As host, you can extend the drive or schedule its end.'
+              ? canExtend
+                ? 'As host, you can extend the drive or schedule its end.'
+                : 'It has reached the 24 hours one drive can last. Start a new drive to continue.'
               : `Only the host${hostName ? ` (${hostName})` : ''} can extend the drive or schedule its end — ask them to keep it going.`}
           </Text>
 
           {/* Action Buttons with comfortable >= 48dp touch targets */}
           <View style={styles.actions}>
+            {canExtend && (
             <TouchableOpacity
               style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary, opacity: isHost ? 1 : 0.45 }]}
               onPress={() => onDecision('keep_6h')}
@@ -98,6 +107,7 @@ export default function SessionContinuationModal({
                 Keep for Another 6 Hours
               </Text>
             </TouchableOpacity>
+            )}
 
             <View style={styles.secondaryRow}>
               <TouchableOpacity
@@ -113,11 +123,11 @@ export default function SessionContinuationModal({
                   },
                 ]}
                 onPress={() => onDecision('end_1h')}
-              disabled={!isHost}
+                disabled={!isHost}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel="End session in 1 hour"
-              accessibilityState={{ disabled: !isHost }}
+                accessibilityState={{ disabled: !isHost }}
               >
                 <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
                   End in 1 Hour
@@ -137,11 +147,11 @@ export default function SessionContinuationModal({
                   },
                 ]}
                 onPress={() => onDecision('end_2h')}
-              disabled={!isHost}
+                disabled={!isHost}
                 activeOpacity={0.8}
                 accessibilityRole="button"
                 accessibilityLabel="End session in 2 hours"
-              accessibilityState={{ disabled: !isHost }}
+                accessibilityState={{ disabled: !isHost }}
               >
                 <Text style={[styles.secondaryText, { color: colors.onSurface }]}>
                   End in 2 Hours
@@ -158,10 +168,12 @@ export default function SessionContinuationModal({
               onPress={() => onDecision('end_now')}
               activeOpacity={0.8}
               accessibilityRole="button"
-              accessibilityLabel="End drive now for both participants"
+              accessibilityLabel={
+                isGroupDrive && !isHost ? 'Leave drive' : 'End drive now'
+              }
             >
               <Text style={[styles.destructiveText, { color: colors.error }]}>
-                End Drive Now
+                {isGroupDrive && !isHost ? 'Leave Drive' : 'End Drive Now'}
               </Text>
             </TouchableOpacity>
           </View>

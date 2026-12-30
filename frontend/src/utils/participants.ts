@@ -43,6 +43,8 @@ export interface ParticipantRecord extends RosterEntry {
   locationMocked: boolean;
   speedMps: number | null;
   headingDeg: number | null;
+  /** Their phone's own error estimate; null = not reported. */
+  accuracyM: number | null;
 }
 
 export const MIN_PARTICIPANTS = 2;
@@ -209,6 +211,7 @@ function blankRecord(entry: RosterEntry): ParticipantRecord {
     locationMocked: false,
     speedMps: null,
     headingDeg: null,
+    accuracyM: null,
   };
 }
 
@@ -258,6 +261,7 @@ export interface ParticipantFix {
   mocked?: boolean;
   speedMps?: number | null;
   headingDeg?: number | null;
+  accuracyM?: number | null;
 }
 
 /**
@@ -285,6 +289,7 @@ export function applyParticipantFix(
       typeof fix.mocked === 'boolean' ? fix.mocked : record.locationMocked,
     speedMps: fix.speedMps ?? null,
     headingDeg: fix.headingDeg ?? null,
+    accuracyM: fix.accuracyM ?? null,
   };
   return next;
 }
@@ -406,6 +411,26 @@ export function distanceMetersBetween(
       Math.cos((b.latitude * Math.PI) / 180) *
       Math.sin(dLng / 2) ** 2;
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+/**
+ * Metres to the nearest other driver: sets how often I send my
+ * position. `latest` overrides one member's stored position with a
+ * distance measured just now.
+ */
+export function nearestGapMeters(
+  me: { latitude: number; longitude: number } | null | undefined,
+  others: readonly Pick<ParticipantRecord, 'userId' | 'location'>[],
+  latest?: { userId: string | null; gapM: number } | null
+): number | null {
+  let nearest = latest ? latest.gapM : Infinity;
+  if (me) {
+    for (const member of others) {
+      if (!member.location || member.userId === latest?.userId) continue;
+      nearest = Math.min(nearest, distanceMetersBetween(me, member.location));
+    }
+  }
+  return Number.isFinite(nearest) ? nearest : null;
 }
 
 export function formatParticipantDistance(meters: number): string {

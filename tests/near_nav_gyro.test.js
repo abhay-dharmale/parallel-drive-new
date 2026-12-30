@@ -33,7 +33,8 @@ test('compass: stationary rotate phone — arrow follows facing, wraps 359->1', 
 });
 
 test('heading source: compass slow, GPS course driving, interference honest', () => {
-  const compass = { trueHeading: 40, magHeading: 38, accuracy: 5 };
+  // accuracy = expo-location calibration level (0 none .. 3 high)
+  const compass = { trueHeading: 40, magHeading: 38, accuracy: 3 };
   // stationary: compass wins even with a stale GPS course
   assert.deepEqual(
     H.resolveHeading({ compass, smoothedCompassDeg: 40, gpsCourseDeg: 200, speedMps: 0 }),
@@ -50,7 +51,7 @@ test('heading source: compass slow, GPS course driving, interference honest', ()
     { headingDeg: 200, source: 'gps-course', needsCalibration: false }
   );
   // magnetic interference: no lying arrow standing still
-  const bad = { trueHeading: 40, magHeading: 38, accuracy: 60 };
+  const bad = { trueHeading: 40, magHeading: 38, accuracy: 0 };
   const r = H.resolveHeading({ compass: bad, smoothedCompassDeg: null, gpsCourseDeg: null, speedMps: 0 });
   assert.equal(r.headingDeg, null);
   assert.equal(r.needsCalibration, true);
@@ -60,8 +61,8 @@ test('heading source: compass slow, GPS course driving, interference honest', ()
     90
   );
   // indoor weak compass accuracy asks for figure-8 calibration
-  assert.equal(H.compassHeadingDeg({ trueHeading: -1, magHeading: 123, accuracy: 25 }).needsCalibration, true);
-  assert.equal(H.compassHeadingDeg({ trueHeading: -1, magHeading: 123, accuracy: 25 }).headingDeg, 123);
+  assert.equal(H.compassHeadingDeg({ trueHeading: -1, magHeading: 123, accuracy: 1 }).needsCalibration, true);
+  assert.equal(H.compassHeadingDeg({ trueHeading: -1, magHeading: 123, accuracy: 1 }).headingDeg, 123);
 });
 
 test('bearing + relative arrow: ahead/right/behind/left', () => {

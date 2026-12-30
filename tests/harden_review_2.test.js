@@ -298,10 +298,10 @@ test('S1 wiring: receipt time stamped after sender check; reset with the drive',
   const handler = ctx.slice(ctx.indexOf("channel.on('broadcast', { event: 'location_update' }"),
     ctx.indexOf("{ event: 'destination_set' }"));
   const senderAt = handler.indexOf('if (!isFromPartner(senderUserId))');
-  const stampAt = handler.indexOf('partnerBroadcastRxAtRef.current = Date.now();');
+  const stampAt = handler.indexOf('fixReceivedAtRef.current.set(senderUserId as string, Date.now());');
   assert.ok(senderAt > -1 && stampAt > senderAt, 'forged/stray senders cannot suppress the poll');
-  assert.ok(ctx.includes('shouldPollPersistedPartnerLocation(Date.now(), partnerBroadcastRxAtRef.current)'));
-  assert.ok(ctx.includes('partnerBroadcastRxAtRef.current = 0;'));
+  assert.ok(/membersNeedingStoredFix\([\s\S]{0,250}fixReceivedAtRef\.current,\s*Date\.now\(\)/.test(ctx));
+  assert.ok(ctx.includes('fixReceivedAtRef.current.clear();'));
 });
 
 test('U1 privacy disclosure names the place-search providers honestly', () => {

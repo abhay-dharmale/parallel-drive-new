@@ -51,6 +51,7 @@ import {
   normalizeRosterEntries,
 } from '../utils/participants';
 import { clientCapabilityFields } from '../services/sessionGroup';
+import { keepPickedRoute, previewOrigin } from '../utils/previewRoute';
 
 const START_ACTION_LABEL = 'Start driving';
 
@@ -146,13 +147,14 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     setQuery(text);
     setSelected(null);
     if (debounceRef.current) clearTimeout(debounceRef.current);
+    // 250ms debounce, with a stale-response guard: a slow earlier search must
+    // never overwrite the results of a newer one, or refill a cleared box.
+    const requestId = ++searchRequestRef.current;
     if (text.trim().length < 2) {
       setResults([]);
+      setSearching(false);
       return;
     }
-    // 250ms debounce, with a stale-response guard: a slow earlier search must
-    // never overwrite the results of a newer one.
-    const requestId = ++searchRequestRef.current;
     debounceRef.current = setTimeout(async () => {
       setSearching(true);
       const places = await searchPlaces(text, userLocationRef.current);
@@ -165,8 +167,11 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   // Fetch route options as soon as a destination is picked, so alternatives are
   // visible (and selectable) BEFORE the drive starts — previously routes only
   // appeared later on the drive screen, after the destination was already locked in.
+  const previewFromRef = useRef(userLocation);
+  previewFromRef.current = previewOrigin(previewFromRef.current, userLocation);
+  const previewFrom = previewFromRef.current;
   useEffect(() => {
-    if (!selected || !userLocation) {
+    if (!selected || !previewFrom) {
       setPreviewRoute(null);
       setPreviewRouteId(null);
       return;
@@ -174,15 +179,14 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     let cancelled = false;
     setPreviewLoading(true);
     fetchDrivingRoute(
-      userLocation,
+      previewFrom,
       { latitude: selected.lat, longitude: selected.lng },
       { purpose: 'destination-preview' }
     )
       .then((res) => {
         if (cancelled) return;
         setPreviewRoute(res);
-        const primary = res?.alternatives?.find((r) => r.isPrimary) ?? res?.alternatives?.[0] ?? null;
-        setPreviewRouteId(primary?.id ?? null);
+        setPreviewRouteId((picked) => keepPickedRoute(picked, res?.alternatives));
       })
       .catch(() => {
         if (!cancelled) setPreviewRoute(null);
@@ -193,7 +197,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
     return () => {
       cancelled = true;
     };
-  }, [selected?.lat, selected?.lng, userLocation?.latitude, userLocation?.longitude]);
+  }, [selected?.lat, selected?.lng, previewFrom?.latitude, previewFrom?.longitude]);
 
   // R2-5: a sessionId arriving via route params is only trusted
   // when it IS the session this device already holds in state
@@ -524,6 +528,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                   <Pressable
                     onPress={() => {
                       setSelected(item);
+                      setPreviewRoute(null);
+                      setPreviewRouteId(null);
                       setQuery(item.name);
                       Keyboard.dismiss();
                     }}

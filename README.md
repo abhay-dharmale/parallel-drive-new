@@ -1,15 +1,15 @@
 # Parallel Drive
 
-A privacy-first driving companion for **two drivers**. Pair with a six-character code, see how far apart you are, share a destination or navigate to meet each other, and listen to the same music in sync.
+A privacy-first driving companion for **two to five drivers**. Pair with a six-character code, see how far apart you are, share a destination or navigate to meet each other, and listen to the same music in sync.
 
 **Android only** for now. Distributed as a signed APK through GitHub Releases.
 
 ## Features
 
-- **Pairing code** — one driver creates a drive, the other joins with a six-character code. No account, no sign-up: the app uses anonymous authentication.
-- **Proximity** — live distance, direction and gap/ETA to your partner, with honest "last seen" states when their signal drops.
-- **Shared destination & meet navigation** — propose a destination, both see routes; navigate to your partner, or via your partner to the destination.
-- **Synced music** — Audius catalogue free for both drivers; Spotify and YouTube sync are Pro features. Playback starts together and drift is corrected during the drive. If the host has Pro, the partner rides free.
+- **Pairing code** — one driver creates a drive, the others join with a six-character code. No account, no sign-up: the app uses anonymous authentication.
+- **Proximity** — live distance, direction and gap/ETA to each driver, with honest "last seen" states when their signal drops.
+- **Shared destination & meet navigation** — set a destination, everyone sees routes; navigate to another driver, or via them to the destination.
+- **Synced music** — Audius catalogue free for everyone; Spotify and YouTube sync are Pro features. Playback starts together and drift is corrected during the drive. One driver with Pro covers the whole drive.
 - **Vibes & quick messages** — one-tap signals (need a break, food stop, etc.) delivered live, never stored.
 - **Background drive** — location sharing and music continue with the screen off via a foreground service and persistent notification with transport controls.
 
@@ -23,8 +23,8 @@ A privacy-first driving companion for **two drivers**. Pair with a six-character
 ## Privacy, honestly
 
 - No account, no email, no phone number. Anonymous authentication only.
-- Your exact location is never shown to your partner — they see distance, direction and ETA. Raw coordinates go only to your paired partner's device over a private channel and to your own access-controlled database row; location records are deleted when the drive ends. There is no location history.
-- Route calculation uses public OpenStreetMap-community routing servers (OSRM and Valhalla). For your own route your exact start point is sent — that is how a route starts where you are. Your partner's position is rounded to roughly a 110-metre grid before it is ever sent for their route or meet navigation, and only when you ask to view it.
+- Everyone in your drive can see your exact live location while the drive is active. It goes to their phones over a private channel and to your own access-controlled database row, which is deleted when the drive ends. There is no location history. Only share your code with people you trust.
+- Route calculation uses public OpenStreetMap-community routing servers (OSRM and Valhalla). For your own route your exact start point is sent — that is how a route starts where you are. Another driver's position is rounded to roughly a 110-metre grid before it is ever sent for their route or meet navigation, and only when you ask to view it.
 - Map tiles come from OpenFreeMap/OpenStreetMap, which see the map area you view, like any map app.
 - Vibes and quick messages are live broadcasts, never saved.
 - No ads. No analytics or tracking SDKs in the app.
@@ -34,8 +34,8 @@ A privacy-first driving companion for **two drivers**. Pair with a six-character
 
 - **No live traffic.** Routes and ETAs come from OpenStreetMap routing without traffic data, so ETAs can be optimistic in congestion.
 - **YouTube in background** can be killed by aggressive battery management on some phones; the app migrates playback to a background-safe copy where possible, and Audius playback is natively background-safe.
-- **Pro payment is coming via the web.** Spotify/YouTube sync unlocks with Pro; web checkout is being added. The free core (pairing, proximity, destination, meet navigation, Audius music) works without it.
-- Two drivers only, Android only, no voice chat.
+- **Pro** unlocks Spotify/YouTube sync, paid by passes through a web checkout (Razorpay). The free core (pairing, proximity, destination, meet navigation, Audius music) works without it.
+- Up to five drivers, Android only, no voice chat, no shared song queue.
 
 ## Build from source
 

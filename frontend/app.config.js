@@ -48,7 +48,7 @@ if (process.env.EAS_BUILD_PROFILE === 'production') {
 module.exports = {
   name: 'Parallel Drive',
   slug: 'parallel-drive',
-  version: '1.0.39',
+  version: '1.0.40',
   orientation: 'portrait',
   scheme: 'paralleldrive',
   userInterfaceStyle: 'light',
@@ -64,14 +64,14 @@ module.exports = {
     associatedDomains: ['applinks:parallel-drive-new.vercel.app'],
     infoPlist: {
       NSLocationWhenInUseUsageDescription:
-        'Parallel Drive uses your location to show your partner how far apart you are, without revealing exact coordinates.',
+        'Parallel Drive shares your live location with the drivers in your drive while it is active.',
       NSLocationAlwaysAndWhenInUseUsageDescription:
         'Parallel Drive uses your location in the background to keep proximity data updated while you drive.',
       UIBackgroundModes: ['audio', 'location'],
     },
   },
   android: {
-    versionCode: 62,
+    versionCode: 63,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#FAF8FF',

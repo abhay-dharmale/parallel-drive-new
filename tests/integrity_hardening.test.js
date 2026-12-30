@@ -179,7 +179,7 @@ test('Integrity & Hardening Contracts (PR #16)', async (t) => {
     assert.equal(trySend(11999), false, 'still inside the window');
     assert.equal(trySend(12000), true, 'sends again after 2s');
     const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
-    assert.ok(drive.includes('lastVibeSentAtRef'), 'cooldown is wired in the drive screen');
+    assert.ok(drive.includes('vibeRepeatRef.current.isRepeat('), 'cooldown is wired in the drive screen');
   });
 
   await t.test('11. Heartbeat convergence interval is 20s', () => {

@@ -30,6 +30,7 @@ export const ELECTION_RANK_STEP_MS = 5_000;
 /** Longest silence allowed, whatever cadence a tick claims. */
 const MAX_AUTHORITY_SILENCE_MS = 10_000;
 const LEASE_CLAIM_REPEAT_MS = 2_000;
+const HANDOVER_PRESENT_MS = 60_000;
 
 export interface ReadyMember {
   userId: string;
@@ -270,6 +271,23 @@ export function clearOutgoingHandshake(eventId?: string): void {
 export function electionSilenceMs(tickEveryMs: unknown): number {
   if (typeof tickEveryMs !== 'number' || !(tickEveryMs > 0)) return AUTHORITY_SILENCE_MS;
   return Math.min(MAX_AUTHORITY_SILENCE_MS, Math.max(AUTHORITY_SILENCE_MS, tickEveryMs * 4));
+}
+
+/**
+ * Who takes the music control when this phone must give it up: the
+ * first member heard from recently. An offline one would leave the
+ * group without a clock until the next election.
+ */
+export function handoverSuccessor(
+  roster: ReadonlyArray<{ userId: string; lastFixAt: number | null }>,
+  myUserId: string,
+  nowMs: number
+): string | null {
+  const others = roster.filter((r) => r.userId !== myUserId);
+  const present = others.find(
+    (r) => r.lastFixAt !== null && nowMs - r.lastFixAt <= HANDOVER_PRESENT_MS
+  );
+  return (present ?? others[0])?.userId ?? null;
 }
 
 export interface HeldLease {

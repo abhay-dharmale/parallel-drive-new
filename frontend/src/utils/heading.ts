@@ -16,7 +16,7 @@
  *                              user asked: arrow faces exactly
  *                              where I am facing.
  *   compass unusable           GPS course if moving at all,
- *   (accuracy -1 / very poor,  else null (plain dot, no lying
+ *   (accuracy level 0:         else null (plain dot, no lying
  *    magnetic interference)    arrow).
  *
  * Compass samples are smoothed on the circle (359°→1° is +2°, not
@@ -26,12 +26,20 @@
  * re-renders on >=2° change.
  */
 
+import {
+  distanceMeters,
+  FINAL_APPROACH_METERS,
+  partnerFreshness,
+} from './partnerRoute';
+
+export { FINAL_APPROACH_METERS };
+
 export interface CompassSample {
   /** True heading (declination-corrected) when the OS knows it. */
   trueHeading: number;
   /** Magnetic heading; always present on Android. */
   magHeading: number;
-  /** Degrees of error estimate; -1 = unknown/unusable. */
+  /** Calibration LEVEL, not degrees: 3 high, 2 medium, 1 low, 0 none. */
   accuracy: number;
 }
 
@@ -46,10 +54,13 @@ export interface ResolvedHeading {
 
 /** At/above this speed GPS course is trustworthy and preferred. */
 export const GPS_COURSE_MIN_SPEED_MPS = 3;
-/** Compass error above this is interference, not facing. */
-export const COMPASS_MAX_ACCURACY_DEG = 35;
-/** Compass error above this: show it, but ask for calibration. */
-export const COMPASS_CALIBRATE_ACCURACY_DEG = 20;
+/** Below this level the reading is interference, not facing. */
+export const COMPASS_MIN_LEVEL = 1;
+/** Below this level: show it, but ask for calibration. */
+export const COMPASS_GOOD_LEVEL = 2;
+/** Time between arrow updates while it is still turning. */
+export const HEADING_STEP_MS = 60;
+const HEADING_DEADBAND_DEG = 1.5;
 
 export function normalizeDeg(deg: number): number {
   return ((deg % 360) + 360) % 360;
@@ -69,7 +80,7 @@ export function angleDeltaDeg(from: number, to: number): number {
 export function smoothHeadingDeg(
   prev: number | null,
   next: number,
-  deadbandDeg = 1.5
+  deadbandDeg = HEADING_DEADBAND_DEG
 ): number {
   const target = normalizeDeg(next);
   if (prev == null || !isFinite(prev)) return target;
@@ -79,21 +90,91 @@ export function smoothHeadingDeg(
   return normalizeDeg(prev + delta * alpha);
 }
 
+export interface HeadingFollower {
+  /** Newest compass heading; null = compass unusable, stop. */
+  push: (headingDeg: number | null) => void;
+  current: () => number | null;
+  stop: () => void;
+}
+
+/**
+ * Follows the compass until the turn is finished. Android only sends
+ * a sample when the phone has turned another ~2°, so smoothing once
+ * per sample left the arrow 10-20° short after every quick turn,
+ * for as long as the phone was then held still.
+ */
+export function createHeadingFollower(
+  onStep: (headingDeg: number) => void,
+  clock: {
+    now: () => number;
+    set: (fn: () => void, ms: number) => unknown;
+    clear: (timer: unknown) => void;
+  } = {
+    now: () => Date.now(),
+    set: (fn, ms) => setTimeout(fn, ms),
+    clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  }
+): HeadingFollower {
+  let target: number | null = null;
+  let smoothed: number | null = null;
+  let timer: unknown = null;
+  let lastStepAt = -Infinity;
+
+  const stopTimer = () => {
+    if (timer !== null) clock.clear(timer);
+    timer = null;
+  };
+  const step = () => {
+    timer = null;
+    if (target === null) return;
+    lastStepAt = clock.now();
+    smoothed = smoothHeadingDeg(smoothed, target);
+    if (Math.abs(angleDeltaDeg(smoothed, target)) > HEADING_DEADBAND_DEG) {
+      timer = clock.set(step, HEADING_STEP_MS);
+    }
+    onStep(smoothed);
+  };
+  const stop = () => {
+    stopTimer();
+    target = null;
+    smoothed = null;
+  };
+  return {
+    push(headingDeg) {
+      if (headingDeg === null) {
+        stop();
+        return;
+      }
+      target = headingDeg;
+      if (timer !== null) return;
+      const wait = HEADING_STEP_MS - (clock.now() - lastStepAt);
+      // A clock set back must not hold the arrow still.
+      if (wait > 0 && wait <= HEADING_STEP_MS) timer = clock.set(step, wait);
+      else step();
+    },
+    current: () => smoothed,
+    stop,
+  };
+}
+
 /** Compass heading from a raw sample, or null when unusable. */
 export function compassHeadingDeg(sample: CompassSample | null): {
   headingDeg: number | null;
   needsCalibration: boolean;
 } {
   if (!sample) return { headingDeg: null, needsCalibration: false };
-  const raw =
-    typeof sample.trueHeading === 'number' && sample.trueHeading >= 0
-      ? sample.trueHeading
-      : sample.magHeading;
-  if (typeof raw !== 'number' || !isFinite(raw) || raw < 0) {
+  // Exactly -1 = not known yet. Other small negatives are real: just
+  // west of north, once the local declination has been added.
+  const hasTrue =
+    typeof sample.trueHeading === 'number' &&
+    isFinite(sample.trueHeading) &&
+    sample.trueHeading !== -1;
+  const raw = hasTrue ? sample.trueHeading : sample.magHeading;
+  if (typeof raw !== 'number' || !isFinite(raw) || raw === -1) {
     return { headingDeg: null, needsCalibration: true };
   }
-  const acc = sample.accuracy;
-  if (typeof acc === 'number' && (acc < 0 || acc > COMPASS_MAX_ACCURACY_DEG)) {
+  const level = sample.accuracy;
+  if (typeof level === 'number' && level < COMPASS_MIN_LEVEL) {
     // Magnetic interference (car body, magnets, indoors steel):
     // a wrong arrow is worse than no arrow.
     return { headingDeg: null, needsCalibration: true };
@@ -101,7 +182,7 @@ export function compassHeadingDeg(sample: CompassSample | null): {
   return {
     headingDeg: normalizeDeg(raw),
     needsCalibration:
-      typeof acc === 'number' && acc > COMPASS_CALIBRATE_ACCURACY_DEG,
+      typeof level === 'number' && level < COMPASS_GOOD_LEVEL,
   };
 }
 
@@ -175,26 +256,26 @@ export function directionWord(relativeDeg: number): string {
   return `behind-${side}`;
 }
 
-// ── Final approach: exact partner, local arrow (2026-12-29) ────────
-export const FINAL_APPROACH_METERS = 300;
+// ── Drawing an arrow ────────────────────────────────────────────
 
-function haversineMeters(
-  a: { latitude: number; longitude: number },
-  b: { latitude: number; longitude: number }
-): number {
-  const R = 6371000;
-  const dLat = ((b.latitude - a.latitude) * Math.PI) / 180;
-  const dLng = ((b.longitude - a.longitude) * Math.PI) / 180;
-  const s =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((a.latitude * Math.PI) / 180) *
-      Math.cos((b.latitude * Math.PI) / 180) *
-      Math.sin(dLng / 2) *
-      Math.sin(dLng / 2);
-  return 2 * R * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+/** The 'navigate' icon's tip is drawn this far clockwise from up. */
+const NAVIGATE_ICON_TILT_DEG = 45;
+
+/** Rotation that makes the 'navigate' icon point `deg` from up. */
+export function navigateIconRotationDeg(deg: number): number {
+  return normalizeDeg(deg - NAVIGATE_ICON_TILT_DEG);
 }
-//
-// Inside 300 the road route can only aim at the
+
+/** Map markers stay upright on screen while the map turns under them. */
+export function screenRotationDeg(
+  headingDeg: number,
+  mapBearingDeg: number
+): number {
+  return normalizeDeg(headingDeg - mapBearingDeg);
+}
+
+// ── Final approach: exact partner, local arrow (2026-12-29) ────────
+// Inside 300 m the road route can only aim at the
 // rounded grid cell; the last metres belong to the exact in-drive
 // fix (already consented/shared inside the drive) shown as a
 // bearing arrow relative to where the phone faces. Nothing here
@@ -210,6 +291,10 @@ export interface FinalApproach {
   direction: string | null;
   /** GPS accuracy too coarse to trust final metres blindly. */
   weakGps: boolean;
+  /** Closer than the GPS error: any direction would be made up. */
+  withinError: boolean;
+  /** Age of the partner's position; no arrow once 'paused' (60 s). */
+  freshness: 'live' | 'stale' | 'paused';
 }
 
 export function finalApproach(args: {
@@ -218,6 +303,8 @@ export function finalApproach(args: {
   myHeadingDeg: number | null;
   myAccuracyMeters?: number | null;
   partnerAccuracyMeters?: number | null;
+  /** How long ago the partner's position was taken. */
+  partnerFixAgeMs?: number;
 }): FinalApproach {
   const inactive: FinalApproach = {
     active: false,
@@ -226,21 +313,29 @@ export function finalApproach(args: {
     relativeDeg: null,
     direction: null,
     weakGps: false,
+    withinError: false,
+    freshness: 'live',
   };
   if (!args.me || !args.partnerExact) return inactive;
-  const distance = haversineMeters(args.me, args.partnerExact);
+  const freshness = partnerFreshness(0, args.partnerFixAgeMs ?? 0);
+  if (freshness === 'offline' || freshness === 'none') return inactive;
+  const distance = distanceMeters(args.me, args.partnerExact);
   if (distance > FINAL_APPROACH_METERS) {
     return { ...inactive, distanceMeters: distance };
   }
   const bearing = bearingToDeg(args.me, args.partnerExact);
-  const relative =
-    args.myHeadingDeg != null && isFinite(args.myHeadingDeg)
-      ? relativeBearingDeg(args.myHeadingDeg, bearing)
-      : null;
   const worstAccuracy = Math.max(
     args.myAccuracyMeters ?? 0,
     args.partnerAccuracyMeters ?? 0
   );
+  const withinError = worstAccuracy >= distance;
+  const relative =
+    args.myHeadingDeg != null &&
+    isFinite(args.myHeadingDeg) &&
+    !withinError &&
+    freshness !== 'paused'
+      ? relativeBearingDeg(args.myHeadingDeg, bearing)
+      : null;
   return {
     active: true,
     distanceMeters: distance,
@@ -250,5 +345,7 @@ export function finalApproach(args: {
     // Accuracy circle bigger than half the gap: arrow is a hint,
     // not a promise (indoor / urban canyon honesty).
     weakGps: worstAccuracy > Math.max(15, distance / 2),
+    withinError,
+    freshness,
   };
 }

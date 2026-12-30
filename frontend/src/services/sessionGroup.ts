@@ -135,6 +135,46 @@ export function setCodeLocked(
   });
 }
 
+export type DriveDecision = 'keep_6h' | 'end_1h' | 'end_2h';
+
+export interface DriveLifecycle {
+  leaseExpiresAt?: string;
+  maxExpiresAt?: string;
+  scheduledEndAt: string | null;
+  checkinId?: string;
+}
+
+/** Host only: extend the drive or schedule its end. */
+export function sendDriveDecision(
+  sessionId: string,
+  action: DriveDecision
+): Promise<GroupActionResult & { ended?: boolean; lifecycle?: DriveLifecycle }> {
+  return singleFlight(`decision:${sessionId}`, async () => {
+    try {
+      const { status, data } = await postJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/decision`,
+        { action }
+      );
+      const result = toResult(status, data);
+      const text = (value: unknown) =>
+        typeof value === 'string' ? value : undefined;
+      if (data.status === 'ended') return { ...result, ok: false, ended: true };
+      if (!result.ok) return result;
+      return {
+        ...result,
+        lifecycle: {
+          leaseExpiresAt: text(data.leaseExpiresAt),
+          maxExpiresAt: text(data.maxExpiresAt),
+          scheduledEndAt: text(data.scheduledEndAt) ?? null,
+          checkinId: text(data.checkinId),
+        },
+      };
+    } catch {
+      return { ok: false, status: 0 };
+    }
+  });
+}
+
 /** Host only: replace the join code; the old code stops working. */
 export function rotateSessionCode(
   sessionId: string
