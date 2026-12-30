@@ -27,8 +27,7 @@ interface AboutModalProps {
 const LINKS: { label: string; url: string; icon: IconName }[] = [
   { label: 'Privacy', url: PRIVACY_URL, icon: 'privacy' },
   { label: 'Terms', url: TERMS_URL, icon: 'info' },
-  // Website is not public yet: this opens the GitHub repo.
-  { label: 'Website / GitHub', url: WEBSITE_URL, icon: 'link' },
+  { label: 'Website', url: WEBSITE_URL, icon: 'link' },
 ];
 
 export default function AboutModal({

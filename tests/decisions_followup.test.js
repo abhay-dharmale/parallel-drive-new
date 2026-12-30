@@ -220,16 +220,16 @@ test('reconnect snapshot carries addedByUserId', () => {
   assert.match(ctx, /addedByUserId: s\.lastRequestedByUserId/);
 });
 
-test('About: links centralised, website placeholder is GitHub, Home opens it', () => {
+test('About: links centralised, website is live Vercel site, Home opens it', () => {
   const links = loadGraph('frontend/src/utils/appLinks.ts', { pkgRoot: 'frontend' });
-  assert.equal(links.WEBSITE_URL, links.GITHUB_URL);
+  assert.equal(links.WEBSITE_URL, 'https://parallel-drive-new-website.vercel.app');
   assert.match(links.GITHUB_URL, /^https:\/\/github\.com\//);
   assert.match(links.PRIVACY_URL, /\/privacy$/);
   assert.match(links.TERMS_URL, /\/terms$/);
   const about = readSrc('frontend/src/components/AboutModal.tsx');
   assert.match(about, /About Parallel Drive/);
   assert.match(about, /Constants\.expoConfig\?\.version/);
-  assert.match(about, /Website \/ GitHub/);
+  assert.match(about, /label: 'Website', url: WEBSITE_URL/);
   const home = readSrc('frontend/src/screens/HomeScreen.tsx');
   assert.match(home, /<AboutModal/);
   assert.match(home, /About Parallel Drive/);
