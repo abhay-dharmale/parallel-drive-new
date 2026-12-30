@@ -7,16 +7,14 @@ import {
   Pressable,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useIsFocused } from '@react-navigation/native';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing } from '../utils/tokens';
 import { useTheme } from '../utils/theme';
 import TwoPointsThreadVisual from '../components/TwoPointsThreadVisual';
-import PrivacyDisclosureModal, {
-  PRIVACY_STORAGE_KEY,
-} from '../components/PrivacyDisclosureModal';
+import PrivacyDisclosureModal from '../components/PrivacyDisclosureModal';
+import { usePrivacyConsent } from '../hooks/usePrivacyConsent';
 import AppIcon from '../components/AppIcon';
 import AppButton from '../components/AppButton';
 import AboutModal from '../components/AboutModal';
@@ -30,6 +28,7 @@ type Props = {
 export default function HomeScreen({ navigation }: Props): React.ReactElement {
   const { colors, isDark, toggleTheme } = useTheme();
   const isFocused = useIsFocused();
+  const { askConsent, acknowledge } = usePrivacyConsent();
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
   // The drawing takes the room the words and buttons leave; on a
   // short phone or with big text it shrinks, then steps aside.
@@ -45,24 +44,10 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
 
   useEffect(() => {
     warmUpBackendAndAuth();
-    (async () => {
-      try {
-        const acknowledged = await AsyncStorage.getItem(PRIVACY_STORAGE_KEY);
-        if (acknowledged !== 'true') {
-          setPrivacyModalVisible(true);
-        }
-      } catch {
-        // Safe fallback
-      }
-    })();
   }, []);
 
-  const handleAcknowledgePrivacy = async () => {
-    try {
-      await AsyncStorage.setItem(PRIVACY_STORAGE_KEY, 'true');
-    } catch {
-      // Ignore storage error
-    }
+  const handleAcknowledgePrivacy = () => {
+    acknowledge();
     setPrivacyModalVisible(false);
   };
 
@@ -197,7 +182,7 @@ export default function HomeScreen({ navigation }: Props): React.ReactElement {
       </ScrollView>
 
       <PrivacyDisclosureModal
-        visible={isFocused && privacyModalVisible}
+        visible={askConsent || (isFocused && privacyModalVisible)}
         onAcknowledge={handleAcknowledgePrivacy}
       />
       <AboutModal
