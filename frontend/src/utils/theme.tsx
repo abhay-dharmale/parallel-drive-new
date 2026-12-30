@@ -72,7 +72,7 @@ export const LightColors: ThemeColors = {
   bg: '#F4F6FC',
   surface: '#FFFFFF',
   ink: '#0A1230',
-  muted: '#6B7391',
+  muted: '#5F6786',
   cobalt: '#1B46F5',
   moss: '#0F4D38',
   mint: '#BDEFD8',
@@ -84,7 +84,8 @@ export const LightColors: ThemeColors = {
   surfaceElevated: '#FFFFFF',
   surfacePressed: '#EDF1FA',
   textPrimary: '#0A1230',
-  textSecondary: '#6B7391',
+  // 4.5:1 or better on every light surface (was #6B7391: 4.1).
+  textSecondary: '#5F6786',
   textMuted: '#94A3B8',
   textDisabled: '#CBD5E1',
   borderDefault: 'rgba(10, 18, 48, 0.12)',
@@ -108,11 +109,11 @@ export const LightColors: ThemeColors = {
 
   onBackground: '#0A1230',
   onSurface: '#0A1230',
-  onSurfaceVariant: '#6B7391',
+  onSurfaceVariant: '#5F6786',
   onPrimary: '#FFFFFF',
   onSecondary: '#FFFFFF',
 
-  outline: '#6B7391',
+  outline: '#5F6786',
   outlineVariant: 'rgba(10, 18, 48, 0.08)',
 
   error: '#BA1A1A',
@@ -129,6 +130,13 @@ export const LightColors: ThemeColors = {
   badgeBg: '#EDF1FA',
   isDark: false,
 };
+
+/** Status words ("Live", "Last seen"). The bright dot colours are
+ *  unreadable as text on light surfaces. */
+export function statusTextColor(kind: 'live' | 'stale', isDark: boolean): string {
+  if (kind === 'live') return isDark ? '#5CE0A8' : '#0F4D38';
+  return isDark ? '#FBBF24' : '#92400E';
+}
 
 export const DarkColors: ThemeColors = {
   // 2027 Core Tokens (Midnight)

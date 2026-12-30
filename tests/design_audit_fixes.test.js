@@ -1,0 +1,215 @@
+// Design + full-run audit (2026-12-30). Behaviour first: the real
+// StatusSheet runs here with stubbed native parts.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadGraph, readSrc, deferred } = require('./helpers/harness');
+const { createHookRunner } = require('./helpers/hooks');
+
+const MIN = 60_000;
+
+// ── Contrast ──────────────────────────────────────────────────
+const luminance = (hex) => {
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a, b) => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+// ── StatusSheet on a hook runner ──────────────────────────────
+function mountSheet(props) {
+  const runner = createHookRunner();
+  const createElement = (type, p, ...children) => ({
+    type,
+    props: { ...p, children: children.length ? children : p?.children },
+  });
+  const React = { ...runner.react, createElement, Fragment: 'Fragment' };
+  React.default = React;
+  React.__esModule = true;
+  const anim = { start: (cb) => cb?.({ finished: true }) };
+  const notices = [];
+  const rn = {
+    View: 'View', Text: 'Text', TextInput: 'TextInput', TouchableOpacity: 'TouchableOpacity',
+    StyleSheet: { create: (s) => s, absoluteFillObject: {}, flatten: (s) => Object.assign({}, ...[s].flat(9).filter(Boolean)) },
+    Platform: { OS: 'android', select: (o) => o.android ?? o.default },
+    Keyboard: { dismiss() {} },
+    BackHandler: { addEventListener: () => ({ remove() {} }) },
+    Easing: { out: (x) => x, in: (x) => x, ease: 0, cubic: 0 },
+    Animated: {
+      Value: class { stopAnimation() {} setValue() {} },
+      View: 'Animated.View',
+      timing: () => anim, spring: () => anim, parallel: () => anim,
+    },
+  };
+  const theme = loadColors();
+  const passthrough = new Proxy({}, { get: (_t, k) => (k === '__esModule' ? true : 'AppIcon') });
+  const Sheet = loadGraph('frontend/src/components/StatusSheet.tsx', {
+    pkgRoot: 'frontend',
+    stubs: {
+      react: React,
+      'react-native': rn,
+      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0, top: 0 }) },
+      'expo-haptics': {
+        impactAsync: async () => {}, notificationAsync: async () => {}, selectionAsync: async () => {},
+        ImpactFeedbackStyle: {}, NotificationFeedbackType: {},
+      },
+      'frontend/src/components/AppIcon': passthrough,
+      'frontend/src/utils/theme': { useTheme: () => ({ colors: theme.LightColors, isDark: false }) },
+      'frontend/src/utils/useKeyboardHeight': { useKeyboardHeight: () => ({ keyboardHeight: 0 }) },
+      'frontend/src/context/NotificationContext': { useNotification: () => ({ notify: (n) => notices.push(n) }) },
+      'frontend/src/context/AppContext': {
+        useChannel: () => ({}),
+        useAppSelector: () => ({ id: 'me', displayName: 'Me' }),
+        broadcastVibe: async () => 'ok',
+        broadcastMessage: async () => 'ok',
+      },
+    },
+  }).default;
+  let tree = runner.render(Sheet, props);
+  const nodes = () => {
+    const out = [];
+    (function walk(n) {
+      if (Array.isArray(n)) return n.forEach(walk);
+      if (!n || typeof n !== 'object' || !n.props) return;
+      out.push(n);
+      walk(n.props.children);
+    })(tree);
+    return out;
+  };
+  return {
+    notices,
+    update(patch) { tree = runner.update(patch); },
+    flush() { tree = runner.flush(); },
+    byLabel: (label) => nodes().find((n) => n.props.accessibilityLabel === label),
+    input: () => nodes().find((n) => n.type === 'TextInput'),
+    text: () => nodes().filter((n) => n.type === 'Text').map((n) => [n.props.children].flat(9).join('')),
+    flat: rn.StyleSheet.flatten,
+  };
+}
+
+function loadColors() {
+  return loadGraph('frontend/src/utils/theme.tsx', {
+    pkgRoot: 'frontend',
+    stubs: {
+      react: { __esModule: true, default: {}, createContext: () => ({}) },
+      'react-native': {},
+      '@react-native-async-storage/async-storage': {},
+    },
+  });
+}
+
+const targets = [
+  { userId: 'r', displayName: 'Riya', colorIndex: 1 },
+  { userId: 'o', displayName: 'Omar', colorIndex: 2 },
+];
+
+test('a private note that fails to send reopens still private, never to Everyone', async () => {
+  const sent = [];
+  const reply = deferred();
+  let open = true;
+  const sheet = mountSheet({
+    visible: true, targets, partnerName: 'Riya',
+    onClose: () => { open = false; },
+    onReopen: () => { open = true; },
+    onSendMessage: (text, _e, to) => { sent.push({ text, to }); return sent.length === 1 ? reply.promise : true; },
+  });
+  sheet.byLabel('Send only to Omar').props.onPress();
+  sheet.flush();
+  sheet.input().props.onChangeText('running late, just us');
+  sheet.flush();
+  const first = sheet.byLabel('Send custom note').props.onPress();
+  sheet.update({ visible: open });
+  reply.resolve(false);
+  await first;
+  sheet.update({ visible: open });
+  assert.equal(open, true, 'the sheet reopens');
+  assert.equal(sheet.input().props.value, 'running late, just us');
+  assert.ok(sheet.text().includes('To Omar only'), sheet.text().join(' | '));
+  await sheet.byLabel('Send custom note').props.onPress();
+  assert.deepEqual(sent.map((s) => s.to), ['o', 'o']);
+  assert.ok(!/Riya/.test(sheet.notices[0].message), 'does not name the wrong driver');
+});
+
+test('a normal reopen still starts at Everyone', () => {
+  const sheet = mountSheet({ visible: true, targets, onClose() {} });
+  sheet.byLabel('Send only to Omar').props.onPress();
+  sheet.flush();
+  sheet.update({ visible: false });
+  sheet.update({ visible: true });
+  assert.ok(sheet.text().includes('To everyone in this drive'));
+});
+
+test('target chips are at least 44dp to touch', () => {
+  const sheet = mountSheet({ visible: true, targets, onClose() {} });
+  for (const label of ['Send to everyone', 'Send only to Omar']) {
+    const chip = sheet.byLabel(label);
+    const slop = chip.props.hitSlop ?? { top: 0, bottom: 0 };
+    assert.ok((sheet.flat(chip.props.style).minHeight ?? 0) + slop.top + slop.bottom >= 44, label);
+  }
+});
+
+test('my own phone being offline is not proof that the host is silent', () => {
+  const L = loadGraph('frontend/src/utils/driveLease.ts', { pkgRoot: 'frontend' });
+  const now = Date.now();
+  const at = (ms) => new Date(now + ms).toISOString();
+  const input = {
+    roster: [
+      { userId: 'host', role: 'host', lastSeenAt: at(-12 * MIN) },
+      { userId: 'me', role: 'member', lastSeenAt: at(-12 * MIN) },
+    ],
+    userId: 'me', isSelf: true, nowMs: now, endsAtMs: now + 20 * MIN,
+  };
+  assert.equal(L.canStandInExtend({ ...input, selfOffline: true }), false);
+  assert.equal(L.canStandInExtend({ ...input, selfOffline: false }), true);
+  assert.match(
+    readSrc('frontend/src/screens/ActiveDriveScreen.tsx'),
+    /selfOffline: appState\.connectionQuality === 'offline'/
+  );
+});
+
+test('secondary and status text stay readable in both themes (4.5:1)', () => {
+  const { LightColors, DarkColors, statusTextColor } = loadColors();
+  for (const c of [LightColors, DarkColors]) {
+    const surfaces = [c.background, c.surface, c.surfaceContainer].filter((s) => s.startsWith('#'));
+    for (const bg of surfaces) {
+      assert.ok(contrast(c.textSecondary, bg) >= 4.5, `secondary ${c.textSecondary} on ${bg}`);
+      assert.ok(contrast(c.onSurfaceVariant, bg) >= 4.5, `variant on ${bg}`);
+      for (const kind of ['live', 'stale']) {
+        const color = statusTextColor(kind, c.isDark);
+        assert.ok(contrast(color, bg) >= 4.5, `${kind} ${color} on ${bg}`);
+      }
+    }
+  }
+  const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  assert.doesNotMatch(screen, /\bcolor: partnerOffline[\s\S]{0,120}'#(F59E0B|22C55E)'/);
+});
+
+test('a long sender name leaves room for the vibe text', () => {
+  const overlay = readSrc('frontend/src/components/VibeOverlay.tsx');
+  const sender = overlay.slice(overlay.indexOf('styles.pillSender') - 200, overlay.indexOf('toUpperCase()'));
+  assert.match(sender, /numberOfLines=\{1\}/);
+  assert.match(overlay, /pillSender: \{[^}]*maxWidth: '\d+%'/);
+});
+
+test('TalkBack hears how far and how fresh each driver is', () => {
+  const screen = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  assert.equal(screen.match(/`Select \$\{record\.displayName\}, \$\{memberStatus\}`/g)?.length, 2);
+});
+
+test('website download links open the releases list, never one version', () => {
+  const html = readSrc('website/index.html');
+  const links = html.match(/https:\/\/github\.com\/abhay-dharmale\/parallel-drive-new\/releases[^"]*/g);
+  assert.equal(links.length, 4);
+  for (const link of links) assert.equal(link, 'https://github.com/abhay-dharmale/parallel-drive-new/releases');
+  assert.doesNotMatch(readSrc('website/README.md'), /releases\/tag/);
+});
+
+test('website does not promise what the app does not do', () => {
+  const html = readSrc('website/index.html');
+  // Votes are a tally, never binding; there is no hand-over button.
+  assert.doesNotMatch(html, /tally decides|group votes|hand over hosting|handed over/i);
+  assert.doesNotMatch(html, /next APK build|next build/i);
+});

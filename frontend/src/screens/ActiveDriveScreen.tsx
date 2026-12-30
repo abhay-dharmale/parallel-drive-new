@@ -25,7 +25,7 @@ import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { Typography, Spacing, BorderRadius } from '../utils/tokens';
-import { useTheme } from '../utils/theme';
+import { statusTextColor, useTheme } from '../utils/theme';
 import { useNotification } from '../context/NotificationContext';
 import {
   useAppSelector,
@@ -1607,6 +1607,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       nowMs: nowTick,
       endsAtMs: driveEnd?.endsAtMs ?? null,
       isSelf: true,
+      selfOffline: appState.connectionQuality === 'offline',
     });
   const extendDue = shouldPromptExtend(driveEnd, answeredEndRef.current);
   const driveEndsAtMs = driveEnd?.endsAtMs ?? null;
@@ -2750,11 +2751,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     {
                       color: partnerOffline
                         ? colors.onSurfaceVariant
-                        : partnerStale
-                          ? '#F59E0B'
-                          : isDark
-                            ? '#5CE0A8'
-                            : '#0F4D38',
+                        : statusTextColor(partnerStale ? 'stale' : 'live', isDark),
                     },
                   ]}
                 >
@@ -3595,6 +3592,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                             distanceMetersBetween(myLocation, record.location)
                           )
                         : null;
+                    const memberStatus =
+                      memberFreshness === 'live'
+                        ? distance
+                          ? `${distance} away`
+                          : 'live'
+                        : participantLastSeenLabel(record, nowTick);
                     return (
                       <TouchableOpacity
                         key={record.userId}
@@ -3610,7 +3613,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         ]}
                         accessibilityRole="button"
                         accessibilityState={{ selected: isSelected }}
-                        accessibilityLabel={`Select ${record.displayName}`}
+                        accessibilityLabel={`Select ${record.displayName}, ${memberStatus}`}
                       >
                         <View
                           style={[
@@ -3634,11 +3637,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                             style={[styles.rosterChipSub, { color: colors.onSurfaceVariant }]}
                             numberOfLines={1}
                           >
-                            {memberFreshness === 'live'
-                              ? distance
-                                ? `${distance} away`
-                                : 'live'
-                              : participantLastSeenLabel(record, nowTick)}
+                            {memberStatus}
                           </Text>
                         </View>
                         <View
@@ -3727,9 +3726,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                           {
                             color: partnerOffline
                               ? colors.onSurfaceVariant
-                              : partnerStale
-                                ? '#F59E0B'
-                                : '#22C55E',
+                              : statusTextColor(partnerStale ? 'stale' : 'live', isDark),
                           },
                         ]}
                       >
@@ -3854,6 +3851,12 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                             distanceMetersBetween(myLocation, record.location)
                           )
                         : null;
+                    const memberStatus =
+                      memberFreshness === 'live'
+                        ? distance
+                          ? `${distance} away`
+                          : 'live'
+                        : participantLastSeenLabel(record, nowTick);
                     return (
                       <TouchableOpacity
                         key={record.userId}
@@ -3873,7 +3876,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         accessibilityLabel={
                           isMe
                             ? `${record.displayName}, you`
-                            : `Select ${record.displayName}`
+                            : `Select ${record.displayName}, ${memberStatus}`
                         }
                       >
                         <View

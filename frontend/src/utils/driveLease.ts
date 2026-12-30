@@ -117,8 +117,11 @@ export function canStandInExtend(input: {
   endsAtMs?: number | null;
   /** True when userId is this device's driver. */
   isSelf?: boolean;
+  /** This device cannot reach the server, so its roster is old:
+   *  a quiet host may simply be this phone's own lost signal. */
+  selfOffline?: boolean;
 }): boolean {
-  if (!input.userId) return false;
+  if (!input.userId || input.selfOffline) return false;
   if (
     input.endsAtMs !== undefined &&
     (input.endsAtMs === null ||

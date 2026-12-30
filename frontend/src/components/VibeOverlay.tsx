@@ -202,6 +202,7 @@ export default function VibeOverlay({
             />
           ) : null}
           <Text
+            numberOfLines={1}
             style={[
               styles.pillSender,
               {
@@ -283,6 +284,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   pillSender: {
+    maxWidth: '45%',
     ...Typography.labelMd,
     fontWeight: '800',
     letterSpacing: 0.5,
