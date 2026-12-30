@@ -138,6 +138,10 @@ interface Props {
 // its measured height is not known yet (same travel as VibeBar).
 const SHEET_OFFSCREEN_Y = 560;
 
+// 36dp chip + 4dp each side = 44dp; rows sit 8dp apart, so the
+// touch areas meet without overlapping.
+const TARGET_CHIP_SLOP = { top: 4, bottom: 4, left: 0, right: 0 };
+
 export default function StatusSheet({
   visible,
   onClose,
@@ -159,6 +163,9 @@ export default function StatusSheet({
   // Vibe target: null = Everyone (the default, reset on each open
   // so a one-off targeted vibe never silently sticks).
   const [targetUserId, setTargetUserId] = useState<string | null>(null);
+  // A failed send reopens the sheet on the SAME target: falling
+  // back to Everyone would turn a private note into a broadcast.
+  const retryTargetRef = useRef<string | null>(null);
   const targetName =
     targets?.find((t) => t.userId === targetUserId)?.displayName ?? null;
 
@@ -214,7 +221,8 @@ export default function StatusSheet({
     if (visible) {
       setRendered(true);
       setSelectedId(initialSelectedId ?? null);
-      setTargetUserId(null);
+      setTargetUserId(retryTargetRef.current);
+      retryTargetRef.current = null;
       // customText is deliberately NOT reset here: a draft survives
       // close/reopen. Send clears it first (overlay spot fix) and
       // restores it if the send fails.
@@ -267,14 +275,14 @@ export default function StatusSheet({
         title: "Couldn't send",
         message:
           kind === 'note'
-            ? `Your note didn't reach ${partnerName} — it's still here to resend.`
-            : `Your vibe didn't reach ${partnerName}. Tap to try again.`,
+            ? "Your note wasn't sent. It's still here to resend."
+            : "Your vibe wasn't sent. Tap to try again.",
         type: 'network',
         priority: 'high',
         duration: 4000,
       });
     },
-    [notify, partnerName]
+    [notify]
   );
 
   // Handle 1-tap quick vibe selection: close IMMEDIATELY (the send
@@ -310,6 +318,7 @@ export default function StatusSheet({
       setSending(false);
       if (!ok) {
         notifySendFailed('vibe');
+        retryTargetRef.current = targetUserId;
         onReopen?.();
       }
     },
@@ -348,6 +357,7 @@ export default function StatusSheet({
     if (!ok) {
       setCustomText(trimmed);
       notifySendFailed('note');
+      retryTargetRef.current = targetUserId;
       onReopen?.();
     }
   }, [customText, onSendMessage, channel, appState.user?.displayName, appState.user?.id, onClose, onReopen, notifySendFailed, targetUserId]);
@@ -443,6 +453,7 @@ export default function StatusSheet({
             <View style={styles.targetRow}>
               <TouchableOpacity
                 onPress={() => setTargetUserId(null)}
+                hitSlop={TARGET_CHIP_SLOP}
                 style={[
                   styles.targetChip,
                   {
@@ -479,6 +490,7 @@ export default function StatusSheet({
                   <TouchableOpacity
                     key={target.userId}
                     onPress={() => setTargetUserId(target.userId)}
+                    hitSlop={TARGET_CHIP_SLOP}
                     style={[
                       styles.targetChip,
                       {
@@ -711,9 +723,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    minHeight: 36,
+    maxWidth: '100%',
     paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 16,
+    borderRadius: 18,
     borderWidth: 1,
   },
   targetDot: {
@@ -722,6 +735,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   targetChipText: {
+    flexShrink: 1,
     ...Typography.bodySm,
     fontSize: 13,
     fontWeight: '700',
