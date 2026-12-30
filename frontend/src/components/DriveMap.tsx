@@ -788,7 +788,8 @@ function DriveMapComponent({
 
     if (typeof cam.fitBounds === 'function') {
       cam.fitBounds([minLng, minLat, maxLng, maxLat], {
-        padding: { top: 68, right: 64, bottom: 96, left: 64 },
+        // Right side clears the map buttons (68dp) plus half a puck.
+        padding: { top: 68, right: 96, bottom: 96, left: 64 },
         duration: 800,
       });
     }

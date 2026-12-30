@@ -244,3 +244,16 @@ test('the drive map is 416dp, and gives way only on short phones', () => {
   assert.equal(driveMapHeight(640), 300);
   assert.equal(driveMapHeight(411), 220);
 });
+
+test('End button text is readable on both themes (4.5:1)', () => {
+  const { LightColors, DarkColors } = loadColors();
+  const src = readSrc('frontend/src/components/AppButton.tsx');
+  const [, dark, light] = src.match(/case 'destructive':[\s\S]*?isDark \? '(#\w{6})' : '(#\w{6})'/);
+  assert.ok(contrast(dark, DarkColors.error) >= 4.5);
+  assert.ok(contrast(light, LightColors.error) >= 4.5);
+});
+
+test('recenter keeps drivers clear of the map buttons', () => {
+  const [, right] = readSrc('frontend/src/components/DriveMap.tsx').match(/padding: \{ top: 68, right: (\d+)/);
+  assert.ok(Number(right) >= 14 + 56 + 24);
+});

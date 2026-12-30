@@ -86,7 +86,8 @@ export default function AppButton({
       break;
     case 'destructive':
       backgroundColor = disabled ? (isDark ? '#2D1515' : '#FEE2E2') : colors.error;
-      textColor = '#FFFFFF';
+      // White on the dark theme's coral was 2.8:1.
+      textColor = isDark ? '#2A0A0A' : '#FFFFFF';
       break;
     case 'ghost':
       backgroundColor = 'transparent';
