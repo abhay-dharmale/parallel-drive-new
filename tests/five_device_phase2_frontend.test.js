@@ -368,7 +368,7 @@ test('DriveMap: PuckData[], shared tick, fit-all, legacy fallback', () => {
 
 test('create: selector defaults to 2, sends maxParticipants + capability', () => {
   assert.match(destination, /useState\(2\)/);
-  assert.match(destination, /MAX_PARTICIPANT_OPTIONS\.map/);
+  assert.match(destination, /DRIVER_COUNT_OPTIONS\.map/);
   assert.match(destination, /maxParticipants,/);
   assert.match(destination, /clientCapabilityFields\(\)/);
   assert.match(destination, /GROUP_LOCATION_CONSENT/);

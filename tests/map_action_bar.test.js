@@ -83,8 +83,8 @@ describe('Map Action Bar + Vibes Sheet Contracts (PR #32)', () => {
     const ids = [...bar.matchAll(/\{ id: '(\w+)', label:/g)].map((m) => m[1]);
     assert.deepEqual(ids, ['dark', 'liberty', 'positron', 'bright'], 'cycle order');
     assert.ok(bar.includes("export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';"));
-    assert.ok(bar.includes('AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, id)'), 'pick persists');
-    assert.ok(bar.includes('AsyncStorage.getItem(MAP_STYLE_STORAGE_KEY)'), 'pick restores');
+    assert.ok(!bar.includes('AsyncStorage.setItem'), 'override is session-only, never persisted');
+    assert.ok(!bar.includes('AsyncStorage.getItem'), 'theme decides, no stored pick restores');
   });
 
   test('5. Partner sheet: amber/teal rows, existing handlers, dimmed-unavailable', () => {

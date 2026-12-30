@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../utils/theme';
 import { BorderRadius, Shadows } from '../utils/tokens';
@@ -14,9 +13,11 @@ import AppIcon from './AppIcon';
 import { useTapGuard } from '../hooks/useTapGuard';
 
 // ── Basemap styles ──────────────────────────────────────────────────
-// OpenFreeMap style options. The pick persists across drives under
-// pd.mapStyle.v1; until the user picks one, the theme decides (dark
-// map in dark theme, light "liberty" map otherwise).
+// OpenFreeMap style options. The app theme decides by default
+// (dark map in dark theme, light "liberty" map otherwise) and a
+// theme switch always re-syncs the map. The layers button is a
+// temporary override for the current session/drive only — it is
+// never persisted, so it cannot fight the theme on the next drive.
 export const MAP_STYLE_OPTIONS = [
   { id: 'dark', label: 'Dark', thumb: ['#2A3448', '#0B1220'] },
   { id: 'liberty', label: 'Light', thumb: ['#F5F1E4', '#D9EAD3'] },
@@ -26,6 +27,7 @@ export const MAP_STYLE_OPTIONS = [
 
 export type MapStyleId = (typeof MAP_STYLE_OPTIONS)[number]['id'];
 
+/** Legacy key (pre theme-sync). No longer read or written. */
 export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';
 
 /** Cycle order for the layers button: Dark → Light → Mono → Bright. */
@@ -64,31 +66,47 @@ export function mapStyleLabel(id: string): string {
  * the style pick (and its persistence) behaves identically on the
  * drive screen and the destination preview.
  */
+/** Pure resolver: theme wins unless a same-theme session override exists. */
+export function resolveMapStyleId(
+  isDark: boolean,
+  override: { id: MapStyleId; isDark: boolean } | null
+): MapStyleId {
+  if (override && override.isDark === isDark) return override.id;
+  return isDark ? 'dark' : 'liberty';
+}
+
+/**
+ * Shared map-style state for every screen that shows a DriveMap.
+ * Theme-synced always; layers cycle = session-only override that
+ * a theme switch (or a fresh mount / new drive) clears.
+ * Perf: no AsyncStorage read/write on this path any more.
+ */
 export function useMapStyle(isDark: boolean): {
   activeMapStyle: (typeof MAP_STYLE_OPTIONS)[number];
   activeMapStyleUrl: string;
   selectMapStyle: (id: string) => void;
   cycleMapStyle: () => MapStyleId;
 } {
-  const [mapStyleId, setMapStyleId] = useState<string | null>(null);
+  const [override, setOverride] = useState<{ id: MapStyleId; isDark: boolean } | null>(null);
+  // Theme switch clears any manual override so map follows theme.
+  const prevIsDarkRef = useRef(isDark);
   useEffect(() => {
-    AsyncStorage.getItem(MAP_STYLE_STORAGE_KEY)
-      .then((saved) => {
-        if (saved && MAP_STYLE_OPTIONS.some((s) => s.id === saved)) {
-          setMapStyleId(saved);
-        }
-      })
-      .catch(() => {});
-  }, []);
+    if (prevIsDarkRef.current !== isDark) {
+      prevIsDarkRef.current = isDark;
+      setOverride(null);
+    }
+  }, [isDark]);
+  const activeId = resolveMapStyleId(isDark, override);
   const activeMapStyle =
-    MAP_STYLE_OPTIONS.find((s) => s.id === (mapStyleId ?? (isDark ? 'dark' : 'liberty'))) ??
-    MAP_STYLE_OPTIONS[0];
-  const selectMapStyle = useCallback((id: string) => {
-    if (!MAP_STYLE_OPTIONS.some((s) => s.id === id)) return;
-    setMapStyleId(id);
-    AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, id).catch(() => {});
-    Haptics.selectionAsync().catch(() => {});
-  }, []);
+    MAP_STYLE_OPTIONS.find((s) => s.id === activeId) ?? MAP_STYLE_OPTIONS[0];
+  const selectMapStyle = useCallback(
+    (id: string) => {
+      if (!MAP_STYLE_OPTIONS.some((s) => s.id === id)) return;
+      setOverride({ id: id as MapStyleId, isDark });
+      Haptics.selectionAsync().catch(() => {});
+    },
+    [isDark]
+  );
   const cycleMapStyle = useCallback((): MapStyleId => {
     const next = nextMapStyleId(activeMapStyle.id);
     selectMapStyle(next);

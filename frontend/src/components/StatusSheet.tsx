@@ -216,8 +216,8 @@ export default function StatusSheet({
       setSelectedId(initialSelectedId ?? null);
       setTargetUserId(null);
       // customText is deliberately NOT reset here: a draft survives
-      // close/reopen, and a failed note send reopens with its text
-      // intact. It clears only after a successful send.
+      // close/reopen. Send clears it first (overlay spot fix) and
+      // restores it if the send fails.
       backdropOpacity.stopAnimation();
       sheetTranslateY.stopAnimation();
       Animated.timing(backdropOpacity, {
@@ -316,39 +316,37 @@ export default function StatusSheet({
     [channel, appState.user?.displayName, appState.user?.id, onSendVibe, onClose, onReopen, notifySendFailed, targetUserId]
   );
 
-  // Handle sending custom text message (same immediate-close flow;
-  // the text clears only once the send is accepted).
+  // Handle sending custom text message: close the sheet and clear
+  // the box FIRST, then send — so the message lands in the exact
+  // vibe-overlay spot (same pill/animation as every vibe), not
+  // visually stuck to the vibe box/sheet while it slides away.
+  // On failure the text is restored and the sheet reopens.
   const handleSendCustomMessage = useCallback(async () => {
     const trimmed = customText.trim();
     if (!trimmed || sendingRef.current) return;
     sendingRef.current = true;
     setSending(true);
-
+    setCustomText('');
     Keyboard.dismiss();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     // No sound on send — receiver-only cue (see handleSelectStatus).
-
-    const sendPromise = (async (): Promise<boolean> => {
-      try {
-        if (onSendMessage) {
-          return await onSendMessage(trimmed, NOTE_EMOJI, targetUserId);
-        }
-        if (!channel) return false;
-        const result = await broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id, targetUserId);
-        return result === 'ok';
-      } catch {
-        return false;
-      }
-    })();
     onClose();
-    const ok = await sendPromise;
+    let ok = false;
+    try {
+      if (onSendMessage) {
+        ok = await onSendMessage(trimmed, NOTE_EMOJI, targetUserId);
+      } else if (channel) {
+        const result = await broadcastMessage(channel, trimmed, appState.user?.displayName || 'Driver', NOTE_EMOJI, appState.user?.id, targetUserId);
+        ok = result === 'ok';
+      }
+    } catch {
+      ok = false;
+    }
     sendingRef.current = false;
     if (!isMountedRef.current) return;
     setSending(false);
-    if (ok) {
-      setCustomText('');
-    } else {
-      // customText untouched: the reopened sheet still holds the note.
+    if (!ok) {
+      setCustomText(trimmed);
       notifySendFailed('note');
       onReopen?.();
     }
