@@ -32,7 +32,7 @@ function mountSheet(props) {
   const anim = { start: (cb) => cb?.({ finished: true }) };
   const notices = [];
   const rn = {
-    View: 'View', Text: 'Text', TextInput: 'TextInput', TouchableOpacity: 'TouchableOpacity',
+    View: 'View', Text: 'Text', TextInput: 'TextInput', ScrollView: 'ScrollView', TouchableOpacity: 'TouchableOpacity',
     StyleSheet: { create: (s) => s, absoluteFillObject: {}, flatten: (s) => Object.assign({}, ...[s].flat(9).filter(Boolean)) },
     Platform: { OS: 'android', select: (o) => o.android ?? o.default },
     Keyboard: { dismiss() {} },
@@ -256,4 +256,76 @@ test('End button text is readable on both themes (4.5:1)', () => {
 test('recenter keeps drivers clear of the map buttons', () => {
   const [, right] = readSrc('frontend/src/components/DriveMap.tsx').match(/padding: \{ top: 68, right: (\d+)/);
   assert.ok(Number(right) >= 14 + 56 + 24);
+});
+
+test('chips and tiles scroll; the note row stays above the keyboard', () => {
+  const src = readSrc('frontend/src/components/StatusSheet.tsx');
+  const open = src.indexOf('<ScrollView');
+  const close = src.indexOf('</ScrollView>');
+  assert.ok(open > 0 && open < src.indexOf('styles.targetRow}'));
+  assert.ok(close > src.indexOf('STATUS_TILES.map(') && close < src.indexOf('styles.noteRow,'));
+  assert.match(src.slice(open, close), /keyboardShouldPersistTaps="handled"/);
+  assert.match(src, /sheetBody: \{\s+flexGrow: 0,\s+flexShrink: 1,/);
+});
+
+test('a driver has one colour on the map, in the sheet and in the vibe bubble', () => {
+  const { participantColor, seenColorIndex } = loadGraph('frontend/src/utils/participants.ts', { pkgRoot: 'frontend' });
+  const riya = { userId: 'r', colorIndex: 1 };
+  const onMap = participantColor(riya, { isLegacyPartner: true });
+  assert.equal(participantColor({ colorIndex: seenColorIndex(riya.colorIndex, 'r', 'r') }), onMap);
+  assert.equal(seenColorIndex(2, 'v', 'r'), 2);
+  assert.equal(seenColorIndex(null, 'r', 'r'), null);
+  assert.match(readSrc('frontend/src/components/StatusSheet.tsx'), /isLegacyPartner: target\.userId === partnerId/);
+  const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  assert.match(drive, /fromColorIndex: seenColorIndex\(/);
+  assert.match(drive, /partnerId=\{partnerSlice\?\.id\}/);
+});
+
+// ── Privacy consent before any drive ──────────────────────────
+function mountConsent({ stored = null, failRead = false, focused = true } = {}) {
+  const runner = createHookRunner();
+  const React = { ...runner.react, __esModule: true };
+  React.default = React;
+  const store = { value: stored };
+  const screen = { focused };
+  const { usePrivacyConsent } = loadGraph('frontend/src/hooks/usePrivacyConsent.ts', {
+    pkgRoot: 'frontend',
+    stubs: {
+      react: React,
+      '@react-navigation/native': { useIsFocused: () => screen.focused },
+      '@react-native-async-storage/async-storage': {
+        __esModule: true,
+        default: {
+          getItem: async () => { if (failRead) throw new Error('disk'); return store.value; },
+          setItem: async (_k, v) => { store.value = v; },
+        },
+      },
+      'frontend/src/components/PrivacyDisclosureModal': { PRIVACY_STORAGE_KEY: 'k' },
+    },
+  });
+  const view = runner.render(() => usePrivacyConsent(), {});
+  const settle = async () => { await new Promise((r) => setImmediate(r)); return runner.update({}); };
+  return { store, screen, view, settle };
+}
+
+test('a new user is asked for consent; agreeing is remembered', async () => {
+  const c = mountConsent();
+  assert.equal((await c.settle()).askConsent, true);
+  (await c.settle()).acknowledge();
+  assert.equal((await c.settle()).askConsent, false);
+  assert.equal(c.store.value, 'true');
+});
+
+test('consent: not asked twice, asked when unreadable, and only on the front screen', async () => {
+  assert.equal((await mountConsent({ stored: 'true' }).settle()).askConsent, false);
+  assert.equal((await mountConsent({ failRead: true }).settle()).askConsent, true);
+  assert.equal((await mountConsent({ focused: false }).settle()).askConsent, false);
+});
+
+test('every way into a drive asks: Home, name screen, invite link', () => {
+  for (const s of ['HomeScreen', 'SetupScreen', 'JoinScreen']) {
+    const src = readSrc(`frontend/src/screens/${s}.tsx`);
+    assert.match(src, /usePrivacyConsent\(\)/, s);
+    assert.match(src, /<PrivacyDisclosureModal\s+visible=\{[^}]*askConsent/, s);
+  }
 });

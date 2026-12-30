@@ -2,6 +2,7 @@ import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
+  ScrollView,
   StyleSheet,
   TouchableOpacity,
   TextInput,
@@ -119,6 +120,8 @@ interface Props {
    *  toasts; the drive screen passes its open setter. */
   onReopen?: () => void;
   partnerName?: string;
+  /** First partner: always mint, here as on the map. */
+  partnerId?: string | null;
   initialSelectedId?: string;
   /** Resolve true when the broadcast was accepted. The sheet closes
    *  immediately on tap and reopens + toasts if this resolves false. */
@@ -148,6 +151,7 @@ export default function StatusSheet({
   onReopen,
   targets,
   partnerName = 'Partner',
+  partnerId,
   initialSelectedId,
   onSendVibe,
   onSendMessage,
@@ -448,6 +452,13 @@ export default function StatusSheet({
             </TouchableOpacity>
           </View>
 
+          {/* Scrolls when a group's chips and the tiles are taller than the
+              space above the keyboard; the note row below never moves. */}
+          <ScrollView
+            style={styles.sheetBody}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
           {/* ── Target picker (group only; default Everyone) ── */}
           {targets && targets.length > 1 ? (
             <View style={styles.targetRow}>
@@ -485,7 +496,10 @@ export default function StatusSheet({
               </TouchableOpacity>
               {targets.map((target) => {
                 const selected = targetUserId === target.userId;
-                const color = participantColor(target, { isDark });
+                const color = participantColor(target, {
+                  isLegacyPartner: target.userId === partnerId,
+                  isDark,
+                });
                 return (
                   <TouchableOpacity
                     key={target.userId}
@@ -588,6 +602,8 @@ export default function StatusSheet({
             })}
           </View>
 
+          </ScrollView>
+
           {/* ── Custom note: one slim row, send inline ── */}
           <View
             style={[
@@ -674,6 +690,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderBottomWidth: 0,
     maxHeight: '85%',
+  },
+  sheetBody: {
+    flexGrow: 0,
+    flexShrink: 1,
   },
   handleContainer: {
     alignItems: 'center',

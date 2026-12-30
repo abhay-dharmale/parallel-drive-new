@@ -55,7 +55,7 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     const barH = 3 * 44 + 2 * (1 + 4) + 8;
     assert.ok(barH + 14 <= 220, `bar (${barH}) fits the 220 destination preview`);
     assert.ok(destination.includes('height: 220'), 'destination preview height pinned');
-    assert.ok(/embeddedMapContainer: \{\s+height: 416/.test(screen), 'drive map 416 (PR #39)');
+    assert.ok(/height: driveMapHeight\(windowHeight\)/.test(screen) && /Math\.min\(416, /.test(readSrc('frontend/src/utils/driveScreenFormat.ts')), 'drive map 416 (PR #39)');
   });
 
   test('2. Cycle order + theme sync (session override, no persistence)', () => {

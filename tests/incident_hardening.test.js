@@ -56,7 +56,10 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
     assert.ok(!sheet.includes('QUICK_EMOJIS'), 'emoji picker row is gone');
     assert.ok(!sheet.includes('toastBanner'), 'toast banner is gone');
     assert.ok(!sheet.includes('tileEmoji'), 'tiles no longer render the raw emoji');
-    assert.ok(!sheet.includes('ScrollView'), 'sheet content no longer scrolls');
+    // No scrolling was right for two drivers. Group chips (Phase 3B)
+    // made the content taller than the space above the keyboard, so
+    // chips and tiles may scroll; the note row must stay outside.
+    assert.ok(sheet.indexOf('</ScrollView>') < sheet.indexOf('styles.noteRow,'), 'note row is pinned, never scrolled');
     assert.ok(!sheet.includes('charCount'), 'char count is gone');
     assert.ok(sheet.includes('Send a vibe'), 'header title is Send a vibe');
     assert.ok(sheet.includes('`To ${partnerName}`'), 'default subtitle is To {partnerName}');
@@ -100,7 +103,7 @@ test('Incident Hardening Contracts (PR #19)', async (t) => {
   await t.test('4. ActiveDriveScreen: taller map, partner-route fetch, style filter', () => {
     const drive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
     const box = drive.slice(drive.indexOf('driveMapBox:'));
-    assert.ok(/embeddedMapContainer: \{\s+height: 416/.test(drive), 'map container 416 tall (PR #39)');
+    assert.ok(/height: driveMapHeight\(windowHeight\)/.test(drive) && /Math\.min\(416, /.test(readSrc('frontend/src/utils/driveScreenFormat.ts')), 'map container 416 tall (PR #39)');
     assert.ok(box.length > 0, 'driveMapBox style exists');
     // PR #33: the fetch moved into usePartnerRoute (one lifecycle).
     const hook = readSrc('frontend/src/hooks/usePartnerRoute.ts');

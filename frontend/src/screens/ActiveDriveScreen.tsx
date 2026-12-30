@@ -56,6 +56,7 @@ import {
   isHostParticipant,
   otherParticipants,
   participantColor,
+  seenColorIndex,
   participantFreshness,
   participantLastSeenLabel,
   participantPuckVisible as rosterPuckVisible,
@@ -746,7 +747,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         message: appState.lastVibe.message,
         fromName: appState.lastVibe.fromName || (previewOverrides?.partnerName ?? appState.partner?.displayName ?? 'Partner'),
         fromUserId: appState.lastVibe.fromUserId,
-        fromColorIndex: appState.lastVibe.fromColorIndex,
+        fromColorIndex: seenColorIndex(
+          appState.lastVibe.fromColorIndex,
+          appState.lastVibe.fromUserId,
+          partnerSlice?.id
+        ),
         targetedAtMe: appState.lastVibe.targetedAtMe,
       });
 
@@ -4259,6 +4264,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
         onClose={() => setStatusSheetOpen(false)}
         onReopen={() => setStatusSheetOpen(true)}
         partnerName={partner?.displayName || 'Partner'}
+        partnerId={partnerSlice?.id}
         targets={rosterOthers}
         onSendVibe={handleSendDriverVibe}
         onSendMessage={handleSendCustomMessage}
