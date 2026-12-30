@@ -5,7 +5,7 @@ import {
   StyleSheet,
   TextInput,
   Pressable,
-  FlatList,
+  ScrollView,
   ActivityIndicator,
   KeyboardAvoidingView,
   Keyboard,
@@ -51,6 +51,7 @@ import {
 } from '../utils/participants';
 import { clientCapabilityFields } from '../services/sessionGroup';
 import { keepPickedRoute, previewOrigin } from '../utils/previewRoute';
+import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 
 const START_ACTION_LABEL = 'Start driving';
 
@@ -85,6 +86,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [results, setResults] = useState<GeocodingResult[]>(initialResults);
   const [selected, setSelected] = useState<GeocodingResult | null>(initialSelected);
   const [searching, setSearching] = useState(false);
+  // The last finished search found nothing (or could not be reached).
+  const [noMatches, setNoMatches] = useState(false);
+  // While typing, the space belongs to the results.
+  const typing = useKeyboardHeight().keyboardHeight > 0;
   // Group drives: capacity chosen at create. 2 is the classic pair
   // and stays the default; up to 5 drivers can share one code.
   const [maxParticipants, setMaxParticipants] = useState(2);
@@ -105,7 +110,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const [previewRoute, setPreviewRoute] = useState<RouteResult | null>(null);
   const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  // Same map action bar + persisted style pick as the drive screen.
+  // Same map action bar + theme-synced style as the drive screen.
   const { activeMapStyle, activeMapStyleUrl, selectMapStyle, cycleMapStyle } = useMapStyle(isDark);
 
   // This is the last screen before the "Start driving" tap: re-warm
@@ -155,6 +160,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
   const handleQueryChange = useCallback((text: string) => {
     setQuery(text);
     setSelected(null);
+    setNoMatches(false);
     if (debounceRef.current) clearTimeout(debounceRef.current);
     // 250ms debounce, with a stale-response guard: a slow earlier search must
     // never overwrite the results of a newer one, or refill a cleared box.
@@ -169,6 +175,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
       const places = await searchPlaces(text, userLocationRef.current);
       if (searchRequestRef.current !== requestId) return;
       setResults(places);
+      setNoMatches(places.length === 0);
       setSearching(false);
     }, 250);
   }, []);
@@ -468,8 +475,8 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             </Text>
             <Text style={[Typography.secondary2027, { color: colors.textSecondary }]}>
               {mode === 'join' && appState.myDestination
-                ? `Your partner already set ${appState.myDestination.name} — just tap Start driving to use it, or pick a different destination below.`
-                : 'Optional. Gives you both an arrival time.'}
+                ? `${appState.myDestination.name} is already set — just tap Start driving to use it, or pick a different destination below.`
+                : 'Optional. Gives everyone an arrival time.'}
             </Text>
           </View>
 
@@ -503,21 +510,29 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             )}
           </View>
 
-          {/* Results List */}
-          <View style={styles.resultsContainer}>
+          {/* Results, route preview and drive size share one scroll
+              area; Start driving stays pinned below it, so it is on
+              screen at every phone size and text size. */}
+          <ScrollView
+            style={styles.scrollArea}
+            contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
             {error && (
               <Text style={[Typography.bodySm, { color: colors.error, marginBottom: Spacing.sm }]}>
                 {error}
               </Text>
             )}
 
-            <FlatList
-              data={results}
-              keyExtractor={(item) => `${item.lat}_${item.lng}_${item.name}`}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              renderItem={({ item }) => {
-                const isSelected = selected?.name === item.name;
+            {noMatches && !searching && (
+              <Text style={[Typography.bodyMd, { color: colors.textSecondary, marginBottom: Spacing.md }]}>
+                No places found. Check the spelling or your connection.
+              </Text>
+            )}
+
+            {(selected ? [selected] : results).map((item) => {
+                const isSelected = selected !== null;
                 let distText = '';
                 if (userLocation) {
                   const dMeters = getDistanceMeters(userLocation, {
@@ -535,8 +550,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
 
                 return (
                   <Pressable
+                    key={`${item.lat}_${item.lng}_${item.name}`}
                     onPress={() => {
-                      setSelected(item);
+                      // Only the pick stays listed; tap it for the rest.
+                      setSelected(isSelected ? null : item);
                       setPreviewRoute(null);
                       setPreviewRouteId(null);
                       setQuery(item.name);
@@ -604,9 +621,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
                     ) : null}
                   </Pressable>
                 );
-              }}
-            />
-          </View>
+            })}
 
           {/* Route preview: alternatives on the map, selectable before starting */}
           {selected && userLocation && (
@@ -664,7 +679,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               (user pick 2026-12-30) — Pair/Trio/Group/Full convoy
               slim 56dp rows. 2 default, up to 5. Group drives share
               exact live location — said plainly before code exists. */}
-          {mode === 'start' && !routeSessionId && (
+          {mode === 'start' && !routeSessionId && !typing && (
             <View style={styles.driversSelector}>
               <Text
                 style={[
@@ -757,10 +772,11 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               </Text>
             </View>
           )}
+          </ScrollView>
 
           {/* Bottom Actions */}
           <View style={styles.bottomArea}>
-            <AppButton
+            {!typing && <AppButton
               title="Skip for now"
               size="md"
               variant="ghost"
@@ -769,7 +785,7 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               onPress={() => proceedToDrive(null)}
               accessibilityLabel="Skip for now"
               style={{ marginBottom: Spacing.xs }}
-            />
+            />}
 
             <AppButton
               title="Start driving"
@@ -839,9 +855,11 @@ const styles = StyleSheet.create({
     height: '100%',
     padding: 0,
   },
-  resultsContainer: {
+  scrollArea: {
     flex: 1,
-    marginVertical: Spacing.xs,
+  },
+  scrollContent: {
+    paddingVertical: Spacing.xs,
   },
   resultRow: {
     flexDirection: 'row',
