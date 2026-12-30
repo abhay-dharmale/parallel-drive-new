@@ -192,3 +192,18 @@ export function ghostButton(isDark: boolean) {
         color: '#0A1230',
       };
 }
+
+/** The vibe badge sits beside one driver's name, so it shows only
+ *  for that driver's vibe. No sender id (older app) is a pair. */
+export function badgeBelongsTo(
+  senderId: string | null | undefined,
+  shownId: string | null | undefined
+): boolean {
+  return !senderId || senderId === shownId;
+}
+
+/** 416dp map, less on a phone shorter than 756dp: the cards below
+ *  need about 340dp for themselves, the header and the tab dock. */
+export function driveMapHeight(windowHeight: number): number {
+  return Math.max(220, Math.min(416, Math.round(windowHeight - 340)));
+}

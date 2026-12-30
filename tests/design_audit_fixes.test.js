@@ -213,3 +213,34 @@ test('website does not promise what the app does not do', () => {
   assert.doesNotMatch(html, /tally decides|group votes|hand over hosting|handed over/i);
   assert.doesNotMatch(html, /next APK build|next build/i);
 });
+
+test('a vibe badge is credited only to the driver who sent it', () => {
+  const { badgeBelongsTo } = loadGraph('frontend/src/utils/driveScreenFormat.ts', { pkgRoot: 'frontend' });
+  assert.equal(badgeBelongsTo('meera', 'riya'), false);
+  assert.equal(badgeBelongsTo('riya', 'riya'), true);
+  assert.equal(badgeBelongsTo(undefined, 'riya'), true);
+  assert.match(readSrc('frontend/src/screens/ActiveDriveScreen.tsx'),
+    /partnerStatus && badgeBelongsTo\(partnerStatus\.fromUserId, effectivePartner\?\.id\)/);
+});
+
+test('a long partner name shortens; it never pushes End off the screen', () => {
+  const src = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');
+  for (const name of ['livePartnerRow', 'partnerLiveChip', 'partnerLiveName']) {
+    assert.match(src, new RegExp(`  ${name}: \\{\\n    flexShrink: 1,`), name);
+  }
+  assert.match(src, /styles\.partnerLiveName, \{ color: partnerChipColor \}\]\}\n\s+numberOfLines=\{1\}/);
+});
+
+test('Home can scroll when a short phone or big text needs it', () => {
+  const src = readSrc('frontend/src/screens/HomeScreen.tsx');
+  assert.match(src, /contentContainerStyle=\{styles\.content\}/);
+  assert.match(src, /  content: \{\n    flexGrow: 1,/);
+  assert.match(src, /size=\{heroSize\}/);
+});
+
+test('the drive map is 416dp, and gives way only on short phones', () => {
+  const { driveMapHeight } = loadGraph('frontend/src/utils/driveScreenFormat.ts', { pkgRoot: 'frontend' });
+  for (const h of [756, 800, 914, 1000]) assert.equal(driveMapHeight(h), 416);
+  assert.equal(driveMapHeight(640), 300);
+  assert.equal(driveMapHeight(411), 220);
+});

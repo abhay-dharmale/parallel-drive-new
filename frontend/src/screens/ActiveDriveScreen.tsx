@@ -15,6 +15,7 @@ import {
   BackHandler,
   Image,
   AppState as RNAppState,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -116,6 +117,8 @@ import {
   partnerSubtitle,
   sageWashButton,
   ghostButton,
+  badgeBelongsTo,
+  driveMapHeight,
 } from '../utils/driveScreenFormat';
 import {
   invokeDriveTransport,
@@ -345,6 +348,7 @@ const DriveMusicMiniPlayer = React.memo(function DriveMusicMiniPlayer(props: {
 
 export default function ActiveDriveScreen({ navigation, previewOverrides }: Props): React.ReactElement {
   const { colors, isDark, setMode, toggleTheme } = useTheme();
+  const { height: windowHeight } = useWindowDimensions();
   const sageBtn = sageWashButton(isDark);
   const ghostBtn = ghostButton(isDark);
   const insets = useSafeAreaInsets();
@@ -611,7 +615,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   }, [dispatch]);
 
   // Temporary partner status display (20s dissolve)
-  const [partnerStatus, setPartnerStatus] = useState<{ emoji: string; text?: string } | null>(null);
+  const [partnerStatus, setPartnerStatus] = useState<{
+    emoji: string;
+    fromUserId?: string | null;
+  } | null>(null);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     return () => {
@@ -745,6 +752,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
       setPartnerStatus({
         emoji: appState.lastVibe.emoji || '✨',
+        fromUserId: appState.lastVibe.fromUserId,
       });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
 
@@ -2703,6 +2711,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }, [effectiveElapsedSeconds]);
 
+  const partnerChipColor = partnerOffline
+    ? colors.onSurfaceVariant
+    : statusTextColor(partnerStale ? 'stale' : 'live', isDark);
+
   return (
     <SafeAreaView
       style={[
@@ -2723,6 +2735,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             // Live partner status chip
             <View style={styles.livePartnerRow}>
               <TouchableOpacity
+                hitSlop={PILL_SLOP}
                 onPress={() => setStatusSheetOpen(true)}
                 activeOpacity={0.8}
                 style={[
@@ -2737,7 +2750,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={`${activePartnerName} ${partnerOffline ? 'is offline' : partnerStale ? 'last seen' : 'is live'}. Tap to open status and vibe menu.`}
+                accessibilityLabel={`${activePartnerName} ${partnerOffline ? 'is offline' : partnerNoFix ? 'has not sent a location yet' : partnerStale ? 'was last seen a while ago' : 'is live'}. Tap to open status and vibe menu.`}
               >
                 <View
                   style={[
@@ -2745,22 +2758,20 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     partnerStale && { backgroundColor: partnerOffline ? '#94A3B8' : '#F59E0B' },
                   ]}
                 />
+                {/* The name gives way, never the status or End. */}
                 <Text
-                  style={[
-                    styles.partnerLiveText,
-                    {
-                      color: partnerOffline
-                        ? colors.onSurfaceVariant
-                        : statusTextColor(partnerStale ? 'stale' : 'live', isDark),
-                    },
-                  ]}
+                  style={[styles.partnerLiveText, styles.partnerLiveName, { color: partnerChipColor }]}
+                  numberOfLines={1}
                 >
-                  {activePartnerName} · {partnerOffline ? 'offline' : partnerNoFix ? 'waiting' : partnerStale ? 'last seen' : 'live'}
+                  {activePartnerName}
+                </Text>
+                <Text style={[styles.partnerLiveText, { color: partnerChipColor }]}>
+                  {` · ${partnerOffline ? 'offline' : partnerNoFix ? 'waiting' : partnerStale ? 'last seen' : 'live'}`}
                 </Text>
               </TouchableOpacity>
 
               {/* Temporary Status Pill (Coffee, Jamming, etc.) */}
-              {partnerStatus && (
+              {partnerStatus && badgeBelongsTo(partnerStatus.fromUserId, effectivePartner?.id) && (
                 <View style={[styles.statusBubble, { backgroundColor: colors.cobalt }]}>
                   <Text style={styles.statusBubbleText}>{partnerStatus.emoji}</Text>
                 </View>
@@ -2769,6 +2780,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           ) : (
             // Waiting drive code chip
             <TouchableOpacity
+              hitSlop={PILL_SLOP}
               onPress={handleCopyCode}
               activeOpacity={0.8}
               style={[
@@ -2909,7 +2921,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             style={[
               isNavigating && !navMinimized
                 ? styles.fullscreenMapContainer
-                : styles.embeddedMapContainer,
+                : [styles.embeddedMapContainer, { height: driveMapHeight(windowHeight) }],
             ]}
           >
             {/* The map mounts IMMEDIATELY (DriveMap accepts a null
@@ -3813,6 +3825,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </View>
                   </View>
                   <TouchableOpacity
+                    hitSlop={PILL_SLOP}
                     onPress={handleShareInvite}
                     style={[styles.sharePillBtn, { backgroundColor: colors.cobalt }]}
                     accessibilityRole="button"
@@ -3951,6 +3964,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         </Text>
                       </View>
                       <TouchableOpacity
+                        hitSlop={PILL_SLOP}
                         onPress={handleToggleCodeLock}
                         disabled={codeActionBusy !== null}
                         activeOpacity={0.85}
@@ -3978,6 +3992,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                         </Text>
                       </TouchableOpacity>
                       <TouchableOpacity
+                        hitSlop={PILL_SLOP}
                         onPress={handleRotateCode}
                         disabled={codeActionBusy !== null}
                         activeOpacity={0.85}
@@ -4454,6 +4469,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   );
 }
 
+/** Lifts the 33 to 35dp pills to a 44dp touch height. */
+const PILL_SLOP = { top: 6, bottom: 6, left: 4, right: 4 };
+
 const styles = StyleSheet.create({
   tallyChip: {
     position: 'absolute',
@@ -4484,11 +4502,14 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   livePartnerRow: {
+    flexShrink: 1,
+    marginRight: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
   partnerLiveChip: {
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 12,
@@ -4502,6 +4523,9 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     backgroundColor: '#5CE0A8',
     marginRight: 6,
+  },
+  partnerLiveName: {
+    flexShrink: 1,
   },
   partnerLiveText: {
     fontSize: 13,
@@ -5159,7 +5183,6 @@ const styles = StyleSheet.create({
     borderRadius: 0,
   },
   embeddedMapContainer: {
-    height: 416,
     borderRadius: 20,
     overflow: 'hidden',
     marginHorizontal: 26,
