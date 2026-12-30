@@ -58,11 +58,11 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     assert.ok(/embeddedMapContainer: \{\s+height: 416/.test(screen), 'drive map 416 (PR #39)');
   });
 
-  test('2. Cycle order + persistence (pd.mapStyle.v1 unchanged)', () => {
+  test('2. Cycle order + theme sync (session override, no persistence)', () => {
     const ids = [...bar.matchAll(/\{ id: '(\w+)', label:/g)].map((m) => m[1]);
     assert.deepEqual(ids, ['dark', 'liberty', 'positron', 'bright']);
     assert.ok(bar.includes("export const MAP_STYLE_STORAGE_KEY = 'pd.mapStyle.v1';"));
-    assert.ok(bar.includes('AsyncStorage.setItem(MAP_STYLE_STORAGE_KEY, id)'));
+    assert.ok(!bar.includes('AsyncStorage.setItem'), 'session override only');
     assert.ok(screen.includes('onCycleMapStyle={cycleMapStyle}'));
     assert.ok(destination.includes('onCycleMapStyle={cycleMapStyle}'));
   });
@@ -120,17 +120,13 @@ describe('Theme Panel + Vibes Sheet UX (PR #34)', () => {
     assert.ok(sheet.includes('accessibilityLabel="Close status sheet"'), 'close button preserved');
   });
 
-  test('6. Custom note: immediate close, text clears only after an accepted send', () => {
+  test('6. Custom note: clear + close first, lands in vibe overlay spot', () => {
     const handler = sheet.slice(sheet.indexOf('const handleSendCustomMessage'));
-    assert.ok(
-      handler.indexOf('onClose();') < handler.indexOf('await sendPromise'),
-      'sheet starts closing before the note send is awaited'
-    );
-    const okBranch = handler.indexOf('if (ok) {');
     const clear = handler.indexOf("setCustomText('');");
-    assert.ok(okBranch !== -1 && clear > okBranch, 'text clears only in the success branch');
-    // Draft preservation: opening the sheet must not wipe the text,
-    // or a failure reopen would lose the note.
+    const close = handler.indexOf('onClose();');
+    const send = handler.indexOf('onSendMessage(trimmed');
+    assert.ok(clear !== -1 && close > clear && send > close, 'clear -> close -> send');
+    assert.ok(handler.includes('setCustomText(trimmed);'), 'failure restores the note');
     const openEffect = sheet.slice(sheet.indexOf('if (visible) {'), sheet.indexOf('} else {'));
     assert.ok(!openEffect.includes('setCustomText'), 'open/reopen never resets the draft');
   });

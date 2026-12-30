@@ -46,7 +46,6 @@ import AppButton from '../components/AppButton';
 import { useTapGuard } from '../hooks/useTapGuard';
 import {
   GROUP_LOCATION_CONSENT,
-  MAX_PARTICIPANT_OPTIONS,
   createdDriveSize,
   normalizeRosterEntries,
 } from '../utils/participants';
@@ -54,6 +53,16 @@ import { clientCapabilityFields } from '../services/sessionGroup';
 import { keepPickedRoute, previewOrigin } from '../utils/previewRoute';
 
 const START_ACTION_LABEL = 'Start driving';
+
+// Compact C named rows (mockup selector-compact.html). Dot colours
+// match the mockup seat order; counts stay MAX_PARTICIPANT_OPTIONS.
+const DRIVER_COUNT_OPTIONS = [
+  { count: 2, name: 'Pair', desc: 'You + 1 guest' },
+  { count: 3, name: 'Trio', desc: 'You + 2 guests' },
+  { count: 4, name: 'Group', desc: 'You + 3 guests' },
+  { count: 5, name: 'Full convoy', desc: 'You + 4 guests' },
+] as const;
+const DRIVER_DOT_COLORS = ['#4F7CFF', '#57B98A', '#E0A458', '#C97BB8', '#6FB7C9'] as const;
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Destination'>;
@@ -651,9 +660,10 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
             </View>
           )}
 
-          {/* Drivers selector (start mode): 2 by default, up to 5.
-              Group drives share exact live location with everyone
-              in the drive — said plainly before the code exists. */}
+          {/* Drivers selector (start mode): Compact C named rows
+              (user pick 2026-12-30) — Pair/Trio/Group/Full convoy
+              slim 56dp rows. 2 default, up to 5. Group drives share
+              exact live location — said plainly before code exists. */}
           {mode === 'start' && !routeSessionId && (
             <View style={styles.driversSelector}>
               <Text
@@ -664,57 +674,87 @@ export default function DestinationScreen({ navigation, route }: Props): React.R
               >
                 Drivers in this drive
               </Text>
-              <View style={styles.driversRow}>
-                {MAX_PARTICIPANT_OPTIONS.map((count) => {
-                  const active = maxParticipants === count;
+              <View style={styles.driversRows}>
+                {DRIVER_COUNT_OPTIONS.map((opt) => {
+                  const active = maxParticipants === opt.count;
                   return (
                     <Pressable
-                      key={count}
-                      onPress={() => setMaxParticipants(count)}
+                      key={opt.count}
+                      onPress={() => setMaxParticipants(opt.count)}
                       disabled={loading}
                       style={({ pressed }) => [
-                        styles.driverCountChip,
+                        styles.driverCountRow,
                         {
                           backgroundColor: active
-                            ? colors.cobalt
+                            ? isDark
+                              ? 'rgba(79,124,255,0.16)'
+                              : 'rgba(27,70,245,0.08)'
                             : isDark
                               ? colors.surfaceContainerLow
                               : colors.surface,
-                          borderColor: active
-                            ? colors.cobalt
-                            : colors.borderDefault,
+                          borderColor: active ? colors.cobalt : colors.borderDefault,
                           opacity: pressed ? 0.8 : 1,
                         },
                       ]}
                       accessibilityRole="button"
                       accessibilityState={{ selected: active }}
-                      accessibilityLabel={`${count} drivers`}
+                      accessibilityLabel={`${opt.name}, ${opt.count} drivers, ${opt.desc}`}
                     >
-                      <Text
+                      <View style={styles.driverAvatars}>
+                        {DRIVER_DOT_COLORS.slice(0, opt.count).map((c, i) => (
+                          <View
+                            key={i}
+                            style={[
+                              styles.driverDot,
+                              {
+                                backgroundColor: c,
+                                borderColor: isDark ? '#070B1D' : '#FFFFFF',
+                                marginLeft: i === 0 ? 0 : -7,
+                              },
+                            ]}
+                          />
+                        ))}
+                      </View>
+                      <View style={styles.driverRowText}>
+                        <Text
+                          style={[
+                            Typography.labelMd,
+                            { color: colors.textPrimary, fontWeight: '700' },
+                          ]}
+                        >
+                          {opt.name} · {opt.count}
+                        </Text>
+                        <Text
+                          style={[Typography.bodySm, { color: colors.textSecondary }]}
+                        >
+                          {opt.desc}
+                        </Text>
+                      </View>
+                      <View
                         style={[
-                          Typography.labelMd,
+                          styles.driverCheck,
                           {
-                            color: active ? '#FFFFFF' : colors.textPrimary,
-                            fontWeight: '700',
+                            backgroundColor: active ? colors.cobalt : 'transparent',
+                            borderColor: active ? colors.cobalt : colors.borderDefault,
                           },
                         ]}
                       >
-                        {count}
-                      </Text>
+                        {active ? (
+                          <AppIcon name="confirm" size={12} color="#FFFFFF" />
+                        ) : null}
+                      </View>
                     </Pressable>
                   );
                 })}
               </View>
-              {maxParticipants > 2 && (
-                <Text
-                  style={[
-                    Typography.bodySm,
-                    { color: colors.textSecondary, marginTop: Spacing.xs },
-                  ]}
-                >
-                  {GROUP_LOCATION_CONSENT}
-                </Text>
-              )}
+              <Text
+                style={[
+                  Typography.bodySm,
+                  { color: colors.textSecondary, marginTop: Spacing.xs },
+                ]}
+              >
+                {GROUP_LOCATION_CONSENT}
+              </Text>
             </View>
           )}
 
@@ -827,18 +867,37 @@ const styles = StyleSheet.create({
   driversSelector: {
     marginBottom: Spacing.md,
   },
-  driversRow: {
-    flexDirection: 'row',
+  driversRows: {
     gap: Spacing.sm,
   },
-  driverCountChip: {
-    minWidth: 52,
-    height: 40,
-    borderRadius: BorderRadius.pill,
+  driverCountRow: {
+    height: 56,
+    borderRadius: 18,
     borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+  },
+  driverAvatars: {
+    flexDirection: 'row',
+  },
+  driverDot: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 2,
+  },
+  driverRowText: {
+    flex: 1,
+  },
+  driverCheck: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: Spacing.md,
   },
   bottomArea: {
     paddingTop: Spacing.xs,
