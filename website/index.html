@@ -1,0 +1,1023 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>Parallel Drive — Different cars. Same drive.</title>
+<meta name="description" content="Parallel Drive keeps up to five drivers together on the road: live group location, meet routes, destination proposals, vibes, and music playing in sync in every car." />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Newsreader:ital,opsz,wght@1,6..72,400;1,6..72,500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#edf2ea; --bg2:#e3ecdf; --surface:#f8faf5; --card:#ffffff;
+  --ink:#16241b; --ink2:#43564a; --ink3:#71857a;
+  --pine:#1c3a29; --pine2:#12271b; --sage:#7d9b84; --sage-soft:#d9e7da;
+  --amber:#e39a2d; --blue:#4a7dd4; --terra:#c96f4a; --plum:#8a6fa8; --green:#4c9a6c;
+  --line:rgba(28,58,41,.13); --shadow:0 24px 60px -24px rgba(18,39,27,.35);
+  --map-bg:#e7efe2; --map-road:#ffffff; --map-road2:#d5e2d0; --map-park:#cfe0c8; --map-water:#c3d9e8;
+  --radius:22px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0c1610; --bg2:#0a120d; --surface:#111e15; --card:#16241b;
+    --ink:#e9f2e8; --ink2:#b7c9ba; --ink3:#86998b;
+    --pine:#dcecdf; --pine2:#0a120d; --sage:#8fb098; --sage-soft:#21382a;
+    --line:rgba(220,236,223,.14); --shadow:0 24px 60px -24px rgba(0,0,0,.7);
+    --map-bg:#14231a; --map-road:#2a4232; --map-road2:#1e3325; --map-park:#1b3021; --map-water:#1c3040;
+  }
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Manrope",system-ui,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px))}
+::selection{background:var(--sage-soft)}
+a{color:inherit}
+button{font-family:inherit;cursor:pointer;min-height:2.25rem}
+.wrap{max-width:1180px;margin:0 auto;padding:0 22px}
+.serif{font-family:"Newsreader",serif;font-style:italic;font-weight:500}
+
+/* ---------- nav ---------- */
+nav{position:sticky;top:0;z-index:50;backdrop-filter:blur(14px);background:color-mix(in srgb,var(--bg) 82%,transparent);border-bottom:1px solid var(--line)}
+.nav-in{display:flex;align-items:center;gap:18px;height:62px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.02em;font-size:17px;text-decoration:none}
+.brand-mark{width:32px;height:32px;border-radius:10px;background:var(--pine);display:grid;place-items:center;flex:none}
+@media(prefers-color-scheme:dark){.brand-mark{background:var(--sage-soft)}}
+.nav-links{display:flex;gap:4px;margin-left:auto}
+.nav-links a{text-decoration:none;font-size:14px;font-weight:600;color:var(--ink2);padding:9px 12px;border-radius:10px}
+.nav-links a:hover{background:var(--sage-soft);color:var(--ink)}
+.btn{display:inline-flex;align-items:center;gap:9px;border:none;border-radius:999px;padding:13px 24px;font-weight:700;font-size:15px;text-decoration:none;transition:transform .18s ease,box-shadow .18s ease}
+.btn:active{transform:scale(.97)}
+.btn-dark{background:var(--pine);color:#f2f7ef;box-shadow:0 12px 28px -12px rgba(18,39,27,.55)}
+@media(prefers-color-scheme:dark){.btn-dark{background:#e9f2e8;color:#12271b}}
+.btn-dark:hover{transform:translateY(-2px)}
+.btn-ghost{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.btn-ghost:hover{border-color:var(--sage)}
+.btn-sm{padding:9px 18px;font-size:14px}
+@media(max-width:760px){.nav-links{display:none}.nav-cta{margin-left:auto}}
+
+/* ---------- hero ---------- */
+.hero{position:relative;padding:64px 0 30px;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:-40% -20% auto;height:720px;background:radial-gradient(560px 380px at 78% 22%,color-mix(in srgb,var(--sage) 34%,transparent),transparent 70%),radial-gradient(480px 340px at 8% 8%,color-mix(in srgb,var(--amber) 18%,transparent),transparent 70%);pointer-events:none}
+.hero-grid{position:relative;display:grid;grid-template-columns:1.05fr .95fr;gap:44px;align-items:center}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:var(--ink2);background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:7px 14px 7px 10px}
+.eyebrow .dot{width:8px;height:8px;border-radius:50%;background:var(--green);animation:pulse 2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(76,154,108,.5)}70%{box-shadow:0 0 0 8px rgba(76,154,108,0)}100%{box-shadow:0 0 0 0 rgba(76,154,108,0)}}
+h1{font-size:clamp(42px,6.4vw,74px);line-height:1.02;letter-spacing:-.035em;margin:22px 0 18px;font-weight:800}
+h1 .serif{letter-spacing:-.01em;color:var(--sage)}
+.lede{font-size:clamp(16.5px,2vw,19px);line-height:1.6;color:var(--ink2);max-width:34em;margin:0 0 28px}
+.hero-ctas{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.hero-note{margin-top:18px;font-size:13.5px;color:var(--ink3);font-weight:600}
+.hero-facts{display:grid;grid-template-columns:repeat(4,auto);justify-content:start;gap:0;margin-top:38px;border-top:1px solid var(--line);padding-top:22px}
+.fact{padding-right:22px;margin-right:22px;border-right:1px solid var(--line)}
+.fact:last-child{border-right:none}
+.fact b{display:block;font-size:26px;letter-spacing:-.03em}
+.fact span{font-size:12.5px;color:var(--ink3);font-weight:600}
+
+/* phone */
+.phone-zone{position:relative;display:flex;justify-content:center}
+.phone{width:min(340px,86vw);aspect-ratio:340/660;background:#101b13;border-radius:46px;padding:11px;box-shadow:var(--shadow),inset 0 0 0 2px rgba(255,255,255,.08);position:relative;z-index:2}
+.phone-screen{position:relative;width:100%;height:100%;border-radius:37px;overflow:hidden;background:var(--map-bg)}
+.phone-screen canvas{position:absolute;inset:0;width:100%;height:100%}
+.phone-notch{position:absolute;top:11px;left:50%;transform:translateX(-50%);width:96px;height:24px;background:#101b13;border-radius:999px;z-index:5}
+.phone-top{position:absolute;top:44px;left:14px;right:14px;z-index:4;display:flex;justify-content:space-between;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:7px;background:color-mix(in srgb,var(--card) 92%,transparent);border:1px solid var(--line);border-radius:999px;padding:7px 12px;font-size:12px;font-weight:700;box-shadow:0 8px 20px -10px rgba(18,39,27,.4)}
+.chip .live{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 2s infinite}
+.phone-card{position:absolute;left:14px;right:14px;bottom:14px;z-index:4;background:color-mix(in srgb,var(--card) 94%,transparent);backdrop-filter:blur(8px);border:1px solid var(--line);border-radius:20px;padding:14px 16px;box-shadow:0 16px 34px -16px rgba(18,39,27,.45)}
+.phone-card h4{margin:0 0 2px;font-size:14.5px;letter-spacing:-.01em}
+.phone-card p{margin:0;font-size:12.5px;color:var(--ink2);font-weight:600}
+.roster{display:flex;margin-top:11px}
+.avatar{width:30px;height:30px;border-radius:50%;border:2.5px solid var(--card);display:grid;place-items:center;color:#fff;font-size:11px;font-weight:800;margin-left:-8px}
+.avatar:first-child{margin-left:0}
+.roster-meta{margin-left:auto;text-align:right}
+.roster-meta b{font-size:14px;display:block}
+.roster-meta span{font-size:11px;color:var(--ink3);font-weight:700}
+.float-card{position:absolute;z-index:3;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:12px 15px;box-shadow:var(--shadow);animation:floaty 5.5s ease-in-out infinite}
+.float-card small{display:block;font-size:11px;font-weight:700;color:var(--ink3);letter-spacing:.04em;text-transform:uppercase}
+.float-card b{font-size:14px}
+.fc-music{top:12%;left:-6px;animation-delay:.6s}
+.fc-vibe{bottom:16%;right:-10px;animation-delay:1.8s}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+.wave{display:flex;align-items:flex-end;gap:2.5px;height:22px;margin-top:7px}
+.wave i{width:3.5px;border-radius:3px;background:var(--sage);animation:wave 1.1s ease-in-out infinite}
+@keyframes wave{0%,100%{height:22%}50%{height:100%}}
+@media(max-width:920px){
+  .hero-grid{grid-template-columns:1fr;gap:52px}
+  .hero{padding-top:40px}
+  .fc-music{left:0}.fc-vibe{right:0}
+}
+@media(max-width:560px){.hero-facts{grid-template-columns:1fr 1fr;gap:18px 0}.fact{padding-right:16px;margin-right:16px}.fact b{font-size:21px}}
+
+/* ---------- marquee ---------- */
+.marquee{border-block:1px solid var(--line);background:var(--surface);overflow:hidden;padding:15px 0;margin-top:44px}
+.marquee-track{display:flex;gap:0;width:max-content;animation:scroll 30s linear infinite}
+.marquee span{display:inline-flex;align-items:center;gap:26px;padding-right:26px;font-weight:700;font-size:14.5px;color:var(--ink2);white-space:nowrap}
+.marquee i{width:6px;height:6px;border-radius:50%;background:var(--amber);flex:none}
+@keyframes scroll{to{transform:translateX(-50%)}}
+
+/* ---------- sections ---------- */
+section{padding:92px 0}
+.sec-head{max-width:720px;margin-bottom:46px}
+.sec-head.center{margin-inline:auto;text-align:center}
+.kicker{font-size:13px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--sage)}
+h2{font-size:clamp(31px,4.4vw,48px);letter-spacing:-.032em;line-height:1.08;margin:12px 0 14px;font-weight:800}
+h2 .serif{color:var(--sage)}
+.sec-head p{font-size:17px;line-height:1.65;color:var(--ink2);margin:0}
+.reveal{transform:translateY(18px);transition:transform .7s ease}
+.reveal.in{transform:none}
+</style>
+</head>
+<body>
+<style>
+/* ---------- demo player ---------- */
+.player{background:var(--pine2);border-radius:30px;padding:14px;box-shadow:var(--shadow);color:#e9f2e8}
+.stage{position:relative;border-radius:20px;overflow:hidden;aspect-ratio:16/9;background:#16281c}
+@media(max-width:640px){.stage{aspect-ratio:4/3.4}}
+.scene{position:absolute;inset:0;opacity:0;pointer-events:none;transition:opacity .55s ease}
+.scene.active{opacity:1;pointer-events:auto}
+.scene svg{position:absolute;inset:0;width:100%;height:100%}
+.scene-caption{position:absolute;left:18px;bottom:16px;z-index:6;background:rgba(10,18,13,.78);backdrop-filter:blur(8px);border:1px solid rgba(233,242,232,.16);border-radius:14px;padding:11px 15px;max-width:min(430px,calc(100% - 36px))}
+.scene-caption b{display:block;font-size:15px;letter-spacing:-.01em}
+.scene-caption span{font-size:13px;color:#b7c9ba;font-weight:600;line-height:1.45;display:block;margin-top:2px}
+.player-bar{display:flex;align-items:center;gap:14px;padding:14px 8px 4px;flex-wrap:wrap}
+.play-btn{width:46px;height:46px;border-radius:50%;border:none;background:#e9f2e8;color:#12271b;display:grid;place-items:center;flex:none;transition:transform .15s}
+.play-btn:active{transform:scale(.93)}
+.scene-tabs{display:flex;gap:8px;flex-wrap:wrap;flex:1}
+.scene-tab{border:1px solid rgba(233,242,232,.22);background:transparent;color:#cfe0d2;border-radius:999px;padding:9px 16px;font-weight:700;font-size:13.5px;position:relative;overflow:hidden}
+.scene-tab.active{background:#e9f2e8;color:#12271b;border-color:#e9f2e8}
+.scene-tab .fill{position:absolute;left:0;bottom:0;height:3px;background:var(--amber);width:0}
+.demo-note{font-size:12.5px;color:var(--ink3);font-weight:600;margin-top:14px;text-align:center}
+
+/* scene animation primitives */
+.route-draw{stroke-dasharray:1200;stroke-dashoffset:1200}
+.scene.active .route-draw{animation:draw 2.6s ease forwards}
+.scene.active .route-draw.d1{animation-delay:.25s}.scene.active .route-draw.d2{animation-delay:.5s}
+.scene.active .route-draw.d3{animation-delay:.75s}.scene.active .route-draw.d4{animation-delay:1s}
+@keyframes draw{to{stroke-dashoffset:0}}
+.puck{offset-rotate:0deg}
+.scene.active .puck{animation:travel 5.6s cubic-bezier(.45,.05,.35,1) forwards}
+@keyframes travel{from{offset-distance:0%}to{offset-distance:100%}}
+.pop{opacity:0;transform:scale(.6);transform-origin:center;transform-box:fill-box}
+.scene.active .pop{animation:pop .5s cubic-bezier(.2,1.6,.4,1) forwards}
+@keyframes pop{to{opacity:1;transform:scale(1)}}
+.slide-in{opacity:0;transform:translateY(16px)}
+.scene.active .slide-in{animation:slideIn .6s ease forwards}
+@keyframes slideIn{to{opacity:1;transform:none}}
+.bubble{opacity:0}
+.scene.active .bubble{animation:bubbleFly 3.4s ease forwards}
+@keyframes bubbleFly{0%{opacity:0;transform:translateY(14px) scale(.8)}14%{opacity:1;transform:translateY(0) scale(1)}78%{opacity:1}100%{opacity:0;transform:translateY(-26px) scale(.96)}}
+.tally-fill{transform:scaleX(0);transform-origin:left;transform-box:fill-box}
+.scene.active .tally-fill{animation:tally 1.2s ease forwards}
+@keyframes tally{to{transform:scaleX(1)}}
+.eq i{display:block}
+.scene .eq rect{transform-origin:bottom;transform-box:fill-box;animation:eqB 1s ease-in-out infinite}
+@keyframes eqB{0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1)}}
+.ping{transform-origin:center;transform-box:fill-box;animation:ping 2s ease-out infinite}
+@keyframes ping{0%{transform:scale(.4);opacity:.8}100%{transform:scale(2.4);opacity:0}}
+
+/* ---------- bento ---------- */
+.bento{display:grid;grid-template-columns:repeat(6,1fr);gap:16px}
+.bcard{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:26px;position:relative;overflow:hidden;transition:transform .25s ease,box-shadow .25s ease}
+.bcard:hover{transform:translateY(-4px);box-shadow:var(--shadow)}
+.bcard h3{margin:0 0 8px;font-size:19px;letter-spacing:-.02em}
+.bcard p{margin:0;color:var(--ink2);line-height:1.6;font-size:15px}
+.bcard .icon{width:44px;height:44px;border-radius:14px;background:var(--sage-soft);display:grid;place-items:center;margin-bottom:16px;color:var(--pine)}
+@media(prefers-color-scheme:dark){.bcard .icon{color:#cfe0d2}}
+.span3{grid-column:span 3}.span2{grid-column:span 2}.span4{grid-column:span 4}.span6{grid-column:span 6}
+@media(max-width:860px){.span3,.span4{grid-column:span 6}.span2{grid-column:span 3}}
+@media(max-width:560px){.span2{grid-column:span 6}}
+.mini-map{margin-top:20px;border-radius:16px;background:var(--map-bg);border:1px solid var(--line);overflow:hidden}
+.mini-map svg{display:block;width:100%;height:auto}
+.vibe-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.vibe-chip{border:1.5px solid var(--line);background:var(--surface);border-radius:999px;padding:9px 16px;font-weight:700;font-size:13.5px;color:var(--ink);transition:all .15s}
+.vibe-chip:hover{border-color:var(--sage);transform:translateY(-2px)}
+.vibe-chip:active{transform:scale(.95)}
+.vibe-stage{position:relative;height:74px;margin-top:8px}
+.vibe-fly{position:absolute;left:6px;bottom:6px;background:var(--pine);color:#f2f7ef;font-weight:700;font-size:13.5px;border-radius:14px 14px 14px 4px;padding:9px 14px;opacity:0;pointer-events:none}
+@media(prefers-color-scheme:dark){.vibe-fly{background:#e9f2e8;color:#12271b}}
+.vibe-fly.go{animation:vibeGo 2.2s ease forwards}
+@keyframes vibeGo{0%{opacity:0;transform:translate(0,8px) scale(.85)}16%{opacity:1;transform:translate(30px,-6px) scale(1)}55%{opacity:1;transform:translate(150px,-30px)}100%{opacity:0;transform:translate(240px,-44px) scale(.94)}}
+.vibe-targets{position:absolute;right:6px;top:2px;display:flex}
+.notif{margin-top:18px;display:grid;gap:9px}
+.notif-item{display:flex;gap:11px;align-items:flex-start;background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:12px 14px;font-size:13.5px}
+.notif-item b{display:block;font-size:13.5px}
+.notif-item span{color:var(--ink2);font-weight:600}
+.notif-dot{width:9px;height:9px;border-radius:50%;margin-top:5px;flex:none}
+
+/* ---------- how ---------- */
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+@media(max-width:820px){.steps{grid-template-columns:1fr}}
+.step{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:28px}
+.step-num{font-family:"Newsreader",serif;font-style:italic;font-size:40px;color:var(--sage);line-height:1}
+.step h3{margin:14px 0 8px;font-size:19px;letter-spacing:-.02em}
+.step p{margin:0;color:var(--ink2);line-height:1.6;font-size:15px}
+.code-row{display:flex;gap:7px;margin-top:18px}
+.code-cell{width:40px;height:50px;border-radius:12px;background:var(--card);border:1.5px solid var(--line);display:grid;place-items:center;font-weight:800;font-size:19px;animation:codeFlip 3.6s ease infinite}
+@keyframes codeFlip{0%,12%{transform:rotateX(90deg);opacity:0}24%,88%{transform:none;opacity:1}100%{transform:none;opacity:1}}
+
+/* ---------- music ---------- */
+.music-band{background:var(--pine2);color:#e9f2e8;border-radius:36px;padding:clamp(30px,5vw,58px);position:relative;overflow:hidden}
+.music-band::before{content:"";position:absolute;inset:auto -10% -55% 40%;height:420px;background:radial-gradient(closest-side,rgba(125,155,132,.4),transparent);pointer-events:none}
+.music-band h2{color:#f2f7ef}
+.music-band .sec-head p{color:#b7c9ba}
+.src-tabs{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:26px;position:relative;z-index:2}
+.src-tab{border:1.5px solid rgba(233,242,232,.25);background:transparent;color:#cfe0d2;border-radius:999px;padding:11px 20px;font-weight:700;font-size:14.5px;display:inline-flex;gap:9px;align-items:center}
+.src-tab.active{background:#e9f2e8;color:#12271b;border-color:#e9f2e8}
+.src-tab .tag{font-size:10.5px;font-weight:800;letter-spacing:.07em;text-transform:uppercase;background:var(--amber);color:#2a1c05;border-radius:999px;padding:3px 8px}
+.src-tab .tag.free{background:var(--green);color:#fff}
+.sync-phones{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;position:relative;z-index:2}
+@media(max-width:760px){.sync-phones{grid-template-columns:1fr}}
+.sync-card{background:rgba(233,242,232,.06);border:1px solid rgba(233,242,232,.14);border-radius:20px;padding:20px}
+.sync-card small{font-size:11.5px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:#93ab98}
+.sync-card b{display:block;font-size:16.5px;margin:5px 0 2px}
+.sync-card span{font-size:13px;color:#b7c9ba;font-weight:600}
+.big-wave{display:flex;align-items:center;gap:3px;height:52px;margin:16px 0 6px}
+.big-wave i{flex:1;border-radius:3px;background:var(--sage);animation:wave 1.15s ease-in-out infinite;min-height:12%}
+.sync-note{position:relative;z-index:2;margin-top:24px;font-size:14px;color:#b7c9ba;line-height:1.65;max-width:46em}
+.sync-note b{color:#f2f7ef}
+
+/* ---------- privacy ---------- */
+.privacy-grid{display:grid;grid-template-columns:1fr 1fr;gap:44px;align-items:center}
+@media(max-width:880px){.privacy-grid{grid-template-columns:1fr}}
+.priv-list{display:grid;gap:0}
+.priv-item{display:flex;gap:16px;padding:19px 0;border-bottom:1px solid var(--line)}
+.priv-item:first-child{padding-top:4px}
+.priv-item .icon{width:42px;height:42px;flex:none;border-radius:13px;background:var(--sage-soft);display:grid;place-items:center;color:var(--pine)}
+@media(prefers-color-scheme:dark){.priv-item .icon{color:#cfe0d2}}
+.priv-item h3{margin:2px 0 4px;font-size:16.5px;letter-spacing:-.01em}
+.priv-item p{margin:0;color:var(--ink2);font-size:14.5px;line-height:1.6}
+.shield-visual{background:var(--surface);border:1px solid var(--line);border-radius:28px;padding:30px;text-align:center}
+.shield-visual svg{max-width:100%;height:auto}
+
+/* ---------- pricing ---------- */
+.price-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;align-items:stretch}
+@media(max-width:980px){.price-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:540px){.price-grid{grid-template-columns:1fr}}
+.plan{background:var(--card);border:1.5px solid var(--line);border-radius:24px;padding:26px;display:flex;flex-direction:column;transition:transform .25s ease,box-shadow .25s ease}
+.plan:hover{transform:translateY(-5px);box-shadow:var(--shadow)}
+.plan.featured{background:var(--pine2);color:#e9f2e8;border-color:var(--pine2)}
+.plan .plan-name{font-size:13px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--sage)}
+.plan .price{font-size:42px;font-weight:800;letter-spacing:-.035em;margin:12px 0 2px}
+.plan .per{font-size:13.5px;color:var(--ink3);font-weight:700}
+.plan.featured .per{color:#93ab98}
+.plan p{font-size:14.5px;line-height:1.6;color:var(--ink2);margin:16px 0 0}
+.plan.featured p{color:#b7c9ba}
+.plan .badge{align-self:flex-start;background:var(--amber);color:#2a1c05;font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;border-radius:999px;padding:4px 10px;margin-bottom:14px}
+.free-strip{margin-top:16px;background:var(--sage-soft);border-radius:20px;padding:22px 26px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.free-strip b{font-size:17px;letter-spacing:-.01em}
+.free-strip p{margin:3px 0 0;color:var(--ink2);font-size:14.5px;line-height:1.55}
+.price-note{margin-top:18px;font-size:13.5px;color:var(--ink3);font-weight:600;line-height:1.65}
+
+/* ---------- faq / footer ---------- */
+.faq{display:grid;gap:12px;max-width:820px;margin:0 auto}
+details{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:4px 22px}
+summary{font-weight:700;font-size:16px;padding:17px 0;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:36px}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";font-size:22px;color:var(--sage);font-weight:500;transition:transform .25s}
+details[open] summary::after{transform:rotate(45deg)}
+details p{margin:0 0 19px;color:var(--ink2);line-height:1.65;font-size:15px}
+.cta-band{background:var(--pine2);color:#e9f2e8;border-radius:36px;padding:clamp(38px,6vw,68px);text-align:center;position:relative;overflow:hidden}
+.cta-band h2{color:#f2f7ef;margin-top:0}
+.cta-band p{color:#b7c9ba;font-size:16.5px;line-height:1.65;max-width:36em;margin:0 auto 30px}
+.btn-light{background:#e9f2e8;color:#12271b}
+.btn-light:hover{transform:translateY(-2px)}
+footer{padding:44px 0 54px;border-top:1px solid var(--line);margin-top:20px}
+.foot{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.foot p{margin:0;color:var(--ink3);font-size:13.5px;font-weight:600;line-height:1.6}
+.foot a{font-weight:700}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+  html{scroll-behavior:auto}
+  .reveal{opacity:1;transform:none}
+}
+</style>
+<style>
+.scene-card{position:absolute;z-index:5;background:rgba(248,250,245,.96);color:#16241b;border-radius:18px;padding:16px 18px;box-shadow:0 20px 44px -16px rgba(0,0,0,.55);max-width:min(320px,calc(100% - 32px))}
+.scene-card h4{margin:0 0 3px;font-size:15px;letter-spacing:-.01em}
+.scene-card p{margin:0;font-size:13px;color:#43564a;font-weight:600;line-height:1.5}
+.join-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid rgba(28,58,41,.09);font-size:13.5px;font-weight:700}
+.join-row:last-child{border-bottom:none}
+.join-row .avatar{margin:0;width:26px;height:26px;font-size:10px;border:none}
+.join-row span{margin-left:auto;font-size:11.5px;color:#71857a;font-weight:700}
+.tally-track{height:9px;border-radius:99px;background:#d9e7da;overflow:hidden;margin:12px 0 6px}
+.tally-bar{height:100%;border-radius:99px;background:var(--green);width:60%}
+.keep-btn{display:inline-block;margin-top:12px;background:#1c3a29;color:#f2f7ef;font-weight:700;font-size:13.5px;border-radius:999px;padding:9px 18px}
+.bubble-chip{position:absolute;z-index:5;background:#f8faf5;color:#16241b;font-weight:700;font-size:13.5px;border-radius:15px 15px 15px 4px;padding:9px 14px;box-shadow:0 14px 30px -12px rgba(0,0,0,.5);opacity:0}
+.scene.active .bubble-chip{animation:bubbleFly 3.6s ease forwards}
+.view-banner{position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:6;background:rgba(10,18,13,.85);border:1px solid rgba(233,242,232,.2);color:#e9f2e8;border-radius:999px;padding:9px 10px 9px 18px;font-size:13.5px;font-weight:700;display:flex;gap:14px;align-items:center;white-space:nowrap}
+.view-banner b{background:#e9f2e8;color:#12271b;border-radius:999px;padding:6px 13px;font-size:12.5px}
+.src-chip{position:absolute;z-index:5;background:rgba(10,18,13,.8);border:1.5px solid rgba(233,242,232,.28);color:#cfe0d2;font-weight:700;font-size:13px;border-radius:999px;padding:8px 16px;opacity:.45}
+.scene.active .src-chip{animation:srcGlow 5.6s ease forwards}
+@keyframes srcGlow{0%,8%{opacity:.45}16%,84%{opacity:1;background:#e9f2e8;color:#12271b}100%{opacity:1;background:#e9f2e8;color:#12271b}}
+</style>
+
+<nav>
+  <div class="wrap nav-in">
+    <a class="brand" href="#top" aria-label="Parallel Drive home">
+      <span class="brand-mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20C4 12 9 12 9 4" stroke="#e39a2d" stroke-width="2.6" stroke-linecap="round"/><path d="M20 20C20 12 15 12 15 4" stroke="#7d9b84" stroke-width="2.6" stroke-linecap="round"/><circle cx="4" cy="20" r="2.4" fill="#f2f7ef"/><circle cx="20" cy="20" r="2.4" fill="#f2f7ef"/></svg></span>
+      Parallel Drive
+    </a>
+    <div class="nav-links">
+      <a href="#demo">Demo</a><a href="#features">Features</a><a href="#music">Music</a><a href="#privacy">Privacy</a><a href="#pricing">Pro</a>
+    </div>
+    <a class="btn btn-dark btn-sm nav-cta" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">Get the APK</a>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap hero-grid">
+    <div>
+      <span class="eyebrow"><span class="dot"></span> Now with group drives — up to 5 cars</span>
+      <h1>Different cars.<br><span class="serif">Same drive.</span></h1>
+      <p class="lede">Parallel Drive keeps your whole convoy together on the road — everyone's live location on one map, one shared destination, routes you can meet on, and the same song playing in every car at the same time.</p>
+      <div class="hero-ctas">
+        <a class="btn btn-dark" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Get the Android APK
+        </a>
+        <a class="btn btn-ghost" href="#demo">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15l13-7.5-13-7.5Z"/></svg>
+          See it in motion
+        </a>
+      </div>
+      <p class="hero-note">No account to start · Join with a 6-character code · Core drive is free</p>
+      <div class="hero-facts">
+        <div class="fact"><b>5</b><span>drivers per drive</span></div>
+        <div class="fact"><b>3</b><span>music sources in sync</span></div>
+        <div class="fact"><b>1</b><span>Pro covers the group</span></div>
+        <div class="fact"><b>₹0</b><span>for everyone else</span></div>
+      </div>
+    </div>
+
+    <div class="phone-zone" aria-hidden="true">
+      <div class="float-card fc-music">
+        <small>Music · in sync</small><b>Same song, every car</b>
+        <div class="wave" id="heroWave"></div>
+      </div>
+      <div class="phone">
+        <div class="phone-notch"></div>
+        <div class="phone-screen">
+          <canvas id="heroMap"></canvas>
+          <div class="phone-top">
+            <span class="chip"><span class="live"></span> Live · 5 drivers</span>
+            <span class="chip">Code K7P2QX</span>
+          </div>
+          <div class="phone-card">
+            <h4>Heading to Lonavala</h4>
+            <p>Everyone on route · last car 6 min behind</p>
+            <div class="roster">
+              <span class="avatar" style="background:#e39a2d">You</span>
+              <span class="avatar" style="background:#4a7dd4">M</span>
+              <span class="avatar" style="background:#4c9a6c">K</span>
+              <span class="avatar" style="background:#c96f4a">S</span>
+              <span class="avatar" style="background:#8a6fa8">D</span>
+              <span class="roster-meta"><b>42 min</b><span>to destination</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="float-card fc-vibe">
+        <small>Vibe from Meera</small><b>Coffee stop? ☕</b>
+      </div>
+    </div>
+  </div>
+
+  <div class="marquee" aria-hidden="true"><div class="marquee-track" id="marqueeTrack"></div></div>
+</header>
+
+<main>
+<!-- ============ DEMO PLAYER ============ -->
+<section id="demo" style="padding-top:76px">
+  <div class="wrap">
+    <div class="sec-head center reveal">
+      <span class="kicker">Watch it move</span>
+      <h2>Four drives, <span class="serif">sixty seconds</span> of road</h2>
+      <p>Short animated demos of the moments Parallel Drive is built for — a group setting off, meeting a partner mid-route, music landing together, and changing plans without a phone call.</p>
+    </div>
+
+    <div class="player">
+      <div class="stage" id="stage">
+
+        <!-- Scene 1: group -->
+        <div class="scene" data-scene>
+          <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <rect width="800" height="450" fill="#1a2f21"/>
+            <ellipse cx="150" cy="90" rx="170" ry="80" fill="#213b29"/>
+            <ellipse cx="680" cy="390" rx="200" ry="90" fill="#213b29"/>
+            <path d="M-20 330 C180 290 320 380 540 340 S780 300 830 320" stroke="#24404f" stroke-width="30" fill="none" opacity=".7"/>
+            <g stroke="#2c4a36" stroke-width="13" fill="none" stroke-linecap="round">
+              <path d="M60 450 C120 320 90 200 190 60"/><path d="M300 450 C320 330 280 220 380 40"/>
+              <path d="M560 450 C540 340 600 230 560 30"/><path d="M0 180 C220 150 480 200 800 130"/>
+              <path d="M0 300 C260 270 520 320 800 260"/>
+            </g>
+            <path id="r1a" class="route-draw" pathLength="100" d="M90 410 C180 330 300 300 430 240 C520 198 580 175 648 148" stroke="#e39a2d" stroke-width="5" fill="none" stroke-linecap="round"/>
+            <path id="r1b" class="route-draw d1" pathLength="100" d="M250 440 C320 350 420 280 520 215 C575 180 615 162 648 148" stroke="#4a7dd4" stroke-width="5" fill="none" stroke-linecap="round"/>
+            <path id="r1c" class="route-draw d2" pathLength="100" d="M120 90 C260 110 420 130 540 140 C590 144 622 146 648 148" stroke="#4c9a6c" stroke-width="5" fill="none" stroke-linecap="round"/>
+            <path id="r1d" class="route-draw d3" pathLength="100" d="M430 445 C480 360 560 260 610 200 C628 178 640 160 648 148" stroke="#c96f4a" stroke-width="5" fill="none" stroke-linecap="round"/>
+            <path id="r1e" class="route-draw d4" pathLength="100" d="M720 420 C700 320 680 230 660 175 C655 162 651 154 648 148" stroke="#8a6fa8" stroke-width="5" fill="none" stroke-linecap="round"/>
+            <g class="pop" style="animation-delay:2.4s"><circle cx="648" cy="148" r="13" fill="#f2f7ef"/><circle cx="648" cy="148" r="6.5" fill="#1c3a29"/><circle class="ping" cx="648" cy="148" r="14" fill="none" stroke="#f2f7ef" stroke-width="2"/></g>
+            <g class="puck" data-path="r1a" data-delay="0.2"><circle r="12" fill="#e39a2d" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="10" font-weight="800" fill="#fff">You</text></g>
+            <g class="puck" data-path="r1b" data-delay="0.55"><circle r="12" fill="#4a7dd4" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">M</text></g>
+            <g class="puck" data-path="r1c" data-delay="0.9"><circle r="12" fill="#4c9a6c" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">K</text></g>
+            <g class="puck" data-path="r1d" data-delay="1.25"><circle r="12" fill="#c96f4a" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">S</text></g>
+            <g class="puck" data-path="r1e" data-delay="1.6"><circle r="12" fill="#8a6fa8" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">D</text></g>
+          </svg>
+          <div class="scene-card slide-in" style="top:16px;left:16px;animation-delay:.5s">
+            <h4>Weekend drive · K7P2QX</h4>
+            <div class="join-row"><span class="avatar" style="background:#e39a2d">You</span> You <span>host</span></div>
+            <div class="join-row"><span class="avatar" style="background:#4a7dd4">M</span> Meera <span>joined</span></div>
+            <div class="join-row"><span class="avatar" style="background:#4c9a6c">K</span> Kabir <span>joined</span></div>
+            <div class="join-row"><span class="avatar" style="background:#c96f4a">S</span> Sana <span>joined</span></div>
+            <div class="join-row"><span class="avatar" style="background:#8a6fa8">D</span> Dev <span>joined</span></div>
+          </div>
+          <div class="scene-caption"><b>Up to five drivers, one map</b><span>Share a 6-character code. Everyone's live puck moves on the same map — even with the app minimised for hours.</span></div>
+        </div>
+
+        <!-- Scene 2: meet / theirs -->
+        <div class="scene" data-scene>
+          <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <rect width="800" height="450" fill="#1a2f21"/>
+            <ellipse cx="640" cy="80" rx="190" ry="85" fill="#213b29"/>
+            <ellipse cx="120" cy="400" rx="180" ry="80" fill="#213b29"/>
+            <g stroke="#2c4a36" stroke-width="13" fill="none" stroke-linecap="round">
+              <path d="M40 450 C140 330 260 300 400 250 C540 200 640 150 760 60"/>
+              <path d="M200 450 C260 340 240 220 330 60"/>
+              <path d="M0 140 C240 170 520 120 800 170"/>
+              <path d="M520 450 C540 340 500 240 580 90"/>
+            </g>
+            <path id="r2a" class="route-draw" pathLength="100" d="M96 392 C200 322 300 292 408 248" stroke="#e39a2d" stroke-width="6" fill="none" stroke-linecap="round"/>
+            <path id="r2b" class="route-draw d2" pathLength="100" d="M408 248 C520 205 630 150 716 84" stroke="#4a7dd4" stroke-width="6" fill="none" stroke-linecap="round"/>
+            <path class="route-draw d1" pathLength="100" d="M372 268 C388 262 398 256 408 248" stroke="#e39a2d" stroke-width="4" stroke-dasharray="2 9" fill="none" stroke-linecap="round"/>
+            <g class="pop" style="animation-delay:1.6s"><rect x="196" y="278" width="118" height="30" rx="15" fill="#e39a2d"/><text x="255" y="298" text-anchor="middle" font-size="13.5" font-weight="800" fill="#2a1c05">Meet Meera</text></g>
+            <g class="pop" style="animation-delay:2.6s"><rect x="520" y="140" width="150" height="30" rx="15" fill="#4a7dd4"/><text x="595" y="160" text-anchor="middle" font-size="13.5" font-weight="800" fill="#fff">Onward together</text></g>
+            <g class="pop" style="animation-delay:3s"><circle cx="716" cy="84" r="13" fill="#f2f7ef"/><circle cx="716" cy="84" r="6.5" fill="#1c3a29"/><circle class="ping" cx="716" cy="84" r="14" fill="none" stroke="#f2f7ef" stroke-width="2"/></g>
+            <g class="puck" data-path="r2a" data-delay="0.3"><circle r="13" fill="#e39a2d" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="10" font-weight="800" fill="#fff">You</text></g>
+            <g class="puck" data-path="r2b" data-delay="2.2" data-dur="3.2"><circle r="13" fill="#4a7dd4" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">M</text></g>
+          </svg>
+          <div class="view-banner slide-in" style="animation-delay:3.4s">Viewing Meera's route · view only <b>Exit view</b></div>
+          <div class="scene-caption"><b>Meet, don't just follow</b><span>Amber takes you to their puck, blue carries on to the destination. Or open Theirs to see their route, view-only.</span></div>
+        </div>
+
+        <!-- Scene 3: music -->
+        <div class="scene" data-scene>
+          <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <rect width="800" height="450" fill="#14231a"/>
+            <ellipse cx="400" cy="470" rx="460" ry="190" fill="#1d3526"/>
+            <g id="eqPhones"></g>
+          </svg>
+          <span class="src-chip" style="top:26px;left:50%;transform:translateX(-190px)">Audius · free</span>
+          <span class="src-chip" style="top:26px;left:50%;transform:translateX(-58px);animation-delay:0s">YouTube · Pro</span>
+          <span class="src-chip" style="top:26px;left:50%;transform:translateX(86px)">Spotify · Pro</span>
+          <div class="scene-caption"><b>One DJ, every car in sync</b><span>Anyone can pick the song. It starts together in all cars, and a late joiner catches up to the same second.</span></div>
+        </div>
+
+        <!-- Scene 4: proposals + vibes -->
+        <div class="scene" data-scene>
+          <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <rect width="800" height="450" fill="#1a2f21"/>
+            <ellipse cx="700" cy="380" rx="210" ry="95" fill="#213b29"/>
+            <g stroke="#2c4a36" stroke-width="13" fill="none" stroke-linecap="round">
+              <path d="M60 450 C160 330 320 300 480 240 C600 196 690 150 770 80"/>
+              <path d="M0 170 C260 140 520 190 800 140"/>
+              <path d="M330 450 C350 330 310 220 410 50"/>
+            </g>
+            <path id="r4a" class="route-draw d3" pathLength="100" d="M120 398 C260 322 430 272 580 212 C650 184 706 150 752 104" stroke="#4c9a6c" stroke-width="6" fill="none" stroke-linecap="round"/>
+            <g class="pop" style="animation-delay:3.6s"><circle cx="752" cy="104" r="13" fill="#f2f7ef"/><circle cx="752" cy="104" r="6.5" fill="#1c3a29"/></g>
+            <g class="puck" data-path="r4a" data-delay="3.2" data-dur="2.4"><circle r="13" fill="#e39a2d" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle" font-size="10" font-weight="800" fill="#fff">You</text></g>
+          </svg>
+          <div class="scene-card slide-in" style="top:22px;left:22px;animation-delay:.4s">
+            <h4>Sana proposes a new destination</h4>
+            <p>Sunset point via the old ghat road — adds 12 min</p>
+            <div class="tally-track"><div class="tally-bar tally-fill" style="animation-delay:1.4s"></div></div>
+            <p><b style="color:#16241b">3 of 5</b> said yes · closes in 2:00</p>
+            <span class="keep-btn">Keep new route</span>
+          </div>
+          <span class="bubble-chip" style="right:12%;top:30%;animation-delay:1s">Coffee stop? ☕</span>
+          <span class="bubble-chip" style="right:22%;top:52%;animation-delay:2s">Fuel in 10 km ⛽</span>
+          <span class="bubble-chip" style="right:8%;top:64%;animation-delay:3s">This song! 🎶</span>
+          <div class="scene-caption"><b>Change plans, together</b><span>Anyone can propose a destination or route — the group tally decides. Vibes and quick notes fly car to car, no calls.</span></div>
+        </div>
+      </div>
+
+      <div class="player-bar">
+        <button class="play-btn" id="playBtn" aria-label="Pause demo">
+          <svg id="playIcon" width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="4" width="5" height="16" rx="1.6"/><rect x="14" y="4" width="5" height="16" rx="1.6"/></svg>
+        </button>
+        <div class="scene-tabs" role="tablist" aria-label="Demo scenes">
+          <button class="scene-tab" data-tab="0">Group drive<span class="fill"></span></button>
+          <button class="scene-tab" data-tab="1">Meet &amp; Theirs<span class="fill"></span></button>
+          <button class="scene-tab" data-tab="2">Music sync<span class="fill"></span></button>
+          <button class="scene-tab" data-tab="3">Proposals &amp; vibes<span class="fill"></span></button>
+        </div>
+      </div>
+    </div>
+    <p class="demo-note">Animated illustrations of how the app works — not screen recordings. Driver names are examples.</p>
+  </div>
+</section>
+
+<!-- ============ FEATURES ============ -->
+<section id="features" style="padding-top:20px">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="kicker">Everything on the road</span>
+      <h2>Built for the drive, <span class="serif">not the group chat</span></h2>
+      <p>No more "where are you?" calls at highway speed. Location, routes, plans and music live in one place, designed to be glanced at — not fiddled with.</p>
+    </div>
+
+    <div class="bento">
+      <article class="bcard span4 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8a9.2 9.2 0 0 1 9.2 9.2M12 21.2A9.2 9.2 0 0 1 2.8 12M12 6.4a5.6 5.6 0 0 1 5.6 5.6M12 17.6A5.6 5.6 0 0 1 6.4 12"/></svg></div>
+        <h3>Live location, even minimised for hours</h3>
+        <p>Every driver's puck keeps moving on the shared map while the app sits in the background — through tunnels of bad signal, fuel stops and long stretches. If a partner goes quiet, you get told; when they're back, you get told that too.</p>
+        <div class="mini-map" aria-hidden="true">
+          <svg viewBox="0 0 640 190">
+            <rect width="640" height="190" fill="var(--map-bg)"/>
+            <ellipse cx="90" cy="30" rx="130" ry="55" fill="var(--map-park)"/>
+            <ellipse cx="560" cy="170" rx="140" ry="60" fill="var(--map-park)"/>
+            <g stroke="var(--map-road)" stroke-width="11" fill="none" stroke-linecap="round">
+              <path d="M-10 150 C150 110 300 150 460 100 C540 76 600 70 650 76"/>
+              <path d="M120 200 C160 120 150 60 220 -10"/><path d="M420 200 C400 120 440 50 410 -10"/>
+            </g>
+            <path id="miniRoute" d="M40 158 C180 118 320 148 470 102 C540 82 590 78 612 78" stroke="#e39a2d" stroke-width="4.5" fill="none" stroke-linecap="round"/>
+            <path d="M150 178 C280 140 420 128 560 96" stroke="#4a7dd4" stroke-width="4.5" fill="none" stroke-linecap="round" opacity=".85"/>
+            <g class="puck" data-path="miniRoute" data-loop="9"><circle r="11" fill="#e39a2d" stroke="#fff" stroke-width="3"/><text y="3.5" text-anchor="middle" font-size="8.5" font-weight="800" fill="#fff">You</text></g>
+            <circle cx="612" cy="78" r="10" fill="var(--pine)"/><circle cx="612" cy="78" r="4.5" fill="var(--surface)"/>
+          </svg>
+        </div>
+      </article>
+
+      <article class="bcard span2 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19c0-6 5-6 5-12"/><path d="M20 19c0-6-5-6-5-12"/><circle cx="4" cy="19" r="1.8" fill="currentColor"/><circle cx="20" cy="19" r="1.8" fill="currentColor"/><circle cx="12" cy="5" r="1.8" fill="currentColor"/></svg></div>
+        <h3>Meet &amp; Theirs routes</h3>
+        <p>Navigate <b>to a person</b>, not just a place: amber to their puck, blue onward to the destination. Theirs opens their route view-only, so you can check their ETA without disturbing your own navigation.</p>
+      </article>
+
+      <article class="bcard span2 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.4-6.5-10.4A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.6C18.5 15.6 12 21 12 21Z"/><circle cx="12" cy="10.4" r="2.4"/></svg></div>
+        <h3>Destination &amp; route proposals</h3>
+        <p>Anyone can suggest a new destination or a better route. The group votes, the tally decides, and the change lands on every phone at once — with the proposer's name on it.</p>
+      </article>
+
+      <article class="bcard span2 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4.2A8 8 0 1 1 20 12Z"/><path d="M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01" stroke-width="2.8"/></svg></div>
+        <h3>Vibes &amp; quick notes</h3>
+        <p>One tap from the Drive or Music screen — to everyone, or to one driver. Try it:</p>
+        <div class="vibe-stage" aria-hidden="true">
+          <div class="vibe-fly" id="vibeFly">Coffee stop? ☕</div>
+          <div class="vibe-targets">
+            <span class="avatar" style="background:#4a7dd4">M</span>
+            <span class="avatar" style="background:#4c9a6c">K</span>
+            <span class="avatar" style="background:#c96f4a">S</span>
+          </div>
+        </div>
+        <div class="vibe-row" id="vibeRow">
+          <button class="vibe-chip" data-vibe="Jam! 🎶">Jam</button>
+          <button class="vibe-chip" data-vibe="Fuel stop ⛽">Fuel</button>
+          <button class="vibe-chip" data-vibe="Need a stop 🛑">Stop</button>
+          <button class="vibe-chip" data-vibe="Coffee stop? ☕">Coffee</button>
+          <button class="vibe-chip" data-vibe="On my way 🚗">Custom note</button>
+        </div>
+      </article>
+
+      <article class="bcard span2 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9Z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg></div>
+        <h3>Notifications that matter</h3>
+        <p>Destination changes, route proposals, a partner going quiet or coming back, sync lost, drive ended — with sound, vibration and category controls.</p>
+        <div class="notif" aria-hidden="true">
+          <div class="notif-item"><span class="notif-dot" style="background:var(--amber)"></span><div><b>Destination changed</b><span>Sana set Sunset Point · 12 min longer</span></div></div>
+          <div class="notif-item"><span class="notif-dot" style="background:var(--green)"></span><div><b>Meera is back</b><span>Location updating again</span></div></div>
+        </div>
+      </article>
+
+      <article class="bcard span3 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.4"/><path d="M3.5 20c.6-3.4 2.8-5 5.5-5s4.9 1.6 5.5 5"/><circle cx="17" cy="9" r="2.7"/><path d="M16.4 15.2c2.3.2 3.7 1.7 4.1 4.3"/></svg></div>
+        <h3>A real group, not a pair with extras</h3>
+        <p>Host plus up to four guests, with a proper roster on every phone. Leave whenever you like, hand over hosting, lock the join code or rotate it if it leaks. Older app versions are politely stopped from joining group drives they can't handle.</p>
+      </article>
+
+      <article class="bcard span3 reveal">
+        <div class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3 4.5 13.5H11L9.5 21 18 10h-6.5L13 3Z"/></svg></div>
+        <h3>Honest on weak signal</h3>
+        <p>Highways drop signal; the app says so instead of pretending. Connection quality and partner freshness are shown plainly, messages queue and resend, and everything recovers on its own when the network returns.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============ HOW ============ -->
+<section style="padding-top:10px">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="kicker">Getting going</span>
+      <h2>On the road in <span class="serif">under a minute</span></h2>
+    </div>
+    <div class="steps">
+      <div class="step reveal">
+        <div class="step-num">one</div>
+        <h3>Create the drive</h3>
+        <p>Pick your group size — two to five drivers — and set the destination. No account, no sign-up form, nothing to verify.</p>
+      </div>
+      <div class="step reveal">
+        <div class="step-num">two</div>
+        <h3>Share the code</h3>
+        <p>Everyone joins with the same 6-character code. Lock it once the group is in, or rotate it anytime.</p>
+        <div class="code-row" aria-hidden="true">
+          <span class="code-cell" style="animation-delay:0s">K</span><span class="code-cell" style="animation-delay:.12s">7</span><span class="code-cell" style="animation-delay:.24s">P</span><span class="code-cell" style="animation-delay:.36s">2</span><span class="code-cell" style="animation-delay:.48s">Q</span><span class="code-cell" style="animation-delay:.6s">X</span>
+        </div>
+      </div>
+      <div class="step reveal">
+        <div class="step-num">three</div>
+        <h3>Drive together</h3>
+        <p>Watch each other's pucks, meet up on route, vote on detours, send vibes, and hear the same song at the same second.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MUSIC ============ -->
+<section id="music" style="padding-top:10px">
+  <div class="wrap">
+    <div class="music-band reveal">
+      <div class="sec-head" style="margin-bottom:30px">
+        <span class="kicker">Music sync</span>
+        <h2>The same song, <span class="serif">the same second,</span> every car</h2>
+        <p>One driver is the DJ. Everyone else's phone starts the track together, stays in step, and catches up if it falls behind. Pick your source:</p>
+      </div>
+      <div class="src-tabs" role="tablist" aria-label="Music source">
+        <button class="src-tab active" data-src="audius">Audius <span class="tag free">Free</span></button>
+        <button class="src-tab" data-src="youtube">YouTube <span class="tag">Pro</span></button>
+        <button class="src-tab" data-src="spotify">Spotify <span class="tag">Pro</span></button>
+      </div>
+      <div class="sync-phones" id="syncPhones"></div>
+      <p class="sync-note" id="srcNote"></p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ PRIVACY ============ -->
+<section id="privacy" style="padding-top:10px">
+  <div class="wrap privacy-grid">
+    <div class="reveal">
+      <span class="kicker">Privacy first</span>
+      <h2>Your location belongs to <span class="serif">the drive,</span> not to us</h2>
+      <p style="color:var(--ink2);font-size:17px;line-height:1.65;margin:0 0 30px">Parallel Drive was built privacy-first from the first line of code — and audited that way, repeatedly. Sharing exists only inside a drive you chose to join.</p>
+      <div class="priv-list">
+        <div class="priv-item">
+          <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-3.8 3.5-5.6 7-5.6s6.2 1.8 7 5.6"/><path d="m4 4 16 16" stroke="var(--terra)"/></svg></span>
+          <div><h3>No account to start</h3><p>Join with a code, not an identity. There's no profile to build and no social graph to feed.</p></div>
+        </div>
+        <div class="priv-item">
+          <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg></span>
+          <div><h3>You control the door</h3><p>Lock the join code once everyone's in, rotate it if it spreads, and leave anytime. Hosting can be handed over, never taken.</p></div>
+        </div>
+        <div class="priv-item">
+          <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg></span>
+          <div><h3>Rounded, not raw</h3><p>Positions shared for routing are rounded before they leave for routing services, and location is only ever shown to people inside your drive.</p></div>
+        </div>
+        <div class="priv-item" style="border-bottom:none">
+          <span class="icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg></span>
+          <div><h3>Sharing ends with the drive</h3><p>End or leave the drive and location sharing stops. There's no always-on tracking quietly running between trips.</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="shield-visual reveal" aria-hidden="true">
+      <svg viewBox="0 0 420 360">
+        <path d="M210 26 340 74v104c0 84-56 132-130 156C136 310 80 262 80 178V74Z" fill="var(--sage-soft)"/>
+        <path d="M210 52 316 92v86c0 68-45 108-106 128C149 286 104 246 104 178V92Z" fill="var(--card)"/>
+        <path d="M140 268 C170 210 190 196 210 150 C228 110 252 104 282 96" stroke="#e39a2d" stroke-width="6" fill="none" stroke-linecap="round"/>
+        <path d="M282 96 C262 150 240 210 252 262" stroke="#4a7dd4" stroke-width="6" fill="none" stroke-linecap="round" opacity=".8"/>
+        <circle cx="140" cy="268" r="13" fill="#e39a2d" stroke="#fff" stroke-width="3.5"/>
+        <circle cx="282" cy="96" r="13" fill="#4a7dd4" stroke="#fff" stroke-width="3.5"/>
+        <circle cx="252" cy="262" r="11" fill="#4c9a6c" stroke="#fff" stroke-width="3.5"/>
+        <rect x="168" y="158" width="84" height="62" rx="14" fill="var(--pine)"/>
+        <path d="M186 158v-14a24 24 0 0 1 48 0v14" stroke="var(--pine)" stroke-width="11" fill="none"/>
+        <circle cx="210" cy="186" r="8" fill="var(--surface)"/>
+        <rect x="205.5" y="188" width="9" height="16" rx="4.5" fill="var(--surface)"/>
+      </svg>
+      <p style="margin:8px 0 0;font-weight:700;color:var(--ink2);font-size:14.5px">Inside the drive: visible to your group.<br>Outside it: nothing to see.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ PRICING ============ -->
+<section id="pricing" style="padding-top:10px">
+  <div class="wrap">
+    <div class="sec-head center reveal">
+      <span class="kicker">Parallel Drive Pro</span>
+      <h2>One person pays. <span class="serif">Every car gets Pro.</span></h2>
+      <p>The core drive — live group location, meet routes, proposals, vibes and Audius music — is free for everyone. Pro unlocks YouTube and Spotify sync for the whole group, and passes are prepaid: no auto-renew, no surprise charges.</p>
+    </div>
+
+    <div class="price-grid">
+      <article class="plan reveal">
+        <span class="plan-name">Trip Pass</span>
+        <div class="price">₹79</div><span class="per">3 days · one payment</span>
+        <p>For the weekend run. Full Pro music sync for your group across the whole trip.</p>
+      </article>
+      <article class="plan reveal">
+        <span class="plan-name">Trip Pass</span>
+        <div class="price">₹149</div><span class="per">1 week · one payment</span>
+        <p>For the long road trip — a full week of YouTube and Spotify in every car.</p>
+      </article>
+      <article class="plan reveal">
+        <span class="plan-name">Monthly</span>
+        <div class="price">₹149</div><span class="per">1 month · prepaid</span>
+        <p>For regular convoys. Prepaid month, renew only if you choose to.</p>
+      </article>
+      <article class="plan featured reveal">
+        <span class="badge">Best value</span>
+        <span class="plan-name">Yearly</span>
+        <div class="price">₹999</div><span class="per">1 year · prepaid</span>
+        <p>Every drive, all year, for every group you're in — at less than ₹84 a month.</p>
+      </article>
+    </div>
+
+    <div class="free-strip reveal">
+      <div style="flex:1;min-width:240px">
+        <b>Free, forever, for the whole group</b>
+        <p>Up to 5 drivers · live location · meet &amp; Theirs routes · destination and route proposals · vibes &amp; notes · notifications · Audius music sync.</p>
+      </div>
+      <span class="chip" style="font-size:13px;padding:10px 16px">₹0 — no card, no account</span>
+    </div>
+    <p class="price-note">Payments are processed securely through Razorpay (UPI, cards and more). Passes are prepaid and never auto-renew. One Pro member covers the entire group for that drive — nobody else needs to pay. Spotify sync needs a Spotify Premium account connected in the app; YouTube may show ads without YouTube Premium.</p>
+  </div>
+</section>
+
+<!-- ============ FAQ ============ -->
+<section style="padding-top:10px">
+  <div class="wrap">
+    <div class="sec-head center reveal">
+      <span class="kicker">Good questions</span>
+      <h2>Before you <span class="serif">set off</span></h2>
+    </div>
+    <div class="faq reveal">
+      <details>
+        <summary>Does everyone in the group need Pro?</summary>
+        <p>No. One Pro member covers the whole group for the drive — YouTube and Spotify sync unlock in every car. Everyone else rides free, and the core drive with Audius music is free for all, always.</p>
+      </details>
+      <details>
+        <summary>Do I need an account?</summary>
+        <p>No. Create a drive, share the 6-character code, and your group joins with it. There's no sign-up, no profile and no password.</p>
+      </details>
+      <details>
+        <summary>Will my location keep updating with the app minimised?</summary>
+        <p>Yes — background location sharing is built to run for hours while you drive, with a persistent drive notification. If a partner's phone goes quiet or loses sync, the group is notified, and recovery is automatic when they return.</p>
+      </details>
+      <details>
+        <summary>What do I need for Spotify and YouTube sync?</summary>
+        <p>Pro, plus your own accounts: Spotify sync needs Spotify Premium connected in the app, and YouTube plays through the official player, so ads can appear without YouTube Premium. Audius needs neither and is free.</p>
+      </details>
+      <details>
+        <summary>Is there a shared music queue?</summary>
+        <p>Not yet. When a song ends, anyone can pick the next one — the DJ role passes to whoever taps. A shared queue is on the roadmap after this release.</p>
+      </details>
+      <details>
+        <summary>Which phones can run it?</summary>
+        <p>Android, via the signed APK on GitHub Releases — 32-bit and 64-bit ARM phones are both supported. The newest group features are rolling into the next APK build.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ============ CTA ============ -->
+<section style="padding-top:10px;padding-bottom:70px">
+  <div class="wrap">
+    <div class="cta-band reveal">
+      <h2>Your next drive, <span class="serif">together.</span></h2>
+      <p>Download the Android APK from GitHub, create a drive, and send the code to your convoy. The first song is on whoever grabs the DJ seat.</p>
+      <a class="btn btn-light" href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Get Parallel Drive on GitHub
+      </a>
+      <p style="margin:22px auto 0;font-size:13px">Free core drive · Pro from ₹79 · No account needed</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <a class="brand" href="#top">
+      <span class="brand-mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20C4 12 9 12 9 4" stroke="#e39a2d" stroke-width="2.6" stroke-linecap="round"/><path d="M20 20C20 12 15 12 15 4" stroke="#7d9b84" stroke-width="2.6" stroke-linecap="round"/><circle cx="4" cy="20" r="2.4" fill="#f2f7ef"/><circle cx="20" cy="20" r="2.4" fill="#f2f7ef"/></svg></span>
+      Parallel Drive
+    </a>
+    <p style="flex:1;min-width:230px">Different cars. Same drive. Android APK via <a href="https://github.com/abhay-dharmale/parallel-drive-new/releases/tag/v1.0.36" target="_blank" rel="noopener">GitHub Releases</a>; latest group features rolling into the next build.</p>
+    <p><a href="https://parallel-drive-new.vercel.app/privacy" target="_blank" rel="noopener">Privacy policy</a></p>
+    <p>Drive safe — let the passengers tap.</p>
+  </div>
+</footer>
+<script>
+(function(){
+"use strict";
+var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- marquee + hero wave ---------- */
+var items = ["Up to 5 drivers","Live group location","Meet routes","Theirs view","Destination proposals","Route voting","Vibes & quick notes","Music in sync","Audius · YouTube · Spotify","No account needed","Privacy first","One Pro covers the group"];
+var half = items.map(function(t){return "<span>"+t+"<i></i></span>";}).join("");
+document.getElementById("marqueeTrack").innerHTML = half + half;
+var hw = document.getElementById("heroWave"), waveHtml = "";
+for (var i=0;i<16;i++) waveHtml += '<i style="animation-delay:'+(i*0.07).toFixed(2)+'s"></i>';
+hw.innerHTML = waveHtml;
+
+/* ---------- hero map canvas ---------- */
+var canvas = document.getElementById("heroMap"), ctx = canvas.getContext("2d");
+var drivers = [
+  {c:"#e39a2d",label:"You",pts:[[0.10,0.86],[0.24,0.70],[0.40,0.62],[0.56,0.50],[0.68,0.40],[0.74,0.30]],off:0.00},
+  {c:"#4a7dd4",label:"M",pts:[[0.34,0.92],[0.44,0.74],[0.56,0.60],[0.66,0.46],[0.72,0.35],[0.74,0.30]],off:0.10},
+  {c:"#4c9a6c",label:"K",pts:[[0.06,0.34],[0.26,0.36],[0.46,0.38],[0.62,0.34],[0.70,0.31],[0.74,0.30]],off:0.20},
+  {c:"#c96f4a",label:"S",pts:[[0.58,0.94],[0.62,0.72],[0.68,0.52],[0.72,0.38],[0.74,0.30]],off:0.05},
+  {c:"#8a6fa8",label:"D",pts:[[0.94,0.78],[0.88,0.58],[0.81,0.42],[0.76,0.33],[0.74,0.30]],off:0.15}
+];
+function sample(pts,t){
+  var n=pts.length-1, f=Math.min(Math.max(t,0),0.9999)*n, idx=Math.floor(f), u=f-idx;
+  var p0=pts[Math.max(idx-1,0)],p1=pts[idx],p2=pts[Math.min(idx+1,n)],p3=pts[Math.min(idx+2,n)];
+  function cr(a,b,c,d){return 0.5*((2*b)+(-a+c)*u+(2*a-5*b+4*c-d)*u*u+(-a+3*b-3*c+d)*u*u*u);}
+  return [cr(p0[0],p1[0],p2[0],p3[0]),cr(p0[1],p1[1],p2[1],p3[1])];
+}
+function cssVar(name){return getComputedStyle(document.documentElement).getPropertyValue(name).trim();}
+var palette={};
+function readPalette(){["--map-bg","--map-road","--map-road2","--map-park","--map-water","--pine","--surface"].forEach(function(v){palette[v]=cssVar(v);});}
+readPalette();
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",readPalette);
+
+function drawHero(now){
+  var dpr=Math.min(window.devicePixelRatio||1,2);
+  var w=canvas.clientWidth,h=canvas.clientHeight;
+  if(!w||!h)return;
+  if(canvas.width!==w*dpr){canvas.width=w*dpr;canvas.height=h*dpr;}
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.fillStyle=palette["--map-bg"];ctx.fillRect(0,0,w,h);
+  // parks + water
+  ctx.fillStyle=palette["--map-park"];
+  [[0.16,0.16,0.30,0.13],[0.88,0.62,0.26,0.12],[0.30,0.94,0.34,0.12]].forEach(function(e){
+    ctx.beginPath();ctx.ellipse(e[0]*w,e[1]*h,e[2]*w,e[3]*h,-0.4,0,7);ctx.fill();
+  });
+  ctx.strokeStyle=palette["--map-water"];ctx.lineWidth=20;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(-10,h*0.55);ctx.bezierCurveTo(w*0.3,h*0.48,w*0.55,h*0.66,w+10,h*0.56);ctx.stroke();
+  // roads
+  ctx.strokeStyle=palette["--map-road"];ctx.lineWidth=11;
+  var roads=[[[0.08,1.02],[0.20,0.72],[0.16,0.42],[0.30,-0.02]],[[0.52,1.02],[0.50,0.70],[0.58,0.40],[0.50,-0.02]],[[0.92,1.02],[0.84,0.66],[0.90,0.34],[0.82,-0.02]],[[-0.02,0.24],[0.34,0.28],[0.66,0.20],[1.02,0.26]],[[-0.02,0.74],[0.36,0.66],[0.70,0.76],[1.02,0.68]]];
+  roads.forEach(function(r){ctx.beginPath();for(var s=0;s<=40;s++){var p=sample(r,s/40);s?ctx.lineTo(p[0]*w,p[1]*h):ctx.moveTo(p[0]*w,p[1]*h);}ctx.stroke();});
+  ctx.strokeStyle=palette["--map-road2"];ctx.lineWidth=1.4;
+  roads.forEach(function(r){ctx.beginPath();for(var s=0;s<=40;s++){var p=sample(r,s/40);s?ctx.lineTo(p[0]*w,p[1]*h):ctx.moveTo(p[0]*w,p[1]*h);}ctx.stroke();});
+
+  var cycle=14000, base=reduced?0.55:((now%cycle)/cycle);
+  drivers.forEach(function(d){
+    var t=Math.min(Math.max((base-d.off)/0.82,0),1);
+    var e=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+    // full route, faint dashed
+    ctx.strokeStyle=d.c;ctx.globalAlpha=0.35;ctx.lineWidth=3.4;ctx.setLineDash([1,7]);
+    ctx.beginPath();for(var s=0;s<=60;s++){var p=sample(d.pts,s/60);s?ctx.lineTo(p[0]*w,p[1]*h):ctx.moveTo(p[0]*w,p[1]*h);}ctx.stroke();
+    ctx.setLineDash([]);
+    // travelled trail
+    ctx.globalAlpha=0.95;ctx.lineWidth=4;
+    ctx.beginPath();var steps=Math.max(2,Math.floor(e*60));
+    for(var s2=0;s2<=steps;s2++){var p2=sample(d.pts,(s2/60));s2?ctx.lineTo(p2[0]*w,p2[1]*h):ctx.moveTo(p2[0]*w,p2[1]*h);}ctx.stroke();
+    ctx.globalAlpha=1;
+    // puck
+    var pos=sample(d.pts,e),x=pos[0]*w,y=pos[1]*h;
+    ctx.beginPath();ctx.arc(x,y,15,0,7);ctx.fillStyle=d.c;ctx.globalAlpha=0.22;ctx.fill();ctx.globalAlpha=1;
+    ctx.beginPath();ctx.arc(x,y,11,0,7);ctx.fillStyle=d.c;ctx.fill();
+    ctx.lineWidth=3;ctx.strokeStyle="#fff";ctx.stroke();
+    ctx.fillStyle="#fff";ctx.font="800 "+(d.label.length>1?8:10)+"px Manrope,sans-serif";
+    ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(d.label,x,y+0.5);
+  });
+  // destination pin
+  var dx=0.74*w,dy=0.30*h,pulse=reduced?0:((now%2000)/2000);
+  ctx.beginPath();ctx.arc(dx,dy,12+pulse*20,0,7);ctx.strokeStyle=palette["--pine"];ctx.globalAlpha=0.5*(1-pulse);ctx.lineWidth=2;ctx.stroke();ctx.globalAlpha=1;
+  ctx.beginPath();ctx.arc(dx,dy,11,0,7);ctx.fillStyle=palette["--pine"];ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle="#fff";ctx.stroke();
+  ctx.beginPath();ctx.arc(dx,dy,4.4,0,7);ctx.fillStyle=palette["--surface"];ctx.fill();
+}
+
+/* ---------- demo player ---------- */
+var scenes=[].slice.call(document.querySelectorAll("[data-scene]"));
+var tabs=[].slice.call(document.querySelectorAll("[data-tab]"));
+var fills=tabs.map(function(t){return t.querySelector(".fill");});
+var SCENE_MS=6400, current=-1, playing=!reduced, sceneStart=performance.now(), pausedAt=0, stageVisible=true;
+var playBtn=document.getElementById("playBtn"), playIcon=document.getElementById("playIcon");
+function setPlayIcon(){
+  playIcon.innerHTML=playing
+    ? '<rect x="5" y="4" width="5" height="16" rx="1.6"/><rect x="14" y="4" width="5" height="16" rx="1.6"/>'
+    : '<path d="M7 4.5v15l13-7.5-13-7.5Z"/>';
+  playBtn.setAttribute("aria-label",playing?"Pause demo":"Play demo");
+}
+function showScene(idx,now){
+  current=idx;sceneStart=now;pausedAt=0;
+  scenes.forEach(function(s,i){
+    s.classList.remove("active");
+    if(i===idx){void s.offsetWidth;s.classList.add("active");}
+  });
+  tabs.forEach(function(t,i){t.classList.toggle("active",i===idx);fills[i].style.width="0";});
+}
+tabs.forEach(function(t,i){t.addEventListener("click",function(){showScene(i,performance.now());if(!playing){playing=true;setPlayIcon();}});});
+playBtn.addEventListener("click",function(){
+  playing=!playing;
+  if(playing){sceneStart=performance.now()-pausedAt;}
+  else{pausedAt=performance.now()-sceneStart;}
+  setPlayIcon();
+});
+new IntersectionObserver(function(es){stageVisible=es[0].isIntersecting;},{threshold:0.15})
+  .observe(document.getElementById("stage"));
+
+function updatePucks(sceneEl,elapsedSec){
+  sceneEl.querySelectorAll(".puck").forEach(function(p){
+    var path=document.getElementById(p.getAttribute("data-path"));
+    if(!path)return;
+    var delay=parseFloat(p.getAttribute("data-delay")||"0");
+    var dur=parseFloat(p.getAttribute("data-dur")||"4.4");
+    var t=Math.min(Math.max((elapsedSec-delay)/dur,0),1);
+    var e=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+    var pt=path.getPointAtLength(e*path.getTotalLength());
+    p.setAttribute("transform","translate("+pt.x+","+pt.y+")");
+  });
+}
+var miniPuck=document.querySelector('.puck[data-loop]');
+function tick(now){
+  drawHero(now);
+  if(current<0)showScene(0,now);
+  if(playing&&stageVisible){
+    var elapsed=now-sceneStart;
+    if(elapsed>=SCENE_MS){showScene((current+1)%scenes.length,now);elapsed=0;}
+    fills[current].style.width=(elapsed/SCENE_MS*100)+"%";
+    updatePucks(scenes[current],elapsed/1000);
+  }else if(current>=0){
+    updatePucks(scenes[current],(playing?now-sceneStart:pausedAt)/1000);
+  }
+  if(miniPuck&&!reduced){
+    var mp=document.getElementById(miniPuck.getAttribute("data-path"));
+    var mt=((now/1000)%9)/9, me=mt<0.5?2*mt*mt:1-Math.pow(-2*mt+2,2)/2;
+    var mpt=mp.getPointAtLength(me*mp.getTotalLength());
+    miniPuck.setAttribute("transform","translate("+mpt.x+","+mpt.y+")");
+  }
+  if(!reduced)requestAnimationFrame(tick);
+}
+setPlayIcon();
+if(reduced){drawHero(0);showScene(0,performance.now());updatePucks(scenes[0],3.4);}
+else requestAnimationFrame(tick);
+
+/* ---------- music scene phones (SVG) ---------- */
+var accents=["#e39a2d","#4a7dd4","#4c9a6c"], names=["You · DJ","Meera","Kabir"], svg="";
+for(var ph=0;ph<3;ph++){
+  var x=105+ph*225;
+  svg+='<g><rect x="'+x+'" y="96" width="160" height="300" rx="26" fill="#1d3526" stroke="rgba(233,242,232,.22)" stroke-width="1.5"/>'
+    +'<rect x="'+(x+52)+'" y="108" width="56" height="9" rx="4.5" fill="#14231a"/>'
+    +'<circle cx="'+(x+80)+'" cy="168" r="30" fill="'+accents[ph]+'" opacity=".9"/>'
+    +'<circle cx="'+(x+80)+'" cy="168" r="11" fill="#14231a"/>'
+    +'<text x="'+(x+80)+'" y="228" text-anchor="middle" font-size="15" font-weight="800" fill="#f2f7ef">Midnight Drive</text>'
+    +'<text x="'+(x+80)+'" y="249" text-anchor="middle" font-size="12" font-weight="600" fill="#93ab98">The Wanderers</text>'
+    +'<g class="eq">';
+  for(var b=0;b<11;b++){
+    svg+='<rect x="'+(x+22+b*11)+'" y="268" width="6" height="34" rx="3" fill="'+accents[ph]+'" style="animation-delay:'+(b*0.09).toFixed(2)+'s"/>';
+  }
+  svg+='</g><rect x="'+(x+22)+'" y="322" width="116" height="5" rx="2.5" fill="rgba(233,242,232,.18)"/>'
+    +'<rect x="'+(x+22)+'" y="322" width="64" height="5" rx="2.5" fill="'+accents[ph]+'"/>'
+    +'<text x="'+(x+80)+'" y="356" text-anchor="middle" font-size="12.5" font-weight="800" fill="#cfe0d2">'+names[ph]+'</text></g>';
+}
+document.getElementById("eqPhones").innerHTML=svg;
+
+/* ---------- music source tabs ---------- */
+var SRC={
+  audius:{label:"Audius",color:"#7d9b84",note:"<b>Audius is free for everyone</b> — no account, no Pro needed. It plays natively in the app, so it keeps going in the background and holds sync tightly."},
+  youtube:{label:"YouTube",color:"#e0654f",note:"<b>YouTube sync comes with Pro</b> — one Pro member unlocks it for the whole group. Playback uses the official YouTube player, so ads can appear without YouTube Premium."},
+  spotify:{label:"Spotify",color:"#4c9a6c",note:"<b>Spotify sync comes with Pro</b> and plays through your own Spotify account — connect it once, and a Spotify Premium plan is required by Spotify. One Pro member covers every car."}
+};
+var cars=[["You","DJ · picked this track"],["Meera","In sync"],["Kabir","In sync"]];
+function renderSync(key){
+  var s=SRC[key],html="";
+  cars.forEach(function(car,ci){
+    html+='<div class="sync-card"><small>'+car[0]+' · '+s.label+'</small><b>Midnight Drive</b><span>The Wanderers · '+car[1]+'</span><div class="big-wave">';
+    for(var b=0;b<22;b++)html+='<i style="background:'+s.color+';animation-delay:'+(b*0.055).toFixed(2)+'s"></i>';
+    html+='</div><span>1:24 / 3:41 · same second in every car</span></div>';
+  });
+  document.getElementById("syncPhones").innerHTML=html;
+  document.getElementById("srcNote").innerHTML=s.note;
+}
+document.querySelectorAll("[data-src]").forEach(function(btn){
+  btn.addEventListener("click",function(){
+    document.querySelectorAll("[data-src]").forEach(function(b){b.classList.remove("active");});
+    btn.classList.add("active");
+    renderSync(btn.getAttribute("data-src"));
+  });
+});
+renderSync("audius");
+
+/* ---------- vibe playground ---------- */
+var vibeFly=document.getElementById("vibeFly");
+document.querySelectorAll("[data-vibe]").forEach(function(btn){
+  btn.addEventListener("click",function(){
+    vibeFly.textContent=btn.getAttribute("data-vibe");
+    vibeFly.classList.remove("go");void vibeFly.offsetWidth;vibeFly.classList.add("go");
+  });
+});
+
+/* ---------- reveal on scroll ---------- */
+var io=new IntersectionObserver(function(es){
+  es.forEach(function(e){if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}});
+},{threshold:0.12});
+document.querySelectorAll(".reveal").forEach(function(el){io.observe(el);});
+})();
+</script>
+</body>
+</html>
