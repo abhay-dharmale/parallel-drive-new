@@ -15,7 +15,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
-import { searchPlaces, GeocodingResult } from '../services/geocodingService';
+import { searchPlaces, searchHadTrouble, GeocodingResult } from '../services/geocodingService';
 import { DestinationData } from '../context/AppContext';
 import { useKeyboardHeight } from '../utils/useKeyboardHeight';
 import AppIcon from './AppIcon';
@@ -409,7 +409,9 @@ export default function DestinationModal({
               <Text
                 style={[styles.emptyText, { color: colors.onSurfaceVariant }]}
               >
-                No places found for &quot;{query}&quot;
+                {searchHadTrouble()
+                  ? 'Search is having trouble right now. Try the full name, or try again in a moment.'
+                  : `No places found for "${query}"`}
               </Text>
             </View>
           ) : null}

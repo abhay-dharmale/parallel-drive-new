@@ -14,7 +14,21 @@ let activeSearchAbortController: AbortController | null = null;
 // 1 req/sec rate limiting (Nominatim policy)
 let lastRequestTime = 0;
 const MIN_INTERVAL_MS = 1000;
-const REQUEST_TIMEOUT_MS = 6000;
+const REQUEST_TIMEOUT_MS = 3500;
+
+// The fast server did not answer: go straight to the backup for a while
+// instead of waiting for it again on every letter typed.
+const FAST_SERVER_REST_MS = 60_000;
+let fastServerRestUntil = 0;
+
+let trouble = false;
+/**
+ * The last finished search could not ask every server, so an empty
+ * answer does not mean the place does not exist.
+ */
+export function searchHadTrouble(): boolean {
+  return trouble;
+}
 
 // Each request reserves the next free slot, so requests started
 // together queue 1s apart instead of all waiting for the same moment.
@@ -103,7 +117,8 @@ export async function searchPlaces(
     const encoded = encodeURIComponent(query.trim());
 
     // Primary fast search: Photon API (~100-250ms, no 1000ms forced delay)
-    try {
+    let fastServerAnswered = false;
+    if (Date.now() >= fastServerRestUntil) try {
       const photonController = new AbortController();
       const photonTimeout = setTimeout(() => photonController.abort(), REQUEST_TIMEOUT_MS);
       const onParentAbort = () => photonController.abort();
@@ -119,6 +134,7 @@ export async function searchPlaces(
           signal: photonController.signal,
         });
         if (photonRes.ok) {
+          fastServerAnswered = true;
           const json: {
             features?: Array<{
               geometry?: { coordinates?: [number, number] };
@@ -173,6 +189,7 @@ export async function searchPlaces(
           }
 
           if (mapped.length > 0) {
+            trouble = false;
             return cacheAndReturn(mapped);
           }
         }
@@ -184,6 +201,7 @@ export async function searchPlaces(
       if (photonErr?.name === 'AbortError' && currentSignal.aborted) {
         return [];
       }
+      fastServerRestUntil = Date.now() + FAST_SERVER_REST_MS;
     }
 
     if (currentSignal.aborted) return [];
@@ -213,11 +231,13 @@ export async function searchPlaces(
       };
     }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
 
+    trouble = !fastServerAnswered;
     return cacheAndReturn(results);
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       return [];
     }
+    trouble = true;
     // Name only: messages can carry the URL, i.e. the query and area.
     console.warn('[geocoding] search failed:', (err as Error).name);
     return [];
