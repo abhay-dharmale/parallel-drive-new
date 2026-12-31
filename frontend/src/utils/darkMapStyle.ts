@@ -39,6 +39,10 @@ const LABEL_HALO = 'rgba(6,10,28,0.85)';
 
 function paintFor(layer: StyleLayer): Record<string, unknown> | null {
   const id = layer.id ?? '';
+  // First: road-name layers are called highway_name_*, and must not
+  // be taken for the road lines below.
+  if (layer.type === 'symbol')
+    return { 'text-color': LABEL, 'text-halo-color': LABEL_HALO };
   if (id === 'background') return { 'background-color': BASE };
   if (id === 'water' || id === 'waterway')
     return id === 'water' ? { 'fill-color': WATER } : { 'line-color': WATER };
@@ -62,8 +66,6 @@ function paintFor(layer: StyleLayer): Record<string, unknown> | null {
       : { 'line-color': ROAD_MINOR };
   }
   if (id.startsWith('boundary')) return { 'line-color': ROAD_CASING };
-  if (layer.type === 'symbol')
-    return { 'text-color': LABEL, 'text-halo-color': LABEL_HALO };
   return null;
 }
 
@@ -81,10 +83,17 @@ export function navyDarkMapStyle(style: MapStyleSpec): MapStyleSpec {
 }
 
 let cached: Promise<MapStyleSpec | null> | null = null;
+let ready: MapStyleSpec | null = null;
+
+/** The recoloured style if it is already here, else null. */
+export function navyDarkMapStyleNow(): MapStyleSpec | null {
+  return ready;
+}
 
 /**
  * Fetch + recolour once per session. Resolves null on any
- * failure (caller keeps the stock URL). Never rejects.
+ * failure (caller keeps the stock URL). Never rejects. A failure
+ * is not kept: the next call tries again.
  */
 export function loadNavyDarkMapStyle(
   fetchImpl: typeof fetch = fetch
@@ -96,11 +105,15 @@ export function loadNavyDarkMapStyle(
         if (!res.ok) return null;
         const json = (await res.json()) as MapStyleSpec;
         if (!json || !Array.isArray(json.layers)) return null;
-        return navyDarkMapStyle(json);
+        ready = navyDarkMapStyle(json);
+        return ready;
       } catch {
         return null;
       }
-    })();
+    })().then((style) => {
+      if (!style) cached = null;
+      return style;
+    });
   }
   return cached;
 }
