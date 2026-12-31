@@ -40,7 +40,7 @@ export default function AppChip({
   const { colors, isDark } = useTheme();
 
   const backgroundColor = selected
-    ? colors.cobalt
+    ? colors.cobaltFill
     : isDark
     ? colors.surfaceContainer
     : colors.surfaceContainerLow;
@@ -52,7 +52,7 @@ export default function AppChip({
     : colors.ink;
 
   const borderColor = selected
-    ? colors.cobalt
+    ? colors.cobaltFill
     : isDark
     ? 'rgba(255, 255, 255, 0.08)'
     : 'rgba(10, 18, 48, 0.06)';

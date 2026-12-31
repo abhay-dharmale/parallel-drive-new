@@ -87,7 +87,7 @@ function DestinationCard({
 
         <TouchableOpacity
           onPress={onChangePress}
-          style={[styles.setBtn, { backgroundColor: colors.primary }]}
+          style={[styles.setBtn, { backgroundColor: colors.cobaltFill }]}
           accessibilityRole="button"
           accessibilityLabel="Set shared destination"
           activeOpacity={0.8}

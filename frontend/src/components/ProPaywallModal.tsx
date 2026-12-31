@@ -282,7 +282,7 @@ export default function ProPaywallModal({
               style={[
                 styles.purchaseBtn,
                 {
-                  backgroundColor: canBuy ? colors.cobalt : colors.surfaceContainerHigh,
+                  backgroundColor: canBuy ? colors.cobaltFill : colors.surfaceContainerHigh,
                   opacity: loading ? 0.7 : 1,
                 },
               ]}

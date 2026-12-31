@@ -111,7 +111,7 @@ export default function NavInviteModal({
               style={[
                 styles.acceptBtn,
                 {
-                  backgroundColor: colors.cobalt,
+                  backgroundColor: colors.cobaltFill,
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'center',

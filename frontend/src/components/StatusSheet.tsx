@@ -470,12 +470,12 @@ export default function StatusSheet({
                   {
                     backgroundColor:
                       targetUserId === null
-                        ? colors.cobalt
+                        ? colors.cobaltFill
                         : isDark
                           ? 'rgba(255, 255, 255, 0.06)'
                           : '#F4F6FC',
                     borderColor:
-                      targetUserId === null ? colors.cobalt : colors.divider,
+                      targetUserId === null ? colors.cobaltFill : colors.divider,
                   },
                 ]}
                 accessibilityRole="button"
@@ -509,11 +509,11 @@ export default function StatusSheet({
                       styles.targetChip,
                       {
                         backgroundColor: selected
-                          ? colors.cobalt
+                          ? colors.cobaltFill
                           : isDark
                             ? 'rgba(255, 255, 255, 0.06)'
                             : '#F4F6FC',
-                        borderColor: selected ? colors.cobalt : colors.divider,
+                        borderColor: selected ? colors.cobaltFill : colors.divider,
                       },
                     ]}
                     accessibilityRole="button"
@@ -555,12 +555,12 @@ export default function StatusSheet({
                     styles.tile,
                     {
                       backgroundColor: isSelected
-                        ? colors.cobalt
+                        ? colors.cobaltFill
                         : isDark
                         ? 'rgba(255, 255, 255, 0.05)'
                         : '#F4F6FC',
                       borderColor: isSelected
-                        ? colors.cobalt
+                        ? colors.cobaltFill
                         : isDark
                         ? 'rgba(255, 255, 255, 0.08)'
                         : 'rgba(10, 18, 48, 0.08)',
@@ -636,7 +636,7 @@ export default function StatusSheet({
                 styles.noteSendBtn,
                 {
                   backgroundColor: canSend
-                    ? colors.cobalt
+                    ? colors.cobaltFill
                     : isDark
                     ? 'rgba(255, 255, 255, 0.1)'
                     : 'rgba(10, 18, 48, 0.1)',

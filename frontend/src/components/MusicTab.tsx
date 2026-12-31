@@ -1895,7 +1895,7 @@ function MusicTabInner({
             in AppContext; JOIN runs the same accept handshake the
             notification's SYNC button would have. ── */}
         {music.pendingInvite && (
-          <View style={[styles.joinInviteCard, { backgroundColor: colors.cobalt }]}>
+          <View style={[styles.joinInviteCard, { backgroundColor: colors.cobaltFill }]}>
             <View style={{ flex: 1, marginRight: 10 }}>
               <Text style={styles.joinInviteTitle} numberOfLines={1}>
                 {music.pendingInvite.partnerName} is playing
@@ -2662,7 +2662,7 @@ function MusicTabInner({
               Spotify
             </Text>
             {!isPro && (
-              <View style={[styles.proBadge, { backgroundColor: colors.cobalt }]}>
+              <View style={[styles.proBadge, { backgroundColor: colors.cobaltFill }]}>
                 <Text style={styles.proBadgeText}>PRO</Text>
               </View>
             )}
@@ -2698,7 +2698,7 @@ function MusicTabInner({
               YouTube
             </Text>
             {!isPro && (
-              <View style={[styles.proBadge, { backgroundColor: colors.cobalt }]}>
+              <View style={[styles.proBadge, { backgroundColor: colors.cobaltFill }]}>
                 <Text style={styles.proBadgeText}>PRO</Text>
               </View>
             )}

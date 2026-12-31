@@ -148,7 +148,7 @@ export default function PrivacyDisclosureModal({
 
           {/* Acknowledge Button */}
           <TouchableOpacity
-            style={[styles.acknowledgeBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+            style={[styles.acknowledgeBtn, { backgroundColor: colors.cobaltFill, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
             onPress={onAcknowledge}
             activeOpacity={0.85}
             accessibilityRole="button"

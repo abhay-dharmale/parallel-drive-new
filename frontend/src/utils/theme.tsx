@@ -11,6 +11,8 @@ export interface ThemeColors {
   ink: string;
   muted: string;
   cobalt: string;
+  /** Blue behind white text; cobalt itself is too pale in dark. */
+  cobaltFill: string;
   moss: string;
   mint: string;
   line: string;
@@ -74,6 +76,7 @@ export const LightColors: ThemeColors = {
   ink: '#0A1230',
   muted: '#5F6786',
   cobalt: '#1B46F5',
+  cobaltFill: '#1B46F5',
   moss: '#0F4D38',
   mint: '#BDEFD8',
   line: 'rgba(10, 18, 48, 0.08)',
@@ -145,6 +148,7 @@ export const DarkColors: ThemeColors = {
   ink: '#EEF2FF',
   muted: '#8D96BD',
   cobalt: '#4D74FF',
+  cobaltFill: '#3F63E8',
   moss: '#0F4D38',
   mint: '#5CE0A8',
   line: 'rgba(255, 255, 255, 0.09)',

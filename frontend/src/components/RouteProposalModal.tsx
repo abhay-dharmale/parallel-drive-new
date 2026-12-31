@@ -143,7 +143,7 @@ export default function RouteProposalModal({
             disabled={decided}
             style={[
               styles.acceptBtn,
-              { backgroundColor: colors.cobalt, opacity: decided ? 0.55 : 1 },
+              { backgroundColor: colors.cobaltFill, opacity: decided ? 0.55 : 1 },
             ]}
             activeOpacity={0.85}
             accessibilityRole="button"
