@@ -186,13 +186,25 @@ function isGenuineDistinctAlternative(
   return true;
 }
 
+function ordinal(n: number): string {
+  const suffix = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th';
+  return `${n}${suffix}`;
+}
+
 export function buildManeuverInstruction(
   type: string,
   modifier?: string,
-  streetName?: string
+  streetName?: string,
+  exit?: number
 ): { instruction: string; icon: string } {
   const name = streetName && streetName.trim().length > 0 ? streetName : '';
   const roadSuffix = name ? ` onto ${name}` : '';
+
+  // OSRM writes 'uturn' and sends it on turn, continue and others.
+  if (type !== 'arrive' && type !== 'depart' && (modifier === 'uturn' || modifier === 'u-turn')) {
+    return { instruction: `Make a U-turn${roadSuffix}`, icon: '↵' };
+  }
+  const side = modifier?.includes('left') ? 'left' : modifier?.includes('right') ? 'right' : '';
 
   switch (type) {
     case 'depart':
@@ -208,17 +220,24 @@ export function buildManeuverInstruction(
       if (modifier === 'slight right') return { instruction: `Keep right${roadSuffix}`, icon: '↗' };
       if (modifier === 'sharp left') return { instruction: `Sharp left${roadSuffix}`, icon: '⮢' };
       if (modifier === 'sharp right') return { instruction: `Sharp right${roadSuffix}`, icon: '⮣' };
-      if (modifier === 'u-turn') return { instruction: `Make a U-turn${roadSuffix}`, icon: '↵' };
-      return { instruction: `Continue${roadSuffix}`, icon: '⇡' };
+      return { instruction: name ? `Continue${roadSuffix}` : 'Continue straight', icon: '⇡' };
     case 'on ramp':
       return { instruction: `Take the ramp${roadSuffix}`, icon: '↗' };
     case 'off ramp':
       return { instruction: `Take the exit${roadSuffix}`, icon: '↘' };
     case 'merge':
-      return { instruction: `Merge${roadSuffix}`, icon: '⇡' };
+      return { instruction: `Merge${side ? ` ${side}` : ''}${roadSuffix}`, icon: '⇡' };
     case 'roundabout':
     case 'rotary':
-      return { instruction: `Enter roundabout${roadSuffix}`, icon: '🔄' };
+      return {
+        instruction: exit
+          ? `At the roundabout, take the ${ordinal(exit)} exit${roadSuffix}`
+          : `Enter roundabout${roadSuffix}`,
+        icon: '🔄',
+      };
+    case 'exit roundabout':
+    case 'exit rotary':
+      return { instruction: `Leave the roundabout${roadSuffix}`, icon: '🔄' };
     case 'new name':
       return { instruction: name ? `Continue onto ${name}` : 'Continue straight', icon: '⇡' };
     default:
@@ -266,6 +285,8 @@ export interface FetchRouteOptions {
    * destination. Own coordinates stay exact.
    */
   partnerPoint?: 'origin' | 'via' | 'destination';
+  /** The driver is waiting for this at speed: skip slow extra options. */
+  quick?: boolean;
 }
 
 /** Snap a coordinate to the ~110 m partner-privacy grid (3 decimals). */
@@ -282,6 +303,10 @@ const VALHALLA_URL =
   process.env.EXPO_PUBLIC_VALHALLA_URL || 'https://valhalla1.openstreetmap.de/route';
 
 const REQUEST_TIMEOUT_MS = 8500;
+/** Primary server silent this long: use the backup's answer if it has one. */
+const SLOW_PRIMARY_MS = 3500;
+/** Extra wait for the no-tolls option once the main route is known. */
+const NO_TOLL_GRACE_MS = 2500;
 
 /**
  * Decodes Valhalla precision-6 encoded polyline string into GeoJSON [lng, lat][] coordinates.
@@ -319,14 +344,47 @@ function decodePolyline6(encoded: string): [number, number][] {
   return coords;
 }
 
+/** Valhalla's numeric maneuver types (its DirectionsLeg enum). */
+const VALHALLA_MANEUVERS: Record<number, { type: string; modifier?: string }> = {
+  1: { type: 'depart' },
+  2: { type: 'depart' },
+  3: { type: 'depart' },
+  4: { type: 'arrive' },
+  5: { type: 'arrive' },
+  6: { type: 'arrive' },
+  7: { type: 'new name' },
+  8: { type: 'new name' },
+  9: { type: 'turn', modifier: 'slight right' },
+  10: { type: 'turn', modifier: 'right' },
+  11: { type: 'turn', modifier: 'sharp right' },
+  12: { type: 'turn', modifier: 'u-turn' },
+  13: { type: 'turn', modifier: 'u-turn' },
+  14: { type: 'turn', modifier: 'sharp left' },
+  15: { type: 'turn', modifier: 'left' },
+  16: { type: 'turn', modifier: 'slight left' },
+  17: { type: 'on ramp' },
+  18: { type: 'on ramp', modifier: 'slight right' },
+  19: { type: 'on ramp', modifier: 'slight left' },
+  20: { type: 'off ramp', modifier: 'slight right' },
+  21: { type: 'off ramp', modifier: 'slight left' },
+  22: { type: 'fork', modifier: 'straight' },
+  23: { type: 'fork', modifier: 'slight right' },
+  24: { type: 'fork', modifier: 'slight left' },
+  25: { type: 'merge' },
+  26: { type: 'roundabout' },
+  27: { type: 'exit roundabout' },
+  37: { type: 'merge', modifier: 'slight right' },
+  38: { type: 'merge', modifier: 'slight left' },
+};
+
 function inferManeuverFromValhalla(instruction: string, valhallaType?: number): { type: string; modifier?: string } {
+  // The number first: the sentence contains street names, and
+  // "Continue on Brighton Road" is not a right turn.
+  const known = valhallaType === undefined ? undefined : VALHALLA_MANEUVERS[valhallaType];
+  if (known) return known;
+  if (valhallaType !== undefined) return { type: 'new name' };
   const lower = (instruction || '').toLowerCase();
-  if (valhallaType === 4 || valhallaType === 5 || valhallaType === 6 || lower.includes('destination') || lower.includes('arrive')) {
-    return { type: 'arrive' };
-  }
-  if (valhallaType === 1 || valhallaType === 2 || valhallaType === 3) {
-    return { type: 'depart' };
-  }
+  if (lower.includes('destination') || lower.includes('arrive')) return { type: 'arrive' };
   if (lower.includes('roundabout')) return { type: 'roundabout' };
   if (lower.includes('u-turn')) return { type: 'turn', modifier: 'u-turn' };
   if (lower.includes('sharp left')) return { type: 'turn', modifier: 'sharp left' };
@@ -752,6 +810,7 @@ export async function fetchDrivingRoute(
       ? options.via
       : undefined;
   const partnerPoint = typeof options === 'object' ? options?.partnerPoint : undefined;
+  const quick = typeof options === 'object' && options?.quick === true;
   // Effective coordinates actually sent to routing servers: the
   // partner's point (and, for the partner-route view, the shared
   // destination) rounded to the ~110 m grid; own points exact.
@@ -845,6 +904,10 @@ export async function fetchDrivingRoute(
   const timeoutId = setTimeout(() => {
     controller.abort();
   }, REQUEST_TIMEOUT_MS);
+  const waits: ReturnType<typeof setTimeout>[] = [];
+  const after = (ms: number) =>
+    new Promise<null>((resolve) => waits.push(setTimeout(() => resolve(null), ms)));
+  let complete = true;
 
   try {
     const spanMeters = getDistanceMeters(effectiveOrigin, effectiveDestination);
@@ -920,7 +983,12 @@ export async function fetchDrivingRoute(
             const mType = st.maneuver?.type || 'turn';
             const mModifier = st.maneuver?.modifier;
             const mLoc = st.maneuver?.location || [effectiveOrigin.longitude, effectiveOrigin.latitude];
-            const { instruction, icon } = buildManeuverInstruction(mType, mModifier, stepName);
+            const { instruction, icon } = buildManeuverInstruction(
+              mType,
+              mModifier,
+              stepName,
+              st.maneuver?.exit
+            );
             return {
               name: stepName,
               distanceMeters: Math.round(st.distance || 0),
@@ -977,7 +1045,7 @@ export async function fetchDrivingRoute(
       partnerPoint ? 5000 : 6500
     );
     const valhallaNoTollPromise =
-      !partnerPoint && spanMeters > 2500
+      !partnerPoint && spanMeters > 2500 && !quick
         ? fetchValhalla({
             locations: locationsPayload,
             costing: 'auto',
@@ -997,11 +1065,33 @@ export async function fetchDrivingRoute(
       valhallaNoToll = null;
       osrmRoutes = valhallaPrimary?.trip ? [] : await fetchOsrm();
     } else {
-      [valhallaPrimary, valhallaNoToll, osrmRoutes] = await Promise.all([
-        valhallaPrimaryPromise,
-        valhallaNoTollPromise,
-        fetchOsrm(),
-      ]);
+      // The backup is only used when Valhalla has nothing, so a working
+      // main route never waits for it.
+      const osrmPromise = fetchOsrm();
+      const slowBackup = after(SLOW_PRIMARY_MS).then(async () => {
+        const routes = await osrmPromise;
+        return routes.length > 0 ? routes : valhallaPrimaryPromise;
+      });
+      const first = await Promise.race([valhallaPrimaryPromise, slowBackup]);
+      osrmRoutes = [];
+      valhallaNoToll = null;
+      if (Array.isArray(first)) {
+        valhallaPrimary = null;
+        osrmRoutes = first;
+        complete = false;
+      } else if (first?.trip) {
+        valhallaPrimary = first;
+        const late = Symbol('late');
+        const extra = await Promise.race([
+          valhallaNoTollPromise,
+          after(NO_TOLL_GRACE_MS).then(() => late),
+        ]);
+        complete = extra !== late && !quick;
+        valhallaNoToll = extra === late ? null : extra;
+      } else {
+        valhallaPrimary = null;
+        [valhallaNoToll, osrmRoutes] = await Promise.all([valhallaNoTollPromise, osrmPromise]);
+      }
     }
 
     // Verify request is still the newest for THIS PURPOSE
@@ -1042,10 +1132,9 @@ export async function fetchDrivingRoute(
     }
 
     // A Valhalla trip that failed to parse (zero length, missing leg
-    // shape) leaves no candidates and OSRM was never fetched on the
-    // sequential partner path — fetch it now rather than returning
-    // null for a journey OSRM could have routed (case #26).
-    if (candidateRoutes.length === 0 && partnerPoint && osrmRoutes.length === 0) {
+    // shape) leaves no candidates — ask OSRM now rather than returning
+    // null for a journey it could have routed (case #26).
+    if (candidateRoutes.length === 0 && valhallaPrimary?.trip && osrmRoutes.length === 0) {
       osrmRoutes = await fetchOsrm();
       const entryAfterFallback = activeRequestsByPurpose.get(purpose);
       if (!entryAfterFallback || entryAfterFallback.requestId !== reqId) {
@@ -1143,6 +1232,9 @@ export async function fetchDrivingRoute(
       legBoundaryIndex: primaryOption?.legBoundaryIndex ?? null,
     };
 
+    // A result with options still missing is not served again.
+    if (!complete) return result;
+
     // Cache result
     if (routeCache.size >= MAX_CACHE_ENTRIES) {
       const oldestKey = routeCache.keys().next().value;
@@ -1159,6 +1251,9 @@ export async function fetchDrivingRoute(
     return null;
   } finally {
     clearTimeout(timeoutId);
+    waits.forEach(clearTimeout);
+    // Requests nobody is waiting for any more.
+    controller.abort();
     if (callerSignal && callerAbortListener) {
       try {
         callerSignal.removeEventListener('abort', callerAbortListener);
