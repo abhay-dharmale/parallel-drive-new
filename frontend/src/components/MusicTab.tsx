@@ -31,6 +31,7 @@ import {
   broadcastMusicPause,
   broadcastMusicSeek,
   getClockOffsetMs,
+  getClockQuality,
   acceptPendingMusicInvite,
   dismissPendingMusicInvite,
   ALWAYS_ALLOW_MUSIC_KEY,
@@ -51,7 +52,7 @@ import {
   ytPrepareBudgetMs,
 } from '../services/music/youtubeTimeouts';
 import { isValidYouTubeVideoId } from '../services/music/validation';
-import { playbackPathKind, startLeadMs } from '../services/music/syncTiming';
+import { playbackPathKind, resumeMarginMs, startLeadMs } from '../services/music/syncTiming';
 import {
   handshakePending,
   toggleMutedSender,
@@ -1317,7 +1318,12 @@ function MusicTabInner({
                   void handleSelectSongRef.current?.(next);
                 }, 400);
               }
-            } else if (typeof status.playing === 'boolean' && unifiedTrack.youtubeVideoId) {
+            } else if (
+              typeof status.playing === 'boolean' &&
+              status.playing !== musicStateRef.current.isPlaying
+            ) {
+              // What the player really does: a call or another music app
+              // can stop it, and the button must not claim otherwise.
               dispatch({ type: 'SET_PLAYING', payload: status.playing });
             }
           }
@@ -1662,10 +1668,17 @@ function MusicTabInner({
           // start lead (unknown path → assume the slowest, YouTube
           // 550ms), or their pre-fire instant is already past when
           // the broadcast lands and resume skew returns.
-          const resumeMarginMs = 900;
+          // An Audius song is native in every car, so it needs less.
+          const link = getClockQuality();
+          const marginMs = resumeMarginMs(
+            currentSong.source === 'audius' &&
+              playbackPathKind(audioService.getActiveTrack()) === 'native',
+            link.rttMs,
+            link.jitterMs
+          );
           const eventId = newEventId('music-res');
           const clockOffset = getClockOffsetMs();
-          const startAtServerMs = Date.now() + clockOffset + resumeMarginMs;
+          const startAtServerMs = Date.now() + clockOffset + marginMs;
           dispatch({ type: 'SET_TICK_AUTHORITY', payload: tickAuthorityUserId || (user?.id ?? null) });
           dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
           dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: eventId });
@@ -1701,7 +1714,7 @@ function MusicTabInner({
             dispatch({ type: 'SET_PLAYING', payload: true });
           }, Math.max(
             0,
-            resumeMarginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
+            marginMs - startLeadMs(playbackPathKind(audioService.getActiveTrack()))
           ));
         } else {
           const stopEpoch = audioService.getStopEpoch();

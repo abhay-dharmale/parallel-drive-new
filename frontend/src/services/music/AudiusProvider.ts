@@ -29,6 +29,10 @@ import {
 } from './types';
 import { isValidAudiusTrackId } from './validation';
 
+/** Seeking makes the player buffer again, so a smaller gap is left alone. */
+const START_TOLERANCE_MS = 40;
+const DUCKED_VOLUME = 0.3;
+
 export class AudiusProvider implements IMusicProvider {
   readonly source: MusicSource = 'audius';
   readonly name: string = 'Audius';
@@ -40,6 +44,7 @@ export class AudiusProvider implements IMusicProvider {
   // load or a seek compares against it, so a pause always wins.
   private commandSeq = 0;
   private wantsPlay = false;
+  private ducked = false;
 
   private command(play: boolean): number {
     this.wantsPlay = play;
@@ -341,6 +346,7 @@ export class AudiusProvider implements IMusicProvider {
         // interpolates between updates, so 1s updates stay smooth.
         { updateInterval: 1000 }
       );
+      if (this.ducked) this.player.volume = DUCKED_VOLUME;
       this.player.pause();
     }
 
@@ -543,7 +549,10 @@ export class AudiusProvider implements IMusicProvider {
     const gen = this.currentGeneration;
     const cmd = this.command(true);
 
-    if (positionMs !== undefined && positionMs > 0) {
+    if (
+      positionMs !== undefined &&
+      Math.abs((this.player.currentTime ?? 0) * 1000 - positionMs) > START_TOLERANCE_MS
+    ) {
       const targetSecs = Math.max(0, positionMs / 1000);
       try {
         await this.player.seekTo(targetSecs);
@@ -603,8 +612,16 @@ export class AudiusProvider implements IMusicProvider {
       this.confirmedTrack &&
       this.confirmedTrack.status !== 'error'
     ) {
-      this.command(true);
+      const cmd = this.command(true);
+      const { songId } = this.confirmedTrack;
       try {
+        const duration = this.player.duration ?? 0;
+        if (duration > 0 && (this.player.currentTime ?? 0) >= duration - 0.25) {
+          // Finished: play() alone would stay silent at the end.
+          await this.player.seekTo(0);
+          if (cmd !== this.commandSeq) return this.stillWanted(songId);
+          if (!this.player || !this.confirmedTrack) return false;
+        }
         this.player.play();
         this.confirmedTrack.status = 'playing';
         return true;
@@ -624,6 +641,18 @@ export class AudiusProvider implements IMusicProvider {
     } catch {
       return false;
     }
+  }
+
+  setDucked(ducked: boolean): void {
+    this.ducked = ducked;
+    if (!this.player) return;
+    try {
+      this.player.volume = ducked ? DUCKED_VOLUME : 1;
+    } catch {}
+  }
+
+  isRunning(): boolean {
+    return !!this.player && this.player.playing && !this.player.isBuffering;
   }
 
   async seek(positionMs: number): Promise<void> {

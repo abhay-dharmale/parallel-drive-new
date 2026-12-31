@@ -130,6 +130,72 @@ export function seekLeadMs(source: string | null | undefined): number {
 }
 
 /**
+ * How far a stopped player may sit from the shared position before it is
+ * moved there. Moving a native player while it is silent costs nothing
+ * heard, and every ms left over is heard as echo after the resume.
+ */
+export function alignToleranceMs(path: PlaybackPathKind): number {
+  return path === 'native' ? 40 : 600;
+}
+
+/**
+ * Notice given before a shared resume. When every car uses the native
+ * player it is sized to the link like a start; otherwise a receiver's
+ * player is unknown here and the slowest (YouTube) decides.
+ */
+export function resumeMarginMs(
+  allNative: boolean,
+  clockRttMs?: number | null,
+  jitterMs?: number | null
+): number {
+  return allNative ? Math.min(900, startMarginMs('native', 'native', clockRttMs, jitterMs)) : 900;
+}
+
+/** Behind by less than this after a stall: drift correction handles it. */
+const STALL_CATCH_UP_MS = 400;
+/** Longer than this, another car leads by now. */
+const STALL_MAX_MS = 15_000;
+
+export type StallDecision =
+  | { kind: 'send' }
+  | { kind: 'hold' }
+  | { kind: 'catch-up'; positionMs: number };
+
+/**
+ * Guards the leading phone's position ticks. If its own playback stalls
+ * (weak network, a phone call), its frozen position must not pull every
+ * other car back: it goes quiet, and rejoins where the group is.
+ */
+export class AuthorityStallGuard {
+  private last: { positionMs: number; atMs: number; key: string } | null = null;
+  private stalled = false;
+
+  /** `key` changes with every start, pause or seek the driver makes. */
+  read(now: { running: boolean; positionMs: number; nowMs: number; key: string }): StallDecision {
+    if (this.last && this.last.key !== now.key) {
+      this.last = null;
+      this.stalled = false;
+    }
+    if (!now.running) {
+      this.stalled = true;
+      return { kind: 'hold' };
+    }
+    const { last, stalled } = this;
+    this.stalled = false;
+    if (last && stalled) {
+      const gapMs = now.nowMs - last.atMs;
+      const groupMs = last.positionMs + gapMs;
+      if (gapMs <= STALL_MAX_MS && groupMs - now.positionMs > STALL_CATCH_UP_MS) {
+        this.last = { positionMs: groupMs, atMs: now.nowMs, key: now.key };
+        return { kind: 'catch-up', positionMs: groupMs };
+      }
+    }
+    this.last = { positionMs: now.positionMs, atMs: now.nowMs, key: now.key };
+    return { kind: 'send' };
+  }
+}
+
+/**
  * NTP-style clock offset estimator (PR #42, research item 3;
  * Jellyfin SyncPlay pattern). Keeps a sliding window of the last
  * 8 samples and picks the minimum-RTT one — the least-queued,
@@ -218,7 +284,9 @@ export type DriftAction =
   | { kind: 'nudge'; rate: number }
   | { kind: 'seek' };
 
-export const NATIVE_NUDGE_MIN_MS = 120;
+/** A nudge starts above this and runs on until the gap is really closed. */
+export const NATIVE_NUDGE_MIN_MS = 100;
+const NATIVE_NUDGE_STOP_MS = 30;
 export const NATIVE_SEEK_MS = 900;
 export const MAX_NUDGE_RATE_DELTA = 0.02;
 
@@ -237,6 +305,8 @@ export function driftCorrection(args: {
    * 2% nudge or a jitter-widened dead-band takes its time.
    */
   settling?: boolean;
+  /** A nudge is running: finish it instead of stopping at the edge. */
+  nudging?: boolean;
 }): DriftAction {
   const drift = args.signedDriftMs;
   if (!Number.isFinite(drift)) return { kind: 'none' };
@@ -268,13 +338,13 @@ export function driftCorrection(args: {
   // Native (Audius and Spotify tracks delegated to the native player).
   const seekMs = args.settling ? 600 : NATIVE_SEEK_MS;
   if (abs > seekMs) return { kind: 'seek' };
-  if (abs <= NATIVE_NUDGE_MIN_MS) return { kind: 'none' };
+  if (abs <= (args.nudging ? NATIVE_NUDGE_STOP_MS : NATIVE_NUDGE_MIN_MS)) return { kind: 'none' };
   // Rate proportional to drift, converging in ~20s (was ~45s: a
   // 900ms residue stayed clearly audible for most of a minute).
   // Still capped at 2% and pitch-corrected.
   const delta = Math.min(
     MAX_NUDGE_RATE_DELTA,
-    Math.max(0.004, abs / 20_000)
+    Math.max(0.015, abs / 20_000)
   );
   return { kind: 'nudge', rate: drift > 0 ? 1 + delta : 1 - delta };
 }

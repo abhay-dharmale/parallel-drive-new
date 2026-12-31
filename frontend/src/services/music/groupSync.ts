@@ -10,7 +10,7 @@
  *
  * Start policy (hybrid): the selector collects music_ready into a
  * ready-set keyed (eventId, userId). The group starts when every
- * expected member is ready (or has declined) OR the 7s hybrid
+ * expected member is ready (or has declined) OR the 4s hybrid
  * timeout from the invite passes, whichever first, with a minimum
  * of one ready member. Start happens exactly once per event; a
  * ready that arrives after the start is a targeted catch-up for
@@ -22,7 +22,7 @@
 import type { PlaybackPathKind } from './syncTiming';
 
 /** Hybrid start timeout: all-ready starts sooner, this bounds the wait. */
-export const GROUP_START_TIMEOUT_MS = 7_000;
+export const GROUP_START_TIMEOUT_MS = 4_000;
 /** Authority tick silence that triggers lease election. */
 export const AUTHORITY_SILENCE_MS = 5_000;
 /** Extra silence per election rank, so successors claim in order. */
@@ -93,6 +93,22 @@ export function createHandshake(
     targetPositionMs: null,
     catchUpAtMs: new Map(),
   };
+}
+
+/**
+ * Who a start waits for. A driver with no position for a minute is
+ * offline: they catch up when they return instead of holding everyone.
+ * No position yet (just joined, location off) still counts as here.
+ */
+export function presentReceiverIds(
+  roster: ReadonlyArray<{ userId: string; lastFixAt: number | null }>,
+  myUserId: string | undefined,
+  nowMs: number
+): string[] {
+  return roster
+    .filter((r) => r.userId && r.userId !== myUserId)
+    .filter((r) => r.lastFixAt === null || nowMs - r.lastFixAt <= HANDOVER_PRESENT_MS)
+    .map((r) => r.userId);
 }
 
 /** Every expected member has answered (ready or declined). */

@@ -171,6 +171,15 @@ class UnifiedMusicService {
     return provider.setRate ? provider.setRate(rate) : false;
   }
 
+  /** Every provider, so none stays quiet after a switch mid-prompt. */
+  setDucked(ducked: boolean): void {
+    for (const provider of this.providers.values()) provider.setDucked?.(ducked);
+  }
+
+  isRunning(): boolean {
+    return this.getActiveProvider().isRunning?.() ?? true;
+  }
+
   async getPosition(): Promise<number> {
     return this.getActiveProvider().getPosition();
   }

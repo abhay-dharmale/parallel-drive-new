@@ -68,6 +68,8 @@ import {
   scheduledFireDelayMs,
   scheduledPlayPositionMs,
   seekLeadMs,
+  alignToleranceMs,
+  AuthorityStallGuard,
   startLeadMs,
   SETTLING_WINDOW_MS,
   PlaybackPathKind,
@@ -186,6 +188,7 @@ import {
   HeldLease,
   shouldRepeatLeaseClaim,
   handoverSuccessor,
+  presentReceiverIds,
   handshakeTimeoutDecision,
   leaseClaimAcceptable,
   markStarted,
@@ -2039,6 +2042,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       lastClockSyncAtRef.current = Date.now();
       lastClockRttMsRef.current = best.rttMs;
       clockJitterMsRef.current = estimator.jitterMs();
+      sharedClockQuality = { rttMs: best.rttMs, jitterMs: clockJitterMsRef.current };
       logMusicSync('clock_synced', {
         rtt: best.rttMs,
         clockOffsetMs: best.offsetMs,
@@ -3225,15 +3229,14 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
 
       // Step 2: Selector (lease holder) collects music_ready into
       // the group ready-set (Phase 3A). Start is hybrid: all
-      // expected members answered (ready/declined) OR the 7s
+      // expected members answered (ready/declined) OR the 4s
       // timeout from the invite, min one ready, exactly once.
       // A ready after the start is a targeted catch-up for that
       // device only — never a group restart.
       const expectedReceiverIds = (): string[] => {
-        const others = participantsRef.current
-          .map((r) => r.userId)
-          .filter((id) => id && id !== userRef.current?.id);
-        if (others.length > 0) return others;
+        if (participantsRef.current.some((r) => r.userId && r.userId !== userRef.current?.id)) {
+          return presentReceiverIds(participantsRef.current, userRef.current?.id, Date.now());
+        }
         return partnerRef.current?.id ? [partnerRef.current.id] : [];
       };
 
@@ -3342,7 +3345,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               break;
             }
             if (musicRef.current.activeEventId !== eventId) return;
-            await new Promise((r) => setTimeout(r, 80));
+            await new Promise((r) => setTimeout(r, 25));
           }
           const active = audioService.getActiveTrack();
           if (!active || active.songId !== songId || active.status === 'error') {
@@ -3763,6 +3766,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             kind: 'start',
           };
 
+          // Joining mid-song: go to the place now, while silent, so only
+          // play() is left for the shared instant.
+          if (
+            receiverOwnPath === 'native' &&
+            delay > 100 &&
+            targetPositionMs > 0 &&
+            !musicRef.current.isPlaying
+          ) {
+            void audioService.seekAudio(targetPositionMs);
+          }
+
           scheduledStartTimerRef.current = setTimeout(async () => {
             scheduledStartTimerRef.current = null;
 
@@ -3962,6 +3976,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           signedDriftMs: signedDrift,
           jitterMs: clockJitterMsRef.current,
           settling,
+          nudging: rateNudgedRef.current,
         });
         const nowMs = Date.now();
         // Corrections may repeat faster while settling (start
@@ -4061,7 +4076,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           void (async () => {
             try {
               const localPos = await audioService.getPosition();
-              if (Math.abs(localPos - validPos) > 300) {
+              if (Math.abs(localPos - validPos) > Math.min(300, alignToleranceMs(playbackPathKind(activeTrack)))) {
                 await audioService.seekAudio(validPos);
               }
             } catch {
@@ -4140,7 +4155,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
         if (activeTrack && activeTrack.songId === p.songId && activeTrack.status !== 'error') {
           if (typeof p.positionMs === 'number' && isFinite(p.positionMs) && p.positionMs >= 0) {
             const currentPos = await audioService.getPosition();
-            if (Math.abs(currentPos - p.positionMs) > 600) {
+            if (Math.abs(currentPos - p.positionMs) > alignToleranceMs(playbackPathKind(activeTrack))) {
               await audioService.seekAudio(p.positionMs);
             }
             dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: p.positionMs } });
@@ -4274,7 +4289,11 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             );
             targetPos = p.positionMs + transit;
           }
-          await audioService.seekAudio(targetPos);
+          // Aim ahead by the seek's own latency, as drift correction does.
+          const lead = musicRef.current.isPlaying
+            ? seekLeadMs(nativeTrack.audioUrl ? 'audius' : nativeTrack.source)
+            : 0;
+          await audioService.seekAudio(targetPos + lead);
           dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: targetPos } });
           if (p.authorityUserId) {
             dispatch({ type: 'SET_TICK_AUTHORITY', payload: p.authorityUserId });
@@ -6657,6 +6676,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     }
 
     let cancelled = false;
+    const stallGuard = new AuthorityStallGuard();
     const sendTick = async () => {
       const ch = channelRef.current;
       const song = musicRef.current.currentSong;
@@ -6674,6 +6694,20 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       // targeted a position the authority had already passed.
       const positionServerTs =
         Math.round((readStartedAtMs + Date.now()) / 2) + clockOffsetMsRef.current;
+      // Alone, a stall simply continues where it stopped.
+      if (presentReceiverIds(participantsRef.current, authorityId, Date.now()).length > 0) {
+        const decision = stallGuard.read({
+          running: audioService.isRunning(),
+          positionMs,
+          nowMs: Date.now(),
+          key: `${eventId}:${musicRef.current.eventSeq}`,
+        });
+        if (decision.kind === 'catch-up') {
+          await audioService.seekAudio(decision.positionMs + seekLeadMs('audius'));
+          dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: decision.positionMs } });
+        }
+        if (decision.kind !== 'send') return;
+      }
       ch.send({
         type: 'broadcast',
         event: 'music_tick',
@@ -7838,8 +7872,12 @@ export async function broadcastRouteDecision(
 // Module-level mirror of the provider's clock offset so UI components
 // (MusicTab) can compute server timestamps for scheduled actions.
 let sharedClockOffsetMs = 0;
+let sharedClockQuality: { rttMs: number | null; jitterMs: number } = { rttMs: null, jitterMs: 0 };
 export function getClockOffsetMs(): number {
   return sharedClockOffsetMs;
+}
+export function getClockQuality(): { rttMs: number | null; jitterMs: number } {
+  return sharedClockQuality;
 }
 
 // ─── Pending music invite (late join) ─────────────────────────────────────

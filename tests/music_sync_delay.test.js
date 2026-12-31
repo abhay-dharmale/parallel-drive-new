@@ -122,6 +122,7 @@ test('music sync delay (device test 2026-12-27: ~2s apart)', async (t) => {
     const yt = readSrc('frontend/src/services/music/YouTubeProvider.ts');
     assert.ok(yt.includes('readStartedAtMs'), 'YouTube position anchored at read midpoint');
     const tab = readSrc('frontend/src/components/MusicTab.tsx');
-    assert.ok(tab.includes('resumeMarginMs = 900'), 'resume margin covers partner lead');
+    assert.ok(tab.includes('resumeMarginMs('), 'resume margin sized to the players');
+    assert.ok(sync.resumeMarginMs(false, null, 0) >= sync.startLeadMs('youtube') + 100, 'and covers the slowest lead');
   });
 });

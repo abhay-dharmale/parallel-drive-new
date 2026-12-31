@@ -148,4 +148,10 @@ export interface IMusicProvider {
    * provider cannot rate-nudge (YouTube WebView, Spotify Connect).
    */
   setRate?(rate: number): boolean;
+
+  /** Lower the volume while guidance is spoken. */
+  setDucked?(ducked: boolean): void;
+
+  /** Sound is really coming out (not buffering or interrupted). */
+  isRunning?(): boolean;
 }

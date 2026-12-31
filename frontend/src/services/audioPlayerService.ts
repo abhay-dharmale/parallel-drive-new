@@ -129,6 +129,15 @@ export async function seekAudio(positionMs: number): Promise<void> {
   return unifiedMusicService.seek(positionMs);
 }
 
+export function setDucked(ducked: boolean): void {
+  unifiedMusicService.setDucked(ducked);
+}
+
+/** False while the player is buffering or interrupted (a phone call). */
+export function isRunning(): boolean {
+  return unifiedMusicService.isRunning();
+}
+
 export async function getPosition(): Promise<number> {
   return unifiedMusicService.getPosition();
 }

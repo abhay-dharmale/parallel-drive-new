@@ -59,11 +59,11 @@ test('hybrid start: waits for all expected, starts on last ready', () => {
   assert.deepEqual([...decision.readyUserIds].sort(), [...EXPECTED].sort());
 });
 
-test('hybrid start: 7s timeout from invite starts with min 1 ready', () => {
+test('hybrid start: 4s timeout from invite starts with min 1 ready', () => {
   const hs = G.createHandshake('ev2', 1000, 'song1');
   assert.equal(G.recordReady(hs, ready(A), EXPECTED, 2000).kind, 'wait');
-  assert.equal(G.handshakeTimeoutDecision(hs, 7999).kind, 'wait');
-  const decision = G.handshakeTimeoutDecision(hs, 8000);
+  assert.equal(G.handshakeTimeoutDecision(hs, 4999).kind, 'wait');
+  const decision = G.handshakeTimeoutDecision(hs, 5000);
   assert.equal(decision.kind, 'start-group');
   assert.deepEqual(decision.readyUserIds, [A]);
   // A ready arriving after the deadline also triggers the start.
