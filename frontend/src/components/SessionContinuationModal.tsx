@@ -101,7 +101,7 @@ export default function SessionContinuationModal({
           <View style={styles.actions}>
             {canExtend && (
             <TouchableOpacity
-              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.primary, opacity: isHost || canStandInExtend ? 1 : 0.45 }]}
+              style={[styles.btn, styles.primaryBtn, { backgroundColor: colors.cobaltFill, opacity: isHost || canStandInExtend ? 1 : 0.45 }]}
               onPress={() => onDecision('keep_6h')}
               disabled={!isHost && !canStandInExtend}
               activeOpacity={0.8}

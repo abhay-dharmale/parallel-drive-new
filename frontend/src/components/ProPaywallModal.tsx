@@ -4,7 +4,7 @@
  * Parallel Drive Pro paywall (PR #43, approved 2026-12-19):
  * any one member pays, the whole group (up to 5) rides free. Trip Pass prepaid tiers
  * (3-day ₹79 / 1-week ₹149, top-ups stack, no auto-renew),
- * Monthly ₹149, Yearly ₹999.
+ * Monthly ₹249, Yearly ₹999.
  * Checkout is Razorpay web checkout (UPI/cards) opened in the
  * browser; Pro unlocks only after our server verifies payment.
  * Web plans are one payment — no auto-renew, no trial. If the
@@ -282,7 +282,7 @@ export default function ProPaywallModal({
               style={[
                 styles.purchaseBtn,
                 {
-                  backgroundColor: canBuy ? colors.cobalt : colors.surfaceContainerHigh,
+                  backgroundColor: canBuy ? colors.cobaltFill : colors.surfaceContainerHigh,
                   opacity: loading ? 0.7 : 1,
                 },
               ]}

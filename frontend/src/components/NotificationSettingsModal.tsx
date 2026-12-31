@@ -439,7 +439,7 @@ export default function NotificationSettingsModal({
             style={[
               styles.doneBtn,
               {
-                backgroundColor: colors.primary,
+                backgroundColor: colors.cobaltFill,
                 marginBottom: Math.max(insets.bottom, Spacing.md),
               },
             ]}

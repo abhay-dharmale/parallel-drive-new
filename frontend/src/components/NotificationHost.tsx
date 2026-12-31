@@ -200,7 +200,7 @@ export default function NotificationHost(): React.ReactElement | null {
                   style={[
                     styles.actionBtn,
                     isPrimaryAction && {
-                      backgroundColor: isDestructive ? colors.error : colors.primary,
+                      backgroundColor: isDestructive ? colors.error : colors.cobaltFill,
                     },
                     !isPrimaryAction && {
                       backgroundColor: isDark

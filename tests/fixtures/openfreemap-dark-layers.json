@@ -1,0 +1,739 @@
+{
+ "note": "Layer ids, types and paint of https://tiles.openfreemap.org/styles/dark, 2026-12-31",
+ "layers": [
+  {
+   "id": "background",
+   "type": "background",
+   "paint": {
+    "background-color": "rgb(12,12,12)"
+   }
+  },
+  {
+   "id": "water",
+   "type": "fill",
+   "paint": {
+    "fill-antialias": false,
+    "fill-color": "rgb(27 ,27 ,29)"
+   }
+  },
+  {
+   "id": "landcover_ice_shelf",
+   "type": "fill",
+   "paint": {
+    "fill-color": "rgb(12,12,12)",
+    "fill-opacity": 0.7
+   }
+  },
+  {
+   "id": "landcover_glacier",
+   "type": "fill",
+   "paint": {
+    "fill-color": "hsl(0,1%,2%)",
+    "fill-opacity": [
+     "interpolate",
+     [
+      "linear"
+     ],
+     [
+      "zoom"
+     ],
+     0,
+     1,
+     8,
+     0.5
+    ]
+   }
+  },
+  {
+   "id": "landuse_residential",
+   "type": "fill",
+   "paint": {
+    "fill-color": "hsl(0,2%,5%)",
+    "fill-opacity": 0.4
+   }
+  },
+  {
+   "id": "landcover_wood",
+   "type": "fill",
+   "paint": {
+    "fill-color": "rgb(32,32,32)",
+    "fill-opacity": [
+     "interpolate",
+     [
+      "exponential",
+      0.3
+     ],
+     [
+      "zoom"
+     ],
+     8,
+     0,
+     10,
+     0.8,
+     13,
+     0.4
+    ],
+    "fill-pattern": "wood-pattern",
+    "fill-translate": [
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "id": "landuse_park",
+   "type": "fill",
+   "paint": {
+    "fill-color": "rgb(32,32,32)"
+   }
+  },
+  {
+   "id": "waterway",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(27 ,27 ,29)"
+   }
+  },
+  {
+   "id": "water_name",
+   "type": "symbol",
+   "paint": {
+    "text-color": "hsla(0,0%,0%,0.7)",
+    "text-halo-color": "hsl(0,0%,27%)"
+   }
+  },
+  {
+   "id": "building",
+   "type": "fill",
+   "paint": {
+    "fill-antialias": true,
+    "fill-color": "rgb(10,10,10)",
+    "fill-outline-color": "rgb(27 ,27 ,29)"
+   }
+  },
+  {
+   "id": "aeroway-taxiway",
+   "type": "line",
+   "paint": {
+    "line-color": "#181818",
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.55
+     ],
+     [
+      "zoom"
+     ],
+     13,
+     1.8,
+     20,
+     20
+    ]
+   }
+  },
+  {
+   "id": "aeroway-runway-casing",
+   "type": "line",
+   "paint": {
+    "line-color": "rgba(60,60,60,0.8)",
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.5
+     ],
+     [
+      "zoom"
+     ],
+     11,
+     5,
+     17,
+     55
+    ]
+   }
+  },
+  {
+   "id": "aeroway-area",
+   "type": "fill",
+   "paint": {
+    "fill-color": "#000",
+    "fill-opacity": 1
+   }
+  },
+  {
+   "id": "aeroway-runway",
+   "type": "line",
+   "paint": {
+    "line-color": "#000",
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.5
+     ],
+     [
+      "zoom"
+     ],
+     11,
+     4,
+     17,
+     50
+    ]
+   }
+  },
+  {
+   "id": "road_area_pier",
+   "type": "fill",
+   "paint": {
+    "fill-antialias": true,
+    "fill-color": "rgb(12,12,12)"
+   }
+  },
+  {
+   "id": "road_pier",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(12,12,12)",
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.2
+     ],
+     [
+      "zoom"
+     ],
+     15,
+     1,
+     17,
+     4
+    ]
+   }
+  },
+  {
+   "id": "highway_path",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(27 ,27 ,29)",
+    "line-dasharray": [
+     1.5,
+     1.5
+    ],
+    "line-opacity": 0.9,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.2
+     ],
+     [
+      "zoom"
+     ],
+     13,
+     1,
+     20,
+     10
+    ]
+   }
+  },
+  {
+   "id": "highway_minor",
+   "type": "line",
+   "paint": {
+    "line-color": "#181818",
+    "line-opacity": 0.9,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.55
+     ],
+     [
+      "zoom"
+     ],
+     13,
+     1.8,
+     20,
+     20
+    ]
+   }
+  },
+  {
+   "id": "highway_major_casing",
+   "type": "line",
+   "paint": {
+    "line-color": "rgba(60,60,60,0.8)",
+    "line-dasharray": [
+     12,
+     0
+    ],
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.3
+     ],
+     [
+      "zoom"
+     ],
+     10,
+     3,
+     20,
+     23
+    ]
+   }
+  },
+  {
+   "id": "highway_major_inner",
+   "type": "line",
+   "paint": {
+    "line-color": "hsl(0,0%,7%)",
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.3
+     ],
+     [
+      "zoom"
+     ],
+     10,
+     2,
+     20,
+     20
+    ]
+   }
+  },
+  {
+   "id": "highway_major_subtle",
+   "type": "line",
+   "paint": {
+    "line-color": "#2a2a2a",
+    "line-width": [
+     "interpolate",
+     [
+      "linear"
+     ],
+     [
+      "zoom"
+     ],
+     6,
+     0,
+     8,
+     2
+    ]
+   }
+  },
+  {
+   "id": "highway_motorway_casing",
+   "type": "line",
+   "paint": {
+    "line-color": "rgba(60,60,60,0.8)",
+    "line-dasharray": [
+     2,
+     0
+    ],
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.4
+     ],
+     [
+      "zoom"
+     ],
+     5.8,
+     0,
+     6,
+     3,
+     20,
+     40
+    ]
+   }
+  },
+  {
+   "id": "highway_motorway_inner",
+   "type": "line",
+   "paint": {
+    "line-color": [
+     "interpolate",
+     [
+      "linear"
+     ],
+     [
+      "zoom"
+     ],
+     5.8,
+     "hsla(0,0%,85%,0.53)",
+     6,
+     "#000"
+    ],
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.4
+     ],
+     [
+      "zoom"
+     ],
+     4,
+     2,
+     6,
+     1.3,
+     20,
+     30
+    ]
+   }
+  },
+  {
+   "id": "road_oneway",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.5
+   }
+  },
+  {
+   "id": "road_oneway_opposite",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.5
+   }
+  },
+  {
+   "id": "highway_motorway_subtle",
+   "type": "line",
+   "paint": {
+    "line-color": "#181818",
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.4
+     ],
+     [
+      "zoom"
+     ],
+     4,
+     2,
+     6,
+     1.3
+    ]
+   }
+  },
+  {
+   "id": "railway_transit",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(35,35,35)",
+    "line-width": 3
+   }
+  },
+  {
+   "id": "railway_transit_dashline",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(12,12,12)",
+    "line-dasharray": [
+     3,
+     3
+    ],
+    "line-width": 2
+   }
+  },
+  {
+   "id": "railway_minor",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(35,35,35)",
+    "line-width": 3
+   }
+  },
+  {
+   "id": "railway_minor_dashline",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(12,12,12)",
+    "line-dasharray": [
+     3,
+     3
+    ],
+    "line-width": 2
+   }
+  },
+  {
+   "id": "railway",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(35,35,35)",
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.3
+     ],
+     [
+      "zoom"
+     ],
+     16,
+     3,
+     20,
+     7
+    ]
+   }
+  },
+  {
+   "id": "railway_dashline",
+   "type": "line",
+   "paint": {
+    "line-color": "rgb(12,12,12)",
+    "line-dasharray": [
+     3,
+     3
+    ],
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.3
+     ],
+     [
+      "zoom"
+     ],
+     16,
+     2,
+     20,
+     6
+    ]
+   }
+  },
+  {
+   "id": "highway_name_other",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgba(80, 78, 78, 1)",
+    "text-halo-blur": 0,
+    "text-halo-color": "rgba(0, 0, 0, 1)",
+    "text-halo-width": 1,
+    "text-translate": [
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "id": "highway_name_motorway",
+   "type": "symbol",
+   "paint": {
+    "text-color": "hsl(0,0%,37%)",
+    "text-translate": [
+     0,
+     2
+    ]
+   }
+  },
+  {
+   "id": "boundary_state",
+   "type": "line",
+   "paint": {
+    "line-blur": 0.4,
+    "line-color": "hsl(0,0%,21%)",
+    "line-dasharray": [
+     2,
+     2
+    ],
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.3
+     ],
+     [
+      "zoom"
+     ],
+     3,
+     1,
+     22,
+     15
+    ]
+   }
+  },
+  {
+   "id": "boundary_country_z0-4",
+   "type": "line",
+   "paint": {
+    "line-blur": [
+     "interpolate",
+     [
+      "linear"
+     ],
+     [
+      "zoom"
+     ],
+     0,
+     0.4,
+     22,
+     4
+    ],
+    "line-color": "hsl(0,0%,23%)",
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.1
+     ],
+     [
+      "zoom"
+     ],
+     3,
+     1,
+     22,
+     20
+    ]
+   }
+  },
+  {
+   "id": "boundary_country_z5-",
+   "type": "line",
+   "paint": {
+    "line-blur": [
+     "interpolate",
+     [
+      "linear"
+     ],
+     [
+      "zoom"
+     ],
+     0,
+     0.4,
+     22,
+     4
+    ],
+    "line-color": "hsl(0,0%,23%)",
+    "line-opacity": 1,
+    "line-width": [
+     "interpolate",
+     [
+      "exponential",
+      1.1
+     ],
+     [
+      "zoom"
+     ],
+     3,
+     1,
+     22,
+     20
+    ]
+   }
+  },
+  {
+   "id": "place_other",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_suburb",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_village",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.7,
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_town",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.7,
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_city",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.7,
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_city_large",
+   "type": "symbol",
+   "paint": {
+    "icon-opacity": 0.7,
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_state",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-blur": 1,
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1
+   }
+  },
+  {
+   "id": "place_country_other",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1.4
+   }
+  },
+  {
+   "id": "place_country_minor",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1.4
+   }
+  },
+  {
+   "id": "place_country_major",
+   "type": "symbol",
+   "paint": {
+    "text-color": "rgb(101,101,101)",
+    "text-halo-color": "rgba(0,0,0,0.7)",
+    "text-halo-width": 1.4
+   }
+  }
+ ]
+}

@@ -4,7 +4,7 @@ Web checkout for Parallel Drive Pro on the GitHub build: the app
 creates an order on the backend, Razorpay Checkout.js collects the
 payment on a hosted page, and only the signed webhook grants Pro.
 Plans (one payment each, no auto-renew, no trial; days stack):
-Trip 3-day ₹79 · Trip 1-week ₹149 · Monthly ₹149 (30 days) ·
+Trip 3-day ₹79 · Trip 1-week ₹149 · Monthly ₹249 (30 days) ·
 Yearly ₹999 (365 days). The partner always rides free.
 
 **Nothing here is live until the env vars below are set.** With no

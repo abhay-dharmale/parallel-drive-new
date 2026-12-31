@@ -11,7 +11,14 @@ import { useTheme } from '../utils/theme';
 import { BorderRadius, Shadows } from '../utils/tokens';
 import AppIcon from './AppIcon';
 import { useTapGuard } from '../hooks/useTapGuard';
-import { loadNavyDarkMapStyle, type MapStyleSpec } from '../utils/darkMapStyle';
+import {
+  loadNavyDarkMapStyle,
+  navyDarkMapStyleNow,
+  type MapStyleSpec,
+} from '../utils/darkMapStyle';
+
+// A drive can start in a dead spot: keep trying for the navy map.
+const NAVY_RETRY_MS = 30_000;
 
 // ── Basemap styles ──────────────────────────────────────────────────
 // OpenFreeMap style options. The app theme decides by default
@@ -117,15 +124,22 @@ export function useMapStyle(isDark: boolean): {
   // Dark = navy recoloured style (mockup 3), fetched once per
   // session; until it lands (or if it fails) the stock dark URL
   // is used, so the map never waits on this.
-  const [navyDark, setNavyDark] = useState<MapStyleSpec | null>(null);
+  const [navyDark, setNavyDark] = useState<MapStyleSpec | null>(navyDarkMapStyleNow);
   useEffect(() => {
     if (activeMapStyle.id !== 'dark' || navyDark) return;
     let alive = true;
-    loadNavyDarkMapStyle().then((style) => {
-      if (alive && style) setNavyDark(style);
-    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tryLoad = () => {
+      void loadNavyDarkMapStyle().then((style) => {
+        if (!alive) return;
+        if (style) setNavyDark(style);
+        else timer = setTimeout(tryLoad, NAVY_RETRY_MS);
+      });
+    };
+    tryLoad();
     return () => {
       alive = false;
+      if (timer) clearTimeout(timer);
     };
   }, [activeMapStyle.id, navyDark]);
   return {

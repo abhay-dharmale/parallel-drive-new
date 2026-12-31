@@ -59,7 +59,7 @@ test('2. far apart sends far fewer live position messages', () => {
 
 test('3. privacy label says only what is true', () => {
   const modal = readSrc('frontend/src/components/PrivacyDisclosureModal.tsx');
-  assert.ok(modal.includes('SHARED ONLY WITH YOUR GROUP'));
+  assert.ok(modal.includes('YOUR GROUP SEES YOUR LOCATION'));
   assert.ok(!modal.includes('ENCRYPTED & PRIVATE'));
 });
 

@@ -319,7 +319,7 @@ export default function RootNavigator(): React.ReactElement {
           {recoveryError}
         </Text>
         <TouchableOpacity
-          style={[styles.actionButton, { backgroundColor: colors.primary }]}
+          style={[styles.actionButton, { backgroundColor: colors.cobaltFill }]}
           onPress={() => {
             retryRecovery().catch(console.warn);
           }}

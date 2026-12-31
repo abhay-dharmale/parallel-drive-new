@@ -66,7 +66,7 @@ export const PRO_CATALOGUE: readonly ProCatalogueEntry[] = [
     title: 'Monthly',
     kind: 'auto-renew',
     days: 30,
-    indiaPriceInr: 149,
+    indiaPriceInr: 249,
     periodLabel: 'per month, cancel anytime',
   },
   {

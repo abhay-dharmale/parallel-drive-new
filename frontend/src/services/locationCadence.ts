@@ -83,12 +83,17 @@ export function locationCadence(input: CadenceInputs): Cadence {
     minDisplacementM = 200;
   }
 
-  if (!input.screenOn && !input.meeting) {
+  // Moving and far: 8 s in every state. Doubling it made the
+  // background task, which gets a fix every 10 s, skip every other
+  // one: 20 s apart, past the 15 s "live" limit.
+  const farMoving = !input.meeting && !parked && !near;
+
+  if (!input.screenOn && !input.meeting && !farMoving) {
     // Screen off: partner is glancing, not watching the puck glide.
     minIntervalMs = Math.min(CADENCE_CEILING_MS, minIntervalMs * 2);
     minDisplacementM *= 1.5;
   }
-  if (input.quality !== 'live' && !input.meeting) {
+  if (input.quality !== 'live' && !input.meeting && !farMoving) {
     // Weak/offline link: fewer, larger-value sends; latest-wins.
     minIntervalMs = Math.min(CADENCE_CEILING_MS, Math.round(minIntervalMs * 1.5));
   }

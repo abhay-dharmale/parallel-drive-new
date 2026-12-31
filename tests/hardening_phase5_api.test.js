@@ -97,7 +97,7 @@ const captured = (extra = {}, event = 'payment.captured') => ({
 test('T-176: exact prices, client amount ignored, sign-in needed, 10 a minute', async (t) => {
   useEnv(t, LIVE);
   const s = await start(t);
-  for (const [plan, paise] of [['trip_3d', 7900], ['trip_1w', 14900], ['monthly', 14900], ['yearly', 99900]]) {
+  for (const [plan, paise] of [['trip_3d', 7900], ['trip_1w', 14900], ['monthly', 24900], ['yearly', 99900]]) {
     const r = await s.req('POST', '/pay/order', { user: U(1), body: { plan, amount: 1, amountPaise: 1 } });
     assert.equal(r.status, 200);
     assert.equal(r.json.amountPaise, paise);

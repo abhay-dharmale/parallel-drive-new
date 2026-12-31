@@ -9,7 +9,7 @@ const { readSrc } = require('./helpers/harness');
 const DB = `pd_t5_${process.pid}`;
 const DAY = 86400000;
 const q = (sql) => run(DB, sql);
-const PRICE = { trip_3d: [7900, 3], trip_1w: [14900, 7], monthly: [14900, 30], yearly: [99900, 365] };
+const PRICE = { trip_3d: [7900, 3], trip_1w: [14900, 7], monthly: [24900, 30], yearly: [99900, 365] };
 let n = 0;
 const user = () => `00000000-0000-4000-8000-${String(++n).padStart(12, '0')}`;
 const hasEnv = () => q(`select count(*) from information_schema.columns where table_name='razorpay_orders' and column_name='environment'`);
@@ -70,7 +70,7 @@ test('Phase 5 money', { skip }, async (t) => {
       assert.equal((await row(old)).environment, 'test');
       assert.ok(Math.abs((await row(old)).expires_at_ms - (t0 + 20 * DAY)) < 5000, 'days kept in test mode');
       assert.equal(await liveDays(playUser, t0), 90);
-      await refund(oldPay, 'monthly', 14900);
+      await refund(oldPay, 'monthly', 24900);
       assert.equal((await row(old)).is_pro, false);
     });
 
@@ -123,11 +123,11 @@ test('Phase 5 money', { skip }, async (t) => {
     await t.test('T-185: full, partial, repeated and over-refund', async () => {
       const u = user();
       const p = await buy(u, 'monthly');
-      await refund(p, 'monthly', 7450, Date.now(), 'rfnd_half');
-      await refund(p, 'monthly', 7450, Date.now(), 'rfnd_half');
+      await refund(p, 'monthly', 12450, Date.now(), 'rfnd_half');
+      await refund(p, 'monthly', 12450, Date.now(), 'rfnd_half');
       assert.ok(Math.abs((await liveDays(u)) - 15) < 0.01);
       const q2 = await buy(u, 'trip_1w');
-      await refund(p, 'monthly', 14900);
+      await refund(p, 'monthly', 24900);
       assert.ok(Math.abs((await liveDays(u)) - 7) < 0.01, 'over-refund stops at that payment');
       await refund(q2, 'trip_1w', 14900);
       assert.equal(await liveDays(u), 0);
@@ -144,12 +144,12 @@ test('Phase 5 money', { skip }, async (t) => {
     await t.test('T-185: a refund that arrives before the payment counts by its size', async () => {
       const u = user();
       const o = await order(u, 'monthly', 'live');
-      await refund('pay_early', 'monthly', 1490);
+      await refund('pay_early', 'monthly', 2490);
       await capture('pay_early', o, u, 'monthly', 'live');
       assert.ok(Math.abs((await liveDays(u)) - 27) < 0.01, String(await liveDays(u)));
       const v = user();
       const ov = await order(v, 'monthly', 'live');
-      await refund('pay_early2', 'monthly', 14900);
+      await refund('pay_early2', 'monthly', 24900);
       assert.equal(await capture('pay_early2', ov, v, 'monthly', 'live'), 'refunded');
       assert.equal(await liveDays(v), 0);
     });

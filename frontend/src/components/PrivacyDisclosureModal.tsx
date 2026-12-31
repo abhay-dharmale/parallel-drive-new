@@ -66,7 +66,7 @@ export default function PrivacyDisclosureModal({
               ]}
             >
               <Text style={[styles.badgeText, { color: colors.primary }]}>
-                SHARED ONLY WITH YOUR GROUP
+                YOUR GROUP SEES YOUR LOCATION
               </Text>
             </View>
             <Text style={[styles.title, { color: colors.onSurface }]}>
@@ -148,7 +148,7 @@ export default function PrivacyDisclosureModal({
 
           {/* Acknowledge Button */}
           <TouchableOpacity
-            style={[styles.acknowledgeBtn, { backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
+            style={[styles.acknowledgeBtn, { backgroundColor: colors.cobaltFill, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}
             onPress={onAcknowledge}
             activeOpacity={0.85}
             accessibilityRole="button"

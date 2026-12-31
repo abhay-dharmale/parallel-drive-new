@@ -95,8 +95,13 @@ test('PR #42 low-network top-4', async (t) => {
     assert.equal(cad.locationCadence(base).minIntervalMs, 8000);
     assert.equal(cad.locationCadence({ ...base, speedMps: 0 }).minIntervalMs, 15000);
     // Screen off / weak link stretch, ceiling respected, meet immune.
-    assert.equal(cad.locationCadence({ ...base, screenOn: false }).minIntervalMs, 15000);
-    assert.equal(cad.locationCadence({ ...base, quality: 'weak' }).minIntervalMs, 12000);
+    const mid = { ...base, partnerGapM: 1500 };
+    assert.equal(cad.locationCadence({ ...mid, screenOn: false }).minIntervalMs, 8000);
+    assert.equal(cad.locationCadence({ ...mid, quality: 'weak' }).minIntervalMs, 6000);
+    // Far is already sparse: its 200 m gate no longer covers for a
+    // longer timer, so it stays at 8 s (delta audit 2026-12-31).
+    assert.equal(cad.locationCadence({ ...base, screenOn: false }).minIntervalMs, 8000);
+    assert.equal(cad.locationCadence({ ...base, quality: 'weak' }).minIntervalMs, 8000);
     assert.equal(
       cad.locationCadence({ ...base, meeting: true, screenOn: false, quality: 'offline' })
         .minIntervalMs,

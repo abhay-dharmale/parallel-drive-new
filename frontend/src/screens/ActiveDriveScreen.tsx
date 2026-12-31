@@ -3360,7 +3360,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                     setNavMinimized(false);
                   }}
-                  style={[styles.navMinimizedBanner, { backgroundColor: colors.cobalt }]}
+                  style={[styles.navMinimizedBanner, { backgroundColor: colors.cobaltFill }]}
                   activeOpacity={0.85}
                   accessibilityRole="button"
                   accessibilityLabel="Tap to expand full-screen navigation"
@@ -3824,7 +3824,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <TouchableOpacity
                     hitSlop={PILL_SLOP}
                     onPress={handleShareInvite}
-                    style={[styles.sharePillBtn, { backgroundColor: colors.cobalt }]}
+                    style={[styles.sharePillBtn, { backgroundColor: colors.cobaltFill }]}
                     accessibilityRole="button"
                     accessibilityLabel="Share code"
                   >
