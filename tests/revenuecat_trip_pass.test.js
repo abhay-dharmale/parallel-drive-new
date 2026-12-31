@@ -38,7 +38,7 @@ test('catalogue matches approved prices and console IDs', () => {
   assert.equal(byId.trip_1w.indiaPriceInr, 149);
   assert.equal(byId.trip_1w.kind, 'prepaid');
   assert.equal(byId.trip_1w.basePlanId, 'trip-1week');
-  assert.equal(byId.monthly.indiaPriceInr, 149);
+  assert.equal(byId.monthly.indiaPriceInr, 249);
   assert.equal(byId.monthly.kind, 'auto-renew');
   assert.equal(byId.yearly.indiaPriceInr, 999);
   assert.equal(byId.yearly.trialDays, 7);

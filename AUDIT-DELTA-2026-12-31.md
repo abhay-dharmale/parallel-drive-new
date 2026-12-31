@@ -29,7 +29,7 @@ Fix 1 also changed an older test that expected the 15 s and 12 s timers.
 |---|---|
 | No automatic dark | Works. Partner joined in light mode, app stayed light (emulator) |
 | Fewer sends when far apart | Works with the app open. Close and meeting are unchanged. Needed fix 1 |
-| "Shared only with your group" | Shown. See question 1 |
+| "Your group sees your location" | Shown (label changed 2026-12-31, question 1) |
 | Blue main, sage rest | Works after fix 4. Contrast: sage 11.4 light, 12.1 dark; blue 6.5 light, 5.0 dark |
 | Driver rows, dark button, navy map | Works after fixes 2 and 3 |
 
@@ -140,6 +140,6 @@ Full list: `docs/device-test-script.md`.
 
 ## 9. Questions for you
 
-1. **Change the label "Shared only with your group"?** The same sheet says your start point goes to public routing servers, so "only" is not fully true. I suggest "Your group sees your location".
-2. **Is Monthly meant to cost the same as 1 week?** Both are ₹149, in the app and on the website, so nobody has a reason to buy the week.
+1. ~~Change the label?~~ Done 2026-12-31: badge now reads "Your group sees your location".
+2. ~~Monthly same price as 1 week?~~ Done 2026-12-31: Monthly raised to ₹249 (app, backend server amount, website, docs, tests); 1 week stays ₹149, 3 days ₹79, Yearly ₹999.
 3. **When will the Terms page be written?** Needed before live payments, not for this build.

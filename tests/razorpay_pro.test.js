@@ -55,7 +55,7 @@ test('plan allowlist: exact paise + days, unknown plans rejected', () => {
   assert.equal(rz.razorpayPlan('trip_3d').days, 3);
   assert.equal(rz.razorpayPlan('trip_1w').amountPaise, 14900);
   assert.equal(rz.razorpayPlan('trip_1w').days, 7);
-  assert.equal(rz.razorpayPlan('monthly').amountPaise, 14900);
+  assert.equal(rz.razorpayPlan('monthly').amountPaise, 24900);
   assert.equal(rz.razorpayPlan('monthly').days, 30);
   assert.equal(rz.razorpayPlan('yearly').amountPaise, 99900);
   assert.equal(rz.razorpayPlan('yearly').days, 365);

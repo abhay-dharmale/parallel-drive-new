@@ -12,7 +12,7 @@
  * Approved design (2026-12-19): any one member pays, the whole group (up to 5) rides free.
  * One Play subscription product `pro`, four base plans:
  * Trip Pass 3-day ₹79 / 1-week ₹149 (prepaid, top-ups stack),
- * Monthly ₹149, Yearly ₹999 with 7-day trial (auto-renew).
+ * Monthly ₹249, Yearly ₹999 with 7-day trial (auto-renew).
  * Catalogue + date mapping live in utils/tripPass.ts; console IDs
  * there must match Play Console / RevenueCat exactly (checklist:
  * research_notes/revenuecat-console-checklist.md).

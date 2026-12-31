@@ -66,7 +66,7 @@ export default function PrivacyDisclosureModal({
               ]}
             >
               <Text style={[styles.badgeText, { color: colors.primary }]}>
-                SHARED ONLY WITH YOUR GROUP
+                YOUR GROUP SEES YOUR LOCATION
               </Text>
             </View>
             <Text style={[styles.title, { color: colors.onSurface }]}>

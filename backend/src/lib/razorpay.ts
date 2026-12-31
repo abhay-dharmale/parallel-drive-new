@@ -29,7 +29,7 @@ export interface RazorpayPlan {
 export const RAZORPAY_PLANS: Readonly<Record<RazorpayPlanId, RazorpayPlan>> = {
   trip_3d: { planId: 'trip_3d', title: 'Trip Pass · 3 days', amountPaise: 7900, days: 3 },
   trip_1w: { planId: 'trip_1w', title: 'Trip Pass · 1 week', amountPaise: 14900, days: 7 },
-  monthly: { planId: 'monthly', title: 'Monthly', amountPaise: 14900, days: 30 },
+  monthly: { planId: 'monthly', title: 'Monthly', amountPaise: 24900, days: 30 },
   yearly: { planId: 'yearly', title: 'Yearly', amountPaise: 99900, days: 365 },
 };
 
