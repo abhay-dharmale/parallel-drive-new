@@ -21,7 +21,6 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
-import * as Speech from 'expo-speech';
 import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/RootNavigator';
@@ -168,25 +167,24 @@ import {
 } from '../utils/routeProposalMatch';
 import { changeDestination } from '../services/destinationSave';
 import { hasArrived, nextOffRouteSamples, OFF_ROUTE_M } from '../utils/navProgress';
+import {
+  formatNavDistance,
+  guidanceView,
+  navNotificationLine,
+  nextPrompt,
+} from '../utils/navGuidance';
+import {
+  loadVoiceGuidance,
+  saveVoiceGuidance,
+  speakGuidance,
+  stopGuidance,
+} from '../services/navSpeech';
+import { setDriveNavigationLine } from '../services/driveNotificationService';
+import { useKeepAwakeWhile } from '../hooks/useKeepAwakeWhile';
 
-function formatNavDistance(meters: number): string {
-  if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
-  if (meters >= 100) return `${Math.round(meters / 10) * 10} m`;
-  return `${Math.max(0, Math.round(meters))} m`;
-}
+/** Guidance gets a position every second; this long without one is a loss. */
+const GPS_LOST_MS = 10_000;
 
-function getManeuverIconName(type?: string, modifier?: string): IconName {
-  const t = (type || '').toLowerCase();
-  const m = (modifier || '').toLowerCase();
-  if (t.includes('roundabout')) return 'roundabout';
-  if (t.includes('uturn') || m.includes('uturn') || m === 'u turn') return 'u-turn';
-  if (m.includes('sharp left') || m.includes('left') || t.includes('left')) return 'turn-left';
-  if (m.includes('sharp right') || m.includes('right') || t.includes('right')) return 'turn-right';
-  if (m.includes('slight left') || m.includes('keep left')) return 'keep-left';
-  if (m.includes('slight right') || m.includes('keep right')) return 'keep-right';
-  if (t.includes('arrive') || t.includes('destination')) return 'finish-flag';
-  return 'go-straight';
-}
 import {
   fetchDrivingRoute,
   hasMovedMaterially,
@@ -534,9 +532,13 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   // tilted the camera and showed step 0 of a constantly re-fetched route).
   const [navProgress, setNavProgress] = useState<RouteProgress | null>(null);
   const [navArrived, setNavArrived] = useState(false);
+  const [navOffRoute, setNavOffRoute] = useState(false);
   const [navVoiceEnabled, setNavVoiceEnabled] = useState(true);
-  const navSpokenStepRef = useRef<number>(-1);
-  const navAnnouncedStepRef = useRef<number>(-1);
+  useEffect(() => {
+    void loadVoiceGuidance().then(setNavVoiceEnabled);
+  }, []);
+  useKeepAwakeWhile(isNavigating && !navArrived && appActive, 'pd-navigation');
+  const navSpokenRef = useRef({ far: -1, near: -1 });
   const offRouteSamplesRef = useRef(0);
   const rerouteSpokenRef = useRef(false);
   const navAlongRef = useRef(0);
@@ -625,7 +627,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     return () => {
       if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
       // Queued voice must not speak after leaving the drive (L6).
-      Speech.stop();
+      stopGuidance();
     };
   }, []);
 
@@ -1037,7 +1039,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
     // Nothing meet/nav-related outlives the drive (case #11).
     cancelPendingRouteRequest();
-    Speech.stop();
+    stopGuidance();
     void clearJourneyIntent();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
     // Notification dies with the tap, not after cleanup.
@@ -1108,7 +1110,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const leavingName = appState.user?.displayName || 'Driver';
     const leavingUserId = appState.user?.id;
     cancelPendingRouteRequest();
-    Speech.stop();
+    stopGuidance();
     void clearJourneyIntent();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
     dismissDriveNotification();
@@ -1184,7 +1186,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   // Returns the fetch promise so "Keep New Route" can await one
   // fresh alternatives fetch and retry matching before giving up.
-  const fetchRouteNow = useCallback((): Promise<RouteResult | null> => {
+  const fetchRouteNow = useCallback((quick = false): Promise<RouteResult | null> => {
     const loc = routeFetchInputsRef.current.myLocation;
     const dest = routeFetchInputsRef.current.myDestination;
     if (!loc || !dest) return Promise.resolve(null);
@@ -1199,7 +1201,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     return fetchDrivingRoute(
       loc,
       { latitude: dest.lat, longitude: dest.lng },
-      { purpose: 'destination' }
+      { purpose: 'destination', quick }
     )
       .then((res) => {
         if (generation !== myRouteGenerationRef.current) return null;
@@ -1730,8 +1732,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (!tapGuard.tryAcquire('start-navigation', 800)) return;
     navStartGuardRef.current = true;
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    navSpokenStepRef.current = -1;
-    navAnnouncedStepRef.current = -1;
+    navSpokenRef.current = { far: -1, near: -1 };
+    setNavOffRoute(false);
     offRouteSamplesRef.current = 0;
     navArrivedRef.current = false;
     setNavArrived(false);
@@ -1740,10 +1742,10 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     setNavMinimized(false);
     locationService.setNavigationMode(true);
     if (navVoiceEnabled) {
-      const firstRealStep = activeSteps.find((s) => s.maneuver?.type !== 'depart') ?? activeSteps[0];
+      // How to set off. The first turn is announced on approach.
+      const firstRealStep = activeSteps[0];
       if (firstRealStep?.maneuver?.instruction) {
-        Speech.stop();
-        Speech.speak(firstRealStep.maneuver.instruction, { language: 'en', rate: 1.0 });
+        speakGuidance(firstRealStep.maneuver.instruction);
       }
     }
     if (channel && othersToTell && appState.user) {
@@ -1756,7 +1758,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       // Second tap before the button is gone: already announced.
       if (!navStartGuardRef.current) return;
       LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-      Speech.stop();
+      stopGuidance();
+      setNavOffRoute(false);
       locationService.setNavigationMode(false);
       navStartGuardRef.current = false;
       setIsNavigating(false);
@@ -1823,21 +1826,19 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (consequence === 'stop') {
       stopNavigation();
     } else if (consequence === 'retarget') {
-      navSpokenStepRef.current = -1;
-      navAnnouncedStepRef.current = -1;
+      navSpokenRef.current = { far: -1, near: -1 };
+      setNavOffRoute(false);
       offRouteSamplesRef.current = 0;
       navArrivedRef.current = false;
       setNavArrived(false);
       setNavProgress(null);
       if (navVoiceEnabled) {
-        Speech.stop();
-        Speech.speak(
+        speakGuidance(
           myDestination
             ? 'Destination updated. Rerouting.'
             : partnerMapMode === 'meet'
               ? `Destination cleared. Guiding you to ${activePartnerName}.`
-              : 'Destination cleared.',
-          { language: 'en', rate: 1.0 }
+              : 'Destination cleared.'
         );
       }
     }
@@ -1845,8 +1846,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
 
   // Reset step tracking whenever the journey identity changes.
   useEffect(() => {
-    navSpokenStepRef.current = -1;
-    navAnnouncedStepRef.current = -1;
+    navSpokenRef.current = { far: -1, near: -1 };
+    setNavOffRoute(false);
     offRouteSamplesRef.current = 0;
     rerouteSpokenRef.current = false;
     setNavProgress(null);
@@ -1887,8 +1888,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       locationService.setNavigationMode(false);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       if (navVoiceEnabled) {
-        Speech.stop();
-        Speech.speak(spoken, { language: 'en', rate: 1.0 });
+        speakGuidance(spoken);
       }
       if (channel && appState.user) {
         broadcastNavigationEnded(
@@ -1923,27 +1923,36 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           accuracyMeters: myLocation.accuracy,
         })
       ) {
-        arrive('You have arrived at your destination');
+        arrive(`You have arrived at ${myDestination.name || 'your destination'}`);
         return;
       }
     }
 
     const stepIdx = progress.currentStepIndex;
-    const step = steps[stepIdx];
-    if (
-      navVoiceEnabled &&
-      step?.maneuver?.instruction &&
-      progress.distanceToNextManeuverMeters != null &&
-      progress.distanceToNextManeuverMeters <= 400 &&
-      navAnnouncedStepRef.current !== stepIdx
-    ) {
-      navAnnouncedStepRef.current = stepIdx;
-      navSpokenStepRef.current = stepIdx;
-      const distText =
-        progress.distanceToNextManeuverMeters >= 100
-          ? `In ${Math.round(progress.distanceToNextManeuverMeters / 10) * 10} metres, `
-          : '';
-      Speech.speak(`${distText}${step.maneuver.instruction}`, { language: 'en', rate: 1.0 });
+    const offRoute = progress.crossTrackMeters > OFF_ROUTE_M;
+    // A coarse fix beside the road is not a detour: keep announcing.
+    const surelyOff = nextOffRouteSamples(0, progress.crossTrackMeters, myLocation.accuracy) > 0;
+    const prompt =
+      navVoiceEnabled && !surelyOff
+        ? nextPrompt({
+            step: steps[stepIdx],
+            stepIndex: stepIdx,
+            isLast: stepIdx === steps.length - 1,
+            distanceMeters: progress.distanceToNextManeuverMeters,
+            speedMps: myLocation.speed,
+            spoken: navSpokenRef.current,
+            destinationName: myDestination?.name,
+            partnerName: activePartnerName,
+            hasDestination: !!myDestination,
+          })
+        : null;
+    if (prompt) {
+      // Said at the turn: the early prompt for it is no longer due.
+      navSpokenRef.current = {
+        far: stepIdx,
+        near: prompt.stage === 'near' ? stepIdx : navSpokenRef.current.near,
+      };
+      speakGuidance(prompt.text);
     }
 
     offRouteSamplesRef.current = nextOffRouteSamples(
@@ -1951,23 +1960,26 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       progress.crossTrackMeters,
       myLocation.accuracy
     );
-    if (progress.crossTrackMeters <= OFF_ROUTE_M) rerouteSpokenRef.current = false;
+    if (!offRoute) {
+      rerouteSpokenRef.current = false;
+      setNavOffRoute(false);
+    }
     if (offRouteSamplesRef.current >= 3 && Date.now() - rerouteCooldownRef.current > 10000) {
       rerouteCooldownRef.current = Date.now();
       offRouteSamplesRef.current = 0;
-      navAnnouncedStepRef.current = -1;
-      navSpokenStepRef.current = -1;
+      navSpokenRef.current = { far: -1, near: -1 };
+      setNavOffRoute(true);
       // Said once per detour: with no network the retry repeats every
       // 10s, and so did the announcement.
       if (navVoiceEnabled && !rerouteSpokenRef.current) {
         rerouteSpokenRef.current = true;
-        Speech.speak('Rerouting', { language: 'en', rate: 1.0 });
+        speakGuidance('Rerouting');
       }
       if (journeyKind === 'meet') {
         meetRetry();
       } else {
         forceRouteRefetchRef.current = true;
-        fetchRouteNow();
+        fetchRouteNow(true);
       }
     }
   }, [
@@ -1976,6 +1988,31 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     myDestination, metPartner, activePartnerName, navVoiceEnabled,
     fetchRouteNow, meetRetry, channel, appState.user,
   ]);
+
+  const navStepIndex = navProgress?.currentStepIndex ?? 0;
+  const navDistanceToNext = navProgress?.distanceToNextManeuverMeters;
+  const navView = guidanceView({
+    steps: activeSteps,
+    stepIndex: navStepIndex,
+    distanceToNextMeters: navDistanceToNext,
+    arrived: navArrived,
+    updating: journeyUpdating,
+    offRoute: navOffRoute,
+    gpsLost: !!myLocation?.updatedAtMs && nowTick - myLocation.updatedAtMs > GPS_LOST_MS,
+    destinationName: myDestination?.name,
+    partnerName: activePartnerName,
+    hasDestination: !!myDestination,
+  });
+  const navLine = isNavigating
+    ? navNotificationLine({
+        title: navView.title,
+        distanceMeters: navView.distance ? navDistanceToNext : null,
+      })
+    : null;
+  useEffect(() => {
+    void setDriveNavigationLine(navLine);
+  }, [navLine]);
+  useEffect(() => () => void setDriveNavigationLine(null), []);
 
   // ── Partner entry points (guarded, toggle-off, D7/case #38) ───────
   const exitPartnerMode = useCallback(() => {
@@ -1989,8 +2026,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     if (consequence === 'stop') {
       stopNavigation();
     } else if (consequence === 'retarget') {
-      navAnnouncedStepRef.current = -1;
-      navSpokenStepRef.current = -1;
+      navSpokenRef.current = { far: -1, near: -1 };
       setNavProgress(null);
       forceRouteRefetchRef.current = true;
     }
@@ -3195,70 +3231,47 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               >
                 <View style={styles.navManeuverRow}>
                   <View style={styles.navManeuverIconBadgeGreen}>
-                    <AppIcon
-                      name={getManeuverIconName(
-                        (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.type,
-                        (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.modifier
-                      )}
-                      size={28}
-                      color="#FFFFFF"
-                    />
+                    <AppIcon name={navView.icon} size={28} color="#FFFFFF" />
                   </View>
-                  <View style={{ flex: 1, marginLeft: 14 }}>
+                  <View
+                    style={{ flex: 1, marginLeft: 14 }}
+                    accessible
+                    accessibilityLiveRegion="polite"
+                  >
                     <Text style={styles.navInstructionTextGreen} numberOfLines={2}>
-                      {navArrived
-                        ? journeyKind === 'meet' && !myDestination
-                          ? `You have met ${activePartnerName}`
-                          : 'You have arrived at your destination'
-                        : journeyUpdating
-                          ? 'Updating route…'
-                          : (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.maneuver?.instruction ||
-                            (navProgress ? activeSteps[navProgress.currentStepIndex] : activeSteps[0])?.name ||
-                            'Proceed along route'}
+                      {navView.title}
                     </Text>
-                    {!navArrived && navProgress?.distanceToNextManeuverMeters != null ? (
-                      <Text style={styles.navNextStepSubText}>
-                        {`in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`}
-                      </Text>
+                    {navView.distance ? (
+                      <Text style={styles.navNextStepSubText}>{navView.distance}</Text>
                     ) : null}
-                    {activeSteps.length > 1 ? (
+                    {navView.then ? (
                       <View style={styles.navNextStepSubRow}>
                         <Text style={styles.navNextStepSubLabel}>Then</Text>
                         <AppIcon
-                          name={getManeuverIconName(
-                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.type,
-                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.modifier
-                          )}
+                          name={navView.then.icon}
                           size={14}
                           color="#A7F3D0"
                           style={{ marginHorizontal: 4 }}
                         />
                         <Text style={styles.navNextStepSubText} numberOfLines={1}>
-                          {activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.maneuver?.instruction ||
-                            activeSteps[(navProgress?.currentStepIndex ?? 0) + 1]?.name ||
-                            ''}
+                          {navView.then.text}
                         </Text>
                       </View>
-                    ) : (
-                      <Text style={styles.navNextStepSubText}>
-                        {navProgress
-                          ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km remaining`
-                          : `${activeDistanceKm} km remaining`}
-                      </Text>
-                    )}
+                    ) : null}
                   </View>
                   {/* Voice guidance toggle */}
                   <TouchableOpacity
                     onPress={() => {
-                      if (navVoiceEnabled) Speech.stop();
-                      setNavVoiceEnabled((v) => !v);
+                      if (navVoiceEnabled) stopGuidance();
+                      saveVoiceGuidance(!navVoiceEnabled);
+                      setNavVoiceEnabled(!navVoiceEnabled);
                     }}
                     accessibilityRole="button"
                     accessibilityLabel={navVoiceEnabled ? 'Mute voice guidance' : 'Unmute voice guidance'}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    hitSlop={{ top: 13, bottom: 13, left: 13, right: 13 }}
                     style={{ marginLeft: 10 }}
                   >
-                    <AppIcon name={navVoiceEnabled ? 'volume' : 'mute'} size={20} color={colors.onBackground} />
+                    <AppIcon name={navVoiceEnabled ? 'volume' : 'mute'} size={22} color="#FFFFFF" />
                   </TouchableOpacity>
                 </View>
               </View>
@@ -3302,8 +3315,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                       {navArrived
                         ? 'Arrived'
                         : navProgress
-                        ? `${(navProgress.remainingDistanceMeters / 1000).toFixed(1)} km`
-                        : `${activeDistanceKm} km`}
+                        ? formatNavDistance(navProgress.remainingDistanceMeters)
+                        : formatNavDistance(activeDistanceMeters)}
                     </Text>
                     <AppIcon name="leaf" size={15} color="#22C55E" style={{ marginLeft: 5 }} />
                   </View>
@@ -3369,15 +3382,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   <View style={{ flex: 1 }}>
                     <Text style={styles.navMinimizedBannerTitle}>Navigation in progress</Text>
                     <Text style={styles.navMinimizedBannerSub} numberOfLines={1}>
-                      {navArrived
-                        ? journeyKind === 'meet' && !myDestination
-                          ? `You have met ${activePartnerName} · Tap to expand`
-                          : 'You have arrived · Tap to expand'
-                        : `${activeSteps[navProgress?.currentStepIndex ?? 0]?.maneuver?.instruction || 'Follow route'}${
-                            navProgress?.distanceToNextManeuverMeters != null
-                              ? ` · in ${formatNavDistance(navProgress.distanceToNextManeuverMeters)}`
-                              : ''
-                          } · Tap to expand`}
+                      {`${navView.title}${navView.distance ? ` · ${navView.distance}` : ''} · Tap to expand`}
                     </Text>
                   </View>
                 </TouchableOpacity>

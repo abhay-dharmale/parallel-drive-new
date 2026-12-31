@@ -13,6 +13,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../utils/theme';
+import { followZoom } from '../utils/navGuidance';
 import { Typography, Spacing, BorderRadius, Shadows } from '../utils/tokens';
 import { DestinationData, ProximityData } from '../context/AppContext';
 import { RouteGeometry, RouteOption } from '../services/routingService';
@@ -691,7 +692,7 @@ function DriveMapComponent({
       if (typeof cam.flyTo === 'function') {
         cam.flyTo({
           center: [myLocation.longitude, myLocation.latitude],
-          zoom: 17.5,
+          zoom: followZoom(myLocation.speed, lastNavCamRef.current?.zoom ?? null),
           pitch: 50,
           bearing: effectiveHeading ?? lastNavCamRef.current?.bearing ?? 0,
           duration: 700,
@@ -699,7 +700,7 @@ function DriveMapComponent({
       } else if (typeof cam.setCamera === 'function') {
         cam.setCamera({
           centerCoordinate: [myLocation.longitude, myLocation.latitude],
-          zoomLevel: 17.5,
+          zoomLevel: followZoom(myLocation.speed, lastNavCamRef.current?.zoom ?? null),
           pitch: 50,
           heading: effectiveHeading ?? lastNavCamRef.current?.bearing ?? 0,
           animationDuration: 700,
@@ -804,7 +805,12 @@ function DriveMapComponent({
   }, [recenterCamera]);
 
   const wasNavigatingRef = useRef(isNavigating);
-  const lastNavCamRef = useRef<{ lat: number; lng: number; bearing: number } | null>(null);
+  const lastNavCamRef = useRef<{
+    lat: number;
+    lng: number;
+    bearing: number;
+    zoom: number;
+  } | null>(null);
 
   // Mode transitions only: entering navigation hands the camera to the follow
   // effect below; leaving navigation resets pitch/bearing and refits the
@@ -865,6 +871,7 @@ function DriveMapComponent({
     const last = lastNavCamRef.current;
     // Facing lost for a moment: keep the map as it is turned.
     const bearing = effectiveHeading ?? last?.bearing ?? 0;
+    const zoom = followZoom(myLocation?.speed, last?.zoom ?? null);
     if (last) {
       const dLat = (ownMarkerPos.latitude - last.lat) * 110540;
       const dLng =
@@ -874,21 +881,26 @@ function DriveMapComponent({
       const movedMeters = Math.sqrt(dLat * dLat + dLng * dLng);
       let bearingDelta = Math.abs(bearing - last.bearing) % 360;
       if (bearingDelta > 180) bearingDelta = 360 - bearingDelta;
-      if (movedMeters < 3 && bearingDelta < 4) return;
+      // Fine enough that no frame of the 4 Hz glide is skipped at town
+      // speed (3 m was: the map moved, waited, moved).
+      if (movedMeters < 0.75 && bearingDelta < 2 && zoom === last.zoom) return;
     }
-    lastNavCamRef.current = { lat: ownMarkerPos.latitude, lng: ownMarkerPos.longitude, bearing };
-    if (typeof cam.flyTo === 'function') {
-      cam.flyTo({
+    lastNavCamRef.current = { lat: ownMarkerPos.latitude, lng: ownMarkerPos.longitude, bearing, zoom };
+    // Constant speed between frames: easing in and out four times a
+    // second is felt as a pulse.
+    if (typeof cam.easeTo === 'function') {
+      cam.easeTo({
         center: [ownMarkerPos.longitude, ownMarkerPos.latitude],
-        zoom: 17.5,
+        zoom,
         pitch: 50,
         bearing,
-        duration: 250,
+        duration: 270,
+        easing: 'linear',
       });
     } else if (typeof cam.setCamera === 'function') {
       cam.setCamera({
         centerCoordinate: [ownMarkerPos.longitude, ownMarkerPos.latitude],
-        zoomLevel: 17.5,
+        zoomLevel: zoom,
         pitch: 50,
         heading: bearing,
         animationDuration: 250,

@@ -29,6 +29,8 @@ import { getNotificationPreferences } from './notificationSettingsService';
 export const DRIVE_NOTIFICATION_ID = 'pd-drive-session';
 export const DRIVE_NOTIFICATION_CHANNEL_ID = 'drive-session';
 export const DRIVE_MUSIC_CATEGORY_ID = 'drive-music';
+/** Same buttons, with Play instead of Pause. */
+export const DRIVE_MUSIC_PAUSED_CATEGORY_ID = 'drive-music-paused';
 
 export const DRIVE_ACTION_PREVIOUS = 'pd-prev';
 export const DRIVE_ACTION_TOGGLE = 'pd-toggle';
@@ -182,7 +184,7 @@ export async function ensureDriveNotificationSetup(): Promise<void> {
     });
   }
 
-  await Notifications.setNotificationCategoryAsync(DRIVE_MUSIC_CATEGORY_ID, [
+  const musicButtons = (toggleTitle: string) => [
     {
       identifier: DRIVE_ACTION_PREVIOUS,
       buttonTitle: 'Previous',
@@ -190,7 +192,7 @@ export async function ensureDriveNotificationSetup(): Promise<void> {
     },
     {
       identifier: DRIVE_ACTION_TOGGLE,
-      buttonTitle: 'Play / Pause',
+      buttonTitle: toggleTitle,
       options: { opensAppToForeground: false },
     },
     {
@@ -198,6 +200,13 @@ export async function ensureDriveNotificationSetup(): Promise<void> {
       buttonTitle: 'Next',
       options: { opensAppToForeground: false },
     },
+  ];
+  await Promise.all([
+    Notifications.setNotificationCategoryAsync(DRIVE_MUSIC_CATEGORY_ID, musicButtons('Pause')),
+    Notifications.setNotificationCategoryAsync(
+      DRIVE_MUSIC_PAUSED_CATEGORY_ID,
+      musicButtons('Play')
+    ),
   ]).catch(() => {
     // Category registration is best-effort: without it the
     // notification still presents, just without action buttons.
@@ -222,10 +231,24 @@ export async function requestDriveNotificationPermission(): Promise<boolean> {
   }
 }
 
+// What the notification is made of: the music, and the next turn while
+// navigating. Either may change on its own.
+let lastContent: DriveNotificationContent | null = null;
+let navigationLine: string | null = null;
+
+/** The next turn, or null when not navigating. */
+export async function setDriveNavigationLine(line: string | null): Promise<void> {
+  if (line === navigationLine) return;
+  navigationLine = line;
+  // Before the drive's own notification exists there is nothing to add to.
+  if (lastContent) await showOrUpdateDriveNotification(lastContent);
+}
+
 export async function showOrUpdateDriveNotification(
   content: DriveNotificationContent
 ): Promise<void> {
   const startedAt = dismissals;
+  lastContent = content;
   try {
     await ensureDriveNotificationSetup();
 
@@ -235,11 +258,15 @@ export async function showOrUpdateDriveNotification(
     const perm = await Notifications.getPermissionsAsync();
     if (!perm.granted || startedAt !== dismissals) return;
 
-    const body = content.songTitle
+    // Another update arrived while waiting: that one shows the latest.
+    if (lastContent !== content) return;
+    const song = content.songTitle
       ? content.songArtist
         ? `${content.songTitle} — ${content.songArtist}`
         : content.songTitle
-      : 'Session in progress';
+      : null;
+    const body =
+      [navigationLine, song].filter(Boolean).join('\n') || 'Session in progress';
 
     // Dedupe: state mirrors (audio-url resolution, lifecycle updates)
     // can re-fire the update path with identical content; re-presenting
@@ -254,7 +281,14 @@ export async function showOrUpdateDriveNotification(
         title: 'Parallel Drive · Drive running',
         body,
         sticky: true,
-        categoryIdentifier: DRIVE_MUSIC_CATEGORY_ID,
+        // No song: no music buttons that would do nothing.
+        ...(song
+          ? {
+              categoryIdentifier: content.isPlaying
+                ? DRIVE_MUSIC_CATEGORY_ID
+                : DRIVE_MUSIC_PAUSED_CATEGORY_ID,
+            }
+          : {}),
         sound: false,
         data: { screen: 'ActiveDrive' },
       },
@@ -273,6 +307,8 @@ export async function showOrUpdateDriveNotification(
 
 export function dismissDriveNotification(): void {
   dismissals += 1;
+  lastContent = null;
+  navigationLine = null;
   lastPresentedSignature = null;
   Notifications.dismissNotificationAsync(DRIVE_NOTIFICATION_ID).catch(() => {});
   Notifications.cancelScheduledNotificationAsync(DRIVE_NOTIFICATION_ID).catch(() => {});
