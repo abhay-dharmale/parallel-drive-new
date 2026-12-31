@@ -103,3 +103,9 @@ test('white text on a filled blue button is readable in both themes', () => {
     assert.equal(readSrc(`frontend/src/${file}.tsx`).split('colors.cobaltFill').length - 1, n, file);
   }
 });
+
+test('website does not claim your own position is rounded for routing', () => {
+  const site = readSrc('website/index.html');
+  assert.doesNotMatch(site, /Positions shared for routing are rounded/);
+  assert.match(site, /your own route[^<]*exact start point/i);
+});
