@@ -161,6 +161,9 @@ test('the music badge never claims a sync that is not there', () => {
   const tab = readSrc('frontend/src/components/MusicTab.tsx');
   const solo = tab.slice(tab.indexOf('const startSoloFromInvite ='), tab.indexOf('startSoloFromInviteRef.current ='));
   assert.doesNotMatch(solo, /'SET_SYNC_STATUS', payload: 'synced'/, 'nobody has answered yet');
+  assert.match(solo, /unansweredRef\.current = true/);
+  // Seen on the emulator: the player's own progress updates said "synced".
+  assert.match(tab, /if \(status\.playing === true && !unansweredRef\.current\) \{\s+dispatch\(\{ type: 'SET_SYNC_STATUS', payload: 'synced' \}\)/);
   const late = ctx.slice(ctx.indexOf('const sendTargetedCatchUp'));
   assert.match(late.slice(0, 2500), /'SET_SYNC_STATUS', payload: 'synced'/, 'somebody has now');
 });
@@ -216,4 +219,39 @@ test('holding is started once and always let go', async () => {
   assert.equal(finished, true);
   bt.holdBackgroundTimers(true);
   assert.equal(starts, 2);
+});
+
+// ── Drive notification ──────────────────────────────────────────
+test('a button label left behind by the system is put right, once', async () => {
+  const sent = [];
+  let onScreen = null;
+  let dropNext = false;
+  const svc = loadGraph('frontend/src/services/driveNotificationService.ts', {
+    pkgRoot: 'frontend',
+    stubs: {
+      'react-native': { Platform: { OS: 'android' } },
+      'frontend/src/services/notificationSettingsService': {},
+      'expo-notifications': {
+        AndroidImportance: {}, AndroidNotificationVisibility: {}, setNotificationHandler() {},
+        setNotificationChannelAsync: async () => {},
+        setNotificationCategoryAsync: async () => {},
+        getPermissionsAsync: async () => ({ granted: true }),
+        scheduleNotificationAsync: async (r) => {
+          sent.push(r.content.categoryIdentifier);
+          if (dropNext) dropNext = false;
+          else onScreen = { request: { identifier: r.identifier, content: r.content } };
+        },
+        getPresentedNotificationsAsync: async () => (onScreen ? [onScreen] : []),
+      },
+    },
+  });
+  const song = { songTitle: 'A', songArtist: 'B' };
+  await svc.showOrUpdateDriveNotification({ ...song, isPlaying: false });
+  dropNext = true;
+  await svc.showOrUpdateDriveNotification({ ...song, isPlaying: true });
+  assert.equal(onScreen.request.content.categoryIdentifier, svc.DRIVE_MUSIC_PAUSED_CATEGORY_ID);
+  await new Promise((r) => setTimeout(r, svc.CONFIRM_SHOWN_MS + 200));
+  assert.equal(onScreen.request.content.categoryIdentifier, svc.DRIVE_MUSIC_CATEGORY_ID);
+  await new Promise((r) => setTimeout(r, svc.CONFIRM_SHOWN_MS + 200));
+  assert.equal(sent.length, 3, 'right now: nothing more is posted');
 });

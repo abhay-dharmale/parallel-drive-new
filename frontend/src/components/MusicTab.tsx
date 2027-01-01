@@ -497,6 +497,8 @@ function MusicTabInner({
   const searchRequestIdRef = useRef(0);
   const audioUrlCache = useRef<Record<string, string>>({});
   const selectionGenerationRef = useRef(0);
+  // This song started without any answer from the others.
+  const unansweredRef = useRef(false);
   // PR-4: keyed in-flight guard — double-tapping a song (or double
   // skip onto the same target) broadcasts ONE invite; picking a
   // different song is never blocked. Transport gets its own key.
@@ -1161,6 +1163,7 @@ function MusicTabInner({
   const selectSongInner = useCallback(
     async (song: Song) => {
       const gen = ++selectionGenerationRef.current;
+        unansweredRef.current = false;
       const statusGen = ++trackStatusGenerationRef.current;
       setLoadingAudioId(song.id);
       setPlaybackAction(null);
@@ -1286,7 +1289,7 @@ function MusicTabInner({
             return;
           }
           if (status.isLoaded) {
-            if (status.playing === true) {
+            if (status.playing === true && !unansweredRef.current) {
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
             }
             dispatch({
@@ -1429,6 +1432,7 @@ function MusicTabInner({
             if (started) {
               dispatch({ type: 'SET_PLAYING', payload: true });
               // Connected, but nobody has answered: not "in sync".
+              unansweredRef.current = true;
               dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
             } else {
               surfaceStartFailure('Couldn’t Start That Track');

@@ -244,8 +244,37 @@ export async function setDriveNavigationLine(line: string | null): Promise<void>
   if (lastContent) await showOrUpdateDriveNotification(lastContent);
 }
 
+/**
+ * Android draws each update on its own thread, in no fixed order: on a
+ * busy phone an older one could land last and leave "Play" on a playing
+ * song. So look at what is really shown, and post again if it is wrong.
+ */
+export const CONFIRM_SHOWN_MS = 2500;
+let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+function confirmShown(
+  content: DriveNotificationContent,
+  body: string,
+  category: string | null
+): void {
+  if (confirmTimer) clearTimeout(confirmTimer);
+  confirmTimer = setTimeout(() => {
+    confirmTimer = null;
+    void (async () => {
+      const all = await Notifications.getPresentedNotificationsAsync();
+      const shown = all.find((n) => n.request.identifier === DRIVE_NOTIFICATION_ID)?.request.content;
+      if (!shown || lastContent !== content) return;
+      const shownCategory = (shown as { categoryIdentifier?: string | null }).categoryIdentifier;
+      if (shown.body === body && (shownCategory ?? null) === category) return;
+      lastPresentedSignature = null;
+      await showOrUpdateDriveNotification(content, true);
+    })().catch(() => {});
+  }, CONFIRM_SHOWN_MS);
+}
+
 export async function showOrUpdateDriveNotification(
-  content: DriveNotificationContent
+  content: DriveNotificationContent,
+  isRepair = false
 ): Promise<void> {
   const startedAt = dismissals;
   lastContent = content;
@@ -274,6 +303,11 @@ export async function showOrUpdateDriveNotification(
     const signature = `${body}|${content.isPlaying ? 'playing' : 'paused'}`;
     if (signature === lastPresentedSignature) return;
     lastPresentedSignature = signature;
+    const category = !song
+      ? null
+      : content.isPlaying
+        ? DRIVE_MUSIC_CATEGORY_ID
+        : DRIVE_MUSIC_PAUSED_CATEGORY_ID;
 
     await Notifications.scheduleNotificationAsync({
       identifier: DRIVE_NOTIFICATION_ID,
@@ -282,13 +316,7 @@ export async function showOrUpdateDriveNotification(
         body,
         sticky: true,
         // No song: no music buttons that would do nothing.
-        ...(song
-          ? {
-              categoryIdentifier: content.isPlaying
-                ? DRIVE_MUSIC_CATEGORY_ID
-                : DRIVE_MUSIC_PAUSED_CATEGORY_ID,
-            }
-          : {}),
+        ...(category ? { categoryIdentifier: category } : {}),
         sound: false,
         data: { screen: 'ActiveDrive' },
       },
@@ -296,6 +324,8 @@ export async function showOrUpdateDriveNotification(
     });
     if (startedAt !== dismissals) {
       await Notifications.dismissNotificationAsync(DRIVE_NOTIFICATION_ID);
+    } else if (!isRepair) {
+      confirmShown(content, body, category);
     }
   } catch {
     // Not shown: identical content must be allowed to try again.
@@ -307,6 +337,8 @@ export async function showOrUpdateDriveNotification(
 
 export function dismissDriveNotification(): void {
   dismissals += 1;
+  if (confirmTimer) clearTimeout(confirmTimer);
+  confirmTimer = null;
   lastContent = null;
   navigationLine = null;
   lastPresentedSignature = null;
