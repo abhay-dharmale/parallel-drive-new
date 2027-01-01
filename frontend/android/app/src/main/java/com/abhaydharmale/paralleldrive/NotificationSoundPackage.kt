@@ -9,7 +9,7 @@ import com.facebook.react.uimanager.ViewManager
 
 class NotificationSoundPackage : ReactPackage {
     override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> {
-        return listOf(NotificationSoundModule(reactContext))
+        return listOf(NotificationSoundModule(reactContext), TimerKeepAliveModule(reactContext))
     }
 
     @Suppress("DEPRECATION")

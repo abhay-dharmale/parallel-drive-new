@@ -203,6 +203,11 @@ import {
   type MusicHandshake,
 } from '../services/music/groupSync';
 import {
+  holdBackgroundTimers,
+  needsBackgroundTimers,
+  PAUSED_HOLD_MS,
+} from '../services/backgroundTimers';
+import {
   createMusicStateSaver,
   nextMusicSeq,
   readSavedMusic,
@@ -3266,6 +3271,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
             .catch(() => {});
           return;
         }
+        // Somebody answered after all: now it is shared.
+        dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
         if (!musicRef.current.isPlaying) {
           // Paused group: align the late device paused; the next
           // resume broadcast starts everyone together.
@@ -6644,6 +6651,33 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     }, 1000);
     return () => clearInterval(timer);
   }, [electionSessionId, persistAuthoritativeMusicState, logMusicSync]);
+
+  // ── Timers while minimised ────────────────────────────────────
+  const songPaused = !!state.music.currentSong && !state.music.isPlaying;
+  const [restingPause, setRestingPause] = useState(false);
+  useEffect(() => {
+    setRestingPause(false);
+    if (!songPaused) return;
+    const timer = setTimeout(() => setRestingPause(true), PAUSED_HOLD_MS);
+    return () => clearTimeout(timer);
+  }, [songPaused, state.music.eventSeq]);
+  const keepTimers = needsBackgroundTimers({
+    inDrive: !!electionSessionId,
+    hasSong: !!state.music.currentSong,
+    playing: state.music.isPlaying,
+    waiting: !!state.music.pendingInvite || state.music.syncStatus === 'syncing',
+    pausedForMs: restingPause ? PAUSED_HOLD_MS : 0,
+  });
+  useEffect(() => {
+    if (!keepTimers) return;
+    const apply = () => holdBackgroundTimers(RNAppState.currentState !== 'active');
+    apply();
+    const subscription = RNAppState.addEventListener('change', apply);
+    return () => {
+      subscription.remove();
+      holdBackgroundTimers(false);
+    };
+  }, [keepTimers]);
 
   // ── Save what this phone leads ────────────────────────────────
   // The partner's phone saves what it receives. A song that began
