@@ -27,7 +27,7 @@ test('Network + GPS Resilience Contracts (PR #22)', async (t) => {
       partnerUtil.includes('PARTNER_STALE_MS = 15_000'),
       'stale threshold is 15s of fix age (PR #33: one freshness truth)'
     );
-    assert.ok(screen.includes('partnerFreshness(partnerLastFixAt, nowTick)'), 'screen derives freshness from the watermark + tick');
+    assert.ok(/partnerFreshness\(\s*partnerLastFixAt,\s*nowTick,/.test(screen), 'screen derives freshness from the watermark + tick');
     // PR #39: last-seen copy derives from partnerLastSeenLabel on the
     // screen tick and renders in the partner card subtitle.
     assert.ok(screen.includes('last seen ${'), 'last-seen copy');

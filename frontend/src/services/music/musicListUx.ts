@@ -13,8 +13,13 @@
  */
 
 /** Player badge: who this phone is playing with, honestly. */
-export function musicSyncLabel(connectedNames: readonly string[], status: string): string {
+export function musicSyncLabel(
+  connectedNames: readonly string[],
+  status: string,
+  offline = false
+): string {
   if (connectedNames.length === 0) return 'Solo Session';
+  if (offline) return 'Offline — playing on this phone';
   const who = connectedNames.length === 1 ? connectedNames[0] : 'the group';
   if (status === 'synced') return `In sync with ${who}`;
   if (status === 'syncing') return `Syncing with ${who}...`;

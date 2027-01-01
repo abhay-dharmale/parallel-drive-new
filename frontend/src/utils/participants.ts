@@ -16,6 +16,7 @@
  * nothing changed — with four fix streams landing, a naive rebuild
  * would re-render every roster consumer on every heartbeat.
  */
+import { staleAfterMs } from './partnerRoute';
 import type { ProximityResult } from './proximity';
 
 export type ParticipantRole = 'host' | 'member';
@@ -375,14 +376,14 @@ export type ParticipantFreshness =
 
 /** Fix-based freshness, same thresholds as the legacy partner. */
 export function participantFreshness(
-  record: Pick<ParticipantRecord, 'lastFixAt'>,
+  record: Pick<ParticipantRecord, 'lastFixAt'> & { speedMps?: number | null },
   nowMs: number
 ): ParticipantFreshness {
   if (record.lastFixAt == null || !Number.isFinite(record.lastFixAt)) {
     return 'none';
   }
   const age = nowMs - record.lastFixAt;
-  if (age <= PARTICIPANT_STALE_MS) return 'live';
+  if (age <= staleAfterMs(record.speedMps)) return 'live';
   if (age <= PARTICIPANT_PAUSE_MS) return 'stale';
   if (age <= PARTICIPANT_OFFLINE_MS) return 'paused';
   return 'offline';

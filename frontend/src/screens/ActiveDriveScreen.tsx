@@ -109,6 +109,7 @@ import RouteProposalModal from '../components/RouteProposalModal';
 import NavInviteModal from '../components/NavInviteModal';
 import NotificationSettingsModal from '../components/NotificationSettingsModal';
 import AppIcon, { IconName } from '../components/AppIcon';
+import { setBannerTop } from '../utils/bannerTop';
 import AppButton from '../components/AppButton';
 import { shareSessionInvite } from '../utils/shareUtils';
 import { musicSliceEqual } from '../utils/selectorStore';
@@ -138,6 +139,7 @@ import {
   partnerFreshness,
   partnerPuckVisible,
   driverStatusLine,
+  PARTNER_STALE_MS,
   journeyTargetState,
   partnerModeControls,
   resolveBackAction,
@@ -494,6 +496,26 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     const id = setInterval(() => setNowTick(Date.now()), period);
     return () => clearInterval(id);
   }, [partnerMapMode, isNavigating]);
+  // No fix for a while: is location switched off on this phone?
+  const [locationOff, setLocationOff] = useState(false);
+  const fixIsOld =
+    !!appState.session &&
+    nowTick - (appState.myLocation?.updatedAtMs ?? 0) > PARTNER_STALE_MS;
+  useEffect(() => {
+    if (!fixIsOld) {
+      setLocationOff(false);
+      return;
+    }
+    let gone = false;
+    Location.hasServicesEnabledAsync()
+      .then((on) => {
+        if (!gone) setLocationOff(!on);
+      })
+      .catch(() => {});
+    return () => {
+      gone = true;
+    };
+  }, [fixIsOld, nowTick]);
   const [endConfirmOpen, setEndConfirmOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const endingRef = useRef(false);
@@ -1275,7 +1297,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     : selectedIsLegacyPartner
       ? appState.partnerLastFixAt
       : selectedRecord?.lastFixAt ?? null;
-  const freshness = partnerFreshness(partnerLastFixAt, nowTick);
+  const freshness = partnerFreshness(
+    partnerLastFixAt,
+    nowTick,
+    selectedIsLegacyPartner ? partnerLocationSlice?.speedMps : selectedRecord?.speedMps
+  );
   const partnerStale = freshness !== 'live';
   const partnerOffline = freshness === 'offline';
   const partnerNoFix = freshness === 'none';
@@ -1301,7 +1327,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       ? partner.location
       : previewPartnerLocation;
   const partnerLastSeenLabel =
-    partnerLastFixAt != null && nowTick - partnerLastFixAt > 15_000
+    partnerLastFixAt != null && nowTick - partnerLastFixAt > PARTNER_STALE_MS
       ? `last seen ${
           nowTick - partnerLastFixAt < 60_000
             ? `${Math.floor((nowTick - partnerLastFixAt) / 1000)}s ago`
@@ -1621,6 +1647,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
   const extendDue = shouldPromptExtend(driveEnd, answeredEndRef.current);
   const driveEndsAtMs = driveEnd?.endsAtMs ?? null;
   const guidanceFullScreen = isNavigating && !navMinimized;
+  // The turn card is gone: banners go back to the top.
+  useEffect(() => {
+    if (!guidanceFullScreen) return;
+    return () => setBannerTop(0);
+  }, [guidanceFullScreen]);
   useEffect(() => {
     // A non-host may see the prompt before the host has been
     // silent 10 minutes (buttons disabled); when eligibility
@@ -2917,7 +2948,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               owns the whole tab (socket loss there is already covered
               by the reconnecting toast). */}
           {(!isNavigating || navMinimized) &&
-            (appState.connectionQuality !== 'live' || appState.gpsWeak) && (
+            (appState.connectionQuality !== 'live' || appState.gpsWeak || locationOff) && (
               <View style={styles.statusPillRow}>
                 {appState.connectionQuality !== 'live' && (
                   <View
@@ -2944,7 +2975,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     </Text>
                   </View>
                 )}
-                {appState.gpsWeak && (
+                {(appState.gpsWeak || locationOff) && (
                   <View
                     style={[
                       styles.statusPill,
@@ -2953,7 +2984,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   >
                     <AppIcon name="info" size={12} color={colors.onSurfaceVariant} />
                     <Text style={[styles.statusPillText, { color: colors.onSurface }]}>
-                      GPS weak — position approximate
+                      {locationOff
+                        ? 'Location is off — turn it on so others can see you'
+                        : 'GPS weak — position approximate'}
                     </Text>
                   </View>
                 )}
@@ -3238,6 +3271,9 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             {/* When navigation is expanded, overhead maneuver HUD card (Matching Image 1) */}
             {isNavigating && !navMinimized && (
               <View
+                onLayout={(e) =>
+                  setBannerTop(e.nativeEvent.layout.y + e.nativeEvent.layout.height + 8)
+                }
                 style={[
                   styles.navOverheadCardGreen,
                   {
@@ -3705,7 +3741,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                     <View
                       style={[
                         styles.partnerAvatar,
-                        isGroupDrive && selectedColor
+                        selectedColor
                           ? { backgroundColor: selectedColor }
                           : null,
                       ]}

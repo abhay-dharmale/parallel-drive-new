@@ -31,6 +31,19 @@ export const MEET_MY_MOVE_METERS = 100;
 export const PARTNER_MOVE_METERS = 150;
 /** Fix older than this: partner is stale (dim puck, "last seen"). */
 export const PARTNER_STALE_MS = 15_000;
+/**
+ * A parked phone sends every 15 s at best, 28 s with a slow GPS: the
+ * 15 s line made it blink between "live" and "last seen". It has not
+ * moved, so a longer wait tells no lie.
+ */
+export const PARKED_STALE_MS = 35_000;
+const PARKED_SPEED_MPS = 1.5;
+
+export function staleAfterMs(speedMps: number | null | undefined): number {
+  return typeof speedMps === 'number' && speedMps < PARKED_SPEED_MPS
+    ? PARKED_STALE_MS
+    : PARTNER_STALE_MS;
+}
 /** Fix older than this: stop routing to the frozen point. */
 export const PARTNER_PAUSE_MS = 60_000;
 /** Fix older than this: partner is offline; puck hides, meet exits. */
@@ -103,11 +116,12 @@ export type PartnerFreshness = 'none' | 'live' | 'stale' | 'paused' | 'offline';
 
 export function partnerFreshness(
   lastFixAt: number | null | undefined,
-  now: number
+  now: number,
+  speedMps?: number | null
 ): PartnerFreshness {
   if (lastFixAt == null || !isFinite(lastFixAt)) return 'none';
   const age = now - lastFixAt;
-  if (age <= PARTNER_STALE_MS) return 'live';
+  if (age <= staleAfterMs(speedMps)) return 'live';
   if (age <= PARTNER_PAUSE_MS) return 'stale';
   if (age <= PARTNER_OFFLINE_MS) return 'paused';
   return 'offline';

@@ -1428,7 +1428,8 @@ function MusicTabInner({
             if (!started && audioService.getStopEpoch() !== stopEpoch) return;
             if (started) {
               dispatch({ type: 'SET_PLAYING', payload: true });
-              dispatch({ type: 'SET_SYNC_STATUS', payload: 'synced' });
+              // Connected, but nobody has answered: not "in sync".
+              dispatch({ type: 'SET_SYNC_STATUS', payload: 'idle' });
             } else {
               surfaceStartFailure('Couldn’t Start That Track');
             }
@@ -2014,14 +2015,14 @@ function MusicTabInner({
                           backgroundColor:
                             syncStatus === 'error'
                               ? '#EF4444'
-                              : connectedNames.length > 0
+                              : connectedNames.length > 0 && connectionQuality !== 'offline'
                               ? '#10B981'
                               : '#60A5FA',
                         },
                       ]}
                     />
                     <Text style={styles.syncBadgeText}>
-                      {musicSyncLabel(connectedNames, syncStatus)}
+                      {musicSyncLabel(connectedNames, syncStatus, connectionQuality === 'offline')}
                     </Text>
                   </View>
 

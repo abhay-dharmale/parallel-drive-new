@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import {
   View,
   Text,
@@ -15,12 +15,14 @@ import {
   triggerNotificationFeedback,
   getNotificationPreferences,
 } from '../services/notificationSettingsService';
+import { getBannerTop, subscribeBannerTop } from '../utils/bannerTop';
 import AppIcon, { IconName } from './AppIcon';
 
 export default function NotificationHost(): React.ReactElement | null {
   const { activeNotification, dismiss, navigateToTarget } = useNotification();
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  const bannerTop = useSyncExternalStore(subscribeBannerTop, getBannerTop);
 
   const translateY = useRef(new Animated.Value(-120)).current;
   const opacity = useRef(new Animated.Value(0)).current;
@@ -95,7 +97,7 @@ export default function NotificationHost(): React.ReactElement | null {
     <View
       style={[
         styles.overlayContainer,
-        { paddingTop: Math.max(insets.top + 6, Spacing.md) },
+        { paddingTop: Math.max(bannerTop, insets.top + 6, Spacing.md) },
       ]}
       pointerEvents="box-none"
     >
