@@ -196,6 +196,8 @@ export interface DriveMapProps {
   // the partner puck / partner card must open it; when the
   // controlled props are absent DriveMap holds the state itself.
   partnerSheetOpen?: boolean;
+  /** "Live · 1.2 km away", shown in the partner sheet. */
+  partnerStatusLine?: string;
   onPartnerSheetOpenChange?: (open: boolean) => void;
   activeMapStyleId?: string;
   onSelectMapStyle?: (id: string) => void;
@@ -325,6 +327,7 @@ function DriveMapComponent({
   onPartnerPress,
   mapStyleUrl,
   partnerSheetOpen,
+  partnerStatusLine,
   onPartnerSheetOpenChange,
   activeMapStyleId,
   onSelectMapStyle,
@@ -1639,6 +1642,7 @@ function DriveMapComponent({
             open={sheetOpen}
             onClose={() => setSheetOpen(false)}
             partnerName={partnerName}
+            statusLine={partnerStatusLine}
             partnerMapMode={partnerMapMode}
             meetAvailable={meetAvailable}
             theirsAvailable={theirsAvailable}

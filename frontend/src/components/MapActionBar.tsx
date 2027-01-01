@@ -304,6 +304,7 @@ export interface PartnerActionSheetProps {
   open: boolean;
   onClose: () => void;
   partnerName?: string;
+  statusLine?: string;
   partnerMapMode?: 'none' | 'theirs' | 'meet';
   /** False renders the row dimmed; tapping still explains why. */
   meetAvailable?: boolean;
@@ -322,6 +323,7 @@ function PartnerActionSheet({
   open,
   onClose,
   partnerName,
+  statusLine,
   partnerMapMode = 'none',
   meetAvailable = true,
   theirsAvailable = true,
@@ -395,9 +397,19 @@ function PartnerActionSheet({
         <View style={[styles.grabHandle, { backgroundColor: colors.line }]} />
         <View style={styles.sheetHeader}>
           <AppIcon name="partner" size={18} color={colors.cobalt} />
-          <Text style={[styles.sheetTitle, { color: colors.onSurface }]} numberOfLines={1}>
-            {name}
-          </Text>
+          <View style={styles.sheetTitleBox}>
+            <Text style={[styles.sheetTitle, { color: colors.onSurface }]} numberOfLines={1}>
+              {name}
+            </Text>
+            {statusLine ? (
+              <Text
+                style={[styles.sheetStatus, { color: colors.onSurfaceVariant }]}
+                numberOfLines={1}
+              >
+                {statusLine}
+              </Text>
+            ) : null}
+          </View>
           <TouchableOpacity
             onPress={onClose}
             style={styles.sheetCloseBtn}
@@ -546,8 +558,14 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 12,
   },
-  sheetTitle: {
+  sheetTitleBox: {
     flex: 1,
+  },
+  sheetStatus: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+  sheetTitle: {
     fontSize: 16,
     fontWeight: '800',
   },

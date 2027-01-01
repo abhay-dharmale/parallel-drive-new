@@ -136,6 +136,7 @@ import {
   navAfterModeExit,
   partnerFreshness,
   partnerPuckVisible,
+  driverStatusLine,
   journeyTargetState,
   partnerModeControls,
   resolveBackAction,
@@ -1765,7 +1766,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       setIsNavigating(false);
       setNavMinimized(false);
       forceRouteRefetchRef.current = true;
-      if (channel && othersToTell && appState.user) {
+      // An arrival was already announced; closing adds nothing.
+      if (!navArrivedRef.current && channel && othersToTell && appState.user) {
         broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
         broadcastNavigationEnded(
           channel,
@@ -2073,6 +2075,14 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
     // read as broken. The sheet has its own close affordances.
     setPartnerSheetOpen(true);
   }, [partnerMapLocation, activePartnerName, notify]);
+
+  // The status chip is about this driver, so it opens this driver.
+  // Opens without a location too: the sheet says why.
+  const openPartnerFromChip = useCallback(() => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setActiveTab('drive');
+    setPartnerSheetOpen(true);
+  }, []);
 
   // Group drives: tapping a chip/row/puck selects that member; the
   // partner card, meet-one and their-route retarget to them. A
@@ -2769,7 +2779,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
             <View style={styles.livePartnerRow}>
               <TouchableOpacity
                 hitSlop={PILL_SLOP}
-                onPress={() => setStatusSheetOpen(true)}
+                onPress={openPartnerFromChip}
                 activeOpacity={0.8}
                 style={[
                   styles.partnerLiveChip,
@@ -2783,7 +2793,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={`${activePartnerName} ${partnerOffline ? 'is offline' : partnerNoFix ? 'has not sent a location yet' : partnerStale ? 'was last seen a while ago' : 'is live'}. Tap to open status and vibe menu.`}
+                accessibilityLabel={`${activePartnerName} ${partnerOffline ? 'is offline' : partnerNoFix ? 'has not sent a location yet' : partnerStale ? 'was last seen a while ago' : 'is live'}. Tap for distance and route options.`}
               >
                 <View
                   style={[
@@ -3028,6 +3038,11 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
               onPartnerPress={handlePartnerPress}
               mapStyleUrl={activeMapStyleUrl}
               partnerSheetOpen={partnerSheetOpen}
+              partnerStatusLine={driverStatusLine(
+                freshness,
+                partnerLastSeenLabel,
+                effectiveDistance != null ? formatDistanceDisplay(effectiveDistance) : null
+              )}
               onPartnerSheetOpenChange={setPartnerSheetOpen}
               activeMapStyleId={activeMapStyle.id}
               onSelectMapStyle={selectMapStyle}

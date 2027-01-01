@@ -4500,24 +4500,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
       channel.on('broadcast', { event: 'navigation_stopped' }, ({ payload }: { payload: any }) => {
         if (!payload || isDuplicate(payload.eventId)) return;
         if (!isFromPartner(payload.sourceUserId)) return;
-        const byName = rosterNameFor(payload.sourceUserId, payload.userName || 'Partner');
         // Withdraw that driver's own invite; never force-stop this
-        // device's navigation — just let the user know.
+        // device's navigation. Silent: navigation_ended, sent with
+        // it, is the one that tells the user.
         dispatch({ type: 'WITHDRAW_NAV_INVITE', payload: payload.sourceUserId });
-        notify({
-          id: payload.eventId || `nav-stop-${Date.now()}`,
-          type: 'route',
-          priority: 'normal',
-          title: 'Navigation Stopped',
-          message: `${byName} stopped navigation.`,
-          duration: 4000,
-        });
-        interruptionEvent(
-          'route_changed',
-          'stopped navigation',
-          payload.eventId || `nav-stop:${Date.now()}`,
-          { actorId: payload.sourceUserId, actorName: byName }
-        );
       });
 
       // ── Partner joined (fast path) ──────────────────────────────
@@ -4641,6 +4627,9 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           journeyKind?: string;
         };
         if (!isFromPartner(byUserId)) return;
+        // Offline, the two signals share one queue slot and only this
+        // one arrives.
+        if (byUserId) dispatch({ type: 'WITHDRAW_NAV_INVITE', payload: byUserId });
         const name = byName || partnerRef.current?.displayName || 'Partner';
         notify({
           id: payload.eventId || `nav-ended-${Date.now()}`,

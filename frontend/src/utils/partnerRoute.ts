@@ -113,6 +113,20 @@ export function partnerFreshness(
   return 'offline';
 }
 
+/** One line on how a driver is and how far, for their sheet. */
+export function driverStatusLine(
+  freshness: PartnerFreshness,
+  lastSeenLabel: string | null,
+  distance: string | null
+): string {
+  if (freshness === 'none') return 'Waiting for their location';
+  const seen = lastSeenLabel ?? 'last seen a while ago';
+  if (freshness === 'offline') return `Offline · ${seen}`;
+  const state =
+    freshness === 'live' ? 'Live' : seen.charAt(0).toUpperCase() + seen.slice(1);
+  return distance ? `${state} · ${distance} away` : state;
+}
+
 /** Puck is shown only while the fix is at most PARTNER_OFFLINE old. */
 export function partnerPuckVisible(
   hasLocation: boolean,
