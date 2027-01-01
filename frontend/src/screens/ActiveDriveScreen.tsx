@@ -1799,7 +1799,8 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
       setNavMinimized(false);
       forceRouteRefetchRef.current = true;
       // An arrival was already announced; closing adds nothing.
-      if (!navArrivedRef.current && channel && othersToTell && appState.user) {
+      if (navArrivedRef.current) return;
+      if (channel && othersToTell && appState.user) {
         broadcastNavigationStopped(channel, appState.user.displayName || 'Driver', appState.user.id);
         broadcastNavigationEnded(
           channel,

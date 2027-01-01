@@ -5,25 +5,9 @@ const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
 const readSrc = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
-const ts = require(path.join(repoRoot, 'frontend/node_modules/typescript'));
+const { loadGraph } = require('./helpers/harness');
 
-function loadTsModule(relPath) {
-  const src = readSrc(relPath);
-  const out = ts.transpileModule(src, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-      esModuleInterop: true,
-    },
-  }).outputText;
-  const mod = { exports: {} };
-  new Function('module', 'exports', 'require', out)(mod, mod.exports, () => {
-    throw new Error(`unstubbed import in ${relPath}`);
-  });
-  return mod.exports;
-}
-
-const P = loadTsModule('frontend/src/utils/participants.ts');
+const P = loadGraph('frontend/src/utils/participants.ts', { pkgRoot: 'frontend' });
 const ctx = readSrc('frontend/src/context/AppContext.tsx');
 const driveMap = readSrc('frontend/src/components/DriveMap.tsx');
 const activeDrive = readSrc('frontend/src/screens/ActiveDriveScreen.tsx');

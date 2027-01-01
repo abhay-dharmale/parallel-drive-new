@@ -19,7 +19,7 @@ test('a partner stopping navigation is announced once', () => {
   // Offline, only the last of the two signals is delivered.
   for (const h of [stopped, ended]) assert.match(h, /type: 'WITHDRAW_NAV_INVITE'/);
   // After an arrival was announced, closing the screen says nothing more.
-  assert.match(screen, /!navArrivedRef\.current && channel && othersToTell/);
+  assert.match(screen, /if \(navArrivedRef\.current\) return;\s+if \(channel && othersToTell/);
 });
 
 test('the top-left chip opens that driver, not the vibes', () => {
