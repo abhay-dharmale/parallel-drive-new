@@ -40,6 +40,7 @@ import {
   broadcastNavigationStarted,
   broadcastNavigationStopped,
   broadcastNavigationEnded,
+  mintMusicSeq,
   broadcastVibe,
   broadcastMessage,
   broadcastMusicPause,
@@ -883,7 +884,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           driveResumeTimerRef.current = null;
         }
         await audioService.pauseAudio();
-        const nextSeq = (appState.music.eventSeq || 0) + 1;
+        const nextSeq = mintMusicSeq(appState.music.eventSeq);
         dispatch({ type: 'SET_PLAYING', payload: false });
         dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         const pos = await audioService.getPosition();
@@ -907,7 +908,7 @@ export default function ActiveDriveScreen({ navigation, previewOverrides }: Prop
           setActiveTab('music');
           return;
         }
-        const nextSeq = (appState.music.eventSeq || 0) + 1;
+        const nextSeq = mintMusicSeq(appState.music.eventSeq);
         const pos = await audioService.getPosition();
         const eventId = newEventId('music-res');
         const clockOffset = getClockOffsetMs();

@@ -202,6 +202,12 @@ import {
   GROUP_START_TIMEOUT_MS,
   type MusicHandshake,
 } from '../services/music/groupSync';
+import {
+  createMusicStateSaver,
+  nextMusicSeq,
+  readSavedMusic,
+  type MusicSave,
+} from '../services/music/musicOrder';
 
 export type { ParticipantRecord, RosterEntry };
 
@@ -2070,42 +2076,29 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
   }, [syncServerClock]);
 
   // Persists authoritative playback state snapshot to backend
-  const persistAuthoritativeMusicState = useCallback(async (sessionId: string, stateUpdate: {
-    eventId: string;
-    revision?: number;
-    eventSeq?: number;
-    expectedRevision?: number;
-    songId: string;
-    songMetadata?: any;
-    playbackAuthorityUserId: string;
-    requestingUserId: string;
-    positionMs: number;
-    isPlaying: boolean;
-    startAtServerMs?: number | null;
-  }) => {
+  const musicSaverRef = useRef<ReturnType<typeof createMusicStateSaver> | null>(null);
+  if (!musicSaverRef.current) {
+    musicSaverRef.current = createMusicStateSaver({
+      currentSeq: () => musicEventSeqRef.current,
+      post: async (body, sessionId) => {
+        const res = await authFetch(`/api/sessions/${sessionId}/music-state`, {
+          method: 'POST',
+          timeoutMs: TIMEOUT_BUDGETS_MS.musicStatePersist,
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => null);
+        return {
+          status: res.status,
+          revision: data?.state?.revision,
+          code: data?.code,
+          currentRevision: data?.currentRevision,
+        };
+      },
+    });
+  }
+  const persistAuthoritativeMusicState = useCallback(async (sessionId: string, stateUpdate: MusicSave) => {
     try {
-      const rev = stateUpdate.revision ?? stateUpdate.eventSeq ?? musicRevisionRef.current;
-      const res = await authFetch(`/api/sessions/${sessionId}/music-state`, {
-        method: 'POST',
-        timeoutMs: TIMEOUT_BUDGETS_MS.musicStatePersist,
-        body: JSON.stringify({
-          ...stateUpdate,
-          revision: rev,
-          expectedRevision: stateUpdate.expectedRevision ?? rev,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.state && typeof data.state.revision === 'number') {
-          musicRevisionRef.current = data.state.revision;
-          musicEventSeqRef.current = data.state.revision;
-          lastReceivedTickSeqRef.current = 0;
-          localTickSequenceRef.current = 0;
-          dispatch({ type: 'SET_MUSIC_REVISION', payload: data.state.revision });
-        }
-      } else if (res.status === 409) {
-        console.warn('[MusicSync] Stale revision rejected by backend');
-      }
+      await musicSaverRef.current?.save(sessionId, stateUpdate);
     } catch (err) {
       console.warn('[MusicSync] State snapshot persistence error:', err);
     }
@@ -3401,7 +3394,10 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
           clearTimeout(handshakeTimerRef.current);
           handshakeTimerRef.current = null;
         }
-        const newSeq = (musicEventSeqRef.current || 0) + 1;
+        const newSeq = nextMusicSeq(
+          musicEventSeqRef.current,
+          Date.now() + clockOffsetMsRef.current
+        );
         musicEventSeqRef.current = newSeq;
         dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: newSeq });
         dispatch({ type: 'SET_TICK_AUTHORITY', payload: userRef.current?.id ?? null });
@@ -5237,15 +5233,22 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
               const musicSnap = await musicRes.json();
               if (musicSnap.active && musicSnap.state) {
                 const s = musicSnap.state;
-                const sRev = Number(s.revision ?? s.eventSeq ?? 1);
-                if (sRev < musicRevisionRef.current) {
-                  // Stale snapshot arriving after newer Realtime broadcast; reject
-                } else {
-                  musicRevisionRef.current = sRev;
-                  musicEventSeqRef.current = sRev;
+                musicSaverRef.current?.learn(sessionId, Number(s.revision));
+                const saved = readSavedMusic(s, {
+                  currentSeq: musicEventSeqRef.current,
+                  serverNowMs: Date.now() + clockOffsetMsRef.current,
+                });
+                const muted =
+                  s.lastRequestedByUserId !== userId &&
+                  mutedMusicSendersRef.current.includes(s.lastRequestedByUserId);
+                // Only news is applied: a phone that merely lost its
+                // connection keeps playing what it has.
+                if (saved.news && !muted) {
+                  musicRevisionRef.current = saved.seq;
+                  musicEventSeqRef.current = saved.seq;
                   lastReceivedTickSeqRef.current = 0;
                   localTickSequenceRef.current = 0;
-                  dispatch({ type: 'SET_MUSIC_REVISION', payload: sRev });
+                  dispatch({ type: 'SET_MUSIC_REVISION', payload: saved.seq });
 
                   // Late-join snapshot metadata is partner-supplied
                   // too (R2-1/R2-7): same strict validation as the
@@ -5271,13 +5274,13 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     },
                   });
                   dispatch({ type: 'SET_TICK_AUTHORITY', payload: s.playbackAuthorityUserId });
-                  dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: s.eventId });
+                  dispatch({ type: 'SET_ACTIVE_EVENT_ID', payload: saved.eventId });
 
                   // Load this phone's own copy unless it is loaded already.
                   const transportAtSnapshot = lastTransportRef.current;
                   const stopEpoch = audioService.getStopEpoch();
                   const overtaken = () =>
-                    musicRef.current.activeEventId !== s.eventId ||
+                    musicRef.current.activeEventId !== saved.eventId ||
                     audioService.getStopEpoch() !== stopEpoch ||
                     (lastTransportRef.current !== transportAtSnapshot &&
                       lastTransportRef.current.kind === 'pause');
@@ -5322,8 +5325,8 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
                     // timestamp, read again after any (slow) load.
                     const positionNow = () =>
                       s.positionMs +
-                      (typeof s.serverTimestamp === 'number'
-                        ? Math.max(0, Date.now() + clockOffsetMsRef.current - s.serverTimestamp)
+                      (saved.playingFromMs !== null
+                        ? Math.max(0, Date.now() + clockOffsetMsRef.current - saved.playingFromMs)
                         : 0);
                     const activeTrack = audioService.getActiveTrack();
 
@@ -6642,6 +6645,45 @@ export function AppProvider({ children }: { children: ReactNode }): React.ReactE
     return () => clearInterval(timer);
   }, [electionSessionId, persistAuthoritativeMusicState, logMusicSync]);
 
+  // ── Save what this phone leads ────────────────────────────────
+  // The partner's phone saves what it receives. A song that began
+  // without an answer, or while driving alone, is saved here. The
+  // saver skips whatever is saved already.
+  const ownMusicSettled =
+    !!state.music.currentSong &&
+    !!state.music.activeEventId &&
+    state.music.syncStatus !== 'syncing' &&
+    (state.music.tickAuthorityUserId ?? state.user?.id) === state.user?.id;
+  useEffect(() => {
+    if (!electionSessionId || !ownMusicSettled) return;
+    const soloSaveTimer = setTimeout(() => {
+      void (async () => {
+        const positionMs = await audioService.getPosition().catch(() => musicRef.current.positionMs);
+        const music = musicRef.current;
+        const me = userRef.current?.id;
+        if (!me || !music.currentSong || !music.activeEventId) return;
+        await persistAuthoritativeMusicState(electionSessionId, {
+          eventId: music.activeEventId,
+          eventSeq: musicEventSeqRef.current,
+          songId: music.currentSong.id,
+          songMetadata: music.currentSong,
+          playbackAuthorityUserId: me,
+          requestingUserId: me,
+          positionMs,
+          isPlaying: music.isPlaying,
+        });
+      })();
+    }, 1500);
+    return () => clearTimeout(soloSaveTimer);
+  }, [
+    electionSessionId,
+    ownMusicSettled,
+    state.music.eventSeq,
+    state.music.activeEventId,
+    state.music.isPlaying,
+    persistAuthoritativeMusicState,
+  ]);
+
   // ── Authoritative Sync Playback Tick (every 1s ONLY when local user is authority) ─
   useEffect(() => {
     if (
@@ -7862,6 +7904,11 @@ export async function broadcastRouteDecision(
 // (MusicTab) can compute server timestamps for scheduled actions.
 let sharedClockOffsetMs = 0;
 let sharedClockQuality: { rttMs: number | null; jitterMs: number } = { rttMs: null, jitterMs: 0 };
+/** Counter for the next play, pause, seek or skip on this phone. */
+export function mintMusicSeq(previous: number | null | undefined): number {
+  return nextMusicSeq(previous, Date.now() + getClockOffsetMs());
+}
+
 export function getClockOffsetMs(): number {
   return sharedClockOffsetMs;
 }

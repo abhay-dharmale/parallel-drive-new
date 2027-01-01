@@ -31,6 +31,7 @@ import {
   broadcastMusicPause,
   broadcastMusicSeek,
   getClockOffsetMs,
+  mintMusicSeq,
   getClockQuality,
   acceptPendingMusicInvite,
   dismissPendingMusicInvite,
@@ -1356,7 +1357,7 @@ function MusicTabInner({
 
         if (partnerConnected) {
           // Invite first, prepare in parallel (see header note).
-          const nextSeq = (eventSeq || 0) + 1;
+          const nextSeq = mintMusicSeq(eventSeq);
           const eventId = newEventId('music-sel');
           dispatch({ type: 'SET_CURRENT_SONG', payload: unifiedTrack });
           dispatch({ type: 'SET_PLAYING', payload: false });
@@ -1626,7 +1627,7 @@ function MusicTabInner({
           localResumeTimerRef.current = null;
         }
         await audioService.pauseAudio();
-        const nextSeq = (eventSeq || 0) + 1;
+        const nextSeq = mintMusicSeq(eventSeq);
         dispatch({ type: 'SET_PLAYING', payload: false });
         dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
         const pos = await audioService.getPosition();
@@ -1656,7 +1657,7 @@ function MusicTabInner({
         }
 
         const pos = await audioService.getPosition();
-        const nextSeq = (eventSeq || 0) + 1;
+        const nextSeq = mintMusicSeq(eventSeq);
 
         if (channel && user && (partner?.isConnected || groupConnected)) {
           // Scheduled resume: name a shared server instant ahead and
@@ -1777,7 +1778,7 @@ function MusicTabInner({
       }
 
       await audioService.seekAudio(ms);
-      const nextSeq = (eventSeq || 0) + 1;
+      const nextSeq = mintMusicSeq(eventSeq);
       dispatch({ type: 'UPDATE_POSITION', payload: { positionMs: ms } });
       dispatch({ type: 'SET_MUSIC_EVENT_SEQ', payload: nextSeq });
       if (channel && user) {
